@@ -78,6 +78,8 @@
             espflash
             # Supply chain: advisories, sources, bans, licenses
             cargo-deny
+            # just rgs-snapshot
+            curl
             # Nix tooling
             nixfmt
             statix

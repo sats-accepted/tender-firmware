@@ -7,6 +7,9 @@ result
 # Flash dumps of the board, kept local
 backups/
 
+# Gossip snapshots for the benchmarks, fetched by just rgs-snapshot
+data/
+
 # Working files
 PLAN.md
 commit-message.txt

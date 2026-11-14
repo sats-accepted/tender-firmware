@@ -6,6 +6,7 @@ set dotenv-filename := ".env.local"
 target := "riscv32imafc-esp-espidf"
 firmware := "--release -p emlit-esp32p4 --target " + target + " -Zbuild-std=std,panic_abort"
 out := "target/" + target + "/release"
+host := "--release --workspace --exclude emlit-esp32p4"
 
 default:
     @just --list
@@ -16,6 +17,7 @@ check:
     @just check-nix
     cargo fmt --check
     @just lint
+    @just test
     @just audit
 
 # Supply-chain audit: RustSec advisories, yanked crates, dep sources,
@@ -36,13 +38,38 @@ check-nix:
 build:
     cargo build {{firmware}}
 
-# Lint the firmware with clippy
+# Lint the firmware and the host crates with clippy
 lint:
     cargo clippy {{firmware}} -- --deny warnings
+    cargo clippy {{host}} --all-targets -- --deny warnings
+
+# Run the host crates' tests
+test:
+    cargo test {{host}}
+
+# Run tests matching a name (e.g. just test-one pairs)
+test-one name:
+    cargo test {{host}} {{name}}
+
+# Fetch today's full Rapid Gossip Sync snapshot into data/; the server keeps no older ones
+rgs-snapshot:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p data
+    file="data/rgs-$(date -u +%F).bin"
+    # A cut-off download stays .part rather than posing as the day's snapshot.
+    curl -fsSL https://rapidsync.lightningdevkit.org/snapshot/0 -o "$file.part"
+    mv "$file.part" "$file"
+    sha256sum "$file"
+
+# Load a snapshot into LDK's graph and route a fixed sample of payments, reporting time and heap
+bench-graph snapshot:
+    cargo run --release -p emlit-bench-graph -- {{quote(snapshot)}}
 
 # Auto-fix lint issues
 fix:
     cargo clippy {{firmware}} --fix --allow-dirty --allow-staged
+    cargo clippy {{host}} --all-targets --fix --allow-dirty --allow-staged
 
 # Read the chip, revision, flash and MAC from the ROM bootloader; writes nothing
 board-info port="/dev/ttyACM0":

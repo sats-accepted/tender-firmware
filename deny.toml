@@ -25,6 +25,27 @@ allow = [
   # const_format and konst, under esp-idf-sys, in the image
   "Zlib",
 ]
+# Scoped to the crates that need them, not allowed everywhere.
+exceptions = [
+  # rust-bitcoin and secp256k1, under LDK.
+  { allow = ["CC0-1.0"], crate = "base58ck" },
+  { allow = ["CC0-1.0"], crate = "bitcoin" },
+  { allow = ["CC0-1.0"], crate = "bitcoin-io" },
+  { allow = ["CC0-1.0"], crate = "bitcoin-units" },
+  { allow = ["CC0-1.0"], crate = "bitcoin_hashes" },
+  { allow = ["CC0-1.0"], crate = "hex-conservative" },
+  { allow = ["CC0-1.0"], crate = "secp256k1" },
+  { allow = ["CC0-1.0"], crate = "secp256k1-sys" },
+  # Under bitcoin. MITNFA is MIT plus: "Distributions of all or part of the
+  # Software intended to be used by the recipients as they would use the
+  # unmodified Software, containing modifications that substantially alter,
+  # remove, or disable functionality of the Software, ... shall be modified such
+  # that the Original Author's bug reporting email addresses and urls are either
+  # replaced with the contact information of the parties responsible for the
+  # changes, or removed entirely." (SPDX MITNFA, read 2026-11-15). It binds only
+  # a distributor of a modified copy; we build hex_lit unmodified.
+  { allow = ["MITNFA"], crate = "hex_lit@0.1.1" },
+]
 
 # No dependency may come from anywhere but crates.io. A git dependency
 # is a policy decision: add its org here explicitly or it fails the gate.

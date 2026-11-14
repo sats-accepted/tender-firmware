@@ -1,0 +1,14 @@
+[package]
+name = "emlit-routing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lightning = "=0.2.8"
+lightning-rapid-gossip-sync = "=0.2.3"
+log = "0.4"

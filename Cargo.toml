@@ -1,5 +1,7 @@
 [workspace]
-members = ["platforms/esp32p4"]
+members = ["benchmarks/graph", "crates/routing", "platforms/esp32p4"]
+# The firmware builds only for its chip, through the recipes.
+default-members = ["benchmarks/graph", "crates/routing"]
 resolver = "3"
 
 [workspace.package]

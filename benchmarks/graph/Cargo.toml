@@ -1,0 +1,14 @@
+[package]
+name = "emlit-bench-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emlit-routing = { path = "../../crates/routing" }
+lightning = "=0.2.8"
+thiserror = "2"
