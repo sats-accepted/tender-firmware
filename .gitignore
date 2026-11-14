@@ -1,0 +1,19 @@
+.*
+
+# Builds
+target/
+result
+
+# Flash dumps of the board, kept local
+backups/
+
+# Working files
+PLAN.md
+commit-message.txt
+*-prompt.md
+*-handoff.md
+*-report.md
+
+!.cargo/
+!.envrc
+!.git*
