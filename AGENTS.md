@@ -30,9 +30,8 @@ lacks it.
 ## Targets
 Two targets, one workspace.
 - **Host** (`x86_64-unknown-linux-gnu`): the pure core and all its tests. The
-  core is `#![no_std]` with `alloc` and must also build for the device; a
-  dependency that needs `std` does not enter it. Without std the core cannot
-  reach a file, a socket or the clock, so the compiler holds it pure.
+  core must also build for the device. It may use std, as the device has it:
+  its purity is the code's organisation, not a compiler setting.
 - **Device** (`riscv32imafc-esp-espidf`, the P4's HP cores): the firmware
   crate, the thin shell, std on ESP-IDF. It never runs on the host and holds no
   logic worth a test.
