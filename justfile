@@ -12,6 +12,12 @@ check:
     @just check-nix
     cargo fmt --check
     @just lint
+    @just audit
+
+# Supply-chain audit: RustSec advisories, yanked crates, dep sources,
+# licenses (policy in deny.toml)
+audit:
+    cargo deny check
 
 # Check Nix code formatting and lint
 check-nix:

@@ -60,6 +60,8 @@
             ldproxy
             # Flashes the image and reads the serial console
             espflash
+            # Supply chain: advisories, sources, bans, licenses
+            cargo-deny
             # Nix tooling
             nixfmt
             statix
