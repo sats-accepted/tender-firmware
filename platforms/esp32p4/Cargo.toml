@@ -1,5 +1,5 @@
 [package]
-name = "emlit-firmware"
+name = "emlit-esp32p4"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,12 +9,12 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "emlit-firmware"
+name = "emlit-esp32p4"
 # No test harness on the device; also keeps rust-analyzer from looking for one.
 harness = false
 
 [package.metadata.esp-idf-sys]
-esp_idf_sdkconfig_defaults = ["crates/firmware/sdkconfig.defaults"]
+esp_idf_sdkconfig_defaults = ["platforms/esp32p4/sdkconfig.defaults"]
 
 # The P4 has no radio: esp_wifi_remote gives it ESP-IDF's Wi-Fi API, carried
 # over SDIO by esp_hosted to the board's ESP32-C6. Versions as Waveshare's

@@ -4,7 +4,7 @@ set dotenv-filename := ".env.local"
 
 # The P4's HP cores under ESP-IDF; tier 3, so std is built from source
 target := "riscv32imafc-esp-espidf"
-firmware := "--release -p emlit-firmware --target " + target + " -Zbuild-std=std,panic_abort"
+firmware := "--release -p emlit-esp32p4 --target " + target + " -Zbuild-std=std,panic_abort"
 out := "target/" + target + "/release"
 
 default:
@@ -51,14 +51,14 @@ board-info port="/dev/ttyACM0":
 # Flash the firmware with the bootloader and partition table ESP-IDF built for it
 flash port="/dev/ttyACM0" *flags: build
     espflash flash {{flags}} --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
-        --partition-table {{out}}/build/partition-table.bin {{out}}/emlit-firmware
+        --partition-table {{out}}/build/partition-table.bin {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor")
 
 # Reset the board and print its console until interrupted
 monitor port="/dev/ttyACM0":
-    espflash monitor --port {{quote(port)}} --elf {{out}}/emlit-firmware
+    espflash monitor --port {{quote(port)}} --elf {{out}}/emlit-esp32p4
 
 # Format code
 fmt:

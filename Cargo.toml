@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/firmware"]
+members = ["platforms/esp32p4"]
 resolver = "3"
 
 [workspace.package]

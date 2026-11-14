@@ -482,7 +482,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "emlit-firmware"
+name = "emlit-esp32p4"
 version = "0.0.1"
 dependencies = [
  "embuild",
