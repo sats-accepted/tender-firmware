@@ -1,0 +1,27 @@
+--- a/pkgs/esp-idf/python-packages.nix
++++ b/pkgs/esp-idf/python-packages.nix
+@@ -13,13 +13,13 @@
+ rec {
+   idf-component-manager = buildPythonPackage rec {
+     pname = "idf-component-manager";
+-    version = "2.2.2";
++    version = "2.5.2";
+     pyproject = true;
+ 
+     src = fetchPypi {
+       inherit version;
+       pname = "idf_component_manager";
+-      sha256 = "sha256-HKOJIThQ05khSBhDzVjX+cF2hWrBivNZXmQZWBpIGvc=";
++      sha256 = "sha256-tH35FtgEgIsRxrXgG3X07Nr7WFsvd5MUKTaPv7492Xg=";
+     };
+ 
+     build-system = [
+@@ -41,6 +41,8 @@
+       pyparsing
+ 
+       packaging
++      pathvalidate
++      psutil
+       pyyaml
+       ruamel-yaml
+       requests

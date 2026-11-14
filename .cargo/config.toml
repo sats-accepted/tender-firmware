@@ -7,6 +7,3 @@ rustflags = ["--cfg", "espidf_time64"]
 MCU = "esp32p4"
 # The workspace is virtual: name the crate whose esp-idf-sys metadata applies.
 ESP_IDF_SYS_ROOT_CRATE = "emlit-firmware"
-# Component manager 2.2.2 crashes re-solving esp_hosted's Kconfig-gated deps to
-# look for updates; components_esp32p4.lock pins the versions instead.
-IDF_COMPONENT_CHECK_NEW_VERSION = "0"

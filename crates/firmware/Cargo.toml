@@ -18,9 +18,7 @@ esp_idf_sdkconfig_defaults = ["crates/firmware/sdkconfig.defaults"]
 
 # The P4 has no radio: esp_wifi_remote gives it ESP-IDF's Wi-Fi API, carried
 # over SDIO by esp_hosted to the board's ESP32-C6. Versions as Waveshare's
-# 04_wifistation example pins them for ESP-IDF < 6.0. components_esp32p4.lock
-# fixes the resolution: the dev shell's component manager 2.2.2 cannot solve
-# these, so changing them means regenerating the lock with 2.4 or later.
+# 04_wifistation example pins them for ESP-IDF < 6.0.
 [[package.metadata.esp-idf-sys.extra_components]]
 remote_component = { name = "espressif/esp_hosted", version = "1.4.*" }
 

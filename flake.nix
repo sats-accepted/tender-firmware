@@ -43,8 +43,24 @@
               "rustfmt"
             ];
 
+        # Its component manager 2.2.2 crashes solving esp_hosted's Kconfig-gated
+        # dependencies; 2.5.2 is the newest ESP-IDF 5.5's constraints allow.
+        esp-dev-patched = pkgs.applyPatches {
+          name = "nixpkgs-esp-dev";
+          src = esp-dev;
+          patches = [ ./nix/esp-dev-component-manager.patch ];
+        };
+
+        # As esp-dev's flake builds its packages, from the patched overlay.
+        esp-pkgs = import esp-dev.inputs.nixpkgs {
+          inherit system;
+          overlays = [ (import "${esp-dev-patched}/overlay.nix") ];
+          # esptool needs ecdsa, which nixpkgs marks insecure.
+          config.permittedInsecurePackages = [ "python3.13-ecdsa-0.19.1" ];
+        };
+
         # ESP-IDF v5.5.2 with the RISC-V toolchain; its setup hook exports IDF_PATH and the tools.
-        esp-idf = esp-dev.packages.${system}.esp-idf-riscv;
+        esp-idf = esp-pkgs.esp-idf-riscv;
       in
       {
         devShells.default = pkgs.mkShell {
