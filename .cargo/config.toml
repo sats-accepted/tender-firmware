@@ -1,0 +1,9 @@
+[target.riscv32imafc-esp-espidf]
+linker = "ldproxy"
+# ESP-IDF 5 has a 64-bit time_t
+rustflags = ["--cfg", "espidf_time64"]
+
+[env]
+MCU = "esp32p4"
+# The workspace is virtual: name the crate whose esp-idf-sys metadata applies.
+ESP_IDF_SYS_ROOT_CRATE = "emlit-firmware"

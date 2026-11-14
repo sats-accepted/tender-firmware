@@ -1,3 +1,8 @@
+# The P4's HP cores under ESP-IDF; tier 3, so std is built from source
+target := "riscv32imafc-esp-espidf"
+firmware := "--release -p emlit-firmware --target " + target + " -Zbuild-std=std,panic_abort"
+out := "target/" + target + "/release"
+
 default:
     @just --list
 
@@ -5,6 +10,8 @@ default:
 check:
     nix flake check
     @just check-nix
+    cargo fmt --check
+    @just lint
 
 # Check Nix code formatting and lint
 check-nix:
@@ -15,12 +22,34 @@ check-nix:
     for f in "${files[@]}"; do statix check "$f"; done
     deadnix --fail "${files[@]}"
 
+# Build the firmware
+build:
+    cargo build {{firmware}}
+
+# Lint the firmware with clippy
+lint:
+    cargo clippy {{firmware}} -- --deny warnings
+
+# Auto-fix lint issues
+fix:
+    cargo clippy {{firmware}} --fix --allow-dirty --allow-staged
+
 # Read the chip, revision, flash and MAC from the ROM bootloader; writes nothing
 board-info port="/dev/ttyACM0":
     espflash board-info --port {{quote(port)}}
 
+# Flash the firmware with the bootloader and partition table ESP-IDF built for it
+flash port="/dev/ttyACM0": build
+    espflash flash --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
+        --partition-table {{out}}/build/partition-table.bin {{out}}/emlit-firmware
+
+# Reset the board and print its console until interrupted
+monitor port="/dev/ttyACM0":
+    espflash monitor --port {{quote(port)}} --elf {{out}}/emlit-firmware
+
 # Format code
 fmt:
+    cargo fmt
     @just fmt-nix
 
 # Format Nix code
