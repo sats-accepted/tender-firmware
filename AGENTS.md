@@ -102,6 +102,12 @@ a common workflow has no recipe, add one.
   reaching it is an error variant, never a panic, an abort or a silent drop.
 - **Secrets stay in.** Key material never reaches a log, a panic message, a
   `Debug` impl or the serial console.
+- **Only the maintainer burns eFuses.** An eFuse write cannot be undone, and a
+  wrong one can lock the board to a key or brick it. No agent or recipe runs
+  `espefuse` write commands, writes firmware that calls ESP-IDF's eFuse write
+  API, or flashes an image whose sdkconfig enables secure boot or flash
+  encryption, since its bootloader burns eFuses on first boot. Such steps go
+  in the plan as manual steps for the maintainer.
 - **The specs are contracts.** When code contradicts `specs/`, fix the spec.
   Stale docs are worse than no docs. Keep `README.md` current. Code that
   implements less than its spec is not divergent.
