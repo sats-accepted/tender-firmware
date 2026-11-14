@@ -106,6 +106,11 @@ fn main() -> Result<(), Error> {
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
     log_heaps();
+    log::info!(
+        "graph entries: ChannelInfo {} B, NodeInfo {} B",
+        size_of::<emlit_routing::ChannelInfo>(),
+        size_of::<emlit_routing::NodeInfo>()
+    );
 
     let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
     // Debug form shows what .env.local parsing left of the SSID; the password stays out.

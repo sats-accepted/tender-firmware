@@ -26,6 +26,7 @@ remote_component = { name = "espressif/esp_hosted", version = "1.4.*" }
 remote_component = { name = "espressif/esp_wifi_remote", version = "0.14.*" }
 
 [dependencies]
+emlit-routing = { path = "../../crates/routing" }
 esp-idf-svc = "0.53"
 log = "0.4"
 thiserror = "2"

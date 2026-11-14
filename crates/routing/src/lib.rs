@@ -5,6 +5,7 @@
 use lightning::bitcoin::Network;
 use lightning::bitcoin::secp256k1::PublicKey;
 use lightning::routing::gossip::NetworkGraph;
+pub use lightning::routing::gossip::{ChannelInfo, NodeInfo};
 use lightning::routing::router::{PaymentParameters, Route, RouteParameters, find_route};
 use lightning::routing::scoring::{
     ProbabilisticScorer, ProbabilisticScoringDecayParameters, ProbabilisticScoringFeeParameters,

@@ -7,3 +7,8 @@ rustflags = ["--cfg", "espidf_time64"]
 MCU = "esp32p4"
 # The workspace is virtual: name the crate whose esp-idf-sys metadata applies.
 ESP_IDF_SYS_ROOT_CRATE = "emlit-esp32p4"
+# C in other crates (secp256k1-sys) for the device; the dev shell's CC is the host's gcc.
+CC_riscv32imafc_esp_espidf = "riscv32-esp-elf-gcc"
+AR_riscv32imafc_esp_espidf = "riscv32-esp-elf-ar"
+# The ISA and hard single-float ABI of Rust's target, as ESP-IDF builds the P4, minus its vendor extensions.
+CFLAGS_riscv32imafc_esp_espidf = "-march=rv32imafc_zicsr_zifencei -mabi=ilp32f"
