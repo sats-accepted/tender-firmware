@@ -1,3 +1,6 @@
+# EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD, compiled into the firmware; gitignored
+set dotenv-filename := ".env.local"
+
 # The P4's HP cores under ESP-IDF; tier 3, so std is built from source
 target := "riscv32imafc-esp-espidf"
 firmware := "--release -p emlit-firmware --target " + target + " -Zbuild-std=std,panic_abort"
@@ -68,7 +71,7 @@ nix-files:
     @git ls-files -co --exclude-standard '*.nix' | while read -r f; do [ ! -e "$f" ] || echo "$f"; done
 
 # Untracked files a worktree links from the main checkout: one plan tracks them all
-wt_links := ".claude/settings.local.json .isolate PLAN.md"
+wt_links := ".claude/settings.local.json .env.local .isolate PLAN.md"
 
 # Worktree at .worktrees/<branch> (branch reused, else made from base), local files linked, direnv allowed
 wt branch base="HEAD":

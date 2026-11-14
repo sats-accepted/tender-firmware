@@ -1,30 +1,79 @@
 //! The firmware: the shell that owns the board's peripherals.
 
+use core::time::Duration;
+
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
-/// A step of bringing the board up that ESP-IDF refused.
+/// The network to join, compiled in from the build environment.
+struct Credentials {
+    ssid: &'static str,
+    password: &'static str,
+}
+
+const CREDENTIALS: Option<Credentials> = match (
+    option_env!("EMLIT_WIFI_SSID"),
+    option_env!("EMLIT_WIFI_PASSWORD"),
+) {
+    // An empty value in .env.local is unset, not an open network.
+    (Some(ssid), Some(password)) if !ssid.is_empty() && !password.is_empty() => {
+        Some(Credentials { ssid, password })
+    }
+    _ => None,
+};
+
+/// A step of bringing the board up that failed.
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("taking the system event loop")]
     EventLoop(#[source] EspError),
+    #[error("reading the station's IP address")]
+    IpInfo(#[source] EspError),
+    #[error("EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD were not both set, non-empty, at build time")]
+    NoCredentials,
     #[error("taking the default NVS partition")]
     Nvs(#[source] EspError),
+    #[error("the Wi-Fi password is longer than ESP-IDF's 64 bytes")]
+    PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("the SSID is {len} bytes, longer than ESP-IDF's 32")]
+    SsidTooLong { len: usize },
     #[error("configuring Wi-Fi as a station")]
     WifiConfigure(#[source] EspError),
+    #[error("joining the network")]
+    WifiConnect(#[source] EspError),
     #[error("creating the Wi-Fi driver")]
     WifiDriver(#[source] EspError),
     #[error("subscribing to Wi-Fi events")]
     WifiEvents(#[source] EspError),
-    #[error("scanning for access points")]
-    WifiScan(#[source] EspError),
+    #[error("waiting for an address from DHCP")]
+    WifiNetif(#[source] EspError),
     #[error("starting Wi-Fi")]
     WifiStart(#[source] EspError),
+}
+
+impl TryFrom<&Credentials> for ClientConfiguration {
+    type Error = Error;
+
+    fn try_from(credentials: &Credentials) -> Result<Self, Self::Error> {
+        Ok(ClientConfiguration {
+            ssid: credentials
+                .ssid
+                .try_into()
+                .map_err(|_| Error::SsidTooLong {
+                    len: credentials.ssid.len(),
+                })?,
+            password: credentials
+                .password
+                .try_into()
+                .map_err(|_| Error::PasswordTooLong)?,
+            ..ClientConfiguration::default()
+        })
+    }
 }
 
 fn main() -> Result<(), Error> {
@@ -33,6 +82,7 @@ fn main() -> Result<(), Error> {
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
 
+    let station = ClientConfiguration::try_from(CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?)?;
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
@@ -40,16 +90,20 @@ fn main() -> Result<(), Error> {
         EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
     let mut wifi = BlockingWifi::wrap(driver, sys_loop).map_err(Error::WifiEvents)?;
 
-    wifi.set_configuration(&Configuration::Client(ClientConfiguration::default()))
+    wifi.set_configuration(&Configuration::Client(station))
         .map_err(Error::WifiConfigure)?;
     wifi.start().map_err(Error::WifiStart)?;
-    wifi.scan().map_err(Error::WifiScan)?.iter().for_each(|ap| {
-        log::info!(
-            "{} {} dBm, channel {}",
-            ap.ssid,
-            ap.signal_strength,
-            ap.channel
-        );
-    });
-    Ok(())
+    wifi.connect().map_err(Error::WifiConnect)?;
+    wifi.wait_netif_up().map_err(Error::WifiNetif)?;
+    let ip = wifi
+        .wifi()
+        .sta_netif()
+        .get_ip_info()
+        .map_err(Error::IpInfo)?;
+    log::info!("joined, address {}", ip.ip);
+
+    // Keeps `wifi` alive, and the board on the network, until reset.
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
 }
