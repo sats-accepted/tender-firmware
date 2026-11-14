@@ -48,9 +48,12 @@ board-info port="/dev/ttyACM0":
     espflash board-info --port {{quote(port)}}
 
 # Flash the firmware with the bootloader and partition table ESP-IDF built for it
-flash port="/dev/ttyACM0": build
-    espflash flash --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
+flash port="/dev/ttyACM0" *flags: build
+    espflash flash {{flags}} --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
         --partition-table {{out}}/build/partition-table.bin {{out}}/emlit-firmware
+
+# Flash, then print the console from the first boot until interrupted
+run port="/dev/ttyACM0": (flash port "--monitor")
 
 # Reset the board and print its console until interrupted
 monitor port="/dev/ttyACM0":
