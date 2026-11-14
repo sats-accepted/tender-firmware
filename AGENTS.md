@@ -41,7 +41,7 @@ firmware for one chip (`platforms/esp32p4/` is the only one), and
 `benchmarks/` measurements that run on the desktop.
 
 The board's P4 is chip revision v1.3. An image runs on v1.x or v3.x, never
-both, and from ESP-IDF v6.0.3 a v1.x image needs
+both, and from ESP-IDF v6.0 a v1.x image needs
 `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y` in its sdkconfig.
 
 An agent reaches the board only through a serial port its session can open.
