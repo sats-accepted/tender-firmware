@@ -1,4 +1,5 @@
-# EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD, compiled into the firmware; gitignored
+# EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD, compiled into the firmware; gitignored.
+# Single-quote the values: unquoted and double-quoted ones expand `$`.
 set dotenv-filename := ".env.local"
 
 # The P4's HP cores under ESP-IDF; tier 3, so std is built from source

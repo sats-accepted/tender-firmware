@@ -6,7 +6,7 @@ use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sys::EspError;
-use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 /// The network to join, compiled in from the build environment.
 struct Credentials {
@@ -52,6 +52,8 @@ enum Error {
     WifiEvents(#[source] EspError),
     #[error("waiting for an address from DHCP")]
     WifiNetif(#[source] EspError),
+    #[error("subscribing to Wi-Fi disconnect reasons")]
+    WifiReasons(#[source] EspError),
     #[error("starting Wi-Fi")]
     WifiStart(#[source] EspError),
 }
@@ -82,12 +84,23 @@ fn main() -> Result<(), Error> {
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
 
-    let station = ClientConfiguration::try_from(CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?)?;
+    let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
+    // Debug form shows what .env.local parsing left of the SSID; the password stays out.
+    log::info!("joining {:?}", credentials.ssid);
+    let station = ClientConfiguration::try_from(credentials)?;
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
     let driver =
         EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
+    // A failed join surfaces as a bare timeout; only this event carries ESP-IDF's reason.
+    let _reasons = sys_loop
+        .subscribe::<WifiEvent, _>(|event| {
+            if let WifiEvent::StaDisconnected(disconnected) = event {
+                log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
+            }
+        })
+        .map_err(Error::WifiReasons)?;
     let mut wifi = BlockingWifi::wrap(driver, sys_loop).map_err(Error::WifiEvents)?;
 
     wifi.set_configuration(&Configuration::Client(station))
