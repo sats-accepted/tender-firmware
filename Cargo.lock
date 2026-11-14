@@ -488,6 +488,7 @@ dependencies = [
  "embuild",
  "esp-idf-svc",
  "log",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
