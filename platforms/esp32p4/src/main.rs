@@ -5,7 +5,10 @@ use core::time::Duration;
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
-use esp_idf_svc::sys::EspError;
+use esp_idf_svc::sys::{
+    EspError, MALLOC_CAP_INTERNAL, MALLOC_CAP_SPIRAM, heap_caps_get_free_size,
+    heap_caps_get_largest_free_block, heap_caps_get_total_size,
+};
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 /// The network to join, compiled in from the build environment.
@@ -58,6 +61,25 @@ enum Error {
     WifiStart(#[source] EspError),
 }
 
+/// Logs each heap's total, free and largest free block, as ESP-IDF counts them.
+fn log_heaps() {
+    for (name, caps) in [
+        ("internal", MALLOC_CAP_INTERNAL),
+        ("psram", MALLOC_CAP_SPIRAM),
+    ] {
+        // SAFETY: the heap queries only read allocator state and accept any caps mask.
+        #[allow(unsafe_code)]
+        let (total, free, largest) = unsafe {
+            (
+                heap_caps_get_total_size(caps),
+                heap_caps_get_free_size(caps),
+                heap_caps_get_largest_free_block(caps),
+            )
+        };
+        log::info!("{name} heap: {total} B total, {free} B free, largest block {largest} B");
+    }
+}
+
 impl TryFrom<&Credentials> for ClientConfiguration {
     type Error = Error;
 
@@ -83,6 +105,7 @@ fn main() -> Result<(), Error> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
+    log_heaps();
 
     let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
     // Debug form shows what .env.local parsing left of the SSID; the password stays out.
