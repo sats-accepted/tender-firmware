@@ -1,15 +1,20 @@
 //! The firmware: the shell that owns the board's peripherals.
 
 use core::time::Duration;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::{
     EspError, MALLOC_CAP_INTERNAL, MALLOC_CAP_SPIRAM, heap_caps_get_free_size,
     heap_caps_get_largest_free_block, heap_caps_get_total_size,
 };
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
+
+/// How long SNTP's first sync may take before startup gives up.
+const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The network to join, compiled in from the build environment.
 struct Credentials {
@@ -31,6 +36,8 @@ const CREDENTIALS: Option<Credentials> = match (
 /// A step of bringing the board up that failed.
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error("the clock was not set within {waited:?}: LDK would drop every gossip update as stale")]
+    ClockUnset { waited: Duration },
     #[error("taking the system event loop")]
     EventLoop(#[source] EspError),
     #[error("reading the station's IP address")]
@@ -43,6 +50,8 @@ enum Error {
     PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("starting SNTP")]
+    Sntp(#[source] EspError),
     #[error("the SSID is {len} bytes, longer than ESP-IDF's 32")]
     SsidTooLong { len: usize },
     #[error("configuring Wi-Fi as a station")]
@@ -78,6 +87,20 @@ fn log_heaps() {
         };
         log::info!("{name} heap: {total} B total, {free} B free, largest block {largest} B");
     }
+}
+
+/// Waits for SNTP's first sync: with std, LDK judges gossip by the clock, which starts at 1970.
+fn wait_for_clock(sntp: &EspSntp) -> Result<(), Error> {
+    let start = Instant::now();
+    while !matches!(sntp.get_sync_status(), SyncStatus::Completed) {
+        if start.elapsed() >= CLOCK_TIMEOUT {
+            return Err(Error::ClockUnset {
+                waited: CLOCK_TIMEOUT,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 impl TryFrom<&Credentials> for ClientConfiguration {
@@ -142,6 +165,15 @@ fn main() -> Result<(), Error> {
         .get_ip_info()
         .map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
+
+    let sntp = EspSntp::new_default().map_err(Error::Sntp)?;
+    wait_for_clock(&sntp)?;
+    log::info!(
+        "clock set, unix time {}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs())
+    );
 
     // Keeps `wifi` alive, and the board on the network, until reset.
     loop {
