@@ -5,13 +5,21 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::http::Method;
+use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::{
-    EspError, MALLOC_CAP_INTERNAL, MALLOC_CAP_SPIRAM, heap_caps_get_free_size,
-    heap_caps_get_largest_free_block, heap_caps_get_total_size,
+    EspError, MALLOC_CAP_INTERNAL, MALLOC_CAP_SPIRAM, esp_crt_bundle_attach,
+    heap_caps_get_free_size, heap_caps_get_largest_free_block, heap_caps_get_total_size,
 };
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
+
+/// The full Rapid Gossip Sync snapshot: every channel, from timestamp zero.
+const SNAPSHOT_URL: &str = "https://rapidsync.lightningdevkit.org/snapshot/0";
+
+/// The most a snapshot may be: today's is 1.5 MB, and a bigger body is refused, not buffered.
+const SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
 
 /// How long SNTP's first sync may take before startup gives up.
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -40,6 +48,22 @@ enum Error {
     ClockUnset { waited: Duration },
     #[error("taking the system event loop")]
     EventLoop(#[source] EspError),
+    #[error("opening an HTTPS connection")]
+    HttpConnect(#[source] EspError),
+    #[error("reading {url}'s body")]
+    HttpRead {
+        url: &'static str,
+        #[source]
+        source: EspError,
+    },
+    #[error("requesting {url}")]
+    HttpRequest {
+        url: &'static str,
+        #[source]
+        source: EspError,
+    },
+    #[error("{url} answered HTTP {status}")]
+    HttpStatus { url: &'static str, status: u16 },
     #[error("reading the station's IP address")]
     IpInfo(#[source] EspError),
     #[error("EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD were not both set, non-empty, at build time")]
@@ -50,6 +74,8 @@ enum Error {
     PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("{url} sent more than {limit} bytes")]
+    SnapshotTooLarge { url: &'static str, limit: usize },
     #[error("starting SNTP")]
     Sntp(#[source] EspError),
     #[error("the SSID is {len} bytes, longer than ESP-IDF's 32")]
@@ -86,6 +112,52 @@ fn log_heaps() {
             )
         };
         log::info!("{name} heap: {total} B total, {free} B free, largest block {largest} B");
+    }
+}
+
+/// Downloads the snapshot at `SNAPSHOT_URL` into memory, refusing more than `SNAPSHOT_LIMIT`.
+fn fetch_snapshot() -> Result<Vec<u8>, Error> {
+    let url = SNAPSHOT_URL;
+    let mut connection = EspHttpConnection::new(&HttpConfiguration {
+        crt_bundle_attach: Some(esp_crt_bundle_attach),
+        timeout: Some(Duration::from_secs(30)),
+        ..HttpConfiguration::default()
+    })
+    .map_err(Error::HttpConnect)?;
+    connection
+        .initiate_request(Method::Get, url, &[])
+        .and_then(|()| connection.initiate_response())
+        .map_err(|source| Error::HttpRequest { url, source })?;
+    match connection.status() {
+        200 => {}
+        status => return Err(Error::HttpStatus { url, status }),
+    }
+    let expected = connection
+        .header("Content-Length")
+        .and_then(|length| length.parse::<usize>().ok())
+        .unwrap_or(0);
+    if expected > SNAPSHOT_LIMIT {
+        return Err(Error::SnapshotTooLarge {
+            url,
+            limit: SNAPSHOT_LIMIT,
+        });
+    }
+    let mut body = Vec::with_capacity(expected);
+    let mut chunk = [0; 4096];
+    loop {
+        let read = connection
+            .read(&mut chunk)
+            .map_err(|source| Error::HttpRead { url, source })?;
+        if read == 0 {
+            return Ok(body);
+        }
+        if body.len() + read > SNAPSHOT_LIMIT {
+            return Err(Error::SnapshotTooLarge {
+                url,
+                limit: SNAPSHOT_LIMIT,
+            });
+        }
+        body.extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -174,6 +246,16 @@ fn main() -> Result<(), Error> {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs())
     );
+
+    let started = Instant::now();
+    let snapshot = fetch_snapshot()?;
+    log::info!(
+        "snapshot: {} B in {:?}, sha256 {}",
+        snapshot.len(),
+        started.elapsed(),
+        emlit_routing::snapshot_id(&snapshot)
+    );
+    log_heaps();
 
     // Keeps `wifi` alive, and the board on the network, until reset.
     loop {

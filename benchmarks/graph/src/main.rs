@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use emlit_routing::GraphSyncError;
-use lightning::bitcoin::hashes::{Hash, sha256};
 use lightning::routing::gossip::{ChannelInfo, NodeInfo};
 
 const PAYMENTS: usize = 1000;
@@ -107,7 +106,7 @@ fn main() -> Result<(), Error> {
         source,
     })?;
     println!("snapshot: {}", path.display());
-    println!("snapshot sha256: {}", sha256::Hash::hash(&snapshot));
+    println!("snapshot sha256: {}", emlit_routing::snapshot_id(&snapshot));
     println!("snapshot bytes: {}", snapshot.len());
 
     println!("size_of ChannelInfo: {} B", size_of::<ChannelInfo>());

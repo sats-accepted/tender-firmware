@@ -3,6 +3,7 @@
 //! graph and routes a fixed sample of payments; measuring is the caller's.
 
 use lightning::bitcoin::Network;
+use lightning::bitcoin::hashes::{Hash, sha256};
 use lightning::bitcoin::secp256k1::PublicKey;
 use lightning::routing::gossip::NetworkGraph;
 pub use lightning::routing::gossip::{ChannelInfo, NodeInfo};
@@ -46,6 +47,11 @@ pub struct Payment {
     pub amount_msat: u64,
     pub payee: PublicKey,
     pub payer: PublicKey,
+}
+
+/// The snapshot's sha256, which results cite: the server keeps only the current one.
+pub fn snapshot_id(snapshot: &[u8]) -> impl core::fmt::Display {
+    sha256::Hash::hash(snapshot)
 }
 
 /// An empty mainnet graph.
