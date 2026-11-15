@@ -97,6 +97,10 @@
 
             echo "Configuring Project..."
             git config core.hooksPath .githooks
+            # Only a submodule never initialized: updating one would reset work in the fork.
+            if git submodule status | grep -q '^-'; then
+              git submodule update --init
+            fi
 
             echo "Development Environment Ready."
             echo "================================================================================"

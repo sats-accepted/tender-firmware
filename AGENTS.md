@@ -50,7 +50,9 @@ steps for the maintainer: the recipe to run and the output to expect.
 
 ## Commands
 `just` lists all recipes. `just check` is the full validation and the commit
-gate. Use `nix develop -c "command"` if not already in the dev shell.
+gate. LDK comes from a fork in the `vendor/rust-lightning` submodule, which
+the dev shell initializes on first entry. Use `nix develop -c "command"` if not
+already in the dev shell.
 DO NOT use `cargo` or `espflash` directly: the recipes are the single source of
 truth for targets, features and flags, and remembered invocations go stale. If
 a common workflow has no recipe, add one.

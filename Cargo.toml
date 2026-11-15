@@ -2,6 +2,8 @@
 members = ["benchmarks/graph", "crates/routing", "platforms/esp32p4"]
 # The firmware builds only for its chip, through the recipes.
 default-members = ["benchmarks/graph", "crates/routing"]
+# Vendored forks are dependencies, not members, and keep their own lints.
+exclude = ["vendor"]
 resolver = "3"
 
 [workspace.package]
@@ -41,3 +43,8 @@ string_slice = "deny"
 opt-level = "s"
 # Symbols stay in the ELF for backtraces; the flashed image leaves them out.
 debug = true
+
+# LDK with emlit's patches for a graph that fits on a device; branch emlit-0.2.8 of
+# https://github.com/amackillop/rust-lightning, on v0.2.8.
+[patch.crates-io]
+lightning = { path = "vendor/rust-lightning/lightning" }
