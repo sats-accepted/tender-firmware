@@ -15,6 +15,10 @@ use lightning::util::logger::{Level, Logger, Record};
 pub use lightning_rapid_gossip_sync::GraphSyncError;
 use lightning_rapid_gossip_sync::RapidGossipSync;
 
+/// Room for the public network (4,204 nodes, 24,403 channels on 2026-11-15) before regrowing.
+const NODE_CAPACITY: usize = 5_000;
+const CHANNEL_CAPACITY: usize = 25_000;
+
 /// Payers need enough channels for a route to have somewhere to start.
 const MIN_PAYER_CHANNELS: usize = 8;
 
@@ -56,7 +60,7 @@ pub fn snapshot_id(snapshot: &[u8]) -> impl core::fmt::Display {
 
 /// An empty mainnet graph.
 pub fn graph() -> Graph {
-    NetworkGraph::new(Network::Bitcoin, &LDK_LOG)
+    NetworkGraph::with_capacity(Network::Bitcoin, &LDK_LOG, NODE_CAPACITY, CHANNEL_CAPACITY)
 }
 
 /// Applies a snapshot to `graph`, returning the snapshot's timestamp.
