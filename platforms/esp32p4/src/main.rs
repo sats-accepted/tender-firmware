@@ -237,6 +237,17 @@ fn main() -> Result<(), Error> {
         .get_ip_info()
         .map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
+    // Diagnostics: a failed read is logged, never fatal.
+    match wifi.wifi().get_ap_info() {
+        Ok(ap) => log::info!(
+            "link: channel {}, {} dBm, {:?}, {:?}",
+            ap.channel,
+            ap.signal_strength,
+            ap.protocols,
+            ap.auth_method
+        ),
+        Err(error) => log::warn!("reading the access point's details: {error}"),
+    }
 
     let sntp = EspSntp::new_default().map_err(Error::Sntp)?;
     wait_for_clock(&sntp)?;
@@ -249,6 +260,10 @@ fn main() -> Result<(), Error> {
 
     let started = Instant::now();
     let snapshot = fetch_snapshot()?;
+    match wifi.wifi().get_rssi() {
+        Ok(rssi) => log::info!("link after download: {rssi} dBm"),
+        Err(error) => log::warn!("reading the link's RSSI after the download: {error}"),
+    }
     log::info!(
         "snapshot: {} B in {:?}, sha256 {}",
         snapshot.len(),
