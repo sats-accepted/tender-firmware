@@ -1,5 +1,10 @@
 //! The firmware: the shell that owns the board's peripherals.
 
+mod graph;
+mod heap;
+mod psram;
+mod watchdog;
+
 use core::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,17 +14,20 @@ use esp_idf_svc::http::Method;
 use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
-use esp_idf_svc::sys::{
-    EspError, MALLOC_CAP_INTERNAL, MALLOC_CAP_SPIRAM, esp_crt_bundle_attach,
-    heap_caps_get_free_size, heap_caps_get_largest_free_block, heap_caps_get_total_size,
-};
+use esp_idf_svc::sys::{EspError, esp_crt_bundle_attach};
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
+
+#[global_allocator]
+static ALLOCATOR: psram::Psram = psram::Psram;
 
 /// The full Rapid Gossip Sync snapshot: every channel, from timestamp zero.
 const SNAPSHOT_URL: &str = "https://rapidsync.lightningdevkit.org/snapshot/0";
 
 /// The most a snapshot may be: today's is 1.5 MB, and a bigger body is refused, not buffered.
 const SNAPSHOT_LIMIT: usize = 4 * 1024 * 1024;
+
+/// The workload's thread stack, in internal RAM: about twice the 9 KiB a run uses.
+const WORKLOAD_STACK: usize = 16 * 1024;
 
 /// How long SNTP's first sync may take before startup gives up.
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -48,6 +56,14 @@ enum Error {
     ClockUnset { waited: Duration },
     #[error("taking the system event loop")]
     EventLoop(#[source] EspError),
+    #[error("running the graph workload")]
+    Graph(#[source] graph::Error),
+    #[error("running the graph workload, and then {rewatch}: {}", rewatch.0)]
+    GraphAndRewatch {
+        rewatch: watchdog::Rewatch,
+        #[source]
+        workload: graph::Error,
+    },
     #[error("opening an HTTPS connection")]
     HttpConnect(#[source] EspError),
     #[error("reading {url}'s body")]
@@ -74,12 +90,18 @@ enum Error {
     PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("after the graph workload")]
+    Rewatch(#[source] watchdog::Rewatch),
     #[error("{url} sent more than {limit} bytes")]
     SnapshotTooLarge { url: &'static str, limit: usize },
     #[error("starting SNTP")]
     Sntp(#[source] EspError),
+    #[error("starting the workload's thread")]
+    Spawn(#[source] std::io::Error),
     #[error("the SSID is {len} bytes, longer than ESP-IDF's 32")]
     SsidTooLong { len: usize },
+    #[error("before the graph workload")]
+    Unwatch(#[source] watchdog::Unwatch),
     #[error("configuring Wi-Fi as a station")]
     WifiConfigure(#[source] EspError),
     #[error("joining the network")]
@@ -94,25 +116,6 @@ enum Error {
     WifiReasons(#[source] EspError),
     #[error("starting Wi-Fi")]
     WifiStart(#[source] EspError),
-}
-
-/// Logs each heap's total, free and largest free block, as ESP-IDF counts them.
-fn log_heaps() {
-    for (name, caps) in [
-        ("internal", MALLOC_CAP_INTERNAL),
-        ("psram", MALLOC_CAP_SPIRAM),
-    ] {
-        // SAFETY: the heap queries only read allocator state and accept any caps mask.
-        #[allow(unsafe_code)]
-        let (total, free, largest) = unsafe {
-            (
-                heap_caps_get_total_size(caps),
-                heap_caps_get_free_size(caps),
-                heap_caps_get_largest_free_block(caps),
-            )
-        };
-        log::info!("{name} heap: {total} B total, {free} B free, largest block {largest} B");
-    }
 }
 
 /// Downloads the snapshot at `SNAPSHOT_URL` into memory, refusing more than `SNAPSHOT_LIMIT`.
@@ -200,7 +203,7 @@ fn main() -> Result<(), Error> {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
-    log_heaps();
+    heap::log();
     log::info!(
         "graph entries: ChannelInfo {} B, NodeInfo {} B",
         size_of::<emlit_routing::ChannelInfo>(),
@@ -270,7 +273,26 @@ fn main() -> Result<(), Error> {
         started.elapsed(),
         emlit_routing::snapshot_id(&snapshot)
     );
-    log_heaps();
+    heap::log();
+
+    let (workload, rewatched) = std::thread::Builder::new()
+        .stack_size(WORKLOAD_STACK)
+        .spawn(move || {
+            let outcome = watchdog::idle_unwatched(|| graph::run(snapshot));
+            log::info!("workload stack unused: {} B", heap::stack_unused());
+            outcome
+        })
+        .map_err(Error::Spawn)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        .map_err(Error::Unwatch)?;
+    match (workload, rewatched) {
+        (Err(workload), Err(rewatch)) => Err(Error::GraphAndRewatch { rewatch, workload }),
+        (Err(workload), Ok(())) => Err(Error::Graph(workload)),
+        (Ok(()), Err(rewatch)) => Err(Error::Rewatch(rewatch)),
+        (Ok(()), Ok(())) => Ok(()),
+    }?;
+    heap::log();
 
     // Keeps `wifi` alive, and the board on the network, until reset.
     loop {

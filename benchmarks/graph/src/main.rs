@@ -3,16 +3,12 @@
 //! heap each step takes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use emlit_routing::GraphSyncError;
+use emlit_routing::{Directions, Failures, GraphSyncError};
 use lightning::routing::gossip::{ChannelInfo, NodeInfo};
-
-const PAYMENTS: usize = 1000;
-const SEED: u64 = 1;
 
 /// The system allocator, counting live bytes and their peak.
 struct Counting;
@@ -76,8 +72,7 @@ fn measure<T>(step: impl FnOnce() -> T) -> (T, Cost) {
     let cost = Cost {
         elapsed,
         peak: PEAK.load(Ordering::Relaxed).saturating_sub(before),
-        retained: isize::try_from(after).unwrap_or(isize::MAX)
-            - isize::try_from(before).unwrap_or(isize::MAX),
+        retained: after.wrapping_sub(before).cast_signed(),
     };
     (value, cost)
 }
@@ -123,39 +118,29 @@ fn main() -> Result<(), Error> {
     println!("graph channels: {}", view.channels().len());
     // std LDK drops updates two weeks old by the clock, and RGS dates them a week back: a
     // snapshot loses them all after about a week, silently, and shows it here.
-    let directions =
-        view.channels()
-            .unordered_iter()
-            .fold([0usize; 3], |mut counts, (_, channel)| {
-                counts[usize::from(channel.one_to_two.is_some())
-                    + usize::from(channel.two_to_one.is_some())] += 1;
-                counts
-            });
-    println!("channels with both directions: {}", directions[2]);
-    println!("channels with one direction: {}", directions[1]);
-    println!("channels with no direction: {}", directions[0]);
+    let directions = Directions::from(&view);
+    println!("channels with both directions: {}", directions.both);
+    println!("channels with one direction: {}", directions.one);
+    println!("channels with no direction: {}", directions.none);
     drop(view);
     report("sync", &sync);
 
     let (scorer, scoring) = measure(|| emlit_routing::scorer(&graph));
     report("scorer", &scoring);
 
-    let payments = emlit_routing::payments(&graph, PAYMENTS, SEED);
+    let payments = emlit_routing::payments(&graph);
     let routed: Vec<_> = payments
         .iter()
         .map(|payment| measure(|| emlit_routing::route(&graph, &scorer, payment)))
         .collect();
-    let failures = routed
+    let failures: Failures = routed
         .iter()
-        .filter_map(|(result, _)| result.as_ref().err())
-        .fold(BTreeMap::<&str, usize>::new(), |mut counts, reason| {
-            *counts.entry(reason).or_default() += 1;
-            counts
-        });
+        .filter_map(|(result, _)| result.as_ref().err().copied())
+        .collect();
     println!("routes attempted: {}", routed.len());
     println!(
         "routes found: {}",
-        routed.len() - failures.values().sum::<usize>()
+        routed.iter().filter(|(result, _)| result.is_ok()).count()
     );
     for (reason, count) in &failures {
         println!("route failure: {count} x {reason}");
@@ -181,20 +166,8 @@ fn report(step: &str, cost: &Cost) {
 
 /// Reports p50, p95 and max over `routes`' times.
 fn latencies<'a, T: 'a>(kind: &str, routes: impl Iterator<Item = &'a (T, Cost)>) {
-    let mut times: Vec<Duration> = routes.map(|(_, cost)| cost.elapsed).collect();
-    times.sort_unstable();
-    println!("route latency {kind} p50: {:?}", percentile(&times, 50));
-    println!("route latency {kind} p95: {:?}", percentile(&times, 95));
-    println!(
-        "route latency {kind} max: {:?}",
-        times.last().copied().unwrap_or_default()
-    );
-}
-
-/// The `p`th percentile of `sorted`, or zero when it is empty.
-fn percentile(sorted: &[Duration], p: usize) -> Duration {
-    sorted
-        .get((sorted.len().saturating_sub(1)) * p / 100)
-        .copied()
-        .unwrap_or_default()
+    let latencies: emlit_routing::Latencies = routes.map(|(_, cost)| cost.elapsed).collect();
+    println!("route latency {kind} p50: {:?}", latencies.p50);
+    println!("route latency {kind} p95: {:?}", latencies.p95);
+    println!("route latency {kind} max: {:?}", latencies.max);
 }

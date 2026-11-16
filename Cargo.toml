@@ -38,11 +38,17 @@ todo = "deny"
 unimplemented = "deny"
 string_slice = "deny"
 
-# Every recipe builds release, so ESP-IDF is built once.
 [profile.release]
 opt-level = "s"
 # Symbols stay in the ELF for backtraces; the flashed image leaves them out.
 debug = true
+
+# Every device recipe builds this profile, so ESP-IDF is built once.
+[profile.firmware]
+inherits = "release"
+# Halves the firmware with LDK linked in (2.5 MB to 1.3 MB), at about twice the build time.
+lto = "fat"
+codegen-units = 1
 
 # LDK with emlit's patches for a graph that fits on a device; branch emlit-0.2.8 of
 # https://github.com/amackillop/rust-lightning, on v0.2.8.

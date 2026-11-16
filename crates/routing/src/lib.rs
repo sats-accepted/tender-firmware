@@ -2,11 +2,14 @@
 //! the device both run. Loads a Rapid Gossip Sync snapshot into LDK's network
 //! graph and routes a fixed sample of payments; measuring is the caller's.
 
+use core::time::Duration;
+use std::collections::{BTreeMap, btree_map};
+
 use lightning::bitcoin::Network;
 use lightning::bitcoin::hashes::{Hash, sha256};
 use lightning::bitcoin::secp256k1::PublicKey;
-use lightning::routing::gossip::NetworkGraph;
 pub use lightning::routing::gossip::{ChannelInfo, NodeInfo};
+use lightning::routing::gossip::{NetworkGraph, ReadOnlyNetworkGraph};
 use lightning::routing::router::{PaymentParameters, Route, RouteParameters, find_route};
 use lightning::routing::scoring::{
     ProbabilisticScorer, ProbabilisticScoringDecayParameters, ProbabilisticScoringFeeParameters,
@@ -21,6 +24,10 @@ const CHANNEL_CAPACITY: usize = 25_000;
 
 /// Payers need enough channels for a route to have somewhere to start.
 const MIN_PAYER_CHANNELS: usize = 8;
+
+/// The sample's size and seed, which both platforms route.
+const PAYMENTS: usize = 1000;
+const SEED: u64 = 1;
 
 /// Amounts cycled through the sample: 1k, 100k and 1M sats.
 const AMOUNTS_MSAT: [u64; 3] = [1_000_000, 100_000_000, 1_000_000_000];
@@ -81,9 +88,9 @@ pub fn scorer(graph: &Graph) -> Scorer<'_> {
     )
 }
 
-/// Up to `count` payments, the same for the same graph and seed: payers with
-/// at least `MIN_PAYER_CHANNELS` channels, payees with any, never one to itself.
-pub fn payments(graph: &Graph, count: usize, seed: u64) -> Vec<Payment> {
+/// Up to `PAYMENTS` payments, the same for the same graph: payers with at least
+/// `MIN_PAYER_CHANNELS` channels, payees with any, never one to itself.
+pub fn payments(graph: &Graph) -> Vec<Payment> {
     let view = graph.read_only();
     let mut nodes: Vec<(PublicKey, usize)> = view
         .nodes()
@@ -98,7 +105,7 @@ pub fn payments(graph: &Graph, count: usize, seed: u64) -> Vec<Payment> {
         .map(|(key, _)| *key)
         .collect();
     let recipients: Vec<PublicKey> = nodes.iter().map(|(key, _)| *key).collect();
-    pairs(senders.len(), recipients.len(), count, seed)
+    pairs(senders.len(), recipients.len(), PAYMENTS, SEED)
         .into_iter()
         .map(|(sender, recipient)| (senders[sender], recipients[recipient]))
         .zip(AMOUNTS_MSAT.iter().cycle())
@@ -132,6 +139,87 @@ pub fn route(graph: &Graph, scorer: &Scorer<'_>, payment: &Payment) -> Result<Ro
         &ProbabilisticScoringFeeParameters::default(),
         &random_seed_bytes,
     )
+}
+
+/// Channels by how many of their two directions have an update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Directions {
+    pub both: usize,
+    pub none: usize,
+    pub one: usize,
+}
+
+impl From<&ReadOnlyNetworkGraph<'_>> for Directions {
+    fn from(view: &ReadOnlyNetworkGraph<'_>) -> Self {
+        view.channels()
+            .unordered_iter()
+            .fold(Self::default(), |mut counts, (_, channel)| {
+                match (channel.one_to_two.is_some(), channel.two_to_one.is_some()) {
+                    (false, false) => counts.none += 1,
+                    (false, true) | (true, false) => counts.one += 1,
+                    (true, true) => counts.both += 1,
+                }
+                counts
+            })
+    }
+}
+
+/// LDK's reasons for the routes it did not find, with how often each came up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Failures(BTreeMap<&'static str, usize>);
+
+impl Failures {
+    pub fn iter(&self) -> btree_map::Iter<'_, &'static str, usize> {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Failures {
+    type Item = (&'a &'static str, &'a usize);
+    type IntoIter = btree_map::Iter<'a, &'static str, usize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl FromIterator<&'static str> for Failures {
+    fn from_iter<I: IntoIterator<Item = &'static str>>(reasons: I) -> Self {
+        Self(
+            reasons
+                .into_iter()
+                .fold(BTreeMap::new(), |mut counts, reason| {
+                    *counts.entry(reason).or_default() += 1;
+                    counts
+                }),
+        )
+    }
+}
+
+/// Route latencies, as both platforms report them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Latencies {
+    pub max: Duration,
+    pub p50: Duration,
+    pub p95: Duration,
+}
+
+impl FromIterator<Duration> for Latencies {
+    fn from_iter<I: IntoIterator<Item = Duration>>(times: I) -> Self {
+        let mut sorted: Vec<Duration> = times.into_iter().collect();
+        sorted.sort_unstable();
+        let percentile = |p: usize| {
+            sorted
+                .get(sorted.len().saturating_sub(1) * p / 100)
+                .copied()
+                .unwrap_or_default()
+        };
+        Latencies {
+            max: sorted.last().copied().unwrap_or_default(),
+            p50: percentile(50),
+            p95: percentile(95),
+        }
+    }
 }
 
 /// `count` (sender, recipient) index pairs drawn from splitmix64 seeded with `seed`.
@@ -208,6 +296,33 @@ mod tests {
     #[test]
     fn pairs_number_count() {
         assert_eq!(pairs(3, 5, 1000, 1).len(), 1000);
+    }
+
+    #[test]
+    fn failures_count_each_reason() {
+        let failures: Failures = ["b", "a", "b"].into_iter().collect();
+        assert_eq!(
+            failures.into_iter().collect::<Vec<_>>(),
+            [(&"a", &1), (&"b", &2)]
+        );
+    }
+
+    #[test]
+    fn latencies_of_nothing_are_zero() {
+        assert_eq!(Latencies::from_iter([]), Latencies::default());
+    }
+
+    #[test]
+    fn latencies_take_nearest_rank_below() {
+        let latencies: Latencies = (1..=100).map(Duration::from_millis).collect();
+        assert_eq!(
+            latencies,
+            Latencies {
+                max: Duration::from_millis(100),
+                p50: Duration::from_millis(50),
+                p95: Duration::from_millis(95),
+            }
+        );
     }
 
     #[test]
