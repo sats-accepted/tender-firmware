@@ -7,6 +7,13 @@ target := "riscv32imafc-esp-espidf"
 firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " -Zbuild-std=std,panic_abort"
 out := "target/" + target + "/firmware"
 host := "--release --workspace --exclude emlit-esp32p4"
+# Shell text, expanded where a recipe line runs: espflash's console fails without a
+# controlling terminal
+tty := "(: </dev/tty) 2>/dev/null"
+# The space after "$(" keeps sh from reading "$((" as arithmetic
+headless := "$( " + tty + " || echo --non-interactive)"
+# Flashing resets the board already; a headless console would reset it a second time
+headless_after_flash := "$( " + tty + " || echo --non-interactive --no-reset)"
 
 default:
     @just --list
@@ -81,11 +88,11 @@ flash port="/dev/ttyACM0" *flags: build
         --partition-table {{out}}/build/partition-table.bin {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
-run port="/dev/ttyACM0": (flash port "--monitor")
+run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
 
 # Reset the board and print its console until interrupted
 monitor port="/dev/ttyACM0":
-    espflash monitor --port {{quote(port)}} --elf {{out}}/emlit-esp32p4
+    espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/emlit-esp32p4
 
 # Format code
 fmt:
