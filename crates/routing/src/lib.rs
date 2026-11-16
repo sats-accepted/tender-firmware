@@ -1,4 +1,4 @@
-//! Spec 00, "Does LDK's routing fit?": the workload the desktop benchmark and
+//! Spec 00, route computation: the workload the desktop benchmark and
 //! the device both run. Loads a Rapid Gossip Sync snapshot into LDK's network
 //! graph and routes a fixed sample of payments; measuring is the caller's.
 

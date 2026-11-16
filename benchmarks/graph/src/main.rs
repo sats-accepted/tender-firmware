@@ -1,4 +1,4 @@
-//! Spec 00, "Does LDK's routing fit?", on the desktop: loads a Rapid Gossip
+//! Spec 00, route computation, on the desktop: loads a Rapid Gossip
 //! Sync snapshot, routes a fixed sample of payments, and reports the time and
 //! heap each step takes.
 

@@ -1,4 +1,4 @@
-//! Spec 00, "Does LDK's routing fit?", on the board: crates/routing's workload, measured with
+//! Spec 00, route computation, on the board: crates/routing's workload, measured with
 //! ESP-IDF's heap counters and summarised as the desktop benchmark summarises it.
 
 use core::fmt;

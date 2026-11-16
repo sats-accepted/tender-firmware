@@ -1,4 +1,4 @@
-//! Spec 00, "Does LDK's routing fit?": the task watchdog stops watching the idle tasks while the
+//! Spec 00, route computation: the task watchdog stops watching the idle tasks while the
 //! workload holds the CPUs on purpose.
 
 use esp_idf_svc::sys::{

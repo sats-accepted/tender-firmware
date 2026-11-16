@@ -1,4 +1,4 @@
-//! Spec 00, "Does LDK's routing fit?": ESP-IDF's heap and stack counters, the board's measure of
+//! Spec 00, route computation: ESP-IDF's heap and stack counters, the board's measure of
 //! memory, with their unsafe calls in one place.
 
 use core::fmt;

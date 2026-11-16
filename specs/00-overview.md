@@ -14,8 +14,8 @@ Wi-Fi. The layout leaves room for other chip families, each under
 
 The node manages its channels and signs for itself, persists channel state on
 the device, reaches Lightning peers over Wi-Fi, takes chain data from a remote
-source, and recovers from a crash at any point. It computes its own routes if
-LDK's routing fits on the device (see Open Questions).
+source, and recovers from a crash at any point. It computes its own routes
+over the public graph that Rapid Gossip Sync (RGS) delivers.
 
 **Rejected: no_std on esp-hal.** Pure Rust on a stable toolchain, and the
 simplest build. esp-hal does not support the board's chip revision (v1.3).
@@ -23,6 +23,15 @@ On a v3 chip, Wi-Fi through the C6 would rest on embassy-net-esp-hosted over
 esp-hal's SDMMC driver, which esp-hal marks unstable and which has no public
 example on a P4. ESP-IDF's ESP-Hosted is what the board's factory firmware
 uses, and it joins a network from Rust.
+
+**Rejected: upstream LDK's network graph.** LDK 0.2.8 sizes its graph for
+60,000 channels and 20,000 nodes, and every channel entry holds its
+announcement and both updates inline, which RGS never fills: an empty graph
+takes 162 MB on the desktop, and the board aborts allocating 151 MB of it.
+Emlit builds LDK from a fork (`vendor/rust-lightning`, branch `emlit-0.2.8`)
+that lets the caller size the graph, boxes those messages and the node
+announcement, and drops the x86-64 cache-line alignment of the graph's entries
+under a `compact-graph` feature. The graph is then 8 MB empty on the board.
 
 **Rejected: forcing the core to no_std on ESP-IDF.** The device has std, and
 LDK's std build changes no graph data layout, so a no_std core would save
@@ -37,17 +46,27 @@ nothing and would make desktop and device measurements incomparable.
 - The device reaches the network through the C6, on 2.4 GHz Wi-Fi only.
 - The firmware runs on chip revision v1.x; an image for v3.x is a separate
   build.
+- The graph syncs only once the wall clock is set. LDK with std checks each
+  channel update's age against the system clock, subtracting two weeks from
+  it; with the clock near 1970 that subtraction wraps in a build without
+  overflow checks, rejecting every update as stale, and panics in one with
+  them.
+- A snapshot applies no channel updates once it is more than about a week old:
+  RGS backdates each update a week before LDK checks its age.
+- Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
+  own placement, which prefers internal RAM for small allocations.
 
 ## Boundaries
 
-Owns: keys and signing, channel state, peer connections, route computation
-(if it fits; see Open Questions).
+Owns: keys and signing, channel state, peer connections, route computation.
 
 Does not own: the Bitcoin chain. Chain data comes from a remote source, still
 to be chosen.
 
 Assumes: ESP-IDF and FreeRTOS underneath, the C6 running ESP-Hosted slave
-firmware, a 2.4 GHz network in reach.
+firmware, a 2.4 GHz network in reach. An RGS server supplies the graph and is
+semi-trusted: it can omit channels, so routes fail, or bloat the graph until
+the device runs out of memory.
 
 ## Failure Modes
 
@@ -61,7 +80,14 @@ without losing what it signed.
   v6.0 needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`.
 - 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
   600 KiB of internal heap.
-- 16 MB of flash.
+- 16 MB of flash. The firmware with LDK is 1.34 MB, 88% of the 1.5 MB app
+  partition of ESP-IDF's "single app large" table.
+- The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
+  graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
+  the graph and routing over it take under 9.5 MB.
+- A found route takes about 0.6 s at the median; the slowest of a
+  1,000-payment sample, a failed one, took 2.6 s. Routing back to back starves
+  an idle task, which the task watchdog expects to run within 5 s.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
 - Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf`.
 
@@ -113,9 +139,6 @@ without losing what it signed.
 - The factory firmware runs ESP-Hosted's host over SDIO with esp_wifi_remote.
   Checked 2026-11-14: its boot log ("ESP Hosted : Host chip_ip[18]",
   "add_esp_wifi_remote_channels").
-- ESP-IDF's default partition table has nvs, phy_init and a single 1 MB
-  factory app. Checked 2026-11-14: ESP-IDF v5.5.2
-  `components/partition_table/partitions_singleapp.csv`.
 - A 5 GHz-only network fails to join with `wifi_err_reason_t` 201,
   `NO_AP_FOUND`; a 2.4 GHz network joins and answers ping. Checked
   2026-11-14 on the board.
@@ -129,13 +152,114 @@ without losing what it signed.
 - LDK's `std` feature changes the hash seed source, the lock type and clock
   access, not the graph's data layout. Checked 2026-11-14: rust-lightning
   66a73662b, `util/hash_tables.rs`, `sync/`, `routing/gossip.rs`.
+- LDK 0.2.8's `NetworkGraph::new` reserves for 60,000 channels and 20,000
+  nodes (`CHAN_COUNT_ESTIMATE`, `NODE_COUNT_ESTIMATE`). Upstream main
+  9fa570256 still reserves, now for 63,000 channels. Checked 2026-11-14:
+  `routing/gossip.rs`.
+- With upstream LDK, `ChannelInfo` is 1,024 B on x86-64 and an empty graph is
+  162,260,496 B; the board logs "memory allocation of 151126020 bytes failed"
+  and reboots in a loop. Checked 2026-11-14: `just bench-graph` at dbb3f43,
+  before the fork; 2026-11-15: `just run` with the `[patch.crates-io]` entry
+  for the fork removed.
+- With the fork at 72fc36c, `ChannelInfo` is 208 B and `NodeInfo` 20 B on the
+  board. Checked 2026-11-15: the boot log of `just run`.
+- On RGS snapshot sha256
+  0c3dfe9bada8f1d17ebbd94ef23968b1266d775a05a61acd1dc6249adee9518d (1,536,546
+  B, 4,197 nodes, 24,391 channels), the board's PSRAM holds 7,953,932 B for
+  the empty graph, and 565,212 B more after a 1.65 s sync that peaks 704,728 B
+  above its start. The scorer allocates nothing until it learns. Of 1,000
+  sampled payments the board routes 726, as the desktop does; found routes
+  take 595 ms at the median and 1.14 s at the 95th percentile, and the slowest
+  route, a failed one, 2.57 s. A route's PSRAM peak is 939,072 B, so the graph
+  and the worst route take 9,458,216 B. The desktop's median and 95th
+  percentile move a few percent between runs, around 2.1 ms and 4.6 ms.
+  Checked 2026-11-15: one run of `just run`, and `just bench-graph`.
+- During the sync the workload holds about 10.2 MB of PSRAM above what was in
+  use before the download: the snapshot as downloaded (free PSRAM fell
+  1,540,396 B across the download), the empty graph, and the sync's peak above
+  its start. Checked 2026-11-15: `just run`, summed from its readings.
+- The P4 runs at 360 MHz with 128 KB of L2 cache in front of 200 MHz PSRAM.
+  That cache misses on the graph account for most of the 280-fold gap to the
+  desktop is inferred, not measured. Checked 2026-11-15: the build's sdkconfig
+  (`ESP_DEFAULT_CPU_FREQ_MHZ`, `CACHE_L2_CACHE_SIZE`, `SPIRAM_SPEED`).
+- The task watchdog fires when an idle task it watches has not run for 5 s,
+  and watches both cores' idle tasks. Routing back to back with them watched,
+  it printed register dumps naming CPU 0's idle task. Checked 2026-11-15: the
+  build's sdkconfig (`ESP_TASK_WDT_TIMEOUT_S`,
+  `ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0`, `_CPU1`); `just run` before the
+  workload stopped the watching.
+- LDK with std rejects a channel update "older than two weeks old" by
+  `SystemTime`, through a subtraction without saturation, before it checks for
+  one "more than a day in the future"; RGS backdates the timestamp it applies
+  by a week. Checked 2026-11-16: LDK 0.2.8 (the fork at 72fc36c)
+  `routing/gossip.rs`; lightning-rapid-gossip-sync 0.2.3 `processing.rs`.
+- RGS calls its server semi-trusted: it "can DoS the client either by omitting
+  data which leads to pathfinding failure or by bloating the graph such that it
+  leads to eventual OOM". Checked 2026-11-16: lightning-rapid-gossip-sync 0.2.3,
+  `lib.rs`.
+- RGS refuses a snapshot that lists more than 200,000 nodes before applying
+  any of it, and skips channel announcements past 600,000 channels: ten times
+  LDK's estimates. It checks the count of channel updates against 600,000 only
+  after applying the announcements, which stay in the graph. Given the current
+  time, it also refuses a snapshot more than two weeks old; the firmware
+  passes none. The firmware refuses a snapshot over 4 MiB. Checked 2026-11-16:
+  lightning-rapid-gossip-sync 0.2.3 `processing.rs` (`MAX_NODE_COUNT`,
+  `MAX_CHANNEL_COUNT`, `STALE_RGS_UPDATE_AGE_LIMIT_SECS`); `sync` in
+  `crates/routing/src/lib.rs`; `SNAPSHOT_LIMIT` in
+  `platforms/esp32p4/src/main.rs`.
+- mempool.space counted 22,680 public channels on 2026-10-21, 40,436 on
+  2026-03-09 and 73,068 in March 2023. Checked 2026-11-15: mempool.space's
+  Lightning statistics API.
+- On the desktop, a graph built with `with_capacity(0, 0)` and the boxing
+  patch peaks at 27.2 MB during the sync against the 20.4 MB it keeps: a
+  growing table or vector holds its old and new copies at once. Each of the
+  graph's maps is a hashbrown table, which reserves a power of two of buckets
+  and fills seven eighths of them, beside a vector of its keys reserved for
+  exactly the capacity. Sized for 5,000 nodes and 25,000 channels, the key
+  vectors first grow past 5,000 nodes or 25,000 channels and the tables past
+  7,168 nodes or 28,672 channels. Checked 2026-11-14: `just bench-graph` with
+  the capacity edited; 2026-11-16: hashbrown 0.13.2 (the version Cargo.lock
+  resolves) `capacity_to_buckets`, LDK 0.2.8 `util/indexed_map.rs`.
+- ESP-IDF's malloc prefers internal RAM for allocations of up to 16 KiB and
+  PSRAM for larger ones, falling back to the other when the preferred one is
+  full. With `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP` off, lwIP allocates with
+  plain `malloc`, and ESP-Hosted's host takes its general buffers with plain
+  `malloc` and its DMA buffers from internal RAM, so they keep that placement
+  while Rust's allocations go to PSRAM. lwIP's window scaling depends on that
+  option. Checked 2026-11-15: the build's sdkconfig
+  (`SPIRAM_MALLOC_ALWAYSINTERNAL` 16384); ESP-IDF v5.5.2
+  `components/heap/heap_caps.c`, `components/lwip/port/include/lwipopts.h` and
+  `components/lwip/Kconfig` (`LWIP_WND_SCALE`); esp_hosted 1.4.7
+  `host/port/include/os_wrapper.h` (`MALLOC`, `MEM_ALLOC`).
+- With LDK linked in and fat LTO, the image is 1,344,944 B; the "single app
+  large" table's factory partition is 1,536,000 B. Checked 2026-11-15:
+  `just flash`.
+- The board downloads the snapshot in 9.0 to 68 s from
+  rapidsync.lightningdevkit.org with lwIP's TCP window at 65,535 B, and in 1.5
+  to 1.9 s with `SNAPSHOT_URL` pointed at a plain HTTP server on the LAN. That
+  the internet path accounts for the spread is inferred. Checked 2026-11-15:
+  `just run`.
 
 ## Open Questions
 
-- **Does LDK's routing fit?** Can `NetworkGraph`, populated from a full Rapid
-  Gossip Sync snapshot, and route computation run within 32 MB of PSRAM with
-  room left for networking, channel state, cryptography and FreeRTOS? Settled
-  by measuring it, on the desktop first and then on the board.
+- **Graph growth:** the graph is sized for 5,000 nodes and 25,000 channels,
+  609 channels above today's network. Past that its key vectors grow, and past
+  about 7,200 nodes or 28,700 channels its tables grow by copying, holding old
+  and new at once. The bounds that exist are loose. An honest server's 4 MiB
+  snapshot holds about 2.7 times today's network, but a hostile one can encode
+  an announcement in a few bytes, so RGS's 600,000 channels, about 25 times
+  today's, bind first (inferred from the format). That either would exhaust
+  PSRAM is inferred. Settled by a bound on the graph, chosen with a measured
+  peak at two to three times today's network.
+- **Routing latency:** is 0.6 s at the median, 2.6 s at worst, fast enough for
+  paying, and can hot graph data live in internal RAM? Settled by profiling
+  where a route spends its time.
+- **Scorer:** LDK's default probabilistic scorer is empty until it learns from
+  payments, and its memory with history is unmeasured. Settled by measuring it
+  after it has scored a run of payments.
+- **Snapshot download:** 9 to 68 s over the internet. Window scaling needs
+  lwIP's buffers in PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`). Settled if
+  the node fetches snapshots often enough for it to matter.
 - **Chain source:** Esplora, Electrum, or a bitcoind the owner runs. Settled
   by what the device can afford in bandwidth and TLS.
 - **Storage:** channel state on the microSD card (leaning, for flash wear) or
@@ -149,5 +273,6 @@ without losing what it signed.
 - **Provisioning:** how Wi-Fi credentials and other secrets reach the device.
   Compiled into the image, the password sits in plain text while flash
   encryption is off.
-- **Partition table:** the default table has a single 1 MB app partition. Does
-  an image with LDK fit, and how is the rest of the 16 MB laid out?
+- **Partition table:** the image fits ESP-IDF's 1.5 MB "single app large"
+  partition at 88%, with no room for a second slot. How is the 16 MB laid out
+  for updates over the air and for node state?

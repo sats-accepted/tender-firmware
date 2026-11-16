@@ -1,5 +1,5 @@
-//! Spec 00, "Does LDK's routing fit?": Rust's allocations in PSRAM, where the graph fits, while
-//! ESP-IDF's C components keep its own placement.
+//! Spec 00, Behavior: Rust's allocations in PSRAM, where the graph fits, while
+//! ESP-IDF's C components keep their own placement.
 
 use core::alloc::{GlobalAlloc, Layout};
 
