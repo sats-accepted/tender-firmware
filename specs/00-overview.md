@@ -5,7 +5,7 @@
 A non-custodial Lightning node that runs on a microcontroller: the keys, the
 signing and the channel state live on a device small enough to carry, and it
 pays an invoice without a phone or a server holding funds for it. The node is
-LDK, in Rust.
+ldk-node on LDK, in Rust.
 
 The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: an ESP32-P4
 with 32 MB of PSRAM, 16 MB of flash, a microSD slot and an ESP32-C6 for
@@ -33,7 +33,22 @@ board aborted allocating 151 MB of it. Emlit builds LDK from a fork
 candidate ldk-node builds on) that lets the caller size the graph, boxes those
 messages and the node announcement, and drops the x86-64 cache-line alignment
 of the graph's entries under a `compact-graph` feature. The graph is then 8 MB
-empty on the board.
+empty on the board. The fork also counts lightning-net-tokio's connections
+with a mutex, as the target has no 64-bit atomics.
+
+**Rejected: plain LDK as the node's base.** Plain LDK leaves the integration
+to the caller: persistence order, event handling, sweeping, the on-chain
+wallet and the LSP client, where an integrator's mistake loses funds. ldk-node
+is that integration, with a BDK wallet and an LSPS client. Copying its
+patterns into plain LDK would freeze them, and every later fix to them would
+have to be found and ported by hand; a fork with a few patches takes them by
+rebase, as the rust-lightning fork does. Plain LDK would give one TLS stack
+instead of two, no tokio and a smaller image. How much smaller is not
+measured: LDK's `lightning` crate is 4.8 MB of ldk-node's image, and a
+plain-LDK node would link most of it too, as the routing-only firmware uses
+little of it (inferred). Emlit builds ldk-node from a fork (branch `emlit` of
+https://github.com/amackillop/ldk-node) that lets the caller size the graph
+and set the RGS download timeout.
 
 **Rejected: forcing the core to no_std on ESP-IDF.** The device has std, and
 LDK's std build changes no graph data layout, so a no_std core would save
@@ -54,7 +69,9 @@ nothing and would make desktop and device measurements incomparable.
   overflow checks, rejecting every update as stale, and panics in one with
   them.
 - A snapshot applies no channel updates once it is more than about a week old:
-  RGS backdates each update a week before LDK checks its age.
+  RGS backdates each update a week before LDK checks its age. Told the time,
+  as ldk-node's sync tells it, RGS refuses a snapshot more than two weeks old
+  outright.
 - Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
   own placement, which prefers internal RAM for small allocations.
 
@@ -82,8 +99,10 @@ without losing what it signed.
   v6.0 needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`.
 - 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
   600 KiB of internal heap.
-- 16 MB of flash. The firmware with LDK is 1.35 MB, 88% of the 1.5 MB app
-  partition of ESP-IDF's "single app large" table.
+- 16 MB of flash. The routing-only firmware is 1.35 MB, 88% of the 1.5 MB app
+  partition of ESP-IDF's "single app large" table; with ldk-node the image is
+  about 12 MB, more than that partition and more than two app slots in 16 MB
+  can hold.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
   the graph and routing over it take under 9.5 MB.
@@ -92,6 +111,14 @@ without losing what it signed.
   an idle task, which the task watchdog expects to run within 5 s.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
 - Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf`.
+- Threads that run ldk-node keep their stacks in PSRAM. The thread calling
+  into ldk-node needs about 100 KB of stack, and with it, a tokio worker and a
+  blocking thread in internal RAM, starting another blocking thread failed. A
+  thread with its stack in PSRAM must not call ESP-IDF's SPI flash API, to
+  read, write or erase: ESP-IDF asserts that a task disabling the cache for a
+  flash operation has its stack in internal RAM.
+- ldk-node needs ESP-IDF's eventfd VFS registered, for tokio's I/O driver, and
+  ring's C code needs `-D__ILP32__` for the device.
 
 ## Evidence
 
@@ -211,12 +238,15 @@ without losing what it signed.
   any of it, and skips channel announcements past 630,000 channels: ten times
   LDK's estimates. It checks the count of channel updates against 630,000 only
   after applying the announcements, which stay in the graph. Given the current
-  time, it also refuses a snapshot more than two weeks old; the firmware
-  passes none. The firmware refuses a snapshot over 4 MiB. Checked 2026-11-17:
-  lightning-rapid-gossip-sync 0.3.0-rc3 `processing.rs` (`MAX_NODE_COUNT`,
-  `MAX_CHANNEL_COUNT`, `STALE_RGS_UPDATE_AGE_LIMIT_SECS`); `sync` in
-  `crates/routing/src/lib.rs`; `SNAPSHOT_LIMIT` in
-  `platforms/esp32p4/src/main.rs`.
+  time, it also refuses a snapshot more than two weeks old; its std
+  `update_network_graph`, which ldk-node calls, passes `SystemTime::now()`.
+  emlit's routing workload passes no time and refuses a snapshot over 4 MiB;
+  ldk-node refuses one over 15 MiB (`RGS_SNAPSHOT_MAX_SIZE`). Checked
+  2026-11-17: lightning-rapid-gossip-sync 0.3.0-rc3 `processing.rs`
+  (`MAX_NODE_COUNT`, `MAX_CHANNEL_COUNT`, `STALE_RGS_UPDATE_AGE_LIMIT_SECS`);
+  `sync` in `crates/routing/src/lib.rs`; `SNAPSHOT_LIMIT` in
+  `platforms/esp32p4/src/main.rs`; ldk-node c9ead4e `src/config.rs`,
+  `src/gossip.rs`.
 - mempool.space counted 22,680 public channels on 2026-10-21, 40,436 on
   2026-03-09 and 73,068 in March 2023. Checked 2026-11-15: mempool.space's
   Lightning statistics API.
@@ -250,17 +280,63 @@ without losing what it signed.
   the internet path accounts for the spread is inferred. Checked 2026-11-15:
   `just run`.
 
+- On the board, ldk-node builds in 1.17 s, starts in 3.6 s, syncs RGS in 18.2
+  s and its wallet over Esplora in 3.0 s. Internal RAM falls at worst to 385
+  KB free from 515 KB at the start, and 17 FreeRTOS tasks run. With an
+  in-memory store, PSRAM in use is 15.0 MB of 32 MB after both syncs and 20.7
+  MB at its lowest free point, between the wallet sync and the end of
+  stopping; that the node's persisting of its graph and scorer on stopping
+  causes it is inferred. The thread calling into ldk-node uses about 93 KB of
+  its stack; a 64 KiB stack overflowed in `block_on` during BDK's wallet
+  setup. Measured with a throwaway firmware not in the repo: ldk-node at
+  4a7459f with `RGS_SYNC_TIMEOUT_SECS` raised to 120, default features off and
+  `chain-esplora` on; rust-lightning at 1a42e0b with the connection-counter
+  change; a 1-worker tokio runtime with at most 4 blocking threads, 96 KiB
+  stacks for the worker and blocking threads and a 160 KiB caller stack, all
+  in PSRAM; a 15 MB app partition. Checked 2026-11-17: its console.
+- With those stacks in internal RAM the same node fails starting a tokio
+  blocking thread for a DNS lookup: "OS can't spawn worker thread: Not enough
+  space", with about 133 KB free. The blocking and worker threads' stack use
+  was not measured. ESP-IDF's pthread takes a stack's memory from
+  `esp_pthread_cfg_t.stack_alloc_caps`, inherited by child threads when
+  `inherit_cfg` is set; `FREERTOS_TASK_CREATE_ALLOW_EXT_MEM` defaults to on
+  for the P4, for tasks "where the stack is never accessed while the cache is
+  disabled", and the flash code asserts
+  `esp_task_stack_is_sane_cache_disabled` before disabling it. Checked
+  2026-11-17: the console; ESP-IDF v5.5.2 `components/pthread/pthread.c`,
+  `components/freertos/Kconfig`, `components/spi_flash/cache_utils.c`.
+- That image is 12,146,192 B. Of its symbols, `lightning` is 4.8 MB, `core`
+  and `alloc` 1.3 MB, secp256k1's precomputed tables 1.1 MB, ldk-node 0.6 MB,
+  miniscript and BDK about 0.6 MB, hashbrown 0.4 MB, tokio 0.2 MB,
+  lightning-liquidity 0.2 MB, and rustls, ring, reqwest and hyper about 0.3 MB
+  together. The rest is other crates and ESP-IDF's C code, not broken down,
+  and about 0.7 MB that no symbol covers. Checked 2026-11-17: `just flash` of
+  that firmware; symbol sizes from `riscv32-esp-elf-nm`.
+- ldk-node gives an RGS download 5 s (`RGS_SYNC_TIMEOUT_SECS`) and retries an
+  hour later; the board's full snapshot takes 9 to 68 s, so the first sync
+  fails until the timeout is raised. Checked 2026-11-17: ldk-node c9ead4e
+  `src/config.rs`, `src/gossip.rs`; the console.
+- ring 0.17.14's C code identifies a 32-bit target by `__ILP32__`, which the
+  ESP RISC-V GCC 14.2 does not define, and stops with "Unknown target CPU";
+  lightning-net-tokio counts connections with an `AtomicU64`, which the target
+  lacks. Checked 2026-11-17: ring `include/ring-core/target.h`;
+  `riscv32-esp-elf-gcc -dM -E`; the build.
+- On espidf, mio's waker is an eventfd, created with `eventfd(0, 0)`, so
+  tokio's I/O driver needs ESP-IDF's eventfd VFS, which esp-idf-svc registers
+  with `MountedEventfs::mount`. Checked 2026-11-17: mio 1.2.5
+  `src/sys/unix/waker/eventfd.rs`; esp-idf-svc 0.53.0 `src/io.rs`.
+
 ## Open Questions
 
 - **Graph growth:** the graph is sized for 5,000 nodes and 25,000 channels,
   609 channels above today's network. Past that its key vectors grow, and past
   about 7,200 nodes or 28,700 channels its tables grow by copying, holding old
-  and new at once. The bounds that exist are loose. An honest server's 4 MiB
-  snapshot holds about 2.7 times today's network, but a hostile one can encode
-  an announcement in a few bytes, so RGS's 630,000 channels, about 26 times
-  today's, bind first (inferred from the format). That either would exhaust
-  PSRAM is inferred. Settled by a bound on the graph, chosen with a measured
-  peak at two to three times today's network.
+  and new at once. The bounds that exist are loose. ldk-node accepts a 15 MiB
+  snapshot, about ten times today's network from an honest server, and a
+  hostile one can encode an announcement in a few bytes, so RGS's 630,000
+  channels, about 26 times today's, bind first (inferred from the format).
+  That either would exhaust PSRAM is inferred. Settled by a bound on the
+  graph, chosen with a measured peak at two to three times today's network.
 - **Routing latency:** is 0.7 s at the median, 2.6 s at worst, fast enough for
   paying, and can hot graph data live in internal RAM? Settled by profiling
   where a route spends its time.
@@ -283,6 +359,9 @@ without losing what it signed.
 - **Provisioning:** how Wi-Fi credentials and other secrets reach the device.
   Compiled into the image, the password sits in plain text while flash
   encryption is off.
-- **Partition table:** the image fits ESP-IDF's 1.5 MB "single app large"
-  partition at 88%, with no room for a second slot. How is the 16 MB laid out
-  for updates over the air and for node state?
+- **Partition table and updates:** ldk-node's image is about 12 MB, so
+  ESP-IDF's two-slot updates with rollback do not fit in 16 MB, each slot
+  being under 8 MB. Either the image shrinks without slowing payments, or a
+  small updater app rewrites one large slot, from the SD card or a download,
+  with recovery but no rollback. Settled with the storage question, by how
+  small the image gets.
