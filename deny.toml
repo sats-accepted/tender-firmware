@@ -8,6 +8,11 @@ targets = ["riscv32imafc-esp-espidf", "x86_64-unknown-linux-gnu"]
 
 [advisories]
 yanked = "deny"
+ignore = [
+  # chrono is unmaintained, not vulnerable, and runs only at build time: inside build-time's
+  # proc-macro, which esp-idf-sys uses to stamp its build.
+  { id = "RUSTSEC-2026-0543", reason = "build-time only, under esp-idf-sys's build-time proc-macro" },
+]
 
 [bans]
 multiple-versions = "warn"
