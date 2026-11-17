@@ -1,5 +1,5 @@
 [submodule "vendor/rust-lightning"]
 	path = vendor/rust-lightning
 	url = https://github.com/amackillop/rust-lightning.git
-	branch = emlit-0.2.8
+	branch = emlit-0.3
 	shallow = true

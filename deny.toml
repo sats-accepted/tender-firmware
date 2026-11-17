@@ -33,6 +33,7 @@ exceptions = [
   { allow = ["CC0-1.0"], crate = "bitcoin-io" },
   { allow = ["CC0-1.0"], crate = "bitcoin-units" },
   { allow = ["CC0-1.0"], crate = "bitcoin_hashes" },
+  { allow = ["CC0-1.0"], crate = "chacha20-poly1305" },
   { allow = ["CC0-1.0"], crate = "hex-conservative" },
   { allow = ["CC0-1.0"], crate = "secp256k1" },
   { allow = ["CC0-1.0"], crate = "secp256k1-sys" },

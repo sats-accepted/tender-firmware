@@ -24,14 +24,16 @@ esp-hal's SDMMC driver, which esp-hal marks unstable and which has no public
 example on a P4. ESP-IDF's ESP-Hosted is what the board's factory firmware
 uses, and it joins a network from Rust.
 
-**Rejected: upstream LDK's network graph.** LDK 0.2.8 sizes its graph for
-60,000 channels and 20,000 nodes, and every channel entry holds its
-announcement and both updates inline, which RGS never fills: an empty graph
-takes 162 MB on the desktop, and the board aborts allocating 151 MB of it.
-Emlit builds LDK from a fork (`vendor/rust-lightning`, branch `emlit-0.2.8`)
-that lets the caller size the graph, boxes those messages and the node
-announcement, and drops the x86-64 cache-line alignment of the graph's entries
-under a `compact-graph` feature. The graph is then 8 MB empty on the board.
+**Rejected: upstream LDK's network graph.** Upstream LDK sizes its graph for
+63,000 channels and 20,000 nodes on mainnet (60,000 channels in 0.2.8), and
+every channel entry holds its announcement and both updates inline, which RGS
+never fills: with 0.2.8 an empty graph took 162 MB on the desktop, and the
+board aborted allocating 151 MB of it. Emlit builds LDK from a fork
+(`vendor/rust-lightning`, branch `emlit-0.3`, on v0.3-rc3, the release
+candidate ldk-node builds on) that lets the caller size the graph, boxes those
+messages and the node announcement, and drops the x86-64 cache-line alignment
+of the graph's entries under a `compact-graph` feature. The graph is then 8 MB
+empty on the board.
 
 **Rejected: forcing the core to no_std on ESP-IDF.** The device has std, and
 LDK's std build changes no graph data layout, so a no_std core would save
@@ -80,12 +82,12 @@ without losing what it signed.
   v6.0 needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`.
 - 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
   600 KiB of internal heap.
-- 16 MB of flash. The firmware with LDK is 1.34 MB, 88% of the 1.5 MB app
+- 16 MB of flash. The firmware with LDK is 1.35 MB, 88% of the 1.5 MB app
   partition of ESP-IDF's "single app large" table.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
   the graph and routing over it take under 9.5 MB.
-- A found route takes about 0.6 s at the median; the slowest of a
+- A found route takes about 0.7 s at the median; the slowest of a
   1,000-payment sample, a failed one, took 2.6 s. Routing back to back starves
   an idle task, which the task watchdog expects to run within 5 s.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
@@ -153,33 +155,41 @@ without losing what it signed.
   access, not the graph's data layout. Checked 2026-11-14: rust-lightning
   66a73662b, `util/hash_tables.rs`, `sync/`, `routing/gossip.rs`.
 - LDK 0.2.8's `NetworkGraph::new` reserves for 60,000 channels and 20,000
-  nodes (`CHAN_COUNT_ESTIMATE`, `NODE_COUNT_ESTIMATE`). Upstream main
-  9fa570256 still reserves, now for 63,000 channels. Checked 2026-11-14:
-  `routing/gossip.rs`.
-- With upstream LDK, `ChannelInfo` is 1,024 B on x86-64 and an empty graph is
-  162,260,496 B; the board logs "memory allocation of 151126020 bytes failed"
-  and reboots in a loop. Checked 2026-11-14: `just bench-graph` at dbb3f43,
-  before the fork; 2026-11-15: `just run` with the `[patch.crates-io]` entry
-  for the fork removed.
-- With the fork at 72fc36c, `ChannelInfo` is 208 B and `NodeInfo` 20 B on the
-  board. Checked 2026-11-15: the boot log of `just run`.
+  nodes (`CHAN_COUNT_ESTIMATE`, `NODE_COUNT_ESTIMATE`); v0.3-rc3 reserves for
+  63,000 channels and 20,000 nodes on mainnet, and nothing on other networks.
+  ldk-node's main branch pins rust-lightning at d7a9806, the v0.3-rc3 tag.
+  Checked 2026-11-14 and 2026-11-17: `routing/gossip.rs`; ldk-node c9ead4e
+  `Cargo.toml`.
+- With upstream LDK 0.2.8, `ChannelInfo` is 1,024 B on x86-64 and an empty
+  graph is 162,260,496 B; the board logs "memory allocation of 151126020 bytes
+  failed" and reboots in a loop. Checked 2026-11-14: `just bench-graph` at
+  dbb3f43, before the fork; 2026-11-15: `just run` with the
+  `[patch.crates-io]` entry for the fork removed.
+- With the fork at a9724a1, `ChannelInfo` is 208 B and `NodeInfo` 20 B on the
+  board. Checked 2026-11-17: the boot log of `just run`.
 - On RGS snapshot sha256
-  0c3dfe9bada8f1d17ebbd94ef23968b1266d775a05a61acd1dc6249adee9518d (1,536,546
-  B, 4,197 nodes, 24,391 channels), the board's PSRAM holds 7,953,932 B for
-  the empty graph, and 565,212 B more after a 1.65 s sync that peaks 704,728 B
-  above its start. The scorer allocates nothing until it learns. Of 1,000
-  sampled payments the board routes 726, as the desktop does; found routes
-  take 595 ms at the median and 1.14 s at the 95th percentile, and the slowest
-  route, a failed one, 2.57 s. A route's PSRAM peak is 939,072 B, so the graph
-  and the worst route take 9,458,216 B. The desktop's median and 95th
-  percentile move a few percent between runs, around 2.1 ms and 4.6 ms.
-  Checked 2026-11-15: one run of `just run`, and `just bench-graph`.
+  b2aa79a12bd1a797532d06ecdd133b79cfcad7d71b90e002b46ed322df6abbef (1,535,161
+  B, 4,156 nodes, 24,391 channels), with the fork on v0.3-rc3, the board's
+  PSRAM holds 7,953,956 B for the empty graph, and 563,016 B more after a 1.80
+  s sync that peaks 703,896 B above its start. The scorer allocates nothing
+  until it learns. Of 1,000 sampled payments the board routes 745, as the
+  desktop does; found routes take 694 ms at the median and 1.16 s at the 95th
+  percentile, and the slowest route, a failed one, 2.61 s. A route's PSRAM
+  peak is 933,824 B, so the graph and the worst route take 9,450,796 B. On the
+  desktop, found routes take about 2.56 ms at the median and 4.65 ms at the
+  95th percentile, moving a few percent between runs. Checked 2026-11-17: one
+  run of `just run`, and `just bench-graph`.
+- On that snapshot the desktop finds the same 745 routes with the fork on
+  0.2.8, at about 2.07 ms at the median and 4.84 ms at the 95th percentile:
+  0.3 routes about 23% slower at the median and slightly faster at the 95th
+  percentile. Why is not measured. Checked 2026-11-17: `just bench-graph` at
+  df805c4 and on v0.3-rc3, two runs each.
 - During the sync the workload holds about 10.2 MB of PSRAM above what was in
   use before the download: the snapshot as downloaded (free PSRAM fell
   1,540,396 B across the download), the empty graph, and the sync's peak above
-  its start. Checked 2026-11-15: `just run`, summed from its readings.
+  its start. Checked 2026-11-17: `just run`, summed from its readings.
 - The P4 runs at 360 MHz with 128 KB of L2 cache in front of 200 MHz PSRAM.
-  That cache misses on the graph account for most of the 280-fold gap to the
+  That cache misses on the graph account for most of the 270-fold gap to the
   desktop is inferred, not measured. Checked 2026-11-15: the build's sdkconfig
   (`ESP_DEFAULT_CPU_FREQ_MHZ`, `CACHE_L2_CACHE_SIZE`, `SPIRAM_SPEED`).
 - The task watchdog fires when an idle task it watches has not run for 5 s,
@@ -191,19 +201,19 @@ without losing what it signed.
 - LDK with std rejects a channel update "older than two weeks old" by
   `SystemTime`, through a subtraction without saturation, before it checks for
   one "more than a day in the future"; RGS backdates the timestamp it applies
-  by a week. Checked 2026-11-16: LDK 0.2.8 (the fork at 72fc36c)
-  `routing/gossip.rs`; lightning-rapid-gossip-sync 0.2.3 `processing.rs`.
+  by a week. Checked 2026-11-17: LDK v0.3-rc3 (the fork at a9724a1)
+  `routing/gossip.rs`; lightning-rapid-gossip-sync 0.3.0-rc3 `processing.rs`.
 - RGS calls its server semi-trusted: it "can DoS the client either by omitting
   data which leads to pathfinding failure or by bloating the graph such that it
-  leads to eventual OOM". Checked 2026-11-16: lightning-rapid-gossip-sync 0.2.3,
-  `lib.rs`.
+  leads to eventual OOM". Checked 2026-11-17: lightning-rapid-gossip-sync
+  0.3.0-rc3, `lib.rs`.
 - RGS refuses a snapshot that lists more than 200,000 nodes before applying
-  any of it, and skips channel announcements past 600,000 channels: ten times
-  LDK's estimates. It checks the count of channel updates against 600,000 only
+  any of it, and skips channel announcements past 630,000 channels: ten times
+  LDK's estimates. It checks the count of channel updates against 630,000 only
   after applying the announcements, which stay in the graph. Given the current
   time, it also refuses a snapshot more than two weeks old; the firmware
-  passes none. The firmware refuses a snapshot over 4 MiB. Checked 2026-11-16:
-  lightning-rapid-gossip-sync 0.2.3 `processing.rs` (`MAX_NODE_COUNT`,
+  passes none. The firmware refuses a snapshot over 4 MiB. Checked 2026-11-17:
+  lightning-rapid-gossip-sync 0.3.0-rc3 `processing.rs` (`MAX_NODE_COUNT`,
   `MAX_CHANNEL_COUNT`, `STALE_RGS_UPDATE_AGE_LIMIT_SECS`); `sync` in
   `crates/routing/src/lib.rs`; `SNAPSHOT_LIMIT` in
   `platforms/esp32p4/src/main.rs`.
@@ -218,8 +228,8 @@ without losing what it signed.
   exactly the capacity. Sized for 5,000 nodes and 25,000 channels, the key
   vectors first grow past 5,000 nodes or 25,000 channels and the tables past
   7,168 nodes or 28,672 channels. Checked 2026-11-14: `just bench-graph` with
-  the capacity edited; 2026-11-16: hashbrown 0.13.2 (the version Cargo.lock
-  resolves) `capacity_to_buckets`, LDK 0.2.8 `util/indexed_map.rs`.
+  the capacity edited; 2026-11-17: hashbrown 0.13.2 (the version Cargo.lock
+  resolves) `capacity_to_buckets`, LDK v0.3-rc3 `util/indexed_map.rs`.
 - ESP-IDF's malloc prefers internal RAM for allocations of up to 16 KiB and
   PSRAM for larger ones, falling back to the other when the preferred one is
   full. With `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP` off, lwIP allocates with
@@ -231,9 +241,9 @@ without losing what it signed.
   `components/heap/heap_caps.c`, `components/lwip/port/include/lwipopts.h` and
   `components/lwip/Kconfig` (`LWIP_WND_SCALE`); esp_hosted 1.4.7
   `host/port/include/os_wrapper.h` (`MALLOC`, `MEM_ALLOC`).
-- With LDK linked in and fat LTO, the image is 1,344,944 B; the "single app
-  large" table's factory partition is 1,536,000 B. Checked 2026-11-15:
-  `just flash`.
+- With LDK linked in and fat LTO, the image is 1,352,912 B; the "single app
+  large" table's factory partition is 1,536,000 B. Checked 2026-11-17: `just
+  flash`.
 - The board downloads the snapshot in 9.0 to 68 s from
   rapidsync.lightningdevkit.org with lwIP's TCP window at 65,535 B, and in 1.5
   to 1.9 s with `SNAPSHOT_URL` pointed at a plain HTTP server on the LAN. That
@@ -247,11 +257,11 @@ without losing what it signed.
   about 7,200 nodes or 28,700 channels its tables grow by copying, holding old
   and new at once. The bounds that exist are loose. An honest server's 4 MiB
   snapshot holds about 2.7 times today's network, but a hostile one can encode
-  an announcement in a few bytes, so RGS's 600,000 channels, about 25 times
+  an announcement in a few bytes, so RGS's 630,000 channels, about 26 times
   today's, bind first (inferred from the format). That either would exhaust
   PSRAM is inferred. Settled by a bound on the graph, chosen with a measured
   peak at two to three times today's network.
-- **Routing latency:** is 0.6 s at the median, 2.6 s at worst, fast enough for
+- **Routing latency:** is 0.7 s at the median, 2.6 s at worst, fast enough for
   paying, and can hot graph data live in internal RAM? Settled by profiling
   where a route spends its time.
 - **Scorer:** LDK's default probabilistic scorer is empty until it learns from

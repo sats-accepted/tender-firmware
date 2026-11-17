@@ -269,6 +269,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "chacha20-poly1305"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50844998c477072ba2cb2a63fa1dfca81b1368133f38084916bccd5710a374e1"
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1035,23 +1041,23 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "lightning"
-version = "0.2.8"
+version = "0.3.0-rc3"
 dependencies = [
  "bech32",
  "bitcoin",
+ "chacha20-poly1305",
  "dnssec-prover",
  "hashbrown 0.13.2",
  "libm",
  "lightning-invoice",
  "lightning-macros",
  "lightning-types",
- "musig2",
  "possiblyrandom",
 ]
 
 [[package]]
 name = "lightning-invoice"
-version = "0.34.2"
+version = "0.35.0-rc3"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -1060,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-macros"
-version = "0.2.1"
+version = "0.2.2+git"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1069,9 +1075,9 @@ dependencies = [
 
 [[package]]
 name = "lightning-rapid-gossip-sync"
-version = "0.2.3"
+version = "0.3.0-rc3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f38ac84d6862b3eaf5129c68a5df0fb8f1760adfccbaafadc18da140325f1168"
+checksum = "0f12c4b7dc558fd6cf9b4eabec94ec97d2c925c04f7efa3cb7747e88c250f34a"
 dependencies = [
  "bitcoin",
  "bitcoin-io",
@@ -1081,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "lightning-types"
-version = "0.3.5"
+version = "0.4.0-rc3"
 dependencies = [
  "bitcoin",
 ]
@@ -1115,14 +1121,6 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
-
-[[package]]
-name = "musig2"
-version = "0.1.0"
-source = "git+https://github.com/arik-so/rust-musig2?rev=6f95a05718cbb44d8fe3fa6021aea8117aa38d50#6f95a05718cbb44d8fe3fa6021aea8117aa38d50"
-dependencies = [
- "bitcoin",
-]
 
 [[package]]
 name = "nb"
@@ -1215,7 +1213,7 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
 name = "possiblyrandom"
-version = "0.2.1"
+version = "0.2.0"
 dependencies = [
  "getrandom 0.2.17",
 ]
