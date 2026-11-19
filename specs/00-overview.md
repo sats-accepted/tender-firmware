@@ -50,6 +50,15 @@ little of it (inferred). Emlit builds ldk-node from a fork (branch `emlit` of
 https://github.com/amackillop/ldk-node) that lets the caller size the graph
 and set the RGS download timeout.
 
+**Rejected: seeding a software DRBG once and turning the ADC source off.**
+ESP-IDF suggests it for an application that cannot keep the source on. LDK
+already works that way, from the seed and its start time, but TLS (rustls with
+ring, and mbedTLS), BDK and ldk-node's own key generation read the system RNG,
+so a DRBG would have to replace that RNG for all of them (inferred from how
+they are built, not traced call by call). Keeping the ADC source on costs the
+ADC and an ADC running for as long as the node does; its power draw is not
+measured.
+
 **Rejected: forcing the core to no_std on ESP-IDF.** The device has std, and
 LDK's std build changes no graph data layout, so a no_std core would save
 nothing and would make desktop and device measurements incomparable.
@@ -72,6 +81,12 @@ nothing and would make desktop and device measurements incomparable.
   RGS backdates each update a week before LDK checks its age. Told the time,
   as ldk-node's sync tells it, RGS refuses a snapshot more than two weeks old
   outright.
+- The firmware switches the RNG's SAR ADC noise source back on as it starts,
+  before anything random is drawn (the seed, TLS, the wallet), and keeps it on
+  while the node runs. Nothing else uses the ADC.
+- The node starts only once the wall clock is set. LDK keys the random stream
+  behind every handshake key and signing nonce with the seed and the node's
+  start time, which must differ on every start.
 - Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
   own placement, which prefers internal RAM for small allocations.
 
@@ -325,6 +340,40 @@ without losing what it signed.
   tokio's I/O driver needs ESP-IDF's eventfd VFS, which esp-idf-svc registers
   with `MountedEventfs::mount`. Checked 2026-11-17: mio 1.2.5
   `src/sys/unix/waker/eventfd.rs`; esp-idf-svc 0.53.0 `src/io.rs`.
+- The P4's RNG mixes thermal noise from the SAR ADC, the RC_FAST_CLK
+  oscillator's jitter and a BUF_CHAIN count. "When using the random number
+  generator, make sure at least either the SAR ADC or RC_FAST_CLK is enabled.
+  Otherwise, pseudo-random numbers will be returned", and "to ensure maximum
+  entropy, it's recommended to always enable an ADC source as well"; it should
+  be read at most at 1 MHz. Checked 2026-11-19: ESP32-P4 TRM v1.0, §36.3 and
+  §36.4.
+- ESP-IDF v5.5.2's bootloader enables the SAR ADC source at start and disables
+  it before running the application, on every target, logging "Enabling RNG
+  early entropy source..." and "Disabling RNG early entropy source...". On the
+  P4 its `bootloader_random_disable` also turns off what its
+  `bootloader_random_enable` turned on with `trng_ll_enable`, which it calls
+  only when the image's minimum supported revision is v3.0 or later; that this
+  is BUF_CHAIN (the TRM's RNG_SAMPLE_ENABLE) is inferred from the register
+  names. ESP-IDF's documentation says a P4, having no RF, keeps the ADC source
+  on at application start, which the code does not do. The secondary source,
+  RC_FAST_CLK, "is always enabled in ESP-IDF", but "it is currently only
+  guaranteed that true random numbers are produced when the main entropy
+  source is also enabled"; and the bootloader's entropy does not carry over,
+  as "the internal hardware RNG state is not large enough to provide a
+  continuous stream of true random numbers". `esp_random` paces its reads,
+  tested on the P4 at about 75 kHz of bytes. Checked 2026-11-19:
+  `components/bootloader_support/src/esp32p4/bootloader_esp32p4.c`,
+  `bootloader_init.c`, `bootloader_utility.c`, `bootloader_random_esp32p4.c`,
+  `components/hal/platform_port/include/hal/config.h`,
+  `components/esp_hw_support/hw_random.c`,
+  `docs/en/api-reference/system/random.rst`; 2026-11-17: both log lines on the
+  board's console.
+- LDK's KeysManager draws its random bytes from a ChaCha20 stream keyed with a
+  hash of its start time and seed, and its start time "must absolutely,
+  without a doubt, be unique to this instance"; ldk-node passes
+  `SystemTime::now()` when it builds the node. Checked 2026-11-19:
+  rust-lightning v0.3-rc3 `lightning/src/sign/mod.rs` (`KeysManager::new`,
+  `RandomBytes`); ldk-node c9ead4e `src/builder.rs`.
 
 ## Open Questions
 
@@ -351,8 +400,6 @@ without losing what it signed.
 - **Storage:** channel state on the microSD card (leaning, for flash wear) or
   in wear-levelled flash. Settled by write rate per payment and card
   reliability.
-- **Entropy:** what the P4's RNG offers for key generation without a radio of
-  its own. Settled by the TRM.
 - **Time:** where the node gets wall-clock time for invoice expiry (SNTP or
   block headers).
 - **Backups and recovery:** a remote backup (VSS) or a watchtower.
