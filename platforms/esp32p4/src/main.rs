@@ -1,5 +1,6 @@
 //! The firmware: the shell that owns the board's peripherals.
 
+mod entropy;
 mod graph;
 mod heap;
 mod psram;
@@ -201,6 +202,7 @@ impl TryFrom<&Credentials> for ClientConfiguration {
 fn main() -> Result<(), Error> {
     // Without it, esp-idf-sys's runtime patches are dropped at link time.
     esp_idf_svc::sys::link_patches();
+    entropy::enable();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
     heap::log();
