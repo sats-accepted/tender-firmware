@@ -82,10 +82,10 @@ fix:
 board-info port="/dev/ttyACM0":
     espflash board-info --port {{quote(port)}}
 
-# Flash the firmware with the bootloader and partition table ESP-IDF built for it
+# Flash the firmware with the bootloader ESP-IDF built for it and emlit's partition table
 flash port="/dev/ttyACM0" *flags: build
     espflash flash {{flags}} --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
-        --partition-table {{out}}/build/partition-table.bin {{out}}/emlit-esp32p4
+        --partition-table platforms/esp32p4/partitions.csv {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)

@@ -87,6 +87,10 @@ nothing and would make desktop and device measurements incomparable.
 - The node starts only once the wall clock is set. LDK keys the random stream
   behind every handshake key and signing nonce with the seed and the node's
   start time, which must differ on every start.
+- Flash holds emlit's partition table: NVS, then one 13 MiB factory app slot,
+  with about 3 MiB left unallocated for node state or an updater app,
+  whichever the storage and update questions settle on. There is no slot for
+  updates over the air.
 - Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
   own placement, which prefers internal RAM for small allocations.
 
@@ -114,10 +118,8 @@ without losing what it signed.
   v6.0 needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`.
 - 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
   600 KiB of internal heap.
-- 16 MB of flash. The routing-only firmware is 1.35 MB, 88% of the 1.5 MB app
-  partition of ESP-IDF's "single app large" table; with ldk-node the image is
-  about 12 MB, more than that partition and more than two app slots in 16 MB
-  can hold.
+- 16 MiB of flash. With ldk-node the image is about 12 MB, more than two app
+  slots in 16 MiB can hold.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
   the graph and routing over it take under 9.5 MB.
@@ -286,9 +288,12 @@ without losing what it signed.
   `components/heap/heap_caps.c`, `components/lwip/port/include/lwipopts.h` and
   `components/lwip/Kconfig` (`LWIP_WND_SCALE`); esp_hosted 1.4.7
   `host/port/include/os_wrapper.h` (`MALLOC`, `MEM_ALLOC`).
-- With LDK linked in and fat LTO, the image is 1,352,912 B; the "single app
-  large" table's factory partition is 1,536,000 B. Checked 2026-11-17: `just
-  flash`.
+- esp-idf-sys does not build a custom partition table from
+  `sdkconfig.defaults`: it asks for the CSV to be passed to `espflash flash
+  --partition-table`. The board's bootloader then lists the CSV's partitions:
+  nvs at 0x9000, 0x6000 long, and factory at 0x10000, 0xD00000 long. Checked
+  2026-11-19: esp-idf-sys 0.38.1 `README.md`, Known limitations; the board's
+  boot log under `just monitor`.
 - The board downloads the snapshot in 9.0 to 68 s from
   rapidsync.lightningdevkit.org with lwIP's TCP window at 65,535 B, and in 1.5
   to 1.9 s with `SNAPSHOT_URL` pointed at a plain HTTP server on the LAN. That
@@ -407,8 +412,8 @@ without losing what it signed.
   Compiled into the image, the password sits in plain text while flash
   encryption is off.
 - **Partition table and updates:** ldk-node's image is about 12 MB, so
-  ESP-IDF's two-slot updates with rollback do not fit in 16 MB, each slot
-  being under 8 MB. Either the image shrinks without slowing payments, or a
-  small updater app rewrites one large slot, from the SD card or a download,
-  with recovery but no rollback. Settled with the storage question, by how
-  small the image gets.
+  ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
+  slot being under 8 MiB. Either the image shrinks without slowing payments,
+  or a small updater app rewrites one large slot, from the SD card or a
+  download, with recovery but no rollback. Settled with the storage question,
+  by how small the image gets.
