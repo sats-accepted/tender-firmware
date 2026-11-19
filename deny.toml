@@ -32,16 +32,20 @@ allow = [
 ]
 # Scoped to the crates that need them, not allowed everywhere.
 exceptions = [
-  # rust-bitcoin and secp256k1, under LDK.
+  # rust-bitcoin's crates and secp256k1, under LDK, BDK and ldk-node.
   { allow = ["CC0-1.0"], crate = "base58ck" },
+  { allow = ["CC0-1.0"], crate = "bip39" },
   { allow = ["CC0-1.0"], crate = "bitcoin" },
   { allow = ["CC0-1.0"], crate = "bitcoin-io" },
   { allow = ["CC0-1.0"], crate = "bitcoin-units" },
   { allow = ["CC0-1.0"], crate = "bitcoin_hashes" },
   { allow = ["CC0-1.0"], crate = "chacha20-poly1305" },
   { allow = ["CC0-1.0"], crate = "hex-conservative" },
+  { allow = ["CC0-1.0"], crate = "miniscript" },
   { allow = ["CC0-1.0"], crate = "secp256k1" },
   { allow = ["CC0-1.0"], crate = "secp256k1-sys" },
+  # Mozilla's root certificates as data, under ldk-node's rustls.
+  { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
   # Under bitcoin. MITNFA is MIT plus: "Distributions of all or part of the
   # Software intended to be used by the recipients as they would use the
   # unmodified Software, containing modifications that substantially alter,

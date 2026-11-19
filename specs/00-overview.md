@@ -15,7 +15,8 @@ Wi-Fi. The layout leaves room for other chip families, each under
 The node manages its channels and signs for itself, persists channel state on
 the device, reaches Lightning peers over Wi-Fi, takes chain data from a remote
 source, and recovers from a crash at any point. It computes its own routes
-over the public graph that Rapid Gossip Sync (RGS) delivers.
+over the public graph, which Rapid Gossip Sync (RGS) delivers on mainnet and
+peer gossip on mutinynet.
 
 **Rejected: no_std on esp-hal.** Pure Rust on a stable toolchain, and the
 simplest build. esp-hal does not support the board's chip revision (v1.3).
@@ -102,9 +103,13 @@ Does not own: the Bitcoin chain. Chain data comes from a remote source, still
 to be chosen.
 
 Assumes: ESP-IDF and FreeRTOS underneath, the C6 running ESP-Hosted slave
-firmware, a 2.4 GHz network in reach. An RGS server supplies the graph and is
-semi-trusted: it can omit channels, so routes fail, or bloat the graph until
-the device runs out of memory.
+firmware, a 2.4 GHz network in reach. On mainnet an RGS server supplies the
+graph and is semi-trusted: it can omit channels, so routes fail, or bloat the
+graph until the device runs out of memory. On mutinynet, the development
+network, the graph comes from peer gossip instead, as its public RGS server
+has stopped updating; without a chain lookup the node takes a channel
+announcement on its signatures alone, so a gossip peer can bloat the graph the
+same way.
 
 ## Failure Modes
 
@@ -128,9 +133,9 @@ without losing what it signed.
   an idle task, which the task watchdog expects to run within 5 s.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
 - Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf`.
-- Threads that run ldk-node keep their stacks in PSRAM. The thread calling
-  into ldk-node needs about 100 KB of stack, and with it, a tokio worker and a
-  blocking thread in internal RAM, starting another blocking thread failed. A
+- Threads that run ldk-node keep their stacks in PSRAM: about 100 KB for the
+  thread calling into it, and 256 KiB for each tokio worker and blocking
+  thread, as LDK's peer handler needs more than 96 KiB handling gossip. A
   thread with its stack in PSRAM must not call ESP-IDF's SPI flash API, to
   read, write or erase: ESP-IDF asserts that a task disabling the cache for a
   flash operation has its stack in internal RAM.
@@ -257,12 +262,11 @@ without losing what it signed.
   after applying the announcements, which stay in the graph. Given the current
   time, it also refuses a snapshot more than two weeks old; its std
   `update_network_graph`, which ldk-node calls, passes `SystemTime::now()`.
-  emlit's routing workload passes no time and refuses a snapshot over 4 MiB;
-  ldk-node refuses one over 15 MiB (`RGS_SNAPSHOT_MAX_SIZE`). Checked
-  2026-11-17: lightning-rapid-gossip-sync 0.3.0-rc3 `processing.rs`
-  (`MAX_NODE_COUNT`, `MAX_CHANNEL_COUNT`, `STALE_RGS_UPDATE_AGE_LIMIT_SECS`);
-  `sync` in `crates/routing/src/lib.rs`; `SNAPSHOT_LIMIT` in
-  `platforms/esp32p4/src/main.rs`; ldk-node c9ead4e `src/config.rs`,
+  emlit's desktop benchmark passes no time; ldk-node refuses a snapshot over
+  15 MiB (`RGS_SNAPSHOT_MAX_SIZE`). Checked 2026-11-17:
+  lightning-rapid-gossip-sync 0.3.0-rc3 `processing.rs` (`MAX_NODE_COUNT`,
+  `MAX_CHANNEL_COUNT`, `STALE_RGS_UPDATE_AGE_LIMIT_SECS`); `sync` in
+  `crates/routing/src/lib.rs`; ldk-node c9ead4e `src/config.rs`,
   `src/gossip.rs`.
 - mempool.space counted 22,680 public channels on 2026-10-21, 40,436 on
   2026-03-09 and 73,068 in March 2023. Checked 2026-11-15: mempool.space's
@@ -380,17 +384,43 @@ without losing what it signed.
   rust-lightning v0.3-rc3 `lightning/src/sign/mod.rs` (`KeysManager::new`,
   `RandomBytes`); ldk-node c9ead4e `src/builder.rs`.
 
+- mutinynet is a signet, and "the genesis block is the same for all signet
+  networks", so ldk-node runs on it as `Network::Signet`; mutinynet's block 0
+  is 00000008819873e925422c1ff0f99f7cc9bbb232af63a077a480a3633bee1ef6. Checked
+  2026-11-19: BIP 325, Genesis Block and Message Start;
+  https://mutinynet.com/api/block-height/0.
+- mutinynet's public RGS server (https://rgs.mutinynet.com/snapshot) serves a
+  snapshot whose latest timestamp is 2026-11-11, so after RGS's one-week
+  backdate every update is more than two weeks old and the node's graph stays
+  empty. Its Esplora answers, and its explorer counts 944 channels and 379
+  nodes. Checked 2026-11-19: the snapshot's header; the board's console;
+  https://mutinynet.com/api/v1/lightning/statistics/latest.
+- On mutinynet with gossip from two peers (the explorer's best-connected
+  clearnet nodes), the node, its graph sized for 1,000 nodes and 5,000
+  channels, starts 17 to 20 s after boot and holds 263 to 265 nodes and 671 to
+  673 channels within 150 s across four runs. PSRAM in use is about 6.5 to 6.7
+  MB, and internal RAM falls at worst to 293 to 321 KB free during the gossip
+  catch-up. In that catch-up the task watchdog fires three to five times in
+  the first minute, naming CPU 0's idle task in one run and CPU 1's in others,
+  with the node's tokio thread running on that core, and not after; that
+  verifying the gossip's signatures is what keeps the core busy is inferred.
+  With 96 KiB tokio stacks, LDK's peer handler overflowed one, with a single
+  frame of over 40 KB. Checked 2026-11-19: the board's console.
+
 ## Open Questions
 
-- **Graph growth:** the graph is sized for 5,000 nodes and 25,000 channels,
-  609 channels above today's network. Past that its key vectors grow, and past
-  about 7,200 nodes or 28,700 channels its tables grow by copying, holding old
-  and new at once. The bounds that exist are loose. ldk-node accepts a 15 MiB
-  snapshot, about ten times today's network from an honest server, and a
-  hostile one can encode an announcement in a few bytes, so RGS's 630,000
-  channels, about 26 times today's, bind first (inferred from the format).
-  That either would exhaust PSRAM is inferred. Settled by a bound on the
-  graph, chosen with a measured peak at two to three times today's network.
+- **Graph growth:** the node's mutinynet graph is sized for 1,000 nodes and
+  5,000 channels; on mainnet a graph sized for 5,000 nodes and 25,000
+  channels, as the routing measurements used, sits 609 channels above today's
+  network. Past that its key vectors grow, and past about 7,200 nodes or
+  28,700 channels its tables grow by copying, holding old and new at once. On
+  mutinynet, where the graph comes from gossip, nothing bounds it at all. The
+  bounds RGS has on mainnet are loose. ldk-node accepts a 15 MiB snapshot,
+  about ten times today's network from an honest server, and a hostile one can
+  encode an announcement in a few bytes, so RGS's 630,000 channels, about 26
+  times today's, bind first (inferred from the format). That either would
+  exhaust PSRAM is inferred. Settled by a bound on the graph, chosen with a
+  measured peak at two to three times today's network.
 - **Routing latency:** is 0.7 s at the median, 2.6 s at worst, fast enough for
   paying, and can hot graph data live in internal RAM? Settled by profiling
   where a route spends its time.

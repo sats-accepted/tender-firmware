@@ -2,9 +2,12 @@
 //! ESP-IDF's C components keep their own placement.
 
 use core::alloc::{GlobalAlloc, Layout};
+use core::ffi::CStr;
 
+use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::{
-    MALLOC_CAP_8BIT, MALLOC_CAP_SPIRAM, heap_caps_aligned_alloc, heap_caps_free, heap_caps_realloc,
+    EspError, MALLOC_CAP_8BIT, MALLOC_CAP_SPIRAM, heap_caps_aligned_alloc, heap_caps_free,
+    heap_caps_realloc,
 };
 
 const CAPS: u32 = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
@@ -48,4 +51,20 @@ unsafe impl GlobalAlloc for Psram {
         }
         new
     }
+}
+
+/// Has the threads the calling thread starts from now on, and the threads they start, keep their
+/// stacks in PSRAM under `name`. A size the spawner passes wins over `stack_size`.
+///
+/// # Errors
+/// ESP-IDF's error when it refuses the pthread configuration.
+pub fn spawn_threads_in_psram(name: &'static CStr, stack_size: usize) -> Result<(), EspError> {
+    ThreadSpawnConfiguration {
+        name: Some(name),
+        stack_size,
+        inherit: true,
+        stack_alloc_caps: MallocCap::Spiram | MallocCap::Cap8bit,
+        ..Default::default()
+    }
+    .set()
 }

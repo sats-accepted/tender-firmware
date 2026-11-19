@@ -54,3 +54,16 @@ codegen-units = 1
 # https://github.com/amackillop/rust-lightning, on v0.3-rc3.
 [patch.crates-io]
 lightning = { path = "vendor/rust-lightning/lightning" }
+lightning-rapid-gossip-sync = { path = "vendor/rust-lightning/lightning-rapid-gossip-sync" }
+
+# ldk-node pins the same fork by Git; the vendored tree serves both, so there is one LDK.
+[patch."https://github.com/amackillop/rust-lightning"]
+lightning = { path = "vendor/rust-lightning/lightning" }
+lightning-background-processor = { path = "vendor/rust-lightning/lightning-background-processor" }
+lightning-invoice = { path = "vendor/rust-lightning/lightning-invoice" }
+lightning-liquidity = { path = "vendor/rust-lightning/lightning-liquidity" }
+lightning-macros = { path = "vendor/rust-lightning/lightning-macros" }
+lightning-net-tokio = { path = "vendor/rust-lightning/lightning-net-tokio" }
+lightning-rapid-gossip-sync = { path = "vendor/rust-lightning/lightning-rapid-gossip-sync" }
+lightning-transaction-sync = { path = "vendor/rust-lightning/lightning-transaction-sync" }
+lightning-types = { path = "vendor/rust-lightning/lightning-types" }

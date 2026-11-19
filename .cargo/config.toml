@@ -11,5 +11,6 @@ ESP_IDF_SYS_ROOT_CRATE = "emlit-esp32p4"
 CC_riscv32imafc_esp_espidf = "riscv32-esp-elf-gcc"
 AR_riscv32imafc_esp_espidf = "riscv32-esp-elf-ar"
 # The ISA and hard single-float ABI of Rust's target, as ESP-IDF builds the P4, minus its vendor
-# extensions; and no PIC, whose GOT the ESP-IDF linker script discards.
-CFLAGS_riscv32imafc_esp_espidf = "-march=rv32imafc_zicsr_zifencei -mabi=ilp32f -fno-pic"
+# extensions; no PIC, whose GOT the ESP-IDF linker script discards; and __ILP32__, by which ring's
+# C finds a 32-bit target and which ESP's RISC-V GCC does not define.
+CFLAGS_riscv32imafc_esp_espidf = "-march=rv32imafc_zicsr_zifencei -mabi=ilp32f -fno-pic -D__ILP32__"

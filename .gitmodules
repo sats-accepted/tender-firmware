@@ -3,3 +3,8 @@
 	url = https://github.com/amackillop/rust-lightning.git
 	branch = emlit-0.3
 	shallow = true
+[submodule "vendor/ldk-node"]
+	path = vendor/ldk-node
+	url = https://github.com/amackillop/ldk-node.git
+	branch = emlit
+	shallow = true
