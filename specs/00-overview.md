@@ -60,6 +60,14 @@ they are built, not traced call by call). Keeping the ADC source on costs the
 ADC and an ADC running for as long as the node does; its power draw is not
 measured.
 
+**Rejected for development: state on the device.** A store on the SD card or
+in flash needs a filesystem mounted under ldk-node's filesystem store, and
+its wear and the stalls its writes cause measured (Open Questions, Storage on
+mainnet). VSS (lightningdevkit/vss-server) is a store ldk-node already
+speaks, and one the node would want as a backup anyway. Off the device, the
+node's state survives a reset and a lost board alike, as long as the seed
+does and no second board runs on it (Boundaries).
+
 **Rejected: forcing the core to no_std on ESP-IDF.** The device has std, and
 LDK's std build changes no graph data layout, so a no_std core would save
 nothing and would make desktop and device measurements incomparable.
@@ -70,6 +78,13 @@ nothing and would make desktop and device measurements incomparable.
   or console output carries them.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
+- On mutinynet the node keeps all its state, graph and scorer included, in a
+  VSS server on the developer's network, and none on the device besides its
+  seed. A channel
+  monitor update goes to the server only after the ChannelManager state
+  written before it, and is durable once the server acknowledges it; until
+  then LDK keeps the channel frozen and sends nothing that depends on the
+  update.
 - The device reaches the network through the C6, on 2.4 GHz Wi-Fi only.
 - The firmware runs on chip revision v1.x; an image for v3.x is a separate
   build.
@@ -100,7 +115,9 @@ nothing and would make desktop and device measurements incomparable.
 Owns: keys and signing, channel state, peer connections, route computation.
 
 Does not own: the Bitcoin chain. Chain data comes from a remote source, still
-to be chosen.
+to be chosen. During development it does not own durable storage either: a
+VSS server holds the node's state, which the node encrypts with keys derived
+from its seed.
 
 Assumes: ESP-IDF and FreeRTOS underneath, the C6 running ESP-Hosted slave
 firmware, a 2.4 GHz network in reach. On mainnet an RGS server supplies the
@@ -111,11 +128,36 @@ has stopped updating; without a chain lookup the node takes a channel
 announcement on its signatures alone, so a gossip peer can bloat the graph the
 same way.
 
+During development the VSS server is reachable whenever the node runs, and
+it and the network between them are trusted with the node's state. The
+server sees no contents, but it does see ciphertext and its sizes, the
+timing, the store id, a public key derived from the seed, and obfuscated keys
+that are the same on every write, so which keys are rewritten and how often.
+Requests go over plain HTTP, and VSS's signature-auth token covers neither
+the request nor a nonce, so anyone on the network who sees one request can
+replay its token for a day, deleting keys or putting back a value seen
+earlier. A channel monitor served back older, by the server or by such a
+replay, is a revoked state, and the peer can take the whole channel for it
+being broadcast; that the node would broadcast it is inferred. One board runs
+on a seed at a time: VssStore writes every key unconditionally, the last
+write winning, so two boards on one seed overwrite each other's channel
+monitors (inferred to end the same way).
+
 ## Failure Modes
 
 To be written as each mechanism gets its own spec. The rule every one of them
 inherits: a reset can come at any instruction, and the node must come back
 without losing what it signed.
+
+During development the node needs the VSS server to run and to start, and a
+wall clock within a day of the server's, as every request signs the time. A
+write that still fails after the client's retries, up to about five minutes
+of them, does one of three things. A monitor write is not tried again, and
+its channel stays frozen until the node restarts. A ChannelManager write, or
+a graph or scorer write as the node stops, panics ldk-node's background
+processor, which aborts the firmware and reboots the board. Any other graph
+or scorer write is only logged. After a reboot the node cannot start until
+the server answers again, as building it reads its state from VSS.
 
 ## Constraints
 
@@ -406,6 +448,55 @@ without losing what it signed.
   verifying the gossip's signatures is what keeps the core busy is inferred.
   With 96 KiB tokio stacks, LDK's peer handler overflowed one, with a single
   frame of over 40 KB. Checked 2026-11-19: the board's console.
+- ldk-node's `build_with_vss_store` authenticates with VSS's signature
+  scheme, which vss-server applies when no JWT key is configured; that scheme
+  "isolates storage by public key, but does not decide who may create a new
+  storage identity". Checked 2026-11-20: ldk-node `src/builder.rs` (fork
+  349779e); vss-server `docs/getting-started.md` (4063706).
+- ldk-node's VssStore encrypts each value and obfuscates each key with keys
+  derived from the node's seed. Checked 2026-11-20: ldk-node
+  `src/io/vss_store.rs` (fork 349779e).
+- ldk-node persists channel monitors through LDK's asynchronous persister
+  (`ChainMonitor::new_async_beta`), whatever the store, with writes deferred
+  (ldk-node `src/builder.rs`, fork 349779e):
+  LDK's background processor flushes the queued monitor writes after it
+  persists the ChannelManager. A monitor update in
+  progress "will 'freeze' a channel, preventing us from revoking old states or
+  submitting a new commitment transaction to the counterparty", and the
+  feature is beta: "in rare cases, *using this feature may lead to funds
+  loss*". Checked 2026-11-20: LDK
+  `lightning/src/chain/mod.rs`, `ChannelMonitorUpdateStatus::InProgress`,
+  `lightning-background-processor/src/lib.rs` (fork 3c64e4b).
+- VssStore retries a failed request with backoff of 10 ms times 2^n - 1
+  while the summed backoff stays within 180 s, so about 13 retries over
+  164 s; its 100-attempt cap never binds. Each request times out after 10 s,
+  so an unreachable server fails a write after up to about five minutes
+  (computed from the policy). Conflict, invalid-request, missing-key and
+  version-mismatch errors are not retried. Checked 2026-11-20: ldk-node
+  `src/io/vss_store.rs` (fork 349779e); vss-client-ng 0.6.0
+  `src/util/retry.rs`, `src/client.rs`.
+- VssStore writes every key with version -1, VSS's unconditional put. Checked
+  2026-11-20: ldk-node `src/io/vss_store.rs` (fork 349779e).
+- VSS's signature auth signs a timestamp and the public key, ignoring the
+  request (`SigsAuthProvider::get_headers` takes `_request`), and vss-server
+  rejects a token whose time is more than 24 hours from its own: "Time is too
+  far from now". Checked 2026-11-20: vss-client-ng 0.6.0
+  `src/headers/sigs_auth.rs`; vss-server `auth-impls/src/signature.rs`
+  (4063706).
+- BOLT 5, Revoked Transaction Close Handling: "If any node tries to cheat by
+  broadcasting an outdated commitment transaction (any previous commitment
+  transaction besides the most current one), the other node in the channel
+  can use its revocation private key to claim all the funds from the
+  channel's original funding transaction". Checked 2026-11-20: bkb, BOLT 5.
+- A monitor write that fails logs "The node will now likely stall as this
+  channel will not be able to make progress"; a failed ChannelManager write
+  ends ldk-node's background processor in `panic!("Failed to process
+  events")`, as do a failed graph or scorer write at shutdown; earlier ones
+  are logged. The device target's panic strategy is abort, and ESP-IDF's
+  default panic handler prints and reboots (`ESP_SYSTEM_PANIC_PRINT_REBOOT`).
+  Checked 2026-11-20: LDK `lightning/src/util/persist.rs` (fork 3c64e4b);
+  ldk-node `src/lib.rs` (fork 349779e); `rustc --print target-spec-json`;
+  ESP-IDF v5.5.2 `components/esp_system/Kconfig`.
 
 ## Open Questions
 
@@ -432,12 +523,16 @@ without losing what it signed.
   the node fetches snapshots often enough for it to matter.
 - **Chain source:** Esplora, Electrum, or a bitcoind the owner runs. Settled
   by what the device can afford in bandwidth and TLS.
-- **Storage:** channel state on the microSD card (leaning, for flash wear) or
-  in wear-levelled flash. Settled by write rate per payment and card
-  reliability.
+- **Storage on mainnet:** channel state on the microSD card (for flash wear),
+  in wear-levelled flash, or in VSS behind a copy on the device, as LDK
+  anticipates for remote backups. VSS alone, as in development, is unsafe for
+  real funds: without the network the node stalls or cannot start, and the
+  server can roll it back (Boundaries). Settled by write rate per payment
+  and card reliability.
 - **Time:** where the node gets wall-clock time for invoice expiry (SNTP or
   block headers).
-- **Backups and recovery:** a remote backup (VSS) or a watchtower.
+- **Backups and recovery:** on mainnet, VSS behind the copy on the device
+  (Storage on mainnet), or a watchtower.
 - **Provisioning:** how Wi-Fi credentials and other secrets reach the device.
   Compiled into the image, the password sits in plain text while flash
   encryption is off.
