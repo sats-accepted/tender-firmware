@@ -65,6 +65,8 @@ enum Error {
     PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("deriving the node's keys from its seed phrase")]
+    Seed(#[source] node::SeedError),
     #[error("starting SNTP")]
     Sntp(#[source] EspError),
     #[error("starting the node's thread")]
@@ -132,6 +134,7 @@ fn main() -> Result<core::convert::Infallible, Error> {
     heap::log();
 
     let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
+    let keys = node::entropy().map_err(Error::Seed)?;
     // Debug form shows what .env.local parsing left of the SSID; the password stays out.
     log::info!("joining {:?}", credentials.ssid);
     let station = ClientConfiguration::try_from(credentials)?;
@@ -185,7 +188,7 @@ fn main() -> Result<core::convert::Infallible, Error> {
     psram::spawn_threads_in_psram(c"node", NODE_STACK).map_err(Error::StackConfig)?;
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
-        .spawn(node::run)
+        .spawn(move || node::run(keys))
         .map_err(Error::Spawn)?;
     // Rejoins the network whenever the link drops, for as long as the node runs.
     while !node.is_finished() {

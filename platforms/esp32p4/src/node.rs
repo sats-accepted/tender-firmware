@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::EspError;
+use ldk_node::bip39::{self, Mnemonic};
 use ldk_node::bitcoin::Network;
 use ldk_node::bitcoin::secp256k1::{self, PublicKey};
 use ldk_node::entropy::NodeEntropy;
@@ -21,6 +22,13 @@ use ldk_node::lightning::util::persist::{
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
 use crate::{heap, psram};
+
+/// The node's BIP 39 seed phrase, compiled in from the build environment.
+const SEED_PHRASE: Option<&str> = match option_env!("EMLIT_SEED_PHRASE") {
+    // An empty value in .env.local is unset.
+    Some(phrase) if !phrase.is_empty() => Some(phrase),
+    _ => None,
+};
 
 /// Mutinynet is a signet, sharing signet's genesis block.
 const NETWORK: Network = Network::Signet;
@@ -76,6 +84,15 @@ pub enum Error {
     StackConfig(#[source] EspError),
     #[error("starting the node")]
     Start(#[source] NodeError),
+}
+
+/// Why the build's seed phrase gives no keys.
+#[derive(Debug, thiserror::Error)]
+pub enum SeedError {
+    #[error("no EMLIT_SEED_PHRASE in the build environment")]
+    Missing,
+    #[error("parsing EMLIT_SEED_PHRASE as a BIP 39 mnemonic, counting words from 0")]
+    Parse(#[source] bip39::Error),
 }
 
 type Key = (String, String, String);
@@ -179,15 +196,16 @@ impl PaginatedKVStoreSync for MemoryStore {
     }
 }
 
-/// A fresh 64-byte seed each boot, while the node keeps nothing across resets.
-fn seed() -> [u8; 64] {
-    let mut seed = [0; 64];
-    // SAFETY: fills exactly the buffer it is given.
-    #[allow(unsafe_code)]
-    unsafe {
-        esp_idf_svc::sys::esp_fill_random(seed.as_mut_ptr().cast(), seed.len());
-    }
-    seed
+/// The node's keys, the same on every boot; bip39's errors name a word's position, never the word.
+///
+/// # Errors
+/// When the build had no seed phrase or one that does not parse.
+pub fn entropy() -> Result<NodeEntropy, SeedError> {
+    let mnemonic = SEED_PHRASE
+        .ok_or(SeedError::Missing)?
+        .parse::<Mnemonic>()
+        .map_err(SeedError::Parse)?;
+    Ok(NodeEntropy::from_bip39_mnemonic(mnemonic, None))
 }
 
 type Peer = (PublicKey, SocketAddress);
@@ -241,7 +259,7 @@ fn log_status(node: &Node) {
 ///
 /// # Errors
 /// When the eventfd VFS, the runtime or the node cannot be set up or started.
-pub fn run() -> Result<Infallible, Error> {
+pub fn run(entropy: NodeEntropy) -> Result<Infallible, Error> {
     let peers = gossip_peers()?;
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     // tokio's threads, started from here, take this config; the node thread's own comes back after.
@@ -267,7 +285,7 @@ pub fn run() -> Result<Infallible, Error> {
         .map_err(Error::RuntimeHandle)?;
     let store = PaginatedKVStoreSyncWrapper(Arc::new(MemoryStore::default()));
     let node = builder
-        .build_with_store(NodeEntropy::from_seed_bytes(seed()), store)
+        .build_with_store(entropy, store)
         .map_err(Error::Build)?;
     node.start().map_err(Error::Start)?;
     log::info!("node {} started on mutinynet", node.node_id());

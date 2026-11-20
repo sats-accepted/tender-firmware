@@ -74,8 +74,13 @@ nothing and would make desktop and device measurements incomparable.
 
 ## Behavior
 
-- The node's keys never leave the device: no log, panic message, `Debug` impl
-  or console output carries them.
+- No log, panic message, `Debug` impl or console output carries the node's
+  keys.
+- On mutinynet the node's keys come from a BIP 39 seed phrase compiled into
+  the image, so every boot of an image is the same node, and the keys also sit
+  wherever the image is built. An image built without the phrase, or with one
+  that does not parse, does not start the node, and the error names no word of
+  it.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - On mutinynet the node keeps all its state, graph and scorer included, in a
@@ -98,7 +103,7 @@ nothing and would make desktop and device measurements incomparable.
   as ldk-node's sync tells it, RGS refuses a snapshot more than two weeks old
   outright.
 - The firmware switches the RNG's SAR ADC noise source back on as it starts,
-  before anything random is drawn (the seed, TLS, the wallet), and keeps it on
+  before anything random is drawn (TLS, the wallet), and keeps it on
   while the node runs. Nothing else uses the ADC.
 - The node starts only once the wall clock is set. LDK keys the random stream
   behind every handshake key and signing nonce with the seed and the node's
@@ -475,6 +480,11 @@ the server answers again, as building it reads its state from VSS.
   version-mismatch errors are not retried. Checked 2026-11-20: ldk-node
   `src/io/vss_store.rs` (fork 349779e); vss-client-ng 0.6.0
   `src/util/retry.rs`, `src/client.rs`.
+- bip39 3.0.0's errors carry a word's position from 0, a word count or a bit
+  count, never a word; ldk-node's `NodeEntropy` prints as "NODE ENTROPY"
+  through both `Debug` and `Display`. Checked 2026-11-20: bip39 3.0.0
+  `src/lib.rs`, `Error` and its `Display`; ldk-node `src/entropy.rs` (fork
+  349779e).
 - VssStore writes every key with version -1, VSS's unconditional put. Checked
   2026-11-20: ldk-node `src/io/vss_store.rs` (fork 349779e).
 - VSS's signature auth signs a timestamp and the public key, ignoring the
@@ -534,8 +544,9 @@ the server answers again, as building it reads its state from VSS.
 - **Backups and recovery:** on mainnet, VSS behind the copy on the device
   (Storage on mainnet), or a watchtower.
 - **Provisioning:** how Wi-Fi credentials and other secrets reach the device.
-  Compiled into the image, the password sits in plain text while flash
-  encryption is off.
+  Compiled into the image, the password and the seed phrase sit in plain text
+  while flash encryption is off, and anyone who reads the flash holds the
+  node's keys and its VSS store.
 - **Partition table and updates:** ldk-node's image is about 12 MB, so
   ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
   slot being under 8 MiB. Either the image shrinks without slowing payments,
