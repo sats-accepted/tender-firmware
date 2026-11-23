@@ -33,6 +33,11 @@ check:
 audit:
     cargo deny check
 
+# Move one dependency in Cargo.lock, passing cargo update's flags (e.g. --precise <version>)
+[positional-arguments]
+update crate *flags:
+    cargo update -p "$@"
+
 # Check Nix code formatting and lint
 check-nix:
     #!/usr/bin/env bash
