@@ -78,9 +78,9 @@ nothing and would make desktop and device measurements incomparable.
   keys.
 - On mutinynet the node's keys come from a BIP 39 seed phrase compiled into
   the image, so every boot of an image is the same node, and the keys also sit
-  wherever the image is built. An image built without the phrase, or with one
-  that does not parse, does not start the node, and the error names no word of
-  it.
+  wherever the image is built. An image built without the phrase or a VSS URL,
+  or with a phrase that does not parse, does not start the node, and the error
+  names no word of the phrase.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - On mutinynet the node keeps all its state, graph and scorer included, in a
@@ -468,6 +468,22 @@ the server answers again, as building it reads its state from VSS.
   std `sys/thread/unix.rs`, `thread/lifecycle.rs` (nightly 2026-10-19);
   ESP-IDF v5.5.2 `components/pthread/pthread.c`; the build's sdkconfig; the
   board's console.
+- On VSS over the developer's network, one run each: the image is
+  12,402,432 B, 91% of the factory slot. On an empty store the node starts
+  21.2 s after boot, and the gossip catch-up trips the task watchdog six times
+  in four minutes, against three to five times in the first minute on the
+  in-memory store; internal RAM falls to 299,267 B free and PSRAM to 23.9 MB
+  free. Rebooted onto that store, it starts 22.9 s after boot with the same
+  node id and a graph of 265 nodes and 678 channels read back from VSS,
+  finishes its wallet sync 3.5 s later, and does not trip the watchdog in two
+  minutes. LDK still asks its first five peers of each boot for two weeks of
+  gossip, so that the restored graph makes the catch-up cheap, as duplicates,
+  is inferred. Checked 2026-11-24: `just flash`; the board's console; LDK
+  `lightning/src/routing/gossip.rs` (fork 3c64e4b).
+- Upstream VssStore numbers its writes from an `AtomicU64`, which
+  `riscv32imafc-esp-espidf` lacks; the ldk-node fork's c622b2c uses a
+  `Mutex<u64>` instead. Checked 2026-11-24: ldk-node `src/io/vss_store.rs`
+  (fork 349779e, c622b2c); the firmware build.
 - ldk-node's `build_with_vss_store` authenticates with VSS's signature
   scheme, which vss-server applies when no JWT key is configured; that scheme
   "isolates storage by public key, but does not decide who may create a new

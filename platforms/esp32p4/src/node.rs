@@ -1,10 +1,8 @@
-//! Spec 00: the node, ldk-node on mutinynet with its state in memory and its graph from gossip.
+//! Spec 00: the node, ldk-node on mutinynet with its state in VSS and its graph from gossip.
 
 use core::convert::Infallible;
 use core::str::FromStr;
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use esp_idf_svc::io::vfs::MountedEventfs;
@@ -13,22 +11,17 @@ use ldk_node::bip39::{self, Mnemonic};
 use ldk_node::bitcoin::Network;
 use ldk_node::bitcoin::secp256k1::{self, PublicKey};
 use ldk_node::entropy::NodeEntropy;
-use ldk_node::lightning::io;
 use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
-use ldk_node::lightning::util::persist::{
-    KVStoreSync, PageToken, PaginatedKVStoreSync, PaginatedKVStoreSyncWrapper,
-    PaginatedListResponse,
-};
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
 use crate::{heap, psram};
 
 /// The node's BIP 39 seed phrase, compiled in from the build environment.
-const SEED_PHRASE: Option<&str> = match option_env!("EMLIT_SEED_PHRASE") {
-    // An empty value in .env.local is unset.
-    Some(phrase) if !phrase.is_empty() => Some(phrase),
-    _ => None,
-};
+const SEED_PHRASE: Option<&str> = non_empty(option_env!("EMLIT_SEED_PHRASE"));
+/// The VSS server holding the node's state, compiled in from the build environment.
+const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
+/// Separates the node's state from anything else stored under the same seed.
+const STORE_ID: &str = "emlit";
 
 /// Mutinynet is a signet, sharing signet's genesis block.
 const NETWORK: Network = Network::Signet;
@@ -60,8 +53,12 @@ const STATUS_INTERVAL: Duration = Duration::from_secs(120);
 /// A step of running the node that failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("building the node")]
-    Build(#[source] BuildError),
+    #[error("building the node on VSS at {vss_url}")]
+    Build {
+        vss_url: &'static str,
+        #[source]
+        source: BuildError,
+    },
     #[error("registering ESP-IDF's eventfd VFS with {EVENTFDS} descriptors")]
     Eventfd(#[source] EspError),
     #[error("parsing gossip peer address {address}")]
@@ -86,126 +83,47 @@ pub enum Error {
     Start(#[source] NodeError),
 }
 
-/// Why the build's seed phrase gives no keys.
+/// What the build environment left out or got wrong.
 #[derive(Debug, thiserror::Error)]
-pub enum SeedError {
+pub enum ProvisionError {
     #[error("no EMLIT_SEED_PHRASE in the build environment")]
-    Missing,
+    NoSeedPhrase,
+    #[error("no EMLIT_VSS_URL in the build environment")]
+    NoVssUrl,
     #[error("parsing EMLIT_SEED_PHRASE as a BIP 39 mnemonic, counting words from 0")]
-    Parse(#[source] bip39::Error),
+    SeedPhrase(#[source] bip39::Error),
 }
 
-type Key = (String, String, String);
-
-/// Values, each with the order in which its key was created.
-#[derive(Default)]
-struct Entries {
-    created: u64,
-    values: BTreeMap<Key, (u64, Vec<u8>)>,
+/// What the build compiled in for the node: its keys and where its state lives.
+pub struct Provision {
+    keys: NodeEntropy,
+    vss_url: &'static str,
 }
 
-/// Every key and value in PSRAM, lost on reset.
-#[derive(Default)]
-struct MemoryStore(Mutex<Entries>);
-
-impl MemoryStore {
-    fn entries(&self) -> Result<MutexGuard<'_, Entries>, io::Error> {
-        self.0.lock().map_err(|_| {
-            io::Error::new(io::ErrorKind::Other, "a thread panicked holding the store")
-        })
-    }
-
-    /// The keys in a namespace with their creation order.
-    fn keys(&self, primary: &str, secondary: &str) -> Result<Vec<(u64, String)>, io::Error> {
-        Ok(self
-            .entries()?
-            .values
-            .range(key(primary, secondary, "")..)
-            .take_while(|((p, s, _), _)| p == primary && s == secondary)
-            .map(|((_, _, k), (created, _))| (*created, k.clone()))
-            .collect())
-    }
-}
-
-fn key(primary: &str, secondary: &str, key: &str) -> Key {
-    (primary.to_owned(), secondary.to_owned(), key.to_owned())
-}
-
-impl KVStoreSync for MemoryStore {
-    fn read(&self, primary: &str, secondary: &str, k: &str) -> Result<Vec<u8>, io::Error> {
-        self.entries()?
-            .values
-            .get(&key(primary, secondary, k))
-            .map(|(_, value)| value.clone())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such key"))
-    }
-
-    fn write(
-        &self,
-        primary: &str,
-        secondary: &str,
-        k: &str,
-        buf: Vec<u8>,
-    ) -> Result<(), io::Error> {
-        let mut entries = self.entries()?;
-        let Entries { created, values } = &mut *entries;
-        match values.entry(key(primary, secondary, k)) {
-            Entry::Occupied(mut occupied) => occupied.get_mut().1 = buf,
-            Entry::Vacant(vacant) => {
-                vacant.insert((*created, buf));
-                *created += 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn remove(
-        &self,
-        primary: &str,
-        secondary: &str,
-        k: &str,
-        _lazy: bool,
-    ) -> Result<(), io::Error> {
-        self.entries()?.values.remove(&key(primary, secondary, k));
-        Ok(())
-    }
-
-    fn list(&self, primary: &str, secondary: &str) -> Result<Vec<String>, io::Error> {
-        Ok(self
-            .keys(primary, secondary)?
-            .into_iter()
-            .map(|(_, k)| k)
-            .collect())
-    }
-}
-
-impl PaginatedKVStoreSync for MemoryStore {
-    /// One page holding every key, newest first, as the trait asks.
-    fn list_paginated(
-        &self,
-        primary: &str,
-        secondary: &str,
-        _page_token: Option<PageToken>,
-    ) -> Result<PaginatedListResponse, io::Error> {
-        let mut keys = self.keys(primary, secondary)?;
-        keys.sort_unstable_by_key(|&(created, _)| core::cmp::Reverse(created));
-        Ok(PaginatedListResponse {
-            keys: keys.into_iter().map(|(_, k)| k).collect(),
-            next_page_token: None,
+impl Provision {
+    /// Reads the seed phrase and VSS URL the build compiled in; bip39's errors name a word's
+    /// position, never the word.
+    ///
+    /// # Errors
+    /// When the build had no seed phrase or VSS URL, or a phrase that does not parse.
+    pub fn from_build() -> Result<Self, ProvisionError> {
+        let mnemonic = SEED_PHRASE
+            .ok_or(ProvisionError::NoSeedPhrase)?
+            .parse::<Mnemonic>()
+            .map_err(ProvisionError::SeedPhrase)?;
+        Ok(Self {
+            keys: NodeEntropy::from_bip39_mnemonic(mnemonic, None),
+            vss_url: VSS_URL.ok_or(ProvisionError::NoVssUrl)?,
         })
     }
 }
 
-/// The node's keys, the same on every boot; bip39's errors name a word's position, never the word.
-///
-/// # Errors
-/// When the build had no seed phrase or one that does not parse.
-pub fn entropy() -> Result<NodeEntropy, SeedError> {
-    let mnemonic = SEED_PHRASE
-        .ok_or(SeedError::Missing)?
-        .parse::<Mnemonic>()
-        .map_err(SeedError::Parse)?;
-    Ok(NodeEntropy::from_bip39_mnemonic(mnemonic, None))
+/// An empty value in .env.local is unset.
+const fn non_empty(value: Option<&'static str>) -> Option<&'static str> {
+    match value {
+        Some(value) if !value.is_empty() => Some(value),
+        _ => None,
+    }
 }
 
 type Peer = (PublicKey, SocketAddress);
@@ -259,7 +177,7 @@ fn log_status(node: &Node) {
 ///
 /// # Errors
 /// When the eventfd VFS, the runtime or the node cannot be set up or started.
-pub fn run(entropy: NodeEntropy) -> Result<Infallible, Error> {
+pub fn run(Provision { keys, vss_url }: Provision) -> Result<Infallible, Error> {
     let peers = gossip_peers()?;
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     // tokio's threads, started from here, take this config; the node thread's own comes back after.
@@ -271,6 +189,7 @@ pub fn run(entropy: NodeEntropy) -> Result<Infallible, Error> {
         .enable_all()
         .build()
         .map_err(Error::Runtime)?;
+    // The node's threads, VssStore's runtime among them, take this config.
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
 
     let mut builder = Builder::new();
@@ -283,12 +202,19 @@ pub fn run(entropy: NodeEntropy) -> Result<Infallible, Error> {
     builder
         .set_runtime(runtime.handle().clone())
         .map_err(Error::RuntimeHandle)?;
-    let store = PaginatedKVStoreSyncWrapper(Arc::new(MemoryStore::default()));
     let node = builder
-        .build_with_store(entropy, store)
-        .map_err(Error::Build)?;
+        .build_with_vss_store(
+            keys,
+            vss_url.to_owned(),
+            STORE_ID.to_owned(),
+            HashMap::new(),
+        )
+        .map_err(|source| Error::Build { vss_url, source })?;
     node.start().map_err(Error::Start)?;
-    log::info!("node {} started on mutinynet", node.node_id());
+    log::info!(
+        "node {} started on mutinynet, state in VSS at {vss_url}",
+        node.node_id()
+    );
 
     connect_gossip_peers(&node, &peers);
     if let Err(error) = node.sync_wallets() {

@@ -27,7 +27,7 @@ remote_component = { name = "espressif/esp_wifi_remote", version = "0.14.*" }
 
 [dependencies]
 esp-idf-svc = "0.53"
-ldk-node = { path = "../../vendor/ldk-node", default-features = false, features = ["chain-esplora"] }
+ldk-node = { path = "../../vendor/ldk-node", default-features = false, features = ["chain-esplora", "storage-vss"] }
 log = "0.4"
 # ldk-node's TLS needs ring's RNG, which ring trusts on ESP-IDF only behind this feature.
 ring = { version = "0.17", features = ["less-safe-getrandom-espidf"] }
