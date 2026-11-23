@@ -263,7 +263,7 @@ pub fn run(entropy: NodeEntropy) -> Result<Infallible, Error> {
     let peers = gossip_peers()?;
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     // tokio's threads, started from here, take this config; the node thread's own comes back after.
-    psram::spawn_threads_in_psram(c"tokio", WORKER_STACK).map_err(Error::StackConfig)?;
+    psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
         .max_blocking_threads(BLOCKING_THREADS)
@@ -271,7 +271,7 @@ pub fn run(entropy: NodeEntropy) -> Result<Infallible, Error> {
         .enable_all()
         .build()
         .map_err(Error::Runtime)?;
-    psram::spawn_threads_in_psram(c"node", WORKER_STACK).map_err(Error::StackConfig)?;
+    psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
 
     let mut builder = Builder::new();
     builder

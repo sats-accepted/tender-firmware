@@ -75,6 +75,8 @@ enum Error {
     SsidTooLong { len: usize },
     #[error("putting new threads' stacks in PSRAM")]
     StackConfig(#[source] EspError),
+    #[error("setting RUST_MIN_STACK, the size of threads spawned without one")]
+    StackDefault(#[source] std::io::Error),
     #[error("configuring Wi-Fi as a station")]
     WifiConfigure(#[source] EspError),
     #[error("joining the network")]
@@ -128,6 +130,7 @@ impl TryFrom<&Credentials> for ClientConfiguration {
 fn main() -> Result<core::convert::Infallible, Error> {
     // Without it, esp-idf-sys's runtime patches are dropped at link time.
     esp_idf_svc::sys::link_patches();
+    psram::size_unsized_threads().map_err(Error::StackDefault)?;
     entropy::enable();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
@@ -185,7 +188,7 @@ fn main() -> Result<core::convert::Infallible, Error> {
             .map_or(0, |since| since.as_secs())
     );
 
-    psram::spawn_threads_in_psram(c"node", NODE_STACK).map_err(Error::StackConfig)?;
+    psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
         .spawn(move || node::run(keys))

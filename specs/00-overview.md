@@ -183,6 +183,12 @@ the server answers again, as building it reads its state from VSS.
 - Threads that run ldk-node keep their stacks in PSRAM: about 100 KB for the
   thread calling into it, and 256 KiB for each tokio worker and blocking
   thread, as LDK's peer handler needs more than 96 KiB handling gossip. A
+  thread a dependency spawns without a size gets 256 KiB too, from
+  `RUST_MIN_STACK`, which the firmware sets as it starts; ESP-IDF would give
+  it 3 KiB. That stack is in PSRAM only when the spawning thread carries the
+  inherited PSRAM configuration, as ldk-node's threads do; spawned from an
+  ESP-IDF task, or from main before main takes that configuration, it would
+  take 256 KiB of internal RAM. A
   thread with its stack in PSRAM must not call ESP-IDF's SPI flash API, to
   read, write or erase: ESP-IDF asserts that a task disabling the cache for a
   flash operation has its stack in internal RAM.
@@ -453,6 +459,15 @@ the server answers again, as building it reads its state from VSS.
   verifying the gossip's signatures is what keeps the core busy is inferred.
   With 96 KiB tokio stacks, LDK's peer handler overflowed one, with a single
   frame of over 40 KB. Checked 2026-11-19: the board's console.
+- std on ESP-IDF sets no stack size for a thread spawned without one unless
+  `RUST_MIN_STACK` names one, read once at the first such spawn, but it still
+  initializes the thread's attributes, and ESP-IDF takes the attributes' size,
+  `CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT` (3072 B in emlit's build), over
+  the esp_pthread configuration's. VssStore's schema setup thread, spawned
+  that way, overflowed it ("Stack protection fault"). Checked 2026-11-24: Rust
+  std `sys/thread/unix.rs`, `thread/lifecycle.rs` (nightly 2026-10-19);
+  ESP-IDF v5.5.2 `components/pthread/pthread.c`; the build's sdkconfig; the
+  board's console.
 - ldk-node's `build_with_vss_store` authenticates with VSS's signature
   scheme, which vss-server applies when no JWT key is configured; that scheme
   "isolates storage by public key, but does not decide who may create a new
