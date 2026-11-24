@@ -161,8 +161,10 @@ of them, does one of three things. A monitor write is not tried again, and
 its channel stays frozen until the node restarts. A ChannelManager write, or
 a graph or scorer write as the node stops, panics ldk-node's background
 processor, which aborts the firmware and reboots the board. Any other graph
-or scorer write is only logged. After a reboot the node cannot start until
-the server answers again, as building it reads its state from VSS.
+or scorer write is only logged. Building the node reads its state from VSS,
+so while the server is down the node cannot start: the build fails once the
+client's retries run out, and the firmware logs the error and stops, leaving
+the board idle until it is reset.
 
 ## Constraints
 
@@ -480,6 +482,11 @@ the server answers again, as building it reads its state from VSS.
   gossip, so that the restored graph makes the catch-up cheap, as duplicates,
   is inferred. Checked 2026-11-24: `just flash`; the board's console; LDK
   `lightning/src/routing/gossip.rs` (fork 3c64e4b).
+- With the VSS server stopped, the build failed about 165 s after it began,
+  with `KVStoreSetupFailed`, and the firmware returned from `app_main` and did
+  not reset in the next 3.9 minutes. 165 s is close to the 164 s of summed
+  backoff, so each attempt was refused rather than timed out, which is
+  inferred. Checked 2026-11-24: `just monitor`; the board's console.
 - Upstream VssStore numbers its writes from an `AtomicU64`, which
   `riscv32imafc-esp-espidf` lacks; the ldk-node fork's c622b2c uses a
   `Mutex<u64>` instead. Checked 2026-11-24: ldk-node `src/io/vss_store.rs`
