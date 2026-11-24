@@ -61,12 +61,25 @@
 
         # ESP-IDF v5.5.2 with the RISC-V toolchain; its setup hook exports IDF_PATH and the tools.
         esp-idf = esp-pkgs.esp-idf-riscv;
+
+        # The mutinynet faucet's client, which nixpkgs does not package.
+        mutinynet-cli = pkgs.rustPlatform.buildRustPackage rec {
+          pname = "mutinynet-cli";
+          version = "0.1.3";
+          src = pkgs.fetchCrate {
+            inherit pname version;
+            hash = "sha256-afp92bG4HSzCq0GXYmC9q896KWnSw4Wz06zp47sP2aw=";
+          };
+          cargoHash = "sha256-8GmfenDXvsoTapCLq3DSGdOKRi0kY/12rpJDTgI8Tzo=";
+        };
       in
       {
         devShells.default = pkgs.mkShell {
           packages = [
             toolchain
             esp-idf
+            # Funds the node and opens channels to it for the plan's manual checks
+            mutinynet-cli
           ]
           ++ (with pkgs; [
             just
