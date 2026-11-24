@@ -15,6 +15,8 @@ tty := "(: </dev/tty) 2>/dev/null"
 headless := "$( " + tty + " || echo --non-interactive)"
 # Flashing resets the board already; a headless console would reset it a second time
 headless_after_flash := "$( " + tty + " || echo --non-interactive --no-reset)"
+# The board's USB port is a CH343 bridge; espflash's default 115,200 baud takes 11 minutes
+flash_baud := "2000000"
 
 default:
     @just --list
@@ -90,7 +92,7 @@ board-info port="/dev/ttyACM0":
 
 # Flash the firmware with the bootloader ESP-IDF built for it and emlit's partition table
 flash port="/dev/ttyACM0" *flags: build
-    espflash flash {{flags}} --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
+    espflash flash --baud {{flash_baud}} {{flags}} --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
         --partition-table platforms/esp32p4/partitions.csv {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
