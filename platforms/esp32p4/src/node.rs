@@ -161,14 +161,18 @@ fn connect_gossip_peers(node: &Node, peers: &[Peer]) {
 fn log_status(node: &Node) {
     let status = node.status();
     let graph = node.network_graph();
+    let balances = node.list_balances();
     log::info!(
-        "node {}: running {}, {} peers, graph {} nodes and {} channels, wallet synced at {:?}",
+        "node {}: running {}, {} peers, graph {} nodes and {} channels, wallet synced at {:?}, \
+         on-chain {} sat of which {} spendable",
         node.node_id(),
         status.is_running,
         node.list_peers().len(),
         graph.list_nodes().len(),
         graph.list_channels().len(),
         status.latest_onchain_wallet_sync_timestamp,
+        balances.total_onchain_balance_sats,
+        balances.spendable_onchain_balance_sats,
     );
     heap::log();
 }
@@ -215,6 +219,11 @@ pub fn run(Provision { keys, vss_url }: Provision) -> Result<Infallible, Error> 
         "node {} started on mutinynet, state in VSS at {vss_url}",
         node.node_id()
     );
+
+    match node.onchain_payment().new_address() {
+        Ok(address) => log::info!("on-chain address {address}"),
+        Err(error) => log::warn!("deriving an on-chain address: {error}"),
+    }
 
     connect_gossip_peers(&node, &peers);
     if let Err(error) = node.sync_wallets() {
