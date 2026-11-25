@@ -854,6 +854,8 @@ dependencies = [
 name = "emlit-ui"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
  "embedded-graphics",
  "png",
  "profont",

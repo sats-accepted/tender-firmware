@@ -3,6 +3,7 @@
 //! as a PNG.
 
 mod amount;
+pub mod dump;
 mod frame;
 mod image;
 mod model;
@@ -11,7 +12,7 @@ mod status;
 mod text;
 
 pub use amount::Sats;
-pub use frame::{Frame, HEIGHT, WIDTH};
+pub use frame::{Frame, HEIGHT, PIXELS, WIDTH};
 pub use image::write_png;
 pub use model::{Model, Network, Phase, Readings, Step, Synced};
 pub use sample::{Sample, samples};

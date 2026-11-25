@@ -7,6 +7,8 @@ use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, Siz
 
 pub const WIDTH: u32 = 320;
 pub const HEIGHT: u32 = 480;
+/// The pixels in a frame.
+pub const PIXELS: usize = (WIDTH * HEIGHT) as usize;
 
 /// One screenful of pixels, row by row from the top left.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,7 +20,7 @@ impl Frame {
     /// A black frame.
     pub fn new() -> Self {
         Self {
-            pixels: vec![Rgb565::BLACK; (WIDTH * HEIGHT) as usize].into_boxed_slice(),
+            pixels: vec![Rgb565::BLACK; PIXELS].into_boxed_slice(),
         }
     }
 
@@ -35,6 +37,21 @@ impl Frame {
         let x = u32::try_from(point.x).ok().filter(|x| *x < WIDTH)?;
         let y = u32::try_from(point.y).ok().filter(|y| *y < HEIGHT)?;
         usize::try_from(y * WIDTH + x).ok()
+    }
+}
+
+impl TryFrom<Vec<Rgb565>> for Frame {
+    type Error = Vec<Rgb565>;
+
+    /// The pixels, row by row, if there are exactly a frame's worth.
+    fn try_from(pixels: Vec<Rgb565>) -> Result<Self, Self::Error> {
+        if pixels.len() == PIXELS {
+            Ok(Self {
+                pixels: pixels.into_boxed_slice(),
+            })
+        } else {
+            Err(pixels)
+        }
     }
 }
 

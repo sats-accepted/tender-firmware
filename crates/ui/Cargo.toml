@@ -9,10 +9,16 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
+name = "emlit-dump"
+path = "src/bin/dump.rs"
+
+[[bin]]
 name = "emlit-screens"
 path = "src/bin/screens.rs"
 
 [dependencies]
+base64 = "0.22"
+crc32fast = "1"
 embedded-graphics = "0.8"
 png = "0.18"
 profont = "0.7"

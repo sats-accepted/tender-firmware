@@ -1,12 +1,13 @@
-//! Spec 01, the iteration loop: the UI-only image. Shows each sample screen in turn, with no
-//! node, no Wi-Fi and nothing secret compiled in.
+//! Spec 01, the iteration loop: the UI-only image. Shows each sample screen in turn and dumps
+//! each frame to the console, with no node, no Wi-Fi and nothing secret compiled in.
 
 use core::time::Duration;
+use std::io::Write;
 use std::time::Instant;
 
 use emlit_esp32p4::display::{self, Panel};
 use emlit_esp32p4::{heap, touch};
-use emlit_ui::{Frame, draw, samples};
+use emlit_ui::{Frame, draw, dump, samples};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
@@ -62,10 +63,19 @@ fn main() -> Result<(), Error> {
         draw(&sample.model, &mut frame);
         let drawn = start.elapsed();
         panel.show(&frame).map_err(Error::Display)?;
+        let shown = start.elapsed();
+        let mut console = std::io::stdout().lock();
+        if let Err(error) =
+            dump::encode(sample.name, &frame).try_for_each(|line| writeln!(console, "{line}"))
+        {
+            log::warn!("dumping {} to the console: {error}", sample.name);
+        }
+        drop(console);
         log::info!(
-            "{}: drawn in {drawn:?}, sent in {:?}",
+            "{}: drawn in {drawn:?}, sent in {:?}, dumped in {:?}",
             sample.name,
-            start.elapsed().saturating_sub(drawn)
+            shown.saturating_sub(drawn),
+            start.elapsed().saturating_sub(shown)
         );
         std::thread::sleep(SAMPLE_PERIOD);
         Ok(())

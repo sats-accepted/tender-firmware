@@ -118,6 +118,22 @@ flash-ui port="/dev/ttyACM0" *flags: build-ui
 # Flash the UI-only image, then print the console from the first boot until interrupted
 run-ui port="/dev/ttyACM0": (flash-ui port "--monitor" headless_after_flash)
 
+# Reset the board and save the next count frames it dumps to the console as dir/<name>.png, each
+# compared with the host's render of its sample
+dump count="5" dir="target/dumps" port="/dev/ttyACM0":
+    #!/usr/bin/env bash
+    set -eu
+    cargo build --release -p emlit-ui --bin emlit-dump
+    log="$(mktemp)"
+    trap 'rm -f "$log"' EXIT
+    # espflash panics on the closed pipe once the frames are read, so its errors count only when
+    # the dump fails. Without --elf it leaves the lines unsymbolised.
+    if ! espflash monitor --non-interactive --port {{quote(port)}} 2>"$log" \
+        | cargo run -q --release -p emlit-ui --bin emlit-dump -- {{quote(dir)}} {{quote(count)}}; then
+        cat "$log" >&2
+        exit 1
+    fi
+
 # Reset the board and print its console until interrupted, symbolising with the image's ELF
 monitor port="/dev/ttyACM0" image="emlit-esp32p4":
     espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/{{image}}
