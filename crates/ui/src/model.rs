@@ -2,6 +2,9 @@
 
 use core::fmt;
 
+use bech32::{Hrp, hrp};
+
+use crate::address::Address;
 use crate::amount::Sats;
 
 /// What the screens show.
@@ -14,6 +17,15 @@ pub struct Model {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Network {
     Mutinynet,
+}
+
+impl Network {
+    /// Its segwit addresses' human-readable part: mutinynet is a signet.
+    pub const fn hrp(self) -> Hrp {
+        match self {
+            Self::Mutinynet => hrp::TB,
+        }
+    }
 }
 
 impl fmt::Display for Network {
@@ -31,8 +43,25 @@ pub enum Phase {
     Halted {
         error: String,
     },
-    Running(Readings),
+    Running {
+        readings: Readings,
+        screen: Screen,
+    },
     Starting(Step),
+}
+
+/// The running node's screen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Screen {
+    Receive(Receive),
+    Status,
+}
+
+/// The address the node handed out for the receive screen, or why it did not.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Receive {
+    Address(Address),
+    Failed { error: String },
 }
 
 /// The boot step under way.

@@ -2,18 +2,16 @@
 
 use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
-use embedded_graphics::prelude::DrawTarget;
 use profont::{
     PROFONT_9_POINT, PROFONT_12_POINT, PROFONT_14_POINT, PROFONT_18_POINT, PROFONT_24_POINT,
 };
 
 use crate::frame::Frame;
-use crate::layout::{BAD, BODY, GOOD, LINE, LINE_HEIGHT, MUTED, WAIT, header, paragraph, text};
-use crate::model::{Model, Phase, Readings};
+use crate::layout::{
+    BODY, GOOD, LINE, LINE_HEIGHT, MUTED, SUBTITLE, WAIT, blank, failure, text, title,
+};
+use crate::model::{Network, Readings, Step};
 use crate::text::fitting;
-
-/// The error's first row, under the phase.
-const ERROR_TOP: i32 = BODY + 24;
 
 /// Fonts for the balance, largest first, and the one it falls back to.
 const BALANCE: [&MonoFont<'static>; 3] = [&PROFONT_24_POINT, &PROFONT_18_POINT, &PROFONT_14_POINT];
@@ -22,36 +20,29 @@ const BALANCE_FALLBACK: &MonoFont<'static> = &PROFONT_12_POINT;
 const DETAIL: [&MonoFont<'static>; 1] = [&PROFONT_12_POINT];
 const DETAIL_FALLBACK: &MonoFont<'static> = &PROFONT_9_POINT;
 
-pub fn draw(model: &Model, frame: &mut Frame) {
-    let Ok(()) = frame.clear(Rgb565::BLACK);
-    header(model.network, frame);
-    match &model.phase {
-        Phase::Halted { error } => {
-            phase("Halted", BAD, frame);
-            paragraph(error, Rgb565::WHITE, ERROR_TOP, frame);
-        }
-        Phase::Running(readings) => {
-            phase("Running", GOOD, frame);
-            running(readings, frame);
-        }
-        Phase::Starting(step) => {
-            phase("Starting", WAIT, frame);
-            text(
-                &step.to_string(),
-                &PROFONT_12_POINT,
-                MUTED,
-                BODY + 24,
-                frame,
-            );
-        }
-    }
+pub fn halted(network: Network, error: &str, frame: &mut Frame) {
+    blank(network, frame);
+    failure("Halted", error, frame);
 }
 
-fn phase(name: &str, color: Rgb565, frame: &mut Frame) {
-    text(name, &PROFONT_14_POINT, color, BODY, frame);
+pub fn running(network: Network, readings: &Readings, frame: &mut Frame) {
+    titled(network, "Running", GOOD, frame);
+    figures(readings, frame);
 }
 
-fn running(readings: &Readings, frame: &mut Frame) {
+pub fn starting(network: Network, step: Step, frame: &mut Frame) {
+    titled(network, "Starting", WAIT, frame);
+    text(&step.to_string(), &PROFONT_12_POINT, MUTED, SUBTITLE, frame);
+}
+
+/// A blank frame with the header and the phase's name.
+fn titled(network: Network, phase: &str, color: Rgb565, frame: &mut Frame) {
+    blank(network, frame);
+    title(phase, color, frame);
+}
+
+/// The balance and the lines under it.
+fn figures(readings: &Readings, frame: &mut Frame) {
     text(
         "On-chain balance",
         &PROFONT_12_POINT,

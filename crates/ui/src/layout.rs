@@ -3,7 +3,7 @@
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::{MonoFont, MonoTextStyle};
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
-use embedded_graphics::prelude::{Point, Primitive};
+use embedded_graphics::prelude::{DrawTarget, Point, Primitive};
 use embedded_graphics::primitives::{Line, PrimitiveStyle};
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 use profont::{PROFONT_12_POINT, PROFONT_14_POINT};
@@ -21,6 +21,8 @@ pub const RULE: i32 = 40;
 /// The body's top, under the header.
 pub const BODY: i32 = 56;
 pub const LINE_HEIGHT: i32 = 18;
+/// The row under the body's title.
+pub const SUBTITLE: i32 = BODY + 24;
 
 pub const ACCENT: Rgb565 = Rgb565::new(31, 41, 0);
 pub const BAD: Rgb565 = Rgb565::new(31, 12, 8);
@@ -28,8 +30,14 @@ pub const GOOD: Rgb565 = Rgb565::new(8, 50, 12);
 pub const MUTED: Rgb565 = Rgb565::new(16, 32, 16);
 pub const WAIT: Rgb565 = Rgb565::new(31, 48, 0);
 
+/// A black frame under the header.
+pub fn blank(network: Network, frame: &mut Frame) {
+    let Ok(()) = frame.clear(Rgb565::BLACK);
+    header(network, frame);
+}
+
 /// The app's name, the network, and a rule under them.
-pub fn header(network: Network, frame: &mut Frame) {
+fn header(network: Network, frame: &mut Frame) {
     let style = MonoTextStyle::new(&PROFONT_14_POINT, Rgb565::WHITE);
     let Ok(_) =
         Text::with_baseline("emlit", Point::new(MARGIN, MARGIN), style, Baseline::Top).draw(frame);
@@ -52,6 +60,17 @@ pub fn header(network: Network, frame: &mut Frame) {
     .draw(frame);
 }
 
+/// The body's title, in 14 point.
+pub fn title(title: &str, color: Rgb565, frame: &mut Frame) {
+    text(title, &PROFONT_14_POINT, color, BODY, frame);
+}
+
+/// `heading` in red over `error`, wrapped.
+pub fn failure(heading: &str, error: &str, frame: &mut Frame) {
+    title(heading, BAD, frame);
+    paragraph(error, Rgb565::WHITE, SUBTITLE, frame);
+}
+
 /// `text` wrapped in 12 point from row `top` down to the bottom margin.
 pub fn paragraph(text: &str, color: Rgb565, top: i32, frame: &mut Frame) {
     wrap(text, columns(&PROFONT_12_POINT, LINE), rows(top))
@@ -61,7 +80,7 @@ pub fn paragraph(text: &str, color: Rgb565, top: i32, frame: &mut Frame) {
 }
 
 /// Rows of 12 point text from `top` whose glyphs end above the bottom margin.
-fn rows(top: i32) -> usize {
+pub(crate) fn rows(top: i32) -> usize {
     let glyph = PROFONT_12_POINT.character_size.height.cast_signed();
     usize::try_from(HEIGHT.cast_signed() - MARGIN - glyph - top)
         .map_or(0, |room| room / LINE_HEIGHT.unsigned_abs() as usize + 1)
@@ -87,7 +106,7 @@ mod tests {
 
     #[test]
     fn a_paragraph_takes_every_row_that_ends_above_the_bottom_margin() {
-        assert!([BODY, BODY + 24, 300].iter().all(|&top| {
+        assert!([BODY, SUBTITLE, 300].iter().all(|&top| {
             let ends = (0..).map(|row| top + row * LINE_HEIGHT + GLYPH);
             ends.take_while(|&end| end <= BOTTOM).count() == rows(top)
         }));

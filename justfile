@@ -120,7 +120,7 @@ run-ui port="/dev/ttyACM0": (flash-ui port "--monitor" headless_after_flash)
 
 # Reset the board and save the next count frames it dumps to the console as dir/<name>.png, each
 # compared with the host's render of its sample
-dump count="5" dir="target/dumps" port="/dev/ttyACM0":
+dump count="7" dir="target/dumps" port="/dev/ttyACM0":
     #!/usr/bin/env bash
     set -eu
     cargo build --release -p emlit-ui --bin emlit-dump

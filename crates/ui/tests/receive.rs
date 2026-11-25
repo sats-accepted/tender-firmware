@@ -1,0 +1,74 @@
+//! Spec 01, Screens: the receive screen's QR code scans back to the address's URI.
+
+use emlit_ui::{
+    Address, Frame, HEIGHT, Model, Network, ParseAddressError, Phase, Readings, Receive, Sats,
+    Screen, Synced, WIDTH, draw,
+};
+
+/// Every QR code a decoder finds in the frame's green channel: its version, its error
+/// correction level as the format bits write it, and its content.
+fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> {
+    let rgb = frame.to_rgb888();
+    let (width, height) = (WIDTH as usize, HEIGHT as usize);
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
+        rgb[(y * width + x) * 3 + 1]
+    });
+    image
+        .detect_grids()
+        .iter()
+        .map(|grid| {
+            grid.decode()
+                .map(|(meta, content)| (meta.version.0, meta.ecc_level, content))
+        })
+        .collect()
+}
+
+fn receiving(receive: Receive) -> Model {
+    Model {
+        network: Network::Mutinynet,
+        phase: Phase::Running {
+            readings: Readings {
+                peers: 0,
+                spendable: Sats(0),
+                synced: Synced::Never,
+                total: Sats(0),
+            },
+            screen: Screen::Receive(receive),
+        },
+    }
+}
+
+/// The format bits' code for level M.
+const LEVEL_M: u16 = 0;
+
+#[test]
+fn the_qr_code_scans_back_to_the_uppercase_uri_at_version_3_level_m()
+-> Result<(), ParseAddressError> {
+    let address = Address::new(
+        "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg",
+        Network::Mutinynet,
+    )?;
+    let mut frame = Frame::new();
+    draw(&receiving(Receive::Address(address)), &mut frame);
+    assert_eq!(
+        scanned(&frame),
+        [Ok((
+            3,
+            LEVEL_M,
+            "BITCOIN:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG".to_owned()
+        ))]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_handout_draws_no_qr_code() {
+    let mut frame = Frame::new();
+    draw(
+        &receiving(Receive::Failed {
+            error: "asking the node for an address: Failed to conduct wallet operation.".to_owned(),
+        }),
+        &mut frame,
+    );
+    assert_eq!(scanned(&frame), []);
+}

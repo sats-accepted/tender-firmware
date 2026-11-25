@@ -27,7 +27,8 @@ allow = [
   "ISC",
   # unicode-ident, under proc-macro2
   "Unicode-3.0",
-  # const_format and konst, under esp-idf-sys, in the image
+  # const_format and konst, under esp-idf-sys, in the image; foldhash, under rqrr, in the
+  # UI's tests
   "Zlib",
 ]
 # Scoped to the crates that need them, not allowed everywhere.
