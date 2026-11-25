@@ -124,13 +124,16 @@ dump count="7" dir="target/dumps" port="/dev/ttyACM0":
     #!/usr/bin/env bash
     set -eu
     cargo build --release -p emlit-ui --bin emlit-dump
-    log="$(mktemp)"
-    trap 'rm -f "$log"' EXIT
-    # espflash panics on the closed pipe once the frames are read, so its errors count only when
-    # the dump fails. Without --elf it leaves the lines unsymbolised.
-    if ! espflash monitor --non-interactive --port {{quote(port)}} 2>"$log" \
-        | cargo run -q --release -p emlit-ui --bin emlit-dump -- {{quote(dir)}} {{quote(count)}}; then
-        cat "$log" >&2
+    tmp="$(mktemp -d)"
+    trap 'kill ${monitor:-} 2>/dev/null; rm -rf "$tmp"' EXIT
+    mkfifo "$tmp/console"
+    # Killed once the frames are read, as a board waiting for a tap writes nothing to end it.
+    # Without --elf espflash leaves the lines unsymbolised.
+    espflash monitor --non-interactive --port {{quote(port)}} >"$tmp/console" 2>"$tmp/log" &
+    monitor=$!
+    if ! cargo run -q --release -p emlit-ui --bin emlit-dump -- {{quote(dir)}} {{quote(count)}} \
+        <"$tmp/console"; then
+        cat "$tmp/log" >&2
         exit 1
     fi
 

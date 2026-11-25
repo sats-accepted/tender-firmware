@@ -833,6 +833,7 @@ dependencies = [
  "embuild",
  "emlit-ui",
  "esp-idf-svc",
+ "ft6x36",
  "ldk-node",
  "log",
  "mipidsi",
@@ -1094,6 +1095,16 @@ dependencies = [
  "libc",
  "nix",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ft6x36"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a5a8dd73b86527b6106e5152dc8b8dde2d61d9dc445485eb70ce494feadf327"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "num_enum",
 ]
 
 [[package]]

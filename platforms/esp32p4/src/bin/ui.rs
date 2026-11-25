@@ -1,18 +1,22 @@
-//! Spec 01, the iteration loop: the UI-only image. Shows each sample screen in turn and dumps
-//! each frame to the console, with no node, no Wi-Fi and nothing secret compiled in.
+//! Spec 01, the iteration loop: the UI-only image. Shows each sample screen once, then the running
+//! status screen, acting on taps; dumps each frame it shows to the console. No node, no Wi-Fi and
+//! nothing secret compiled in.
 
 use core::time::Duration;
 use std::io::Write;
 use std::time::Instant;
 
 use emlit_esp32p4::display::{self, Panel};
-use emlit_esp32p4::{heap, touch};
-use emlit_ui::{Frame, draw, dump, samples};
+use emlit_esp32p4::heap;
+use emlit_esp32p4::touch::{self, Controller};
+use emlit_ui::{Frame, Model, Touch, draw, dump, sample_address, samples};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
 /// How long each sample stays on screen.
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
+/// Between reads of where the finger is.
+const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -35,13 +39,9 @@ fn main() -> Result<(), Error> {
         scl: pins.gpio8,
         sda: pins.gpio7,
     };
-    match touch::probe(peripherals.i2c0, touch) {
-        Ok(replies) => replies.iter().for_each(|(address, reply)| match reply {
-            Ok(()) => log::info!("touch: {address:#04x} answered"),
-            Err(error) => log::info!("touch: {address:#04x} did not answer: {error}"),
-        }),
-        Err(error) => log::warn!("probing for the touch controller: {error}"),
-    }
+    let controller = Controller::new(peripherals.i2c0, touch)
+        .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
+        .ok();
 
     let mut panel = Panel::new(
         peripherals.spi2,
@@ -58,26 +58,77 @@ fn main() -> Result<(), Error> {
     let mut frame = Frame::new();
     heap::log();
 
-    samples().iter().cycle().try_for_each(|sample| {
-        let start = Instant::now();
-        draw(&sample.model, &mut frame);
-        let drawn = start.elapsed();
-        panel.show(&frame).map_err(Error::Display)?;
-        let shown = start.elapsed();
-        let mut console = std::io::stdout().lock();
-        if let Err(error) =
-            dump::encode(sample.name, &frame).try_for_each(|line| writeln!(console, "{line}"))
-        {
-            log::warn!("dumping {} to the console: {error}", sample.name);
-        }
-        drop(console);
-        log::info!(
-            "{}: drawn in {drawn:?}, sent in {:?}, dumped in {:?}",
-            sample.name,
-            shown.saturating_sub(drawn),
-            start.elapsed().saturating_sub(shown)
-        );
+    samples().iter().try_for_each(|sample| {
+        show(&mut panel, &mut frame, &sample.model)?;
         std::thread::sleep(SAMPLE_PERIOD);
         Ok(())
+    })?;
+    let [_, running, ..] = samples();
+    let mut model = running.model;
+    show(&mut panel, &mut frame, &model)?;
+
+    let Some(mut controller) = controller else {
+        loop {
+            std::thread::park();
+        }
+    };
+    let mut finger = Touch::Up;
+    let mut failed = false;
+    loop {
+        std::thread::sleep(POLL);
+        match controller.finger() {
+            // A failed read is skipped, the finger taken to be where it was.
+            Err(error) => {
+                if !failed {
+                    log::warn!(
+                        "skipping touch reads that fail, the first: {}",
+                        chain(&error)
+                    );
+                    failed = true;
+                }
+            }
+            Ok(sample) => {
+                let (next, tapped) = finger.sampled(&model, sample);
+                finger = next;
+                if let Some(button) = tapped {
+                    model = model.tapped(button, sample_address);
+                    show(&mut panel, &mut frame, &model)?;
+                }
+            }
+        }
+    }
+}
+
+/// Draws `model`, sends it to the panel and dumps it under the name of the sample it equals.
+fn show(panel: &mut Panel, frame: &mut Frame, model: &Model) -> Result<(), Error> {
+    let name = samples()
+        .into_iter()
+        .find(|sample| sample.model == *model)
+        .map_or("unnamed", |sample| sample.name);
+    let start = Instant::now();
+    draw(model, frame);
+    let drawn = start.elapsed();
+    panel.show(frame).map_err(Error::Display)?;
+    let shown = start.elapsed();
+    let mut console = std::io::stdout().lock();
+    if let Err(error) = dump::encode(name, frame).try_for_each(|line| writeln!(console, "{line}")) {
+        log::warn!("dumping {name} to the console: {error}");
+    }
+    drop(console);
+    log::info!(
+        "{name}: drawn in {drawn:?}, sent in {:?}, dumped in {:?}",
+        shown.saturating_sub(drawn),
+        start.elapsed().saturating_sub(shown)
+    );
+    Ok(())
+}
+
+/// The error and its causes, outermost first.
+fn chain(error: &touch::Error) -> String {
+    core::iter::successors(Some(error as &dyn std::error::Error), |error| {
+        error.source()
     })
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join(": ")
 }

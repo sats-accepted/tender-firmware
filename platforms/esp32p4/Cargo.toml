@@ -39,6 +39,7 @@ remote_component = { name = "espressif/esp_wifi_remote", version = "0.14.*" }
 [dependencies]
 emlit-ui = { path = "../../crates/ui" }
 esp-idf-svc = "0.53"
+ft6x36 = { version = "0.6", default-features = false }
 ldk-node = { path = "../../vendor/ldk-node", default-features = false, features = ["chain-esplora", "storage-vss"] }
 log = "0.4"
 mipidsi = "0.10"
