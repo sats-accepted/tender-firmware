@@ -1,41 +1,19 @@
 //! Spec 01, Screens: the status screen.
 
-use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::{MonoFont, MonoTextStyle};
+use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
-use embedded_graphics::prelude::{DrawTarget, Point, Primitive};
-use embedded_graphics::primitives::{Line, PrimitiveStyle};
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use embedded_graphics::prelude::DrawTarget;
 use profont::{
     PROFONT_9_POINT, PROFONT_12_POINT, PROFONT_14_POINT, PROFONT_18_POINT, PROFONT_24_POINT,
 };
 
-use crate::frame::{Frame, HEIGHT, WIDTH};
+use crate::frame::Frame;
+use crate::layout::{BAD, BODY, GOOD, LINE, LINE_HEIGHT, MUTED, WAIT, header, paragraph, text};
 use crate::model::{Model, Phase, Readings};
-use crate::text::{columns, fitting, wrap};
+use crate::text::fitting;
 
-const MARGIN: i32 = 12;
-/// The width text may take between the margins.
-const LINE: u32 = WIDTH - 2 * MARGIN.unsigned_abs();
-const RIGHT: i32 = WIDTH.cast_signed() - MARGIN;
-/// The body's top, under the header.
-const BODY: i32 = 56;
-const LINE_HEIGHT: i32 = 18;
 /// The error's first row, under the phase.
 const ERROR_TOP: i32 = BODY + 24;
-/// Rows of error text whose glyphs end above the bottom margin.
-const ERROR_ROWS: usize = ((HEIGHT
-    - ERROR_TOP.unsigned_abs()
-    - MARGIN.unsigned_abs()
-    - PROFONT_12_POINT.character_size.height)
-    / LINE_HEIGHT.unsigned_abs()
-    + 1) as usize;
-
-const ACCENT: Rgb565 = Rgb565::new(31, 41, 0);
-const GOOD: Rgb565 = Rgb565::new(8, 50, 12);
-const BAD: Rgb565 = Rgb565::new(31, 12, 8);
-const MUTED: Rgb565 = Rgb565::new(16, 32, 16);
-const WAIT: Rgb565 = Rgb565::new(31, 48, 0);
 
 /// Fonts for the balance, largest first, and the one it falls back to.
 const BALANCE: [&MonoFont<'static>; 3] = [&PROFONT_24_POINT, &PROFONT_18_POINT, &PROFONT_14_POINT];
@@ -46,11 +24,11 @@ const DETAIL_FALLBACK: &MonoFont<'static> = &PROFONT_9_POINT;
 
 pub fn draw(model: &Model, frame: &mut Frame) {
     let Ok(()) = frame.clear(Rgb565::BLACK);
-    header(model, frame);
+    header(model.network, frame);
     match &model.phase {
         Phase::Halted { error } => {
             phase("Halted", BAD, frame);
-            halted(error, frame);
+            paragraph(error, Rgb565::WHITE, ERROR_TOP, frame);
         }
         Phase::Running(readings) => {
             phase("Running", GOOD, frame);
@@ -67,26 +45,6 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             );
         }
     }
-}
-
-fn header(model: &Model, frame: &mut Frame) {
-    let style = MonoTextStyle::new(&PROFONT_14_POINT, Rgb565::WHITE);
-    let Ok(_) =
-        Text::with_baseline("emlit", Point::new(MARGIN, MARGIN), style, Baseline::Top).draw(frame);
-    let right = TextStyleBuilder::new()
-        .alignment(Alignment::Right)
-        .baseline(Baseline::Top)
-        .build();
-    let Ok(_) = Text::with_text_style(
-        &model.network.to_string(),
-        Point::new(RIGHT, MARGIN),
-        MonoTextStyle::new(&PROFONT_14_POINT, ACCENT),
-        right,
-    )
-    .draw(frame);
-    let Ok(()) = Line::new(Point::new(0, 40), Point::new(WIDTH.cast_signed() - 1, 40))
-        .into_styled(PrimitiveStyle::with_stroke(MUTED, 1))
-        .draw(frame);
 }
 
 fn phase(name: &str, color: Rgb565, frame: &mut Frame) {
@@ -121,24 +79,6 @@ fn details(readings: &Readings) -> [String; 3] {
         format!("peers {}", readings.peers),
         readings.synced.to_string(),
     ]
-}
-
-fn halted(error: &str, frame: &mut Frame) {
-    wrap(error, columns(&PROFONT_12_POINT, LINE), ERROR_ROWS)
-        .iter()
-        .zip((0..).map(|row| ERROR_TOP + row * LINE_HEIGHT))
-        .for_each(|(line, y)| text(line, &PROFONT_12_POINT, Rgb565::WHITE, y, frame));
-}
-
-/// One line of text at the left margin, its top at `y`.
-fn text(line: &str, font: &MonoFont<'_>, color: Rgb565, y: i32, frame: &mut Frame) {
-    let Ok(_) = Text::with_baseline(
-        line,
-        Point::new(MARGIN, y),
-        MonoTextStyle::new(font, color),
-        Baseline::Top,
-    )
-    .draw(frame);
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ mod amount;
 pub mod dump;
 mod frame;
 mod image;
+mod layout;
 mod model;
 mod sample;
 mod status;
