@@ -17,6 +17,7 @@ headless := "$( " + tty + " || echo --non-interactive)"
 headless_after_flash := "$( " + tty + " || echo --non-interactive --no-reset)"
 # The board's USB port is a CH343 bridge; espflash's default 115,200 baud takes 11 minutes
 flash_baud := "2000000"
+espflash_flash := "espflash flash --baud " + flash_baud + " --bootloader " + out + "/build/bootloader.bin --partition-table platforms/esp32p4/partitions.csv"
 
 default:
     @just --list
@@ -99,17 +100,27 @@ fix:
 board-info port="/dev/ttyACM0":
     espflash board-info --port {{quote(port)}}
 
-# Flash the firmware with the bootloader ESP-IDF built for it and emlit's partition table
+# Flash the node's image with the bootloader ESP-IDF built for it and emlit's partition table
 flash port="/dev/ttyACM0" *flags: build
-    espflash flash --baud {{flash_baud}} {{flags}} --port {{quote(port)}} --bootloader {{out}}/build/bootloader.bin \
-        --partition-table platforms/esp32p4/partitions.csv {{out}}/emlit-esp32p4
+    {{espflash_flash}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
 
-# Reset the board and print its console until interrupted
-monitor port="/dev/ttyACM0":
-    espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/emlit-esp32p4
+# Build only the UI-only image, without relinking the node's
+build-ui:
+    cargo build {{firmware}} --bin emlit-esp32p4-ui
+
+# Flash the UI-only image: sample screens, no node, no Wi-Fi, nothing secret
+flash-ui port="/dev/ttyACM0" *flags: build-ui
+    {{espflash_flash}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4-ui
+
+# Flash the UI-only image, then print the console from the first boot until interrupted
+run-ui port="/dev/ttyACM0": (flash-ui port "--monitor" headless_after_flash)
+
+# Reset the board and print its console until interrupted, symbolising with the image's ELF
+monitor port="/dev/ttyACM0" image="emlit-esp32p4":
+    espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/{{image}}
 
 # Format code
 fmt:

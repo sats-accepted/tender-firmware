@@ -14,7 +14,7 @@ use ldk_node::entropy::NodeEntropy;
 use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
-use crate::{heap, psram};
+use emlit_esp32p4::{heap, psram};
 
 /// The node's BIP 39 seed phrase, compiled in from the build environment.
 const SEED_PHRASE: Option<&str> = non_empty(option_env!("EMLIT_SEED_PHRASE"));

@@ -1,9 +1,7 @@
 //! The firmware: the shell that owns the board's peripherals.
 
 mod entropy;
-mod heap;
 mod node;
-mod psram;
 
 use core::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -15,8 +13,7 @@ use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
-#[global_allocator]
-static ALLOCATOR: psram::Psram = psram::Psram;
+use emlit_esp32p4::{heap, psram};
 
 /// The stack of the thread that calls into ldk-node, which needs about 100 KB of it.
 const NODE_STACK: usize = 160 * 1024;

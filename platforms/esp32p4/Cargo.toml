@@ -8,9 +8,20 @@ publish.workspace = true
 [lints]
 workspace = true
 
+# No test harness on the device; also keeps rust-analyzer from looking for one.
+[lib]
+harness = false
+doctest = false
+
+# The node's image.
 [[bin]]
 name = "emlit-esp32p4"
-# No test harness on the device; also keeps rust-analyzer from looking for one.
+harness = false
+
+# The UI-only image: sample screens, no node, Wi-Fi or secrets, quick to flash.
+[[bin]]
+name = "emlit-esp32p4-ui"
+path = "src/bin/ui.rs"
 harness = false
 
 [package.metadata.esp-idf-sys]
@@ -26,9 +37,11 @@ remote_component = { name = "espressif/esp_hosted", version = "1.4.*" }
 remote_component = { name = "espressif/esp_wifi_remote", version = "0.14.*" }
 
 [dependencies]
+emlit-ui = { path = "../../crates/ui" }
 esp-idf-svc = "0.53"
 ldk-node = { path = "../../vendor/ldk-node", default-features = false, features = ["chain-esplora", "storage-vss"] }
 log = "0.4"
+mipidsi = "0.10"
 # ldk-node's TLS needs ring's RNG, which ring trusts on ESP-IDF only behind this feature.
 ring = { version = "0.17", features = ["less-safe-getrandom-espidf"] }
 thiserror = "2"
