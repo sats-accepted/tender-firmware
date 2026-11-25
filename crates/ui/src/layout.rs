@@ -23,6 +23,8 @@ pub const BODY: i32 = 56;
 pub const LINE_HEIGHT: i32 = 18;
 /// The row under the body's title.
 pub const SUBTITLE: i32 = BODY + 24;
+/// The bottom margin's top row, which text ends above.
+pub const BOTTOM: i32 = HEIGHT.cast_signed() - MARGIN;
 
 pub const ACCENT: Rgb565 = Rgb565::new(31, 41, 0);
 pub const BAD: Rgb565 = Rgb565::new(31, 12, 8);
@@ -65,24 +67,24 @@ pub fn title(title: &str, color: Rgb565, frame: &mut Frame) {
     text(title, &PROFONT_14_POINT, color, BODY, frame);
 }
 
-/// `heading` in red over `error`, wrapped.
-pub fn failure(heading: &str, error: &str, frame: &mut Frame) {
+/// `heading` in red over `error`, wrapped to end above row `bottom`.
+pub fn failure(heading: &str, error: &str, bottom: i32, frame: &mut Frame) {
     title(heading, BAD, frame);
-    paragraph(error, Rgb565::WHITE, SUBTITLE, frame);
+    paragraph(error, Rgb565::WHITE, SUBTITLE, bottom, frame);
 }
 
-/// `text` wrapped in 12 point from row `top` down to the bottom margin.
-pub fn paragraph(text: &str, color: Rgb565, top: i32, frame: &mut Frame) {
-    wrap(text, columns(&PROFONT_12_POINT, LINE), rows(top))
+/// `text` wrapped in 12 point from row `top`, ending above row `bottom`.
+pub fn paragraph(text: &str, color: Rgb565, top: i32, bottom: i32, frame: &mut Frame) {
+    wrap(text, columns(&PROFONT_12_POINT, LINE), rows(top, bottom))
         .iter()
         .zip((0..).map(|row| top + row * LINE_HEIGHT))
         .for_each(|(line, y)| self::text(line, &PROFONT_12_POINT, color, y, frame));
 }
 
-/// Rows of 12 point text from `top` whose glyphs end above the bottom margin.
-pub(crate) fn rows(top: i32) -> usize {
+/// Rows of 12 point text from `top` whose glyphs end above row `bottom`.
+pub(crate) fn rows(top: i32, bottom: i32) -> usize {
     let glyph = PROFONT_12_POINT.character_size.height.cast_signed();
-    usize::try_from(HEIGHT.cast_signed() - MARGIN - glyph - top)
+    usize::try_from(bottom - glyph - top)
         .map_or(0, |room| room / LINE_HEIGHT.unsigned_abs() as usize + 1)
 }
 
@@ -102,19 +104,20 @@ mod tests {
     use super::*;
 
     const GLYPH: i32 = PROFONT_12_POINT.character_size.height.cast_signed();
-    const BOTTOM: i32 = HEIGHT.cast_signed() - MARGIN;
 
     #[test]
-    fn a_paragraph_takes_every_row_that_ends_above_the_bottom_margin() {
+    fn a_paragraph_takes_every_row_that_ends_above_its_bottom() {
         assert!([BODY, SUBTITLE, 300].iter().all(|&top| {
-            let ends = (0..).map(|row| top + row * LINE_HEIGHT + GLYPH);
-            ends.take_while(|&end| end <= BOTTOM).count() == rows(top)
+            [BOTTOM, 400].iter().all(|&bottom| {
+                let ends = (0..).map(|row| top + row * LINE_HEIGHT + GLYPH);
+                ends.take_while(|&end| end <= bottom).count() == rows(top, bottom)
+            })
         }));
     }
 
     #[test]
     fn a_paragraph_with_no_room_for_a_glyph_has_no_rows() {
-        assert_eq!(rows(BOTTOM - GLYPH), 1);
-        assert_eq!(rows(BOTTOM - GLYPH + 1), 0);
+        assert_eq!(rows(BOTTOM - GLYPH, BOTTOM), 1);
+        assert_eq!(rows(BOTTOM - GLYPH + 1, BOTTOM), 0);
     }
 }

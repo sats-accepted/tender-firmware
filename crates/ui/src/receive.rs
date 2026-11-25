@@ -27,21 +27,23 @@ struct Code {
     modules: u32,
 }
 
-pub fn draw(network: Network, receive: &Receive, frame: &mut Frame) {
+/// The receive screen, its text ending above row `bottom`.
+pub fn draw(network: Network, receive: &Receive, bottom: i32, frame: &mut Frame) {
     blank(network, frame);
     match receive {
         Receive::Address(address) => match encode(address) {
             None => failure(
                 "No address",
                 &format!("{address} does not fit in a QR code"),
+                bottom,
                 frame,
             ),
             Some(code) => {
-                let bottom = code_drawn(&code, frame);
-                paragraph(&grouped(address), Rgb565::WHITE, bottom + GAP, frame);
+                let below = code_drawn(&code, frame);
+                paragraph(&grouped(address), Rgb565::WHITE, below + GAP, bottom, frame);
             }
         },
-        Receive::Failed { error } => failure("No address", error, frame),
+        Receive::Failed { error } => failure("No address", error, bottom, frame),
     }
 }
 
@@ -120,7 +122,7 @@ mod tests {
     use profont::PROFONT_12_POINT;
 
     use super::*;
-    use crate::frame::HEIGHT;
+    use crate::button;
     use crate::layout::{LINE, rows};
     use crate::text::{columns, wrap};
 
@@ -162,17 +164,18 @@ mod tests {
     }
 
     #[test]
-    fn every_version_fits_the_screen_at_a_whole_pixel_a_module() {
+    fn every_version_fits_above_the_button_at_a_whole_pixel_a_module() {
         assert!((1..=40).all(|version| {
             let modules = u32::from(Version::Normal(version).width().unsigned_abs());
             scale(modules) >= 1
                 && side(modules) <= WIDTH
-                && TOP.unsigned_abs() + side(modules) <= HEIGHT
+                && TOP + side(modules).cast_signed() <= button::ABOVE
         }));
     }
 
     #[test]
-    fn the_longest_address_fits_whole_under_its_code() -> Result<(), Box<dyn Error>> {
+    fn the_longest_address_fits_whole_between_its_code_and_the_button() -> Result<(), Box<dyn Error>>
+    {
         // Segwit's longest program, 40 bytes.
         let longest = segwit::encode(Network::Mutinynet.hrp(), VERSION_1, &[0; 40])?;
         let longest = Address::new(&longest, Network::Mutinynet)?;
@@ -185,7 +188,7 @@ mod tests {
         )
         .len();
         assert_eq!(code.modules, 33, "version 4");
-        assert!(lines <= rows(TOP + side(code.modules).cast_signed() + GAP));
+        assert!(lines <= rows(TOP + side(code.modules).cast_signed() + GAP, button::ABOVE));
         Ok(())
     }
 

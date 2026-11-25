@@ -20,9 +20,10 @@ const BALANCE_FALLBACK: &MonoFont<'static> = &PROFONT_12_POINT;
 const DETAIL: [&MonoFont<'static>; 1] = [&PROFONT_12_POINT];
 const DETAIL_FALLBACK: &MonoFont<'static> = &PROFONT_9_POINT;
 
-pub fn halted(network: Network, error: &str, frame: &mut Frame) {
+/// The halted screen, its error ending above row `bottom`.
+pub fn halted(network: Network, error: &str, bottom: i32, frame: &mut Frame) {
     blank(network, frame);
-    failure("Halted", error, frame);
+    failure("Halted", error, bottom, frame);
 }
 
 pub fn running(network: Network, readings: &Readings, frame: &mut Frame) {
@@ -52,15 +53,22 @@ fn figures(readings: &Readings, frame: &mut Frame) {
     );
     let total = readings.total.to_string();
     let font = fitting(&total, LINE, &BALANCE, BALANCE_FALLBACK);
-    text(&total, font, Rgb565::WHITE, BODY + 70, frame);
-    let below = BODY + 70 + font.character_size.height.cast_signed() + 8;
+    text(&total, font, Rgb565::WHITE, BALANCE_TOP, frame);
     details(readings)
         .iter()
-        .zip((0..).map(|row| below + row * LINE_HEIGHT))
+        .zip(detail_rows(font))
         .for_each(|(line, y)| {
             let font = fitting(line, LINE, &DETAIL, DETAIL_FALLBACK);
             text(line, font, MUTED, y, frame);
         });
+}
+
+const BALANCE_TOP: i32 = BODY + 70;
+
+/// The rows of the lines under a balance drawn in `font`.
+fn detail_rows(font: &MonoFont<'_>) -> impl Iterator<Item = i32> {
+    let below = BALANCE_TOP + font.character_size.height.cast_signed() + 8;
+    (0..).map(move |row| below + row * LINE_HEIGHT)
 }
 
 /// The lines under the balance.
@@ -89,6 +97,23 @@ mod tests {
         };
         assert!(details(&readings).iter().all(|line| {
             line.chars().count() <= columns(fitting(line, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
+        }));
+    }
+
+    #[test]
+    fn the_figures_end_above_the_receive_button() {
+        let lines = details(&Readings {
+            peers: 0,
+            spendable: Sats(0),
+            synced: Synced::Never,
+            total: Sats(0),
+        })
+        .len();
+        let fonts = BALANCE.iter().copied().chain([BALANCE_FALLBACK]);
+        assert!(fonts.into_iter().all(|font| {
+            detail_rows(font).nth(lines - 1).is_some_and(|last| {
+                last + DETAIL[0].character_size.height.cast_signed() <= crate::button::ABOVE
+            })
         }));
     }
 
