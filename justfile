@@ -66,6 +66,15 @@ test:
 test-one name:
     cargo test {{host}} {{name}}
 
+# Write every sample screen as a PNG into dir, as the host renders it
+screens dir="target/screens":
+    cargo run --release -p emlit-ui --bin emlit-screens -- {{quote(dir)}}
+
+# Rewrite the golden PNGs the UI's tests compare against, for a screen change that is meant
+golden:
+    rm -f crates/ui/tests/golden/*.png
+    @just screens crates/ui/tests/golden
+
 # Fetch today's full Rapid Gossip Sync snapshot into data/; the server keeps no older ones
 rgs-snapshot:
     #!/usr/bin/env bash

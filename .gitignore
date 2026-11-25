@@ -10,6 +10,9 @@ backups/
 # Gossip snapshots for the benchmarks, fetched by just rgs-snapshot
 data/
 
+# A golden test's frame that differs from its golden PNG
+*.actual.png
+
 # Working files
 PLAN.md
 commit-message.txt
