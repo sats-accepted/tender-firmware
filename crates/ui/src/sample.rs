@@ -68,17 +68,9 @@ pub fn samples() -> [Sample; 7] {
                     .to_owned(),
             }),
         },
-        // BIP 321's example testnet address.
         Sample {
             name: "receive",
-            model: receive(
-                Address::new("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", NETWORK).map_or_else(
-                    |error| Receive::Failed {
-                        error: error.to_string(),
-                    },
-                    Receive::Address,
-                ),
-            ),
+            model: receive(address()),
         },
         Sample {
             name: "receive-failed",
@@ -88,6 +80,16 @@ pub fn samples() -> [Sample; 7] {
             }),
         },
     ]
+}
+
+/// The receive screen's sample: BIP 321's example testnet address.
+pub fn address() -> Receive {
+    Address::new("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", NETWORK).map_or_else(
+        |error| Receive::Failed {
+            error: error.to_string(),
+        },
+        Receive::Address,
+    )
 }
 
 /// A running node's readings, behind the status and receive samples.

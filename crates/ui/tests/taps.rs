@@ -1,0 +1,47 @@
+//! Spec 01, the iteration loop: a script of taps drives the screens on the host, and the frame
+//! after each tap matches its golden.
+
+use std::error::Error;
+
+use emlit_ui::{Frame, Model, Point, Touch, draw, sample_address, samples};
+
+mod common;
+
+/// Each tap's point in panel coordinates, and the golden the frame after it matches.
+const SCRIPT: [(Point, &str); 3] = [
+    (Point::new(160, 444), "receive"),
+    (Point::new(160, 200), "receive"),
+    (Point::new(160, 444), "status-running"),
+];
+
+/// The model after a press and a release at `at`, a tap on Receive showing the sample address.
+fn tapped(model: Model, at: Point) -> Model {
+    let (touch, _) = Touch::Up.sampled(&model, Some(at));
+    match touch.sampled(&model, None) {
+        (_, None) => model,
+        (_, Some(button)) => model.tapped(button, sample_address),
+    }
+}
+
+#[test]
+fn a_script_of_taps_goes_to_the_receive_screen_and_back() -> Result<(), Box<dyn Error>> {
+    let [_, running, ..] = samples();
+    let mut frame = Frame::new();
+    let failures = SCRIPT
+        .iter()
+        .enumerate()
+        .scan(running.model, |model, (step, &(at, golden))| {
+            *model = tapped(model.clone(), at);
+            draw(model, &mut frame);
+            Some(common::compared(&frame, golden, &format!("tap-{step}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    assert!(
+        failures.is_empty(),
+        "{failures:#?}\ncompare tests/golden/tap-<step>.actual.png"
+    );
+    Ok(())
+}

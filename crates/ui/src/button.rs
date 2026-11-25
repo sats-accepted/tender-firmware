@@ -31,7 +31,7 @@ pub const ABOVE: i32 = AREA.top_left.y - MARGIN;
 
 impl Button {
     /// The button on the model's screen, if it has one.
-    pub fn on(model: &Model) -> Option<Self> {
+    pub(crate) fn on(model: &Model) -> Option<Self> {
         match model.phase {
             Phase::Halted { .. } | Phase::Starting(_) => None,
             Phase::Running {
@@ -46,7 +46,7 @@ impl Button {
     }
 
     /// Its outline, inside [`AREA`], and its label.
-    pub fn draw(self, frame: &mut Frame) {
+    pub(crate) fn draw(self, frame: &mut Frame) {
         let outline = PrimitiveStyleBuilder::new()
             .stroke_color(ACCENT)
             .stroke_width(2)

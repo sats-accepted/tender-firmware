@@ -14,14 +14,17 @@ mod receive;
 mod sample;
 mod status;
 mod text;
+mod touch;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
-use button::Button;
+pub use button::Button;
+pub use embedded_graphics::prelude::Point;
 pub use frame::{Frame, HEIGHT, PIXELS, WIDTH};
 pub use image::write_png;
 pub use model::{Model, Network, Phase, Readings, Receive, Screen, Step, Synced};
-pub use sample::{Sample, samples};
+pub use sample::{Sample, address as sample_address, samples};
+pub use touch::Touch;
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {
