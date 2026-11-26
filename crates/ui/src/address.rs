@@ -53,7 +53,7 @@ impl fmt::Display for Address {
 }
 
 /// Why text is not an [`Address`] on a network.
-#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ParseAddressError {
     #[error(
         "the address {address:?} starts \"{prefix}1\", not {network}'s \"{}1\"",

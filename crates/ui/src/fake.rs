@@ -6,7 +6,7 @@
 use core::time::Duration;
 
 use crate::amount::Sats;
-use crate::boundary::{Answer, Readings, Report, Request};
+use crate::boundary::{Answer, NoAddress, Readings, Report, Request};
 use crate::model::{Step, Time};
 use crate::sample;
 
@@ -35,7 +35,8 @@ const PAID: Duration = Duration::from_secs(5);
 const CONFIRMED: Duration = SYNC_INTERVAL;
 const BUILD_FAILED: &str =
     "building the node with its state in VSS at http://192.0.2.1:8080: KVStoreSetupFailed";
-const ADDRESS_FAILED: &str = "asking the node for an address: Failed to persist data.";
+/// ldk-node's error when writing the address's record fails (spec 01, Evidence).
+const PERSIST_FAILED: &str = "Failed to persist data.";
 
 /// How the fake node behaves, named when the UI-only image is built.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,9 +158,11 @@ impl Fake {
         }
     }
 
-    fn address(&self) -> Result<crate::address::Address, String> {
+    fn address(&self) -> Result<crate::address::Address, NoAddress> {
         match self.scenario {
-            Scenario::AddressFails => Err(ADDRESS_FAILED.to_owned()),
+            Scenario::AddressFails => Err(NoAddress::Node {
+                reason: PERSIST_FAILED.to_owned(),
+            }),
             Scenario::Boot | Scenario::Halted => sample::address(),
         }
     }
@@ -388,7 +391,9 @@ mod tests {
         let (fake, _, answer) = fake.at(ms(40000) + VSS_DOWN);
         assert_eq!(
             answer,
-            Some(Answer::Address(Err(ADDRESS_FAILED.to_owned())))
+            Some(Answer::Address(Err(NoAddress::Node {
+                reason: PERSIST_FAILED.to_owned()
+            })))
         );
         let paid = ms(40000) + VSS_DOWN + PAID + CONFIRMED + SYNC_INTERVAL;
         assert_eq!(

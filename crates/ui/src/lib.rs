@@ -23,7 +23,7 @@ mod touch;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
-pub use boundary::{Answer, Readings, Report, Request};
+pub use boundary::{Answer, NoAddress, ROOM, Readings, Report, Request, Unsent};
 pub use button::Button;
 pub use causes::chain;
 pub use embedded_graphics::prelude::Point;

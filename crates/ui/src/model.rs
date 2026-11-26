@@ -6,7 +6,7 @@ use core::time::Duration;
 use bech32::{Hrp, hrp};
 
 use crate::address::Address;
-use crate::boundary::{Answer, Readings, Report, Request};
+use crate::boundary::{Answer, NoAddress, Readings, Report, Request};
 use crate::button::Button;
 use crate::spinner::Spinner;
 
@@ -259,7 +259,7 @@ pub enum Receive {
         spinner: Spinner,
     },
     Failed {
-        error: String,
+        error: NoAddress,
     },
     /// The node gave no answer within [`ANSWER_WITHIN`].
     Unanswered,
@@ -288,8 +288,8 @@ impl Receive {
     }
 }
 
-impl From<Result<Address, String>> for Receive {
-    fn from(answer: Result<Address, String>) -> Self {
+impl From<Result<Address, NoAddress>> for Receive {
+    fn from(answer: Result<Address, NoAddress>) -> Self {
         answer.map_or_else(|error| Self::Failed { error }, Self::Address)
     }
 }
@@ -355,7 +355,9 @@ mod tests {
     }
 
     fn failed() -> Answer {
-        Answer::Address(Err("asking the node for an address: offline".to_owned()))
+        Answer::Address(Err(NoAddress::Node {
+            reason: "offline".to_owned(),
+        }))
     }
 
     /// The model after tapping each of `buttons` in turn, and the requests the taps made.

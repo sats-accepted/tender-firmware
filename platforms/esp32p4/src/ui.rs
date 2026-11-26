@@ -8,15 +8,16 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use emlit_ui::{Answer, Frame, Model, Network, Report, Request, Time, Touch, chain, draw};
+use emlit_ui::{
+    Answer, Frame, Model, Network, NoAddress, ROOM, Report, Request, Time, Touch, Unsent, chain,
+    draw,
+};
 
 use crate::display::{self, Panel};
 use crate::touch::Controller;
 
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
-/// Requests waiting to be taken: one of each kind, as the model waits for one of a kind at a time.
-const REQUESTS: usize = 1;
 
 /// The report the UI has not read yet, each replacing the last.
 #[derive(Default)]
@@ -37,21 +38,11 @@ impl Slot {
 #[error("the UI has stopped")]
 pub struct Stopped;
 
-/// Why a request or an answer was not passed on.
-#[derive(Debug, thiserror::Error)]
-pub enum Unsent {
-    #[error("the other end has stopped")]
-    Closed,
-    #[error("{REQUESTS} already waiting, the most there can be")]
-    Full,
-}
-
-impl<T> From<TrySendError<T>> for Unsent {
-    fn from(error: TrySendError<T>) -> Self {
-        match error {
-            TrySendError::Disconnected(_) => Self::Closed,
-            TrySendError::Full(_) => Self::Full,
-        }
+/// Why `error`'s request or answer did not cross its queue.
+const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
+    match error {
+        TrySendError::Disconnected(_) => Unsent::Closed,
+        TrySendError::Full(_) => Unsent::Full,
     }
 }
 
@@ -73,8 +64,8 @@ pub struct Backer {
 #[must_use]
 pub fn boundary() -> (Ui, Backer) {
     let slot = Arc::new(Slot::default());
-    let (requests, asked) = mpsc::sync_channel(REQUESTS);
-    let (answered, answers) = mpsc::sync_channel(REQUESTS);
+    let (requests, asked) = mpsc::sync_channel(ROOM);
+    let (answered, answers) = mpsc::sync_channel(ROOM);
     let ui = Ui {
         answers,
         requests,
@@ -112,7 +103,9 @@ impl Backer {
     /// When the UI has stopped, or holds as many answers as there can be requests, as when
     /// answering one twice.
     pub fn answer(&self, answer: Answer) -> Result<(), Unsent> {
-        Ok(self.answers.try_send(answer)?)
+        self.answers
+            .try_send(answer)
+            .map_err(|error| unsent(&error))
     }
 }
 
@@ -127,9 +120,9 @@ pub fn now() -> Time {
 }
 
 /// What failing to send `request` answers, so the screen shows it.
-fn unsent(request: Request, error: &Unsent) -> Answer {
+const fn unanswerable(request: Request, error: Unsent) -> Answer {
     match request {
-        Request::Address => Answer::Address(Err(format!("asking for an address: {error}"))),
+        Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
     }
 }
 
@@ -205,7 +198,7 @@ pub fn run(
             None => current,
             Some(request) => match ui.requests.try_send(request) {
                 Ok(()) => current,
-                Err(error) => current.answered(unsent(request, &error.into())),
+                Err(error) => current.answered(unanswerable(request, unsent(&error))),
             },
         };
         let current = current.ticked(now);

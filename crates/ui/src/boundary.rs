@@ -1,6 +1,6 @@
 //! Spec 01, Rendering: what passes between the UI and whatever backs it, the node or a fake.
 
-use crate::address::Address;
+use crate::address::{Address, ParseAddressError};
 use crate::amount::Sats;
 use crate::model::{Step, Time};
 
@@ -35,5 +35,30 @@ pub enum Request {
 /// The backer's answer to a [`Request`], or why it has none, as the screen shows it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
-    Address(Result<Address, String>),
+    Address(Result<Address, NoAddress>),
+}
+
+/// Why an address request got no address.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoAddress {
+    #[error("an address the screen will not show")]
+    Invalid(#[source] ParseAddressError),
+    /// The node's own error, as text, as the core cannot name its type.
+    #[error("asking the node for an address: {reason}")]
+    Node { reason: String },
+    #[error("asking for an address")]
+    Unsent(#[source] Unsent),
+}
+
+/// Requests of one kind the queue to the backer holds at once, as the core waits for one at a
+/// time; answers have as much room.
+pub const ROOM: usize = 1;
+
+/// Why something sent across the boundary, a request or an answer, did not cross it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Unsent {
+    #[error("the other end has stopped")]
+    Closed,
+    #[error("{ROOM} already waiting, the most there can be")]
+    Full,
 }

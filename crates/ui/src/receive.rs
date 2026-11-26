@@ -7,6 +7,7 @@ use qrcode::bits::Bits;
 use qrcode::{Color, EcLevel, QrCode, Version};
 
 use crate::address::Address;
+use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{Body, RULE};
 use crate::model::{ANSWER_WITHIN, Receive};
@@ -53,7 +54,7 @@ pub fn draw(receive: &Receive, body: Body, frame: &mut Frame) {
             let below = square.top_left.y + square.size.height.cast_signed();
             body.paragraph("Asking the node for an address", MUTED, below + GAP, frame);
         }
-        Receive::Failed { error } => body.failure("No address", error, frame),
+        Receive::Failed { error } => body.failure("No address", &chain(error), frame),
         Receive::Unanswered => body.failure(
             "No address",
             &format!("no answer from the node in {} s", ANSWER_WITHIN.as_secs()),

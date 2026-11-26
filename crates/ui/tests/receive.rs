@@ -1,8 +1,8 @@
 //! Spec 01, Screens: the receive screen's QR code scans back to the address's URI.
 
 use emlit_ui::{
-    Address, Frame, HEIGHT, Model, Network, ParseAddressError, Phase, Readings, Receive, Sats,
-    Screen, Synced, WIDTH, draw,
+    Address, Frame, HEIGHT, Model, Network, NoAddress, ParseAddressError, Phase, Readings, Receive,
+    Sats, Screen, Synced, WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -67,7 +67,9 @@ fn a_failed_handout_draws_no_qr_code() {
     let mut frame = Frame::new();
     draw(
         &receiving(Receive::Failed {
-            error: "asking the node for an address: Failed to conduct wallet operation.".to_owned(),
+            error: NoAddress::Node {
+                reason: "Failed to conduct wallet operation.".to_owned(),
+            },
         }),
         &mut frame,
     );

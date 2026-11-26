@@ -4,7 +4,7 @@ use core::time::Duration;
 
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::boundary::Readings;
+use crate::boundary::{NoAddress, Readings};
 use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 use crate::spinner::Spinner;
 
@@ -81,8 +81,9 @@ pub fn samples() -> [Sample; 9] {
         Sample {
             name: "receive-failed",
             model: receive(Receive::Failed {
-                error: "asking the node for an address: Failed to conduct wallet operation."
-                    .to_owned(),
+                error: NoAddress::Node {
+                    reason: "Failed to conduct wallet operation.".to_owned(),
+                },
             }),
         },
         Sample {
@@ -102,10 +103,9 @@ pub fn samples() -> [Sample; 9] {
 /// The receive screen's sample: BIP 321's example testnet address.
 ///
 /// # Errors
-/// Only if the address no longer parses, as the screen shows it.
-pub fn address() -> Result<Address, String> {
-    Address::new("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", NETWORK)
-        .map_err(|error| error.to_string())
+/// Only if the address no longer parses.
+pub fn address() -> Result<Address, NoAddress> {
+    Address::new("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", NETWORK).map_err(NoAddress::Invalid)
 }
 
 /// The time `minutes` before [`NOW`].
