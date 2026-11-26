@@ -1,6 +1,7 @@
 //! Spec 01, the iteration loop: a fake node for the UI-only image. A pure function of the time
 //! since boot and the UI's requests, giving the reports and answers the node would, with the
-//! node's measured delays and ldk-node's balance rules (spec 01, Evidence).
+//! node's measured delays and ldk-node's balance rules, but a shorter sync interval (spec 01,
+//! Evidence).
 
 use core::time::Duration;
 
@@ -17,8 +18,8 @@ const CLOCK: Duration = Duration::from_millis(2_690);
 const NODE: Duration = Duration::from_millis(11_730);
 /// From the node's start to its first wallet sync, peers connected.
 const FIRST_SYNC: Duration = Duration::from_millis(6_460);
-/// Between wallet syncs: ldk-node's default for the on-chain wallet.
-const SYNC_INTERVAL: Duration = Duration::from_secs(80);
+/// Between wallet syncs: ldk-node's floor, not its default of 80 s, so a payment shows soon.
+const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 /// `new_address` with VSS up.
 const NEW_ADDRESS: Duration = Duration::from_millis(270);
 /// A write to an unreachable VSS, before it fails: `VssStore`'s retries.
@@ -30,7 +31,7 @@ const HELD: Sats = Sats(30_000);
 /// confirmed: chosen, as the payer sets them. Confirming a sync interval later means some sync
 /// always shows it unconfirmed.
 const PAYMENT: Sats = Sats(10_000);
-const PAID: Duration = Duration::from_mins(1);
+const PAID: Duration = Duration::from_secs(5);
 const CONFIRMED: Duration = SYNC_INTERVAL;
 const BUILD_FAILED: &str =
     "building the node with its state in VSS at http://192.0.2.1:8080: KVStoreSetupFailed";
@@ -281,12 +282,15 @@ mod tests {
     }
 
     #[test]
-    fn the_wallet_syncs_first_with_peers_and_then_every_80_s() {
+    fn the_wallet_syncs_first_with_peers_and_then_every_10_s() {
         let fake = Fake::new(Scenario::Boot, BOOT);
         let first = STARTED + FIRST_SYNC;
         let synced = |elapsed| running(&fake, elapsed).and_then(|readings| readings.synced);
         assert_eq!(synced(first), Some(Time(BOOT.0 + first)));
-        assert_eq!(synced(first + ms(79900)), Some(Time(BOOT.0 + first)));
+        assert_eq!(
+            synced(just_before(first + SYNC_INTERVAL)),
+            Some(Time(BOOT.0 + first))
+        );
         assert_eq!(
             synced(first + SYNC_INTERVAL),
             Some(Time(BOOT.0 + first + SYNC_INTERVAL))
@@ -324,10 +328,26 @@ mod tests {
     }
 
     #[test]
+    fn the_payment_shows_in_the_total_within_15_s_and_in_spendable_within_25_s() {
+        let first = STARTED + FIRST_SYNC;
+        assert!((0..100).all(|offset| {
+            let asked = first + SYNC_INTERVAL / 100 * offset;
+            let shown = asked + NEW_ADDRESS;
+            let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
+                .asked(Request::Address, asked)
+                .at(shown);
+            let paid = Some(Sats(HELD.0 + PAYMENT.0));
+            let after = |seconds| running(&fake, shown + Duration::from_secs(seconds));
+            after(15).map(|readings| readings.total) == paid
+                && after(25).map(|readings| readings.spendable) == paid
+        }));
+    }
+
+    #[test]
     fn some_sync_shows_the_payment_unconfirmed_wherever_the_address_goes_out() {
         let first = STARTED + FIRST_SYNC;
-        assert!((0..80).all(|offset| {
-            let asked = first + Duration::from_secs(offset);
+        assert!((0..100).all(|offset| {
+            let asked = first + SYNC_INTERVAL / 100 * offset;
             let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
                 .asked(Request::Address, asked)
                 .at(asked + NEW_ADDRESS);
@@ -341,7 +361,7 @@ mod tests {
     #[test]
     fn a_request_before_the_node_runs_goes_unanswered() {
         let early = Fake::new(Scenario::Boot, BOOT).asked(Request::Address, ms(10_000));
-        assert_eq!(early.at(STARTED + SYNC_INTERVAL).2, None);
+        assert_eq!(early.at(ms(100_000)).2, None);
         let halted = Fake::new(Scenario::Halted, BOOT).asked(Request::Address, ms(40_000));
         assert_eq!(halted.at(ms(400_000)).2, None);
     }
@@ -370,7 +390,7 @@ mod tests {
             answer,
             Some(Answer::Address(Err(ADDRESS_FAILED.to_owned())))
         );
-        let paid = ms(40000) + VSS_DOWN + SYNC_INTERVAL * 2;
+        let paid = ms(40000) + VSS_DOWN + PAID + CONFIRMED + SYNC_INTERVAL;
         assert_eq!(
             running(&fake, paid).map(|readings| readings.total),
             Some(HELD)
