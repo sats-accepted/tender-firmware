@@ -1,0 +1,414 @@
+//! Spec 01, the iteration loop: a fake node for the UI-only image. A pure function of the time
+//! since boot and the UI's requests, giving the reports and answers the node would, with the
+//! node's measured delays and ldk-node's balance rules (spec 01, Evidence).
+
+use core::str::FromStr;
+use core::time::Duration;
+
+use crate::amount::Sats;
+use crate::boundary::{Answer, Readings, Report, Request};
+use crate::model::{Step, Time};
+use crate::sample;
+
+/// Joining Wi-Fi, from the image's start.
+const WIFI: Duration = Duration::from_millis(7_860);
+/// Setting the clock, once joined.
+const CLOCK: Duration = Duration::from_millis(2_690);
+/// Building and starting the node, once the clock is set.
+const NODE: Duration = Duration::from_millis(11_730);
+/// From the node's start to its first wallet sync, peers connected.
+const FIRST_SYNC: Duration = Duration::from_millis(6_460);
+/// Between wallet syncs: ldk-node's default for the on-chain wallet.
+const SYNC_INTERVAL: Duration = Duration::from_secs(80);
+/// `new_address` with VSS up.
+const NEW_ADDRESS: Duration = Duration::from_millis(270);
+/// A write to an unreachable VSS, before it fails: `VssStore`'s retries.
+const VSS_DOWN: Duration = Duration::from_secs(165);
+const PEERS: usize = 2;
+/// What the wallet holds once synced.
+const HELD: Sats = Sats(30_000);
+/// The payment to the first address handed out, and when after the handing out it is seen and
+/// confirmed: chosen, as the payer sets them. Confirming a sync interval later means some sync
+/// always shows it unconfirmed.
+const PAYMENT: Sats = Sats(10_000);
+const PAID: Duration = Duration::from_mins(1);
+const CONFIRMED: Duration = SYNC_INTERVAL;
+const BUILD_FAILED: &str =
+    "building the node with its state in VSS at http://192.0.2.1:8080: KVStoreSetupFailed";
+const ADDRESS_FAILED: &str = "asking the node for an address: Failed to persist data.";
+
+/// How the fake node behaves, named when the UI-only image is built.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scenario {
+    /// Boots and runs, but VSS is down by the time it is asked for an address.
+    AddressFails,
+    /// Boots and runs; the first address handed out is paid.
+    Boot,
+    /// VSS is down, so building the node fails.
+    Halted,
+}
+
+impl Scenario {
+    pub const ALL: [Self; 3] = [Self::AddressFails, Self::Boot, Self::Halted];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AddressFails => "address-fails",
+            Self::Boot => "boot",
+            Self::Halted => "halted",
+        }
+    }
+}
+
+/// A name that is not a scenario's.
+#[derive(Debug, thiserror::Error)]
+#[error("no scenario named {0:?}")]
+pub struct UnknownScenario(pub String);
+
+impl FromStr for Scenario {
+    type Err = UnknownScenario;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|scenario| scenario.name() == name)
+            .ok_or_else(|| UnknownScenario(name.to_owned()))
+    }
+}
+
+/// The fake node, as of its last request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Fake {
+    /// The clock when the image started, from which its sync times are told.
+    boot: Time,
+    /// When the first address went out, which the payment follows; a failure hands none out.
+    handed: Option<Duration>,
+    /// When the request not yet answered came.
+    pending: Option<Duration>,
+    scenario: Scenario,
+}
+
+impl Fake {
+    #[must_use]
+    pub const fn new(scenario: Scenario, boot: Time) -> Self {
+        Self {
+            boot,
+            handed: None,
+            pending: None,
+            scenario,
+        }
+    }
+
+    /// The fake once the UI asks for `request` at `elapsed` since boot. A request while one is
+    /// out is the same request, and one before the node runs goes unanswered, as no node takes it.
+    #[must_use]
+    pub fn asked(self, request: Request, elapsed: Duration) -> Self {
+        let Request::Address = request;
+        let running = matches!(self.report(elapsed), Report::Running(_));
+        Self {
+            pending: self.pending.or(running.then_some(elapsed)),
+            ..self
+        }
+    }
+
+    /// The fake at `elapsed` since boot: its report then, and the answer due by then, if any.
+    #[must_use]
+    pub fn at(self, elapsed: Duration) -> (Self, Report, Option<Answer>) {
+        let due = self
+            .pending
+            .filter(|&asked| elapsed >= asked + self.answering());
+        let (fake, answer) = match due {
+            None => (self, None),
+            Some(asked) => {
+                let address = self.address();
+                let answered = asked + self.answering();
+                let fake = Self {
+                    handed: self.handed.or(address.is_ok().then_some(answered)),
+                    pending: None,
+                    ..self
+                };
+                (fake, Some(Answer::Address(address)))
+            }
+        };
+        let report = fake.report(elapsed);
+        (fake, report, answer)
+    }
+
+    /// How long an address request takes.
+    const fn answering(&self) -> Duration {
+        match self.scenario {
+            Scenario::AddressFails => VSS_DOWN,
+            Scenario::Boot | Scenario::Halted => NEW_ADDRESS,
+        }
+    }
+
+    fn address(&self) -> Result<crate::address::Address, String> {
+        match self.scenario {
+            Scenario::AddressFails => Err(ADDRESS_FAILED.to_owned()),
+            Scenario::Boot | Scenario::Halted => sample::address(),
+        }
+    }
+
+    fn report(&self, elapsed: Duration) -> Report {
+        let node = WIFI + CLOCK;
+        if elapsed < WIFI {
+            Report::Starting(Step::Wifi)
+        } else if elapsed < node {
+            Report::Starting(Step::Clock)
+        } else if self.scenario == Scenario::Halted {
+            if elapsed < node + VSS_DOWN {
+                Report::Starting(Step::Node)
+            } else {
+                Report::Halted {
+                    error: BUILD_FAILED.to_owned(),
+                }
+            }
+        } else {
+            elapsed
+                .checked_sub(node + NODE)
+                .map_or(Report::Starting(Step::Node), |running| {
+                    Report::Running(self.readings(node + NODE, running))
+                })
+        }
+    }
+
+    /// The readings `running` after the node started at `started`: nothing until the first
+    /// sync, then the wallet as of the latest one.
+    fn readings(&self, started: Duration, running: Duration) -> Readings {
+        let Some(since) = running.checked_sub(FIRST_SYNC) else {
+            return Readings {
+                peers: 0,
+                spendable: Sats(0),
+                synced: None,
+                total: Sats(0),
+            };
+        };
+        let syncs = since.as_nanos() / SYNC_INTERVAL.as_nanos();
+        let synced =
+            started + FIRST_SYNC + SYNC_INTERVAL * u32::try_from(syncs).unwrap_or(u32::MAX);
+        let seen = |after: Duration| self.handed.is_some_and(|handed| synced >= handed + after);
+        let with = |held: Sats, paid: bool| {
+            if paid {
+                Sats(held.0.saturating_add(PAYMENT.0))
+            } else {
+                held
+            }
+        };
+        Readings {
+            peers: PEERS,
+            // ldk-node counts a payment from another wallet in the total while unconfirmed,
+            // and in spendable only once confirmed.
+            spendable: with(HELD, seen(PAID + CONFIRMED)),
+            synced: Some(Time(self.boot.0 + synced)),
+            total: with(HELD, seen(PAID)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::Frame;
+    use crate::model::{Model, Network};
+    use crate::sample::samples;
+    use crate::{Button, draw};
+
+    const BOOT: Time = Time(Duration::from_secs(1_000_000));
+    const STARTED: Duration = Duration::from_millis(22_280);
+
+    const fn ms(millis: u64) -> Duration {
+        Duration::from_millis(millis)
+    }
+
+    fn just_before(at: Duration) -> Duration {
+        at.saturating_sub(ms(10))
+    }
+
+    fn report(scenario: Scenario, elapsed: Duration) -> Report {
+        Fake::new(scenario, BOOT).at(elapsed).1
+    }
+
+    fn running(fake: &Fake, elapsed: Duration) -> Option<Readings> {
+        match fake.clone().at(elapsed).1 {
+            Report::Running(readings) => Some(readings),
+            Report::Halted { .. } | Report::Starting(_) => None,
+        }
+    }
+
+    #[test]
+    fn every_scenario_goes_by_its_name() {
+        assert!(
+            Scenario::ALL
+                .iter()
+                .all(|scenario| { scenario.name().parse::<Scenario>().ok() == Some(*scenario) })
+        );
+        assert!("samples".parse::<Scenario>().is_err());
+    }
+
+    #[test]
+    fn boot_takes_each_step_for_as_long_as_the_node_did() {
+        let steps = [0, 7_900, 10_600, 22_300].map(|at| report(Scenario::Boot, ms(at)));
+        assert_eq!(
+            steps,
+            [
+                Report::Starting(Step::Wifi),
+                Report::Starting(Step::Clock),
+                Report::Starting(Step::Node),
+                Report::Running(Readings {
+                    peers: 0,
+                    spendable: Sats(0),
+                    synced: None,
+                    total: Sats(0),
+                }),
+            ]
+        );
+        assert_eq!(STARTED, WIFI + CLOCK + NODE);
+    }
+
+    #[test]
+    fn the_wallet_syncs_first_with_peers_and_then_every_80_s() {
+        let fake = Fake::new(Scenario::Boot, BOOT);
+        let first = STARTED + FIRST_SYNC;
+        let synced = |elapsed| running(&fake, elapsed).and_then(|readings| readings.synced);
+        assert_eq!(synced(first), Some(Time(BOOT.0 + first)));
+        assert_eq!(synced(first + ms(79900)), Some(Time(BOOT.0 + first)));
+        assert_eq!(
+            synced(first + SYNC_INTERVAL),
+            Some(Time(BOOT.0 + first + SYNC_INTERVAL))
+        );
+        assert_eq!(
+            running(&fake, first).map(|readings| readings.peers),
+            Some(PEERS)
+        );
+    }
+
+    #[test]
+    fn an_address_is_answered_270_ms_after_it_is_asked_for() {
+        let asked = ms(40000);
+        let fake = Fake::new(Scenario::Boot, BOOT).asked(Request::Address, asked);
+        let (fake, _, early) = fake.at(just_before(asked + NEW_ADDRESS));
+        assert_eq!(early, None);
+        let (fake, _, answer) = fake.at(asked + NEW_ADDRESS);
+        assert_eq!(answer, Some(Answer::Address(sample::address())));
+        assert_eq!(fake.at(ms(60000)).2, None);
+    }
+
+    #[test]
+    fn the_payment_shows_in_the_total_then_in_spendable_once_confirmed() {
+        let asked = STARTED + FIRST_SYNC;
+        let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
+            .asked(Request::Address, asked)
+            .at(asked + NEW_ADDRESS);
+        let balances = |syncs: u32| {
+            running(&fake, asked + SYNC_INTERVAL * syncs)
+                .map(|readings| (readings.total, readings.spendable))
+        };
+        assert_eq!(balances(0), Some((HELD, HELD)));
+        assert_eq!(balances(1), Some((Sats(40_000), HELD)));
+        assert_eq!(balances(2), Some((Sats(40_000), Sats(40_000))));
+    }
+
+    #[test]
+    fn some_sync_shows_the_payment_unconfirmed_wherever_the_address_goes_out() {
+        let first = STARTED + FIRST_SYNC;
+        assert!((0..80).all(|offset| {
+            let asked = first + Duration::from_secs(offset);
+            let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
+                .asked(Request::Address, asked)
+                .at(asked + NEW_ADDRESS);
+            (1..4).any(|syncs| {
+                running(&fake, first + SYNC_INTERVAL * syncs)
+                    .is_some_and(|readings| readings.total != readings.spendable)
+            })
+        }));
+    }
+
+    #[test]
+    fn a_request_before_the_node_runs_goes_unanswered() {
+        let early = Fake::new(Scenario::Boot, BOOT).asked(Request::Address, ms(10_000));
+        assert_eq!(early.at(STARTED + SYNC_INTERVAL).2, None);
+        let halted = Fake::new(Scenario::Halted, BOOT).asked(Request::Address, ms(40_000));
+        assert_eq!(halted.at(ms(400_000)).2, None);
+    }
+
+    #[test]
+    fn halted_fails_as_long_after_the_clock_as_vss_retries() {
+        let building = WIFI + CLOCK;
+        assert_eq!(
+            report(Scenario::Halted, just_before(building + VSS_DOWN)),
+            Report::Starting(Step::Node)
+        );
+        assert_eq!(
+            report(Scenario::Halted, building + VSS_DOWN),
+            Report::Halted {
+                error: BUILD_FAILED.to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn address_fails_answers_with_the_persistence_error_once_vss_retries_run_out() {
+        let fake = Fake::new(Scenario::AddressFails, BOOT).asked(Request::Address, ms(40000));
+        assert_eq!(fake.clone().at(just_before(ms(40000) + VSS_DOWN)).2, None);
+        let (fake, _, answer) = fake.at(ms(40000) + VSS_DOWN);
+        assert_eq!(
+            answer,
+            Some(Answer::Address(Err(ADDRESS_FAILED.to_owned())))
+        );
+        let paid = ms(40000) + VSS_DOWN + SYNC_INTERVAL * 2;
+        assert_eq!(
+            running(&fake, paid).map(|readings| readings.total),
+            Some(HELD)
+        );
+    }
+
+    /// The frame of the model the fake's reports and answers give, a tap on Receive at
+    /// `asked`, drawn at `elapsed`.
+    fn frame(scenario: Scenario, asked: Duration, elapsed: Duration) -> Frame {
+        let now = |elapsed: Duration| Time(BOOT.0 + elapsed);
+        let (fake, first, _) = Fake::new(scenario, BOOT).at(asked);
+        let model = Model::new(Network::Mutinynet, first, now(asked));
+        let (model, request) = model.tapped(Button::Receive);
+        let fake = request.map_or(fake.clone(), |request| fake.asked(request, asked));
+        let (_, report, answer) = fake.at(elapsed);
+        let model = model.reported(report, now(elapsed));
+        let model = answer.map_or(model.clone(), |answer| model.answered(answer));
+        let mut frame = Frame::new();
+        draw(&model, &mut frame);
+        frame
+    }
+
+    fn sample_frame(name: &str) -> Option<Frame> {
+        samples()
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .map(|sample| {
+                let mut frame = Frame::new();
+                draw(&sample.model, &mut frame);
+                frame
+            })
+    }
+
+    #[test]
+    fn boot_draws_the_receive_screen_once_the_address_comes() {
+        let asked = ms(40000);
+        assert_eq!(
+            Some(frame(Scenario::Boot, asked, asked + NEW_ADDRESS)),
+            sample_frame("receive")
+        );
+        assert_eq!(
+            Some(frame(Scenario::Boot, asked, asked)),
+            sample_frame("receive-asking")
+        );
+    }
+
+    #[test]
+    fn halted_draws_the_halted_screen() {
+        let halted = WIFI + CLOCK + VSS_DOWN;
+        assert_eq!(
+            Some(frame(Scenario::Halted, halted, halted)),
+            sample_frame("status-halted")
+        );
+    }
+}
