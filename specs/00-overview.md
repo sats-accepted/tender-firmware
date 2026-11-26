@@ -163,8 +163,9 @@ a graph or scorer write as the node stops, panics ldk-node's background
 processor, which aborts the firmware and reboots the board. Any other graph
 or scorer write is only logged. Building the node reads its state from VSS,
 so while the server is down the node cannot start: the build fails once the
-client's retries run out, and the firmware logs the error and stops, leaving
-the board idle until it is reset.
+client's retries run out, and the firmware logs the error, shows it as the
+halt (spec 01), drops Wi-Fi, as nothing uses it once the node has halted, and
+waits for a reset.
 
 ## Constraints
 
@@ -190,7 +191,8 @@ the board idle until it is reset.
   it 3 KiB. That stack is in PSRAM only when the spawning thread carries the
   inherited PSRAM configuration, as ldk-node's threads do; spawned from an
   ESP-IDF task, or from main before main takes that configuration, it would
-  take 256 KiB of internal RAM. A
+  take 256 KiB of internal RAM. The UI's thread is the one main spawns
+  before that on purpose, with a 16 KiB stack in internal RAM (spec 01). A
   thread with its stack in PSRAM must not call ESP-IDF's SPI flash API, to
   read, write or erase: ESP-IDF asserts that a task disabling the cache for a
   flash operation has its stack in internal RAM.

@@ -3,20 +3,31 @@
 mod entropy;
 mod node;
 
+use core::convert::Infallible;
 use core::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use esp_idf_svc::eventloop::EspSystemEventLoop;
+use emlit_ui::{Report, Step, chain};
+use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
+use esp_idf_svc::hal::gpio::Pins;
+use esp_idf_svc::hal::i2c::I2C0;
+use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::hal::spi::SPI2;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
+use emlit_esp32p4::ui::{self, Backer, Ui};
 use emlit_esp32p4::{heap, psram};
 
 /// The stack of the thread that calls into ldk-node, which needs about 100 KB of it.
 const NODE_STACK: usize = 160 * 1024;
+/// The UI thread's stack, in internal RAM: twice the main task's 8 KiB, on which the UI-only
+/// image runs the same loop.
+const UI_STACK: usize = 16 * 1024;
 
 /// How often the link is checked, and rejoined if down.
 const LINK_CHECK: Duration = Duration::from_secs(10);
@@ -124,34 +135,86 @@ impl TryFrom<&Credentials> for ClientConfiguration {
     }
 }
 
-fn main() -> Result<core::convert::Infallible, Error> {
+/// Brings the board up behind the UI. A failure it returns shows as the halt, then Wi-Fi is
+/// dropped, until the board is reset; a panic reboots it.
+fn main() -> Result<Infallible, Error> {
     // Without it, esp-idf-sys's runtime patches are dropped at link time.
     esp_idf_svc::sys::link_patches();
     psram::size_unsized_threads().map_err(Error::StackDefault)?;
     entropy::enable();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
+    let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
+    let (ui, backer) = ui::boundary();
+    start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
     heap::log();
+    let mut link = Link::default();
+    let Err(error) = bring_up(peripherals.modem, &backer, &mut link);
+    let error = chain(&error);
+    log::error!("halted: {error}");
+    backer.report(Report::Halted { error });
+    drop(link);
+    loop {
+        std::thread::park();
+    }
+}
 
+/// What bringing the node up keeps running, held by main so that a failure is on the screen
+/// before any of it is torn down.
+#[derive(Default)]
+struct Link {
+    reasons: Option<EspSubscription<'static, System>>,
+    sntp: Option<EspSntp<'static>>,
+    wifi: Option<BlockingWifi<EspWifi<'static>>>,
+}
+
+/// Runs the UI on its own thread if the panel comes up; the node runs either way.
+fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
+    let (panel, controller) = match ui::devices(spi, i2c, pins) {
+        Ok(devices) => devices,
+        Err(error) => {
+            log::warn!("no screen: {}", chain(&error));
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("ui".to_owned())
+        .stack_size(UI_STACK)
+        .spawn(move || {
+            let Err(error) = ui::run(panel, controller, &ui, node::SCREEN_NETWORK);
+            log::warn!("the screen stopped: {}", chain(&error));
+        });
+    if let Err(error) = spawned {
+        log::warn!("no screen: starting the UI's thread: {error}");
+    }
+}
+
+/// Joins Wi-Fi, sets the clock and runs the node, reporting each step to `backer` and keeping
+/// in `link` what must keep running, and keeps the link up while the node runs; returns only on
+/// a failure.
+fn bring_up(modem: Modem<'static>, backer: &Backer, link: &mut Link) -> Result<Infallible, Error> {
+    backer.report(Report::Starting(Step::Wifi));
     let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
     let provision = node::Provision::from_build().map_err(Error::Provision)?;
     // Debug form shows what .env.local parsing left of the SSID; the password stays out.
     log::info!("joining {:?}", credentials.ssid);
     let station = ClientConfiguration::try_from(credentials)?;
-    let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
-    let driver =
-        EspWifi::new(peripherals.modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
+    let driver = EspWifi::new(modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
     // A failed join surfaces as a bare timeout; only this event carries ESP-IDF's reason.
-    let _reasons = sys_loop
-        .subscribe::<WifiEvent, _>(|event| {
-            if let WifiEvent::StaDisconnected(disconnected) = event {
-                log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
-            }
-        })
-        .map_err(Error::WifiReasons)?;
-    let mut wifi = BlockingWifi::wrap(driver, sys_loop).map_err(Error::WifiEvents)?;
+    link.reasons = Some(
+        sys_loop
+            .subscribe::<WifiEvent, _>(|event| {
+                if let WifiEvent::StaDisconnected(disconnected) = event {
+                    log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
+                }
+            })
+            .map_err(Error::WifiReasons)?,
+    );
+    let wifi = link
+        .wifi
+        .insert(BlockingWifi::wrap(driver, sys_loop).map_err(Error::WifiEvents)?);
 
     wifi.set_configuration(&Configuration::Client(station))
         .map_err(Error::WifiConfigure)?;
@@ -176,8 +239,11 @@ fn main() -> Result<core::convert::Infallible, Error> {
         Err(error) => log::warn!("reading the access point's details: {error}"),
     }
 
-    let sntp = EspSntp::new_default().map_err(Error::Sntp)?;
-    wait_for_clock(&sntp)?;
+    backer.report(Report::Starting(Step::Clock));
+    let sntp = link
+        .sntp
+        .insert(EspSntp::new_default().map_err(Error::Sntp)?);
+    wait_for_clock(sntp)?;
     log::info!(
         "clock set, unix time {}",
         SystemTime::now()
@@ -185,34 +251,48 @@ fn main() -> Result<core::convert::Infallible, Error> {
             .map_or(0, |since| since.as_secs())
     );
 
+    backer.report(Report::Starting(Step::Node));
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
+    // Nothing is sent: the sender drops as the node's thread ends, which wakes the loop at once.
+    let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
-        .spawn(move || node::run(provision))
+        .spawn(move || {
+            let _done = done;
+            node::run(provision)
+        })
         .map_err(Error::Spawn)?;
     // Rejoins the network whenever the link drops, for as long as the node runs.
-    while !node.is_finished() {
-        std::thread::sleep(LINK_CHECK);
-        match (wifi.is_connected(), wifi.is_up()) {
-            (Ok(true), Ok(true)) => {}
-            (Ok(true), Ok(false)) => {
-                log::warn!("Wi-Fi associated without an address, waiting for DHCP");
-                if let Err(error) = wifi.wait_netif_up() {
-                    log::warn!("waiting for an address: {error}");
-                }
-            }
-            (Ok(false), _) => {
-                log::warn!("Wi-Fi link down, rejoining");
-                if let Err(error) = wifi.connect().and_then(|()| wifi.wait_netif_up()) {
-                    log::warn!("rejoining the network: {error}");
-                }
-            }
-            (Err(error), _) | (_, Err(error)) => {
-                log::warn!("reading the Wi-Fi link's state: {error}");
-            }
+    loop {
+        match ended.recv_timeout(LINK_CHECK) {
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => keep_up(wifi),
+            Ok(never) => match never {},
         }
     }
     node.join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         .map_err(Error::Node)
+}
+
+/// Rejoins the network if the link is down, and waits for DHCP if it has no address.
+fn keep_up(wifi: &mut BlockingWifi<EspWifi<'static>>) {
+    match (wifi.is_connected(), wifi.is_up()) {
+        (Ok(true), Ok(true)) => {}
+        (Ok(true), Ok(false)) => {
+            log::warn!("Wi-Fi associated without an address, waiting for DHCP");
+            if let Err(error) = wifi.wait_netif_up() {
+                log::warn!("waiting for an address: {error}");
+            }
+        }
+        (Ok(false), _) => {
+            log::warn!("Wi-Fi link down, rejoining");
+            if let Err(error) = wifi.connect().and_then(|()| wifi.wait_netif_up()) {
+                log::warn!("rejoining the network: {error}");
+            }
+        }
+        (Err(error), _) | (_, Err(error)) => {
+            log::warn!("reading the Wi-Fi link's state: {error}");
+        }
+    }
 }

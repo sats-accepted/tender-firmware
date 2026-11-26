@@ -25,6 +25,8 @@ const STORE_ID: &str = "emlit";
 
 /// Mutinynet is a signet, sharing signet's genesis block.
 const NETWORK: Network = Network::Signet;
+/// [`NETWORK`] as the screen names it.
+pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
 const ESPLORA: &str = "https://mutinynet.com/api";
 /// mutinynet's best-connected clearnet nodes, whose gossip fills the graph.
 const GOSSIP_PEERS: [(&str, &str); 2] = [

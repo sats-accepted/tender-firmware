@@ -8,11 +8,8 @@ use std::time::Instant;
 
 use emlit_esp32p4::display::{self, Panel};
 use emlit_esp32p4::heap;
-use emlit_esp32p4::touch::{self, Controller};
 use emlit_esp32p4::ui::{self, Backer};
-use emlit_ui::{
-    Fake, Frame, Model, Network, Report, Scenario, Time, chain, draw, dump, same, samples,
-};
+use emlit_ui::{Fake, Frame, Model, Network, Report, Scenario, Time, draw, dump, same, samples};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
@@ -64,28 +61,8 @@ fn main() -> Result<(), Error> {
     log::info!("emlit {} UI-only, {NAME}", env!("CARGO_PKG_VERSION"));
 
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
-    let pins = peripherals.pins;
-    let touch = touch::Pins {
-        reset: pins.gpio29,
-        scl: pins.gpio8,
-        sda: pins.gpio7,
-    };
-    let controller = Controller::new(peripherals.i2c0, touch)
-        .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
-        .ok();
-
-    let mut panel = Panel::new(
-        peripherals.spi2,
-        display::Pins {
-            backlight: pins.gpio28,
-            cs: pins.gpio23,
-            dc: pins.gpio26,
-            mosi: pins.gpio20,
-            reset: pins.gpio27,
-            sclk: pins.gpio21,
-        },
-    )
-    .map_err(Error::Panel)?;
+    let (mut panel, controller) =
+        ui::devices(peripherals.spi2, peripherals.i2c0, peripherals.pins).map_err(Error::Panel)?;
     heap::log();
 
     match IMAGE {

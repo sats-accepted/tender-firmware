@@ -12,9 +12,12 @@ use emlit_ui::{
     Answer, Frame, Model, Network, NoAddress, ROOM, Report, Request, Time, Touch, Unsent, chain,
     draw,
 };
+use esp_idf_svc::hal::gpio::Pins;
+use esp_idf_svc::hal::i2c::I2C0;
+use esp_idf_svc::hal::spi::SPI2;
 
 use crate::display::{self, Panel};
-use crate::touch::Controller;
+use crate::touch::{self, Controller};
 
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
@@ -107,6 +110,38 @@ impl Backer {
             .try_send(answer)
             .map_err(|error| unsent(&error))
     }
+}
+
+/// Brings up the touch controller and then the panel, as the board wires them. A touch
+/// controller that fails is logged and left out, as the screens draw without taps.
+///
+/// # Errors
+/// When the panel cannot be brought up.
+pub fn devices(
+    spi: SPI2<'static>,
+    i2c: I2C0<'static>,
+    pins: Pins,
+) -> Result<(Panel, Option<Controller>), display::Error> {
+    let touch = touch::Pins {
+        reset: pins.gpio29,
+        scl: pins.gpio8,
+        sda: pins.gpio7,
+    };
+    let controller = Controller::new(i2c, touch)
+        .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
+        .ok();
+    let panel = Panel::new(
+        spi,
+        display::Pins {
+            backlight: pins.gpio28,
+            cs: pins.gpio23,
+            dc: pins.gpio26,
+            mosi: pins.gpio20,
+            reset: pins.gpio27,
+            sclk: pins.gpio21,
+        },
+    )?;
+    Ok((panel, controller))
 }
 
 /// The clock as the model reads it; a clock before 1970 reads as 1970.
