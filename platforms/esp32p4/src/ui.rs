@@ -211,6 +211,7 @@ pub fn run(
         let current = current.ticked(now);
         if shown.as_ref() != Some(&current) {
             draw(&current, &mut frame);
+            // Returning drops the panel, whose backlight pin then floats to its pull-down.
             panel.show(&frame)?;
             shown = Some(current.clone());
         }
