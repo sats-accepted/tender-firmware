@@ -254,7 +254,8 @@ fn bring_up(modem: Modem<'static>, backer: &Backer, link: &mut Link) -> Result<I
 
     backer.report(Report::Starting(Step::Node));
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
-    // Nothing is sent: the sender drops as the node's thread ends, which wakes the loop at once.
+    // Nothing is sent: the sender drops as the node's thread ends, waking the loop, or once a
+    // rejoin it is in returns, up to 30 s later.
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
