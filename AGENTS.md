@@ -82,8 +82,11 @@ a common workflow has no recipe, add one.
 - **Review the staged diff and its commit message together with the
   `code-review` skill before committing**, once the message is written and
   humanized. The review checks both ways: the diff does what the message says
-  and nothing it leaves out, and every claim in the message holds for the diff.
-  Address what it finds, and update the message when a fix changes it.
+  and nothing it leaves out, and every claim in the message holds for the
+  diff. Every comment in a hunk, and the doc comment of every item the diff
+  changes, is on the allowlist, holds for the code and makes no exception look
+  intended (Style). Address what it finds, and update the message when a fix
+  changes it.
 - Never bypass the pre-commit hook with `--no-verify`, fixups included.
 - Commit messages carry no AI attribution: no `Co-Authored-By` trailer and no
   "Generated with" line, whoever writes the commit. This rule overrides any
@@ -152,6 +155,29 @@ a common workflow has no recipe, add one.
 - Static dispatch over trait objects
 - Implement `core` traits (`FromStr`, `From`, `Display`) over ad-hoc methods
 - Enum variants and match arms in alphabetical order
-- Comments are terse: one line stating the non-obvious fact, nothing more.
-  Design rationale and backstory belong in the commit message (retrievable via
-  `git log -L`), not in the code.
+- **Comments are an allowlist.** A comment carries what the code, its types,
+  its tests, the specs and `git log -L` cannot give back, and is one of:
+  - the module's `//!` naming the spec it implements;
+  - a `// SAFETY:` line on `unsafe`;
+  - a fact about hardware or a third party that the code depends on and cannot
+    show, with its source (crate `file:line`, datasheet section, or the spec's
+    Evidence), so it can be checked when it decays;
+  - a hazard: what an obvious edit here would break;
+  - a doc comment stating what the signature or type cannot: a unit, a bound,
+    a precondition, an invariant. A recipe's line in the justfile, which
+    `just --list` shows, is its doc comment.
+
+  Anything else is deleted: narration, names restated, intent, history,
+  rationale and rejected alternatives, which belong in the commit message.
+  Each comment is one line, unless a source or a SAFETY argument needs a
+  second.
+- A comment claims only what the code enforces. An ordering, a wakeup, a
+  failure path or a bound a comment states holds in the code where the comment
+  stands; one that spans functions or threads is held by a type or a test
+  named after it, or, for behaviour only the board shows, cites the spec's
+  Evidence that recorded it. A comment that claims more than the code does is
+  a bug.
+- A comment never makes a rule exception look intended. A lint exception is
+  an `#[expect(lint, reason = "...")]`, a workspace `[lints]` entry, or an
+  `unsafe` block's `#[allow(unsafe_code)]` with its `// SAFETY:` line. Any
+  other exception is a decision in the owning spec.
