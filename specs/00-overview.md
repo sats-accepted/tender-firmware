@@ -250,6 +250,12 @@ waits for a reset.
 - A 5 GHz-only network fails to join with `wifi_err_reason_t` 201,
   `NO_AP_FOUND`; a 2.4 GHz network joins and answers ping. Checked
   2026-11-14 on the board.
+- ESP-IDF's lwIP resends a DHCP discover 0.25, 0.5, 1, 2 and 4 s apart,
+  then every 4 s, until an offer comes. esp-idf-svc's
+  `BlockingWifi::wait_netif_up` only waits, for 15 s, and stops nothing;
+  `BlockingWifi::connect` waits 15 s for the association. Checked
+  2026-11-27: ESP-IDF v5.5.2 `components/lwip/port/include/lwipopts.h:395`;
+  esp-idf-svc 0.53.0 `src/wifi.rs:2698`, `:2769` and `:2848`.
 - Newer nightlies cannot build std for ESP-IDF after libc 0.2.191 renamed the
   `stat` fields; esp-rs pins nightly-2026-10-19. Checked 2026-11-14:
   esp-rs/esp-idf `ci.yml`.

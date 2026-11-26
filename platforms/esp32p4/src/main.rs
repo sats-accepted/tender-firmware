@@ -31,6 +31,10 @@ const UI_STACK: usize = 16 * 1024;
 /// How often the link is checked, and rejoined if down.
 const LINK_CHECK: Duration = Duration::from_secs(10);
 
+/// How long DHCP may take to give the station an address; ESP-IDF's lwIP resends its discover
+/// every 4 s meanwhile (spec 00, Evidence).
+const DHCP_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// How long SNTP's first sync may take before startup gives up.
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -92,7 +96,7 @@ enum Error {
     WifiDriver(#[source] EspError),
     #[error("subscribing to Wi-Fi events")]
     WifiEvents(#[source] EspError),
-    #[error("waiting for an address from DHCP")]
+    #[error("waiting {DHCP_TIMEOUT:?} for an address from DHCP")]
     WifiNetif(#[source] EspError),
     #[error("subscribing to Wi-Fi disconnect reasons")]
     WifiReasons(#[source] EspError),
@@ -223,7 +227,7 @@ fn bring_up(
         .map_err(Error::WifiConfigure)?;
     wifi.start().map_err(Error::WifiStart)?;
     wifi.connect().map_err(Error::WifiConnect)?;
-    wifi.wait_netif_up().map_err(Error::WifiNetif)?;
+    wait_for_address(wifi).map_err(Error::WifiNetif)?;
     let ip = wifi
         .wifi()
         .sta_netif()
@@ -255,7 +259,7 @@ fn bring_up(
     reporter.report(Report::Starting(Step::Node));
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     // Nothing is sent: the sender drops as the node's thread ends, waking the loop, or once a
-    // rejoin it is in returns, up to 30 s later.
+    // rejoin it is in returns, up to 75 s later.
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
@@ -283,13 +287,13 @@ fn keep_up(wifi: &mut BlockingWifi<EspWifi<'static>>) {
         (Ok(true), Ok(true)) => {}
         (Ok(true), Ok(false)) => {
             log::warn!("Wi-Fi associated without an address, waiting for DHCP");
-            if let Err(error) = wifi.wait_netif_up() {
+            if let Err(error) = wait_for_address(wifi) {
                 log::warn!("waiting for an address: {error}");
             }
         }
         (Ok(false), _) => {
             log::warn!("Wi-Fi link down, rejoining");
-            if let Err(error) = wifi.connect().and_then(|()| wifi.wait_netif_up()) {
+            if let Err(error) = wifi.connect().and_then(|()| wait_for_address(wifi)) {
                 log::warn!("rejoining the network: {error}");
             }
         }
@@ -297,4 +301,9 @@ fn keep_up(wifi: &mut BlockingWifi<EspWifi<'static>>) {
             log::warn!("reading the Wi-Fi link's state: {error}");
         }
     }
+}
+
+/// Waits up to [`DHCP_TIMEOUT`] for the station's address.
+fn wait_for_address(wifi: &BlockingWifi<EspWifi<'static>>) -> Result<(), EspError> {
+    wifi.ip_wait_while(|| wifi.is_up().map(|up| !up), Some(DHCP_TIMEOUT))
 }
