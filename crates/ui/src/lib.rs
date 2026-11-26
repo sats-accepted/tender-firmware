@@ -27,7 +27,7 @@ pub use embedded_graphics::prelude::Point;
 pub use frame::{Frame, HEIGHT, PIXELS, WIDTH};
 pub use image::write_png;
 pub use model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
-pub use sample::{Sample, address as sample_address, samples};
+pub use sample::{Sample, address as sample_address, running as sample_readings, samples};
 pub use spinner::Spinner;
 pub use touch::Touch;
 

@@ -18,6 +18,15 @@ pub struct Model {
 }
 
 impl Model {
+    /// The model from the backer's first report, on `network`.
+    #[must_use]
+    pub fn new(network: Network, report: Report, now: Time) -> Self {
+        Self {
+            network,
+            phase: Phase::after(report, now, None),
+        }
+    }
+
     /// The model after a tap on `button`, and the request it makes, if any: Back shows the status
     /// screen, Receive the receive screen, asking for an address only if none is kept or asked
     /// for. A button the screen does not show changes nothing.
@@ -84,22 +93,14 @@ impl Model {
     /// leaves it, as the receive screen exists only while the node runs.
     #[must_use]
     pub fn reported(self, report: Report, now: Time) -> Self {
-        let phase = match (report, self.phase) {
-            (Report::Halted { error }, _) => Phase::Halted { error },
-            (Report::Running(readings), phase) => Phase::Running {
-                age: Synced::at(readings.synced, now),
-                readings,
-                screen: match phase {
-                    Phase::Running { screen, .. } => screen,
-                    Phase::Halted { .. } | Phase::Starting { .. } => Screen::Status(Kept::Nothing),
-                },
-            },
-            (Report::Starting(step), _) => Phase::Starting {
-                spinner: Spinner::at(now),
-                step,
-            },
+        let screen = match self.phase {
+            Phase::Running { screen, .. } => Some(screen),
+            Phase::Halted { .. } | Phase::Starting { .. } => None,
         };
-        Self { phase, ..self }
+        Self {
+            phase: Phase::after(report, now, screen),
+            ..self
+        }
     }
 
     /// The model at `now`: the sync age in whole minutes then, and a waiting screen's spinner
@@ -163,6 +164,24 @@ pub enum Phase {
     },
     /// The boot step under way, and the spinner while it is.
     Starting { spinner: Spinner, step: Step },
+}
+
+impl Phase {
+    /// The phase `report` at `now` gives, a running one on `screen` if one was showing.
+    fn after(report: Report, now: Time, screen: Option<Screen>) -> Self {
+        match report {
+            Report::Halted { error } => Self::Halted { error },
+            Report::Running(readings) => Self::Running {
+                age: Synced::at(readings.synced, now),
+                readings,
+                screen: screen.unwrap_or(Screen::Status(Kept::Nothing)),
+            },
+            Report::Starting(step) => Self::Starting {
+                spinner: Spinner::at(now),
+                step,
+            },
+        }
+    }
 }
 
 /// The running node's screen.
@@ -465,6 +484,16 @@ mod tests {
             error.map(|error| receive.reported(Report::Halted { error }, NOW)),
             Some(halted)
         );
+    }
+
+    #[test]
+    fn the_first_report_gives_the_model_and_a_running_one_the_status_screen() {
+        let [starting, running, ..] = samples().map(|sample| sample.model);
+        let network = Network::Mutinynet;
+        let first = Model::new(network, Report::Starting(Step::Wifi), Time(Duration::ZERO));
+        assert_eq!(first, starting);
+        let report = Report::Running(crate::sample::running());
+        assert_eq!(Model::new(network, report, NOW), running);
     }
 
     #[test]

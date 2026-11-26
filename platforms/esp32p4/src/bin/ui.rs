@@ -1,6 +1,6 @@
-//! Spec 01, the iteration loop: the UI-only image. Shows each sample screen once, then the running
-//! status screen, acting on taps; dumps each frame it shows to the console. No node, no Wi-Fi and
-//! nothing secret compiled in.
+//! Spec 01, the iteration loop: the UI-only image. Shows and dumps each sample screen once, then
+//! runs the UI loop on sample reports, answering an address request with the sample address. No
+//! node, no Wi-Fi and nothing secret compiled in.
 
 use core::time::Duration;
 use std::io::Write;
@@ -9,14 +9,18 @@ use std::time::Instant;
 use emlit_esp32p4::display::{self, Panel};
 use emlit_esp32p4::heap;
 use emlit_esp32p4::touch::{self, Controller};
-use emlit_ui::{Answer, Frame, Model, Request, Touch, draw, dump, sample_address, samples};
+use emlit_esp32p4::ui::{self, Backer};
+use emlit_ui::{
+    Answer, Frame, Model, Network, Report, Request, Step, draw, dump, sample_address,
+    sample_readings, samples,
+};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
 /// How long each sample stays on screen.
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
-/// Between reads of where the finger is.
-const POLL: Duration = Duration::from_millis(20);
+/// How long the sample node reports its first boot step before it runs.
+const STARTING: Duration = Duration::from_secs(3);
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -24,6 +28,8 @@ enum Error {
     Display(#[source] display::Error),
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("starting the sample node's thread")]
+    Spawn(#[source] std::io::Error),
 }
 
 fn main() -> Result<(), Error> {
@@ -40,7 +46,7 @@ fn main() -> Result<(), Error> {
         sda: pins.gpio7,
     };
     let controller = Controller::new(peripherals.i2c0, touch)
-        .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
+        .inspect_err(|error| log::warn!("no taps: {}", ui::chain(error)))
         .ok();
 
     let mut panel = Panel::new(
@@ -59,57 +65,39 @@ fn main() -> Result<(), Error> {
     heap::log();
 
     samples().iter().try_for_each(|sample| {
-        show(&mut panel, &mut frame, &sample.model)?;
+        show(&mut panel, &mut frame, &sample.model, sample.name)?;
         std::thread::sleep(SAMPLE_PERIOD);
         Ok(())
     })?;
-    let [_, running, ..] = samples();
-    let mut model = running.model;
-    show(&mut panel, &mut frame, &model)?;
 
-    let Some(mut controller) = controller else {
-        loop {
-            std::thread::park();
-        }
-    };
-    let mut finger = Touch::Up;
-    let mut failed = false;
-    loop {
-        std::thread::sleep(POLL);
-        match controller.finger() {
-            // A failed read is skipped, the finger taken to be where it was.
-            Err(error) => {
-                if !failed {
-                    log::warn!(
-                        "skipping touch reads that fail, the first: {}",
-                        chain(&error)
-                    );
-                    failed = true;
-                }
-            }
-            Ok(sample) => {
-                let (next, tapped) = finger.sampled(&model, sample);
-                finger = next;
-                if let Some(button) = tapped {
-                    model = match model.tapped(button) {
-                        (model, None) => model,
-                        (model, Some(Request::Address)) => {
-                            model.answered(Answer::Address(sample_address()))
-                        }
-                    };
-                    show(&mut panel, &mut frame, &model)?;
-                }
-            }
+    let (ui, backer) = ui::boundary();
+    std::thread::Builder::new()
+        .name("sample-node".to_owned())
+        .spawn(move || sample_node(&backer))
+        .map_err(Error::Spawn)?;
+    let Err(error) = ui::run(panel, controller, &ui, Network::Mutinynet);
+    Err(Error::Display(error))
+}
+
+/// Reports a boot step, then running on the sample readings, answering each address request
+/// with the sample address until the UI stops.
+fn sample_node(backer: &Backer) {
+    backer.report(Report::Starting(Step::Wifi));
+    std::thread::sleep(STARTING);
+    backer.report(Report::Running(sample_readings()));
+    while let Ok(request) = backer.request(Duration::MAX) {
+        let Some(Request::Address) = request else {
+            continue;
+        };
+        if let Err(error) = backer.answer(Answer::Address(sample_address())) {
+            log::warn!("answering the UI: {error}");
+            return;
         }
     }
 }
 
-/// Draws `model`, sends it to the panel and dumps it under the name of the sample it equals.
-fn show(panel: &mut Panel, frame: &mut Frame, model: &Model) -> Result<(), Error> {
-    let name = samples()
-        .into_iter()
-        .find(|sample| sample.model == *model)
-        .map_or("unnamed", |sample| sample.name);
+/// Draws `model`, sends it to the panel and dumps it under `name`.
+fn show(panel: &mut Panel, frame: &mut Frame, model: &Model, name: &str) -> Result<(), Error> {
     let start = Instant::now();
     draw(model, frame);
     let drawn = start.elapsed();
@@ -126,14 +114,4 @@ fn show(panel: &mut Panel, frame: &mut Frame, model: &Model) -> Result<(), Error
         start.elapsed().saturating_sub(shown)
     );
     Ok(())
-}
-
-/// The error and its causes, outermost first.
-fn chain(error: &touch::Error) -> String {
-    core::iter::successors(Some(error as &dyn std::error::Error), |error| {
-        error.source()
-    })
-    .map(ToString::to_string)
-    .collect::<Vec<_>>()
-    .join(": ")
 }

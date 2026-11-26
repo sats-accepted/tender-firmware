@@ -107,7 +107,8 @@ fn ago(minutes: u64) -> Time {
 }
 
 /// A running node's readings, behind the status and receive samples.
-fn running() -> Readings {
+#[must_use]
+pub fn running() -> Readings {
     Readings {
         peers: 2,
         spendable: Sats(25_000),
