@@ -1,9 +1,10 @@
 //! Spec 01, the iteration loop: a script of taps drives the screens on the host, and the frame
 //! after each tap matches its golden.
 
+use core::time::Duration;
 use std::error::Error;
 
-use emlit_ui::{Answer, Frame, Model, Point, Request, Touch, draw, sample_address, samples};
+use emlit_ui::{Answer, Frame, Model, Point, Request, Time, Touch, draw, sample_address, samples};
 
 mod common;
 
@@ -19,7 +20,7 @@ fn tapped(model: Model, at: Point) -> Model {
     let (touch, _) = Touch::Up.sampled(&model, Some(at));
     match touch.sampled(&model, None) {
         (_, None) => model,
-        (_, Some(button)) => match model.tapped(button) {
+        (_, Some(button)) => match model.tapped(button, Time(Duration::ZERO)) {
             (model, None) => model,
             (model, Some(Request::Address)) => model.answered(Answer::Address(sample_address())),
         },

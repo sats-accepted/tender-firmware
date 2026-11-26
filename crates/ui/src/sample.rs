@@ -20,7 +20,7 @@ const NETWORK: Network = Network::Mutinynet;
 pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
-pub fn samples() -> [Sample; 8] {
+pub fn samples() -> [Sample; 9] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -87,7 +87,14 @@ pub fn samples() -> [Sample; 8] {
         },
         Sample {
             name: "receive-asking",
-            model: receive(Receive::Asking(Spinner::default())),
+            model: receive(Receive::Asking {
+                since: NOW,
+                spinner: Spinner::at(NOW),
+            }),
+        },
+        Sample {
+            name: "receive-unanswered",
+            model: receive(Receive::Unanswered),
         },
     ]
 }

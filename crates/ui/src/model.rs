@@ -10,6 +10,9 @@ use crate::boundary::{Answer, Readings, Report, Request};
 use crate::button::Button;
 use crate::spinner::Spinner;
 
+/// How long the receive screen waits for an address before giving up on it.
+pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+
 /// What the screens show.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Model {
@@ -27,11 +30,11 @@ impl Model {
         }
     }
 
-    /// The model after a tap on `button`, and the request it makes, if any: Back shows the status
-    /// screen, Receive the receive screen, asking for an address only if none is kept or asked
-    /// for. A button the screen does not show changes nothing.
+    /// The model after a tap on `button` at `now`, and the request it makes, if any: Back shows
+    /// the status screen, Receive the receive screen, asking for an address only if none is kept
+    /// or waited for. A button the screen does not show changes nothing.
     #[must_use]
-    pub fn tapped(self, button: Button) -> (Self, Option<Request>) {
+    pub fn tapped(self, button: Button, now: Time) -> (Self, Option<Request>) {
         let Self { network, phase } = self;
         let (phase, request) = match (button, phase) {
             (
@@ -58,7 +61,7 @@ impl Model {
                     screen: Screen::Status(kept),
                 },
             ) => {
-                let (receive, request) = kept.visited();
+                let (receive, request) = kept.visited(now);
                 let screen = Screen::Receive(receive);
                 let phase = Phase::Running {
                     age,
@@ -79,8 +82,8 @@ impl Model {
         let Answer::Address(address) = answer;
         if let Phase::Running { screen, .. } = &mut self.phase {
             match screen {
-                Screen::Receive(receive @ Receive::Asking(_)) => *receive = address.into(),
-                Screen::Status(kept @ Kept::Asking) => {
+                Screen::Receive(receive @ Receive::Asking { .. }) => *receive = address.into(),
+                Screen::Status(kept @ Kept::Asking { .. }) => {
                     *kept = address.map_or(Kept::Nothing, Kept::Address);
                 }
                 Screen::Receive(_) | Screen::Status(_) => {}
@@ -103,25 +106,25 @@ impl Model {
         }
     }
 
-    /// The model at `now`: the sync age in whole minutes then, and a waiting screen's spinner
-    /// on its step then.
+    /// The model at `now`: the sync age in whole minutes then, a waiting screen's spinner on its
+    /// step then, and an address request unanswered for [`ANSWER_WITHIN`] given up on.
     #[must_use]
-    pub fn ticked(mut self, now: Time) -> Self {
-        match &mut self.phase {
+    pub fn ticked(self, now: Time) -> Self {
+        let phase = match self.phase {
+            halted @ Phase::Halted { .. } => halted,
             Phase::Running {
-                age,
+                readings, screen, ..
+            } => Phase::Running {
+                age: Synced::at(readings.synced, now),
                 readings,
-                screen,
-            } => {
-                *age = Synced::at(readings.synced, now);
-                if let Screen::Receive(Receive::Asking(spinner)) = screen {
-                    *spinner = Spinner::at(now);
-                }
-            }
-            Phase::Starting { spinner, .. } => *spinner = Spinner::at(now),
-            Phase::Halted { .. } => {}
-        }
-        self
+                screen: screen.ticked(now),
+            },
+            Phase::Starting { step, .. } => Phase::Starting {
+                spinner: Spinner::at(now),
+                step,
+            },
+        };
+        Self { phase, ..self }
     }
 }
 
@@ -192,35 +195,74 @@ pub enum Screen {
     Status(Kept),
 }
 
+impl Screen {
+    fn ticked(self, now: Time) -> Self {
+        match self {
+            Self::Receive(receive) => Self::Receive(receive.ticked(now)),
+            Self::Status(kept) => Self::Status(kept.ticked(now)),
+        }
+    }
+}
+
 /// What the next visit to the receive screen finds.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub enum Kept {
     /// The address the node handed out, shown again without asking.
     Address(Address),
-    /// A request the node has not answered, waited for without asking again.
-    Asking,
-    /// Nothing, or a failure: the visit asks.
+    /// A request made at `since` the node has not answered, waited for without asking again.
+    Asking { since: Time },
+    /// Nothing, a failure, or a request given up on: the visit asks.
     #[default]
     Nothing,
 }
 
 impl Kept {
-    /// The receive screen a visit shows, and the request it makes, if any.
-    fn visited(self) -> (Receive, Option<Request>) {
-        match self {
+    /// The receive screen a visit at `now` shows, and the request it makes, if any.
+    fn visited(self, now: Time) -> (Receive, Option<Request>) {
+        let spinner = Spinner::at(now);
+        match self.ticked(now) {
             Self::Address(address) => (Receive::Address(address), None),
-            Self::Asking => (Receive::Asking(Spinner::default()), None),
-            Self::Nothing => (Receive::Asking(Spinner::default()), Some(Request::Address)),
+            Self::Asking { since } => (Receive::Asking { since, spinner }, None),
+            Self::Nothing => (
+                Receive::Asking {
+                    since: now,
+                    spinner,
+                },
+                Some(Request::Address),
+            ),
         }
     }
+
+    /// What it keeps at `now`: a request unanswered for [`ANSWER_WITHIN`] is given up on.
+    fn ticked(self, now: Time) -> Self {
+        match self {
+            Self::Address(_) | Self::Nothing => self,
+            Self::Asking { since } if waiting(since, now) => self,
+            Self::Asking { .. } => Self::Nothing,
+        }
+    }
+}
+
+/// Whether a request made at `since` is still waited for at `now`; a clock that reads earlier
+/// than the request waits on.
+fn waiting(since: Time, now: Time) -> bool {
+    now.0.saturating_sub(since.0) < ANSWER_WITHIN
 }
 
 /// The address the node handed out for the receive screen, the wait for it, or why it did not.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Receive {
     Address(Address),
-    Asking(Spinner),
-    Failed { error: String },
+    /// Waiting for the answer to a request made at `since`.
+    Asking {
+        since: Time,
+        spinner: Spinner,
+    },
+    Failed {
+        error: String,
+    },
+    /// The node gave no answer within [`ANSWER_WITHIN`].
+    Unanswered,
 }
 
 impl Receive {
@@ -228,8 +270,20 @@ impl Receive {
     fn kept(self) -> Kept {
         match self {
             Self::Address(address) => Kept::Address(address),
-            Self::Asking(_) => Kept::Asking,
-            Self::Failed { .. } => Kept::Nothing,
+            Self::Asking { since, .. } => Kept::Asking { since },
+            Self::Failed { .. } | Self::Unanswered => Kept::Nothing,
+        }
+    }
+
+    /// The screen at `now`: a wait on its spinner's step then, or given up on.
+    fn ticked(self, now: Time) -> Self {
+        match self {
+            Self::Address(_) | Self::Failed { .. } | Self::Unanswered => self,
+            Self::Asking { since, .. } if waiting(since, now) => Self::Asking {
+                since,
+                spinner: Spinner::at(now),
+            },
+            Self::Asking { .. } => Self::Unanswered,
         }
     }
 }
@@ -309,7 +363,7 @@ mod tests {
         buttons
             .iter()
             .fold((model, Vec::new()), |(model, mut requests), &button| {
-                let (model, request) = model.tapped(button);
+                let (model, request) = model.tapped(button, NOW);
                 requests.extend(request);
                 (model, requests)
             })
@@ -317,20 +371,26 @@ mod tests {
 
     #[test]
     fn only_a_tap_on_the_shown_receive_button_asks_for_an_address() {
-        let [starting, running, _, _, halted, receive, _, asking] =
+        let [starting, running, _, _, halted, receive, _, asking, _] =
             samples().map(|sample| sample.model);
         assert_eq!(
-            running.clone().tapped(Button::Receive),
+            running.clone().tapped(Button::Receive, NOW),
             (asking, Some(Request::Address))
         );
         assert_eq!(
-            receive.clone().tapped(Button::Back),
+            receive.clone().tapped(Button::Back, NOW),
             (status_keeping(), None)
         );
-        assert_eq!(receive.clone().tapped(Button::Receive), (receive, None));
-        assert_eq!(running.clone().tapped(Button::Back), (running, None));
-        assert_eq!(halted.clone().tapped(Button::Receive), (halted, None));
-        assert_eq!(starting.clone().tapped(Button::Receive), (starting, None));
+        assert_eq!(
+            receive.clone().tapped(Button::Receive, NOW),
+            (receive, None)
+        );
+        assert_eq!(running.clone().tapped(Button::Back, NOW), (running, None));
+        assert_eq!(halted.clone().tapped(Button::Receive, NOW), (halted, None));
+        assert_eq!(
+            starting.clone().tapped(Button::Receive, NOW),
+            (starting, None)
+        );
     }
 
     /// The running status screen keeping the sample address.
@@ -344,8 +404,8 @@ mod tests {
 
     #[test]
     fn the_receive_screen_shows_the_answer_it_waits_for() {
-        let [.., receive, failed_screen, _] = samples().map(|sample| sample.model);
-        let (asking, _) = status().tapped(Button::Receive);
+        let [.., receive, failed_screen, _, _] = samples().map(|sample| sample.model);
+        let (asking, _) = status().tapped(Button::Receive, NOW);
         assert_eq!(asking.clone().answered(answered()), receive);
         let failure = asking.answered(failed());
         assert!(matches!(
@@ -360,7 +420,7 @@ mod tests {
 
     #[test]
     fn a_later_visit_shows_the_handed_out_address_without_asking() {
-        let (shown, _) = status().tapped(Button::Receive);
+        let (shown, _) = status().tapped(Button::Receive, NOW);
         let (revisited, requests) =
             taps(shown.answered(answered()), &[Button::Back, Button::Receive]);
         assert_eq!(requests, []);
@@ -374,7 +434,7 @@ mod tests {
         assert!(matches!(
             waiting.phase,
             Phase::Running {
-                screen: Screen::Receive(Receive::Asking(_)),
+                screen: Screen::Receive(Receive::Asking { .. }),
                 ..
             }
         ));
@@ -383,28 +443,61 @@ mod tests {
     #[test]
     fn an_answer_after_back_is_shown_on_the_next_visit() {
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
-        let (back, requests) = away.answered(answered()).tapped(Button::Receive);
+        let (back, requests) = away.answered(answered()).tapped(Button::Receive, NOW);
         assert_eq!(requests, None);
         assert_eq!(back, samples()[5].model);
     }
 
     #[test]
     fn after_a_failure_the_next_visit_asks_again() {
-        let (shown, _) = status().tapped(Button::Receive);
+        let (shown, _) = status().tapped(Button::Receive, NOW);
         let (_, requests) = taps(shown.answered(failed()), &[Button::Back, Button::Receive]);
         assert_eq!(requests, [Request::Address]);
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
-        let (_, request) = away.answered(failed()).tapped(Button::Receive);
+        let (_, request) = away.answered(failed()).tapped(Button::Receive, NOW);
         assert_eq!(request, Some(Request::Address));
     }
 
     #[test]
+    fn a_request_unanswered_for_15_s_is_given_up_on() {
+        let [.., unanswered] = samples().map(|sample| sample.model);
+        let (asking, _) = status().tapped(Button::Receive, NOW);
+        let before = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
+        assert!(matches!(
+            asking.clone().ticked(before).phase,
+            Phase::Running {
+                screen: Screen::Receive(Receive::Asking { .. }),
+                ..
+            }
+        ));
+        assert_eq!(asking.ticked(Time(NOW.0 + ANSWER_WITHIN)), unanswered);
+    }
+
+    #[test]
+    fn a_visit_after_giving_up_asks_again() {
+        let given_up = Time(NOW.0 + ANSWER_WITHIN);
+        let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
+        assert_eq!(away.clone().ticked(given_up), status());
+        let (_, request) = away.tapped(Button::Receive, given_up);
+        assert_eq!(request, Some(Request::Address));
+        let (shown, _) = status().tapped(Button::Receive, NOW);
+        let (_, requests) = taps(shown.ticked(given_up), &[Button::Back, Button::Receive]);
+        assert_eq!(requests, [Request::Address]);
+    }
+
+    #[test]
     fn an_answer_nothing_waits_for_changes_nothing() {
-        let [starting, running, _, _, halted, receive, failed_screen, _] =
-            samples().map(|sample| sample.model);
         assert!(
-            [starting, running, halted, receive, failed_screen]
+            samples()
                 .into_iter()
+                .map(|sample| sample.model)
+                .filter(|model| !matches!(
+                    model.phase,
+                    Phase::Running {
+                        screen: Screen::Receive(Receive::Asking { .. }),
+                        ..
+                    }
+                ))
                 .all(|model| model.clone().answered(answered()) == model)
         );
     }
@@ -446,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_running_report_keeps_the_running_screen() {
-        let (asking, _) = status().tapped(Button::Receive);
+        let (asking, _) = status().tapped(Button::Receive, NOW);
         let reported = asking
             .clone()
             .reported(Report::Running(readings(None)), NOW);
@@ -454,7 +547,7 @@ mod tests {
             reported.phase,
             Phase::Running {
                 age: Synced::Never,
-                screen: Screen::Receive(Receive::Asking(_)),
+                screen: Screen::Receive(Receive::Asking { .. }),
                 ..
             }
         ));
@@ -475,7 +568,7 @@ mod tests {
 
     #[test]
     fn a_halt_leaves_the_receive_screen_for_the_halted_one() {
-        let [.., halted, receive, _, _] = samples().map(|sample| sample.model);
+        let [.., halted, receive, _, _, _] = samples().map(|sample| sample.model);
         let error = match &halted.phase {
             Phase::Halted { error } => Some(error.clone()),
             Phase::Running { .. } | Phase::Starting { .. } => None,
@@ -511,7 +604,7 @@ mod tests {
                 model.phase,
                 Phase::Starting { .. }
                     | Phase::Running {
-                        screen: Screen::Receive(Receive::Asking(_)),
+                        screen: Screen::Receive(Receive::Asking { .. }),
                         ..
                     }
             )

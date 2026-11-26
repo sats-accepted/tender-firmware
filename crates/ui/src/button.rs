@@ -94,6 +94,7 @@ mod tests {
                 ("receive", Some(Button::Back)),
                 ("receive-failed", Some(Button::Back)),
                 ("receive-asking", Some(Button::Back)),
+                ("receive-unanswered", Some(Button::Back)),
             ]
         );
     }

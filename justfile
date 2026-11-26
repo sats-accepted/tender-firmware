@@ -122,7 +122,7 @@ run-ui scenario="boot" port="/dev/ttyACM0": (flash-ui scenario port "--monitor" 
 
 # Flash the UI-only image's samples, then save the count frames it dumps to the console as
 # dir/<name>.png, each compared with the host's render of its sample
-dump count="8" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
+dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
     #!/usr/bin/env bash
     set -eu
     cargo build --release -p emlit-ui --bin emlit-dump

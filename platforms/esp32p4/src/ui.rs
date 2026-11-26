@@ -15,7 +15,7 @@ use crate::touch::{self, Controller};
 
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
-/// Requests out at once: one of each kind, as the model asks again for none while one is out.
+/// Requests waiting to be taken: one of each kind, as the model waits for one of a kind at a time.
 const REQUESTS: usize = 1;
 
 /// The report the UI has not read yet, each replacing the last.
@@ -42,7 +42,7 @@ pub struct Stopped;
 pub enum Unsent {
     #[error("the other end has stopped")]
     Closed,
-    #[error("{REQUESTS} already out, the most there can be")]
+    #[error("{REQUESTS} already waiting, the most there can be")]
     Full,
 }
 
@@ -141,8 +141,9 @@ struct Finger {
 }
 
 impl Finger {
-    /// Reads the finger and returns the model after any tap it made, and the tap's request.
-    fn read(&mut self, model: Model) -> (Model, Option<Request>) {
+    /// Reads the finger at `now` and returns the model after any tap it made, and the tap's
+    /// request.
+    fn read(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
         match self.controller.finger() {
             // A failed read is skipped, the finger taken to be where it was.
             Err(error) => {
@@ -160,7 +161,7 @@ impl Finger {
                 self.touch = touch;
                 match tapped {
                     None => (model, None),
-                    Some(button) => model.tapped(button),
+                    Some(button) => model.tapped(button, now),
                 }
             }
         }
@@ -198,7 +199,7 @@ pub fn run(
         let current = ui.answers.try_iter().fold(current, Model::answered);
         let (current, request) = match &mut finger {
             None => (current, None),
-            Some(finger) => finger.read(current),
+            Some(finger) => finger.read(current, now),
         };
         let current = match request {
             None => current,

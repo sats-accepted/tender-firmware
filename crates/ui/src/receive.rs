@@ -9,7 +9,7 @@ use qrcode::{Color, EcLevel, QrCode, Version};
 use crate::address::Address;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{Body, RULE};
-use crate::model::Receive;
+use crate::model::{ANSWER_WITHIN, Receive};
 use crate::spinner;
 use crate::style::{MUTED, TEXT};
 
@@ -47,13 +47,18 @@ pub fn draw(receive: &Receive, body: Body, frame: &mut Frame) {
                 body.paragraph(&grouped(address), TEXT, below + GAP, frame);
             }
         },
-        Receive::Asking(spinner) => {
+        Receive::Asking { spinner, .. } => {
             spinner.draw(SPINNER, frame);
             let square = spinner::area(SPINNER);
             let below = square.top_left.y + square.size.height.cast_signed();
             body.paragraph("Asking the node for an address", MUTED, below + GAP, frame);
         }
         Receive::Failed { error } => body.failure("No address", error, frame),
+        Receive::Unanswered => body.failure(
+            "No address",
+            &format!("no answer from the node in {} s", ANSWER_WITHIN.as_secs()),
+            frame,
+        ),
     }
 }
 
