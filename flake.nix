@@ -89,6 +89,8 @@
             ldproxy
             # Flashes the image and reads the serial console
             espflash
+            # setsid, for just dump
+            util-linux
             # Supply chain: advisories, sources, bans, licenses
             cargo-deny
             # just rgs-snapshot

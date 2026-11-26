@@ -128,8 +128,9 @@ dump count="7" dir="target/dumps" port="/dev/ttyACM0":
     trap 'kill ${monitor:-} 2>/dev/null; rm -rf "$tmp"' EXIT
     mkfifo "$tmp/console"
     # Killed once the frames are read, as a board waiting for a tap writes nothing to end it.
-    # Without --elf espflash leaves the lines unsymbolised.
-    espflash monitor --non-interactive --port {{quote(port)}} >"$tmp/console" 2>"$tmp/log" &
+    # Without --elf espflash leaves the lines unsymbolised. setsid keeps it from putting the
+    # terminal in raw mode, which staircases this recipe's output.
+    setsid espflash monitor --non-interactive --port {{quote(port)}} >"$tmp/console" 2>"$tmp/log" &
     monitor=$!
     if ! cargo run -q --release -p emlit-ui --bin emlit-dump -- {{quote(dir)}} {{quote(count)}} \
         <"$tmp/console"; then
