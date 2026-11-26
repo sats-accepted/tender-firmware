@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use emlit_ui::dump::Decoder;
-use emlit_ui::{Frame, draw, samples, write_png};
+use emlit_ui::{Frame, chain, draw, samples, write_png};
 
 /// The longest console line read; a dump's lines are 109 B.
 const MAX_LINE: u64 = 4096;
@@ -57,16 +57,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Err(error) => {
-            let causes = core::iter::successors(Some(&error as &dyn std::error::Error), |error| {
-                error.source()
-            });
-            eprintln!(
-                "error: {}",
-                causes
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(": ")
-            );
+            eprintln!("error: {}", chain(&error));
             ExitCode::FAILURE
         }
     }

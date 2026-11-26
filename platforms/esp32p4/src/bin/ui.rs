@@ -10,7 +10,9 @@ use emlit_esp32p4::display::{self, Panel};
 use emlit_esp32p4::heap;
 use emlit_esp32p4::touch::{self, Controller};
 use emlit_esp32p4::ui::{self, Backer};
-use emlit_ui::{Fake, Frame, Model, Network, Report, Scenario, Time, draw, dump, same, samples};
+use emlit_ui::{
+    Fake, Frame, Model, Network, Report, Scenario, Time, chain, draw, dump, same, samples,
+};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
@@ -69,7 +71,7 @@ fn main() -> Result<(), Error> {
         sda: pins.gpio7,
     };
     let controller = Controller::new(peripherals.i2c0, touch)
-        .inspect_err(|error| log::warn!("no taps: {}", ui::chain(error)))
+        .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
         .ok();
 
     let mut panel = Panel::new(

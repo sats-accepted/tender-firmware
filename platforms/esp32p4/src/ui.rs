@@ -8,10 +8,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use emlit_ui::{Answer, Frame, Model, Network, Report, Request, Time, Touch, draw};
+use emlit_ui::{Answer, Frame, Model, Network, Report, Request, Time, Touch, chain, draw};
 
 use crate::display::{self, Panel};
-use crate::touch::{self, Controller};
+use crate::touch::Controller;
 
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
@@ -217,14 +217,4 @@ pub fn run(
         }
         model = Some(current);
     }
-}
-
-/// The error and its causes, outermost first.
-pub fn chain(error: &touch::Error) -> String {
-    core::iter::successors(Some(error as &dyn std::error::Error), |error| {
-        error.source()
-    })
-    .map(ToString::to_string)
-    .collect::<Vec<_>>()
-    .join(": ")
 }

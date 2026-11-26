@@ -5,7 +5,7 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use emlit_ui::{Frame, draw, samples, write_png};
+use emlit_ui::{Frame, chain, draw, samples, write_png};
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -35,16 +35,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let causes = core::iter::successors(Some(&error as &dyn std::error::Error), |error| {
-                error.source()
-            });
-            eprintln!(
-                "error: {}",
-                causes
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(": ")
-            );
+            eprintln!("error: {}", chain(&error));
             ExitCode::FAILURE
         }
     }
