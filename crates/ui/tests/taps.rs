@@ -3,7 +3,7 @@
 
 use std::error::Error;
 
-use emlit_ui::{Frame, Model, Point, Touch, draw, sample_address, samples};
+use emlit_ui::{Answer, Frame, Model, Point, Request, Touch, draw, sample_address, samples};
 
 mod common;
 
@@ -14,12 +14,15 @@ const SCRIPT: [(Point, &str); 3] = [
     (Point::new(160, 444), "status-running"),
 ];
 
-/// The model after a press and a release at `at`, a tap on Receive showing the sample address.
+/// The model after a press and a release at `at`, an address request answered with the sample's.
 fn tapped(model: Model, at: Point) -> Model {
     let (touch, _) = Touch::Up.sampled(&model, Some(at));
     match touch.sampled(&model, None) {
         (_, None) => model,
-        (_, Some(button)) => model.tapped(button, sample_address),
+        (_, Some(button)) => match model.tapped(button) {
+            (model, None) => model,
+            (model, Some(Request::Address)) => model.answered(Answer::Address(sample_address())),
+        },
     }
 }
 

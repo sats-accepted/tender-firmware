@@ -42,7 +42,6 @@ impl Touch {
 mod tests {
     use super::*;
     use crate::model::{Phase, Step};
-    use crate::sample::address;
     use crate::sample::samples;
     use crate::spinner::Spinner;
 
@@ -103,14 +102,14 @@ mod tests {
 
     #[test]
     fn the_receive_screen_takes_a_tap_on_back() {
-        let receiving = status().tapped(Button::Receive, address);
+        let (receiving, _) = status().tapped(Button::Receive);
         assert_eq!(tapped(&receiving, &[Some(ON), None]), [Button::Back]);
     }
 
     #[test]
     fn a_release_taps_only_the_button_the_screen_still_shows() {
         let (down, _) = Touch::Up.sampled(&status(), Some(ON));
-        let receiving = status().tapped(Button::Receive, address);
+        let (receiving, _) = status().tapped(Button::Receive);
         assert_eq!(down.sampled(&receiving, None), (Touch::Up, None));
     }
 }

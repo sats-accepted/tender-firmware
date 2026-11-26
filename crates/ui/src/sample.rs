@@ -2,7 +2,7 @@
 
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::model::{Model, Network, Phase, Readings, Receive, Screen, Step, Synced};
+use crate::model::{Kept, Model, Network, Phase, Readings, Receive, Screen, Step, Synced};
 use crate::spinner::Spinner;
 
 /// A model with the name its golden PNG goes by.
@@ -15,7 +15,7 @@ pub struct Sample {
 const NETWORK: Network = Network::Mutinynet;
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
-pub fn samples() -> [Sample; 7] {
+pub fn samples() -> [Sample; 8] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -23,7 +23,7 @@ pub fn samples() -> [Sample; 7] {
     let status = |readings| {
         model(Phase::Running {
             readings,
-            screen: Screen::Status,
+            screen: Screen::Status(Kept::Nothing),
         })
     };
     let receive = |receive| {
@@ -74,7 +74,7 @@ pub fn samples() -> [Sample; 7] {
         },
         Sample {
             name: "receive",
-            model: receive(address()),
+            model: receive(address().into()),
         },
         Sample {
             name: "receive-failed",
@@ -83,17 +83,20 @@ pub fn samples() -> [Sample; 7] {
                     .to_owned(),
             }),
         },
+        Sample {
+            name: "receive-asking",
+            model: receive(Receive::Asking(Spinner::default())),
+        },
     ]
 }
 
 /// The receive screen's sample: BIP 321's example testnet address.
-pub fn address() -> Receive {
-    Address::new("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", NETWORK).map_or_else(
-        |error| Receive::Failed {
-            error: error.to_string(),
-        },
-        Receive::Address,
-    )
+///
+/// # Errors
+/// Only if the address no longer parses, as the screen shows it.
+pub fn address() -> Result<Address, String> {
+    Address::new("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", NETWORK)
+        .map_err(|error| error.to_string())
 }
 
 /// A running node's readings, behind the status and receive samples.

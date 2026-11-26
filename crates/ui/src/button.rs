@@ -38,7 +38,7 @@ impl Button {
                 ..
             } => Some(Self::Back),
             Phase::Running {
-                screen: Screen::Status,
+                screen: Screen::Status(_),
                 ..
             } => Some(Self::Receive),
         }
@@ -93,6 +93,7 @@ mod tests {
                 ("status-halted", None),
                 ("receive", Some(Button::Back)),
                 ("receive-failed", Some(Button::Back)),
+                ("receive-asking", Some(Button::Back)),
             ]
         );
     }

@@ -9,7 +9,7 @@ use std::time::Instant;
 use emlit_esp32p4::display::{self, Panel};
 use emlit_esp32p4::heap;
 use emlit_esp32p4::touch::{self, Controller};
-use emlit_ui::{Frame, Model, Touch, draw, dump, sample_address, samples};
+use emlit_ui::{Answer, Frame, Model, Request, Touch, draw, dump, sample_address, samples};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
@@ -91,7 +91,12 @@ fn main() -> Result<(), Error> {
                 let (next, tapped) = finger.sampled(&model, sample);
                 finger = next;
                 if let Some(button) = tapped {
-                    model = model.tapped(button, sample_address);
+                    model = match model.tapped(button) {
+                        (model, None) => model,
+                        (model, Some(Request::Address)) => {
+                            model.answered(Answer::Address(sample_address()))
+                        }
+                    };
                     show(&mut panel, &mut frame, &model)?;
                 }
             }

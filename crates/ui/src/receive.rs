@@ -10,7 +10,8 @@ use crate::address::Address;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{Body, RULE};
 use crate::model::Receive;
-use crate::style::TEXT;
+use crate::spinner;
+use crate::style::{MUTED, TEXT};
 
 /// A QR code's quiet zone, in modules on each side.
 const QUIET: u32 = 4;
@@ -20,6 +21,8 @@ const TOP: i32 = RULE + 8;
 const GROUP: usize = 4;
 /// Pixels between the QR code and the address as text.
 const GAP: i32 = 12;
+/// The waiting spinner's centre: the middle of the widest square a code is drawn in.
+const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, TOP + WIDTH.cast_signed() / 2);
 /// A QR code's colours, whatever the screen's.
 const DARK: Rgb565 = Rgb565::BLACK;
 const LIGHT: Rgb565 = Rgb565::WHITE;
@@ -44,6 +47,12 @@ pub fn draw(receive: &Receive, body: Body, frame: &mut Frame) {
                 body.paragraph(&grouped(address), TEXT, below + GAP, frame);
             }
         },
+        Receive::Asking(spinner) => {
+            spinner.draw(SPINNER, frame);
+            let square = spinner::area(SPINNER);
+            let below = square.top_left.y + square.size.height.cast_signed();
+            body.paragraph("Asking the node for an address", MUTED, below + GAP, frame);
+        }
         Receive::Failed { error } => body.failure("No address", error, frame),
     }
 }
