@@ -39,11 +39,19 @@ const FAKE_POLL: Duration = Duration::from_millis(50);
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("bringing up the panel")]
-    Display(#[source] display::Error),
+    Panel(#[source] display::Error),
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("sending sample {name} to the panel")]
+    Sample {
+        name: &'static str,
+        #[source]
+        source: display::Error,
+    },
     #[error("starting the fake node's thread")]
     Spawn(#[source] std::io::Error),
+    #[error("sending the UI's frame to the panel")]
+    Ui(#[source] display::Error),
 }
 
 fn main() -> Result<(), Error> {
@@ -75,7 +83,7 @@ fn main() -> Result<(), Error> {
             sclk: pins.gpio21,
         },
     )
-    .map_err(Error::Display)?;
+    .map_err(Error::Panel)?;
     heap::log();
 
     match IMAGE {
@@ -88,7 +96,7 @@ fn main() -> Result<(), Error> {
                 .spawn(move || fake_node(fake, &backer, started))
                 .map_err(Error::Spawn)?;
             let Err(error) = ui::run(panel, controller, &ui, Network::Mutinynet);
-            Err(Error::Display(error))
+            Err(Error::Ui(error))
         }
         Image::Samples => {
             let mut frame = Frame::new();
@@ -129,11 +137,18 @@ fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
 }
 
 /// Draws `model`, sends it to the panel and dumps it under `name`.
-fn show(panel: &mut Panel, frame: &mut Frame, model: &Model, name: &str) -> Result<(), Error> {
+fn show(
+    panel: &mut Panel,
+    frame: &mut Frame,
+    model: &Model,
+    name: &'static str,
+) -> Result<(), Error> {
     let start = Instant::now();
     draw(model, frame);
     let drawn = start.elapsed();
-    panel.show(frame).map_err(Error::Display)?;
+    panel
+        .show(frame)
+        .map_err(|source| Error::Sample { name, source })?;
     let shown = start.elapsed();
     let mut console = std::io::stdout().lock();
     if let Err(error) = dump::encode(name, frame).try_for_each(|line| writeln!(console, "{line}")) {
