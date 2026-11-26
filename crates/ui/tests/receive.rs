@@ -27,10 +27,11 @@ fn receiving(receive: Receive) -> Model {
     Model {
         network: Network::Mutinynet,
         phase: Phase::Running {
+            age: Synced::Never,
             readings: Readings {
                 peers: 0,
                 spendable: Sats(0),
-                synced: Synced::Never,
+                synced: None,
                 total: Sats(0),
             },
             screen: Screen::Receive(receive),

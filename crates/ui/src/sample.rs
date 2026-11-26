@@ -1,8 +1,11 @@
 //! Spec 01, the iteration loop: fixed models the host renders and the UI-only image shows.
 
+use core::time::Duration;
+
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::model::{Kept, Model, Network, Phase, Readings, Receive, Screen, Step, Synced};
+use crate::boundary::Readings;
+use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 use crate::spinner::Spinner;
 
 /// A model with the name its golden PNG goes by.
@@ -13,6 +16,8 @@ pub struct Sample {
 }
 
 const NETWORK: Network = Network::Mutinynet;
+/// When the samples are drawn: 2025-11-26 00:00 UTC.
+pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 pub fn samples() -> [Sample; 8] {
@@ -20,18 +25,15 @@ pub fn samples() -> [Sample; 8] {
         network: NETWORK,
         phase,
     };
-    let status = |readings| {
+    let running_on = |readings: Readings, screen| {
         model(Phase::Running {
+            age: Synced::at(readings.synced, NOW),
             readings,
-            screen: Screen::Status(Kept::Nothing),
+            screen,
         })
     };
-    let receive = |receive| {
-        model(Phase::Running {
-            readings: running(),
-            screen: Screen::Receive(receive),
-        })
-    };
+    let status = |readings| running_on(readings, Screen::Status(Kept::Nothing));
+    let receive = |receive| running_on(running(), Screen::Receive(receive));
     [
         Sample {
             name: "status-starting",
@@ -49,7 +51,7 @@ pub fn samples() -> [Sample; 8] {
             model: status(Readings {
                 peers: 0,
                 spendable: Sats(0),
-                synced: Synced::Never,
+                synced: None,
                 total: Sats(0),
             }),
         },
@@ -59,7 +61,7 @@ pub fn samples() -> [Sample; 8] {
             model: status(Readings {
                 peers: 12,
                 spendable: Sats(2_100_000_000_000_000),
-                synced: Synced::Ago { minutes: 1_440 },
+                synced: Some(ago(1_440)),
                 total: Sats(2_100_000_000_000_000),
             }),
         },
@@ -99,12 +101,17 @@ pub fn address() -> Result<Address, String> {
         .map_err(|error| error.to_string())
 }
 
+/// The time `minutes` before [`NOW`].
+fn ago(minutes: u64) -> Time {
+    Time(NOW.0.saturating_sub(Duration::from_mins(minutes)))
+}
+
 /// A running node's readings, behind the status and receive samples.
 fn running() -> Readings {
     Readings {
         peers: 2,
         spendable: Sats(25_000),
-        synced: Synced::Ago { minutes: 3 },
+        synced: Some(ago(3)),
         total: Sats(1_234_567),
     }
 }

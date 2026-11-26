@@ -6,8 +6,7 @@ use core::time::Duration;
 use bech32::{Hrp, hrp};
 
 use crate::address::Address;
-use crate::amount::Sats;
-use crate::boundary::{Answer, Request};
+use crate::boundary::{Answer, Readings, Report, Request};
 use crate::button::Button;
 use crate::spinner::Spinner;
 
@@ -29,23 +28,35 @@ impl Model {
             (
                 Button::Back,
                 Phase::Running {
+                    age,
                     readings,
                     screen: Screen::Receive(receive),
                 },
             ) => {
                 let screen = Screen::Status(receive.kept());
-                (Phase::Running { readings, screen }, None)
+                let phase = Phase::Running {
+                    age,
+                    readings,
+                    screen,
+                };
+                (phase, None)
             }
             (
                 Button::Receive,
                 Phase::Running {
+                    age,
                     readings,
                     screen: Screen::Status(kept),
                 },
             ) => {
                 let (receive, request) = kept.visited();
                 let screen = Screen::Receive(receive);
-                (Phase::Running { readings, screen }, request)
+                let phase = Phase::Running {
+                    age,
+                    readings,
+                    screen,
+                };
+                (phase, request)
             }
             (_, phase) => (phase, None),
         };
@@ -69,16 +80,45 @@ impl Model {
         self
     }
 
-    /// The model at `now`: a waiting screen's spinner on its step then.
+    /// The model after `report` at `now`. A running report keeps the running screen; any other
+    /// leaves it, as the receive screen exists only while the node runs.
+    #[must_use]
+    pub fn reported(self, report: Report, now: Time) -> Self {
+        let phase = match (report, self.phase) {
+            (Report::Halted { error }, _) => Phase::Halted { error },
+            (Report::Running(readings), phase) => Phase::Running {
+                age: Synced::at(readings.synced, now),
+                readings,
+                screen: match phase {
+                    Phase::Running { screen, .. } => screen,
+                    Phase::Halted { .. } | Phase::Starting { .. } => Screen::Status(Kept::Nothing),
+                },
+            },
+            (Report::Starting(step), _) => Phase::Starting {
+                spinner: Spinner::at(now),
+                step,
+            },
+        };
+        Self { phase, ..self }
+    }
+
+    /// The model at `now`: the sync age in whole minutes then, and a waiting screen's spinner
+    /// on its step then.
     #[must_use]
     pub fn ticked(mut self, now: Time) -> Self {
         match &mut self.phase {
             Phase::Running {
-                screen: Screen::Receive(Receive::Asking(spinner)),
-                ..
+                age,
+                readings,
+                screen,
+            } => {
+                *age = Synced::at(readings.synced, now);
+                if let Screen::Receive(Receive::Asking(spinner)) = screen {
+                    *spinner = Spinner::at(now);
+                }
             }
-            | Phase::Starting { spinner, .. } => *spinner = Spinner::at(now),
-            Phase::Halted { .. } | Phase::Running { .. } => {}
+            Phase::Starting { spinner, .. } => *spinner = Spinner::at(now),
+            Phase::Halted { .. } => {}
         }
         self
     }
@@ -114,18 +154,15 @@ impl fmt::Display for Network {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Phase {
     /// The node returned this error and stopped.
-    Halted {
-        error: String,
-    },
+    Halted { error: String },
     Running {
+        /// How long ago the wallet synced, at the last tick or report.
+        age: Synced,
         readings: Readings,
         screen: Screen,
     },
     /// The boot step under way, and the spinner while it is.
-    Starting {
-        spinner: Spinner,
-        step: Step,
-    },
+    Starting { spinner: Spinner, step: Step },
 }
 
 /// The running node's screen.
@@ -202,20 +239,21 @@ impl fmt::Display for Step {
     }
 }
 
-/// The running node's figures, as last read.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Readings {
-    pub peers: usize,
-    pub spendable: Sats,
-    pub synced: Synced,
-    pub total: Sats,
-}
-
 /// How long ago the on-chain wallet last synced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Synced {
     Ago { minutes: u64 },
     Never,
+}
+
+impl Synced {
+    /// The age at `now` of a sync at `synced`, in whole minutes, zero if the clock reads earlier.
+    #[must_use]
+    pub fn at(synced: Option<Time>, now: Time) -> Self {
+        synced.map_or(Self::Never, |synced| Self::Ago {
+            minutes: now.0.saturating_sub(synced.0).as_secs() / 60,
+        })
+    }
 }
 
 impl fmt::Display for Synced {
@@ -230,7 +268,8 @@ impl fmt::Display for Synced {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sample::{address, samples};
+    use crate::amount::Sats;
+    use crate::sample::{NOW, address, samples};
     use crate::spinner::STEP;
 
     fn status() -> Model {
@@ -351,9 +390,93 @@ mod tests {
         );
     }
 
+    fn at(seconds: u64) -> Time {
+        Time(NOW.0 + Duration::from_secs(seconds))
+    }
+
+    fn readings(synced: Option<Time>) -> Readings {
+        Readings {
+            peers: 1,
+            spendable: Sats(0),
+            synced,
+            total: Sats(0),
+        }
+    }
+
+    #[test]
+    fn the_sync_age_is_whole_minutes_and_zero_when_the_clock_reads_earlier() {
+        let synced = Some(NOW);
+        assert_eq!(Synced::at(synced, at(59)), Synced::Ago { minutes: 0 });
+        assert_eq!(Synced::at(synced, at(60)), Synced::Ago { minutes: 1 });
+        assert_eq!(Synced::at(synced, at(3_599)), Synced::Ago { minutes: 59 });
+        assert_eq!(Synced::at(Some(at(60)), NOW), Synced::Ago { minutes: 0 });
+        assert_eq!(Synced::at(None, NOW), Synced::Never);
+    }
+
+    #[test]
+    fn time_alone_changes_a_running_model_at_most_once_a_minute() {
+        let model = status().reported(Report::Running(readings(Some(at(30)))), at(30));
+        let changes = (30..=150)
+            .map(|second| model.clone().ticked(at(second)))
+            .collect::<Vec<_>>()
+            .windows(2)
+            .filter(|pair| pair[0] != pair[1])
+            .count();
+        assert_eq!(changes, 2);
+    }
+
+    #[test]
+    fn a_running_report_keeps_the_running_screen() {
+        let (asking, _) = status().tapped(Button::Receive);
+        let reported = asking
+            .clone()
+            .reported(Report::Running(readings(None)), NOW);
+        assert!(matches!(
+            reported.phase,
+            Phase::Running {
+                age: Synced::Never,
+                screen: Screen::Receive(Receive::Asking(_)),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_node_that_starts_running_shows_the_status_screen() {
+        let [starting, ..] = samples().map(|sample| sample.model);
+        let reported = starting.reported(Report::Running(readings(None)), NOW);
+        assert!(matches!(
+            reported.phase,
+            Phase::Running {
+                screen: Screen::Status(Kept::Nothing),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_halt_leaves_the_receive_screen_for_the_halted_one() {
+        let [.., halted, receive, _, _] = samples().map(|sample| sample.model);
+        let error = match &halted.phase {
+            Phase::Halted { error } => Some(error.clone()),
+            Phase::Running { .. } | Phase::Starting { .. } => None,
+        };
+        assert_eq!(
+            error.map(|error| receive.reported(Report::Halted { error }, NOW)),
+            Some(halted)
+        );
+    }
+
+    #[test]
+    fn a_starting_report_shows_the_step_with_its_spinner_at_now() {
+        let [starting, running, ..] = samples().map(|sample| sample.model);
+        let reported = running.reported(Report::Starting(Step::Wifi), Time(Duration::ZERO));
+        assert_eq!(reported, starting);
+    }
+
     #[test]
     fn only_a_waiting_screen_changes_with_time() {
-        let later = Time(STEP);
+        let later = Time(NOW.0 + STEP);
         let waiting = |model: &Model| {
             matches!(
                 model.phase,

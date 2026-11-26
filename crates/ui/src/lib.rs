@@ -21,12 +21,12 @@ mod touch;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
-pub use boundary::{Answer, Request};
+pub use boundary::{Answer, Readings, Report, Request};
 pub use button::Button;
 pub use embedded_graphics::prelude::Point;
 pub use frame::{Frame, HEIGHT, PIXELS, WIDTH};
 pub use image::write_png;
-pub use model::{Kept, Model, Network, Phase, Readings, Receive, Screen, Step, Synced, Time};
+pub use model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
 pub use touch::Touch;
@@ -41,9 +41,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             ..
         } => receive::draw(receive, body, frame),
         Phase::Running {
+            age,
             readings,
             screen: Screen::Status(_),
-        } => status::running(readings, frame),
+        } => status::running(readings, *age, frame),
         Phase::Starting { spinner, step } => status::starting(*step, *spinner, frame),
     }
 }

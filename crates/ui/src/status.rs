@@ -3,9 +3,10 @@
 use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::prelude::Point;
 
+use crate::boundary::Readings;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
-use crate::model::{Readings, Step};
+use crate::model::{Step, Synced};
 use crate::spinner::Spinner;
 use crate::style::{BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
 use crate::text::fitting;
@@ -18,9 +19,9 @@ pub fn halted(error: &str, body: Body, frame: &mut Frame) {
     body.failure("Halted", error, frame);
 }
 
-pub fn running(readings: &Readings, frame: &mut Frame) {
+pub fn running(readings: &Readings, age: Synced, frame: &mut Frame) {
     title("Running", GOOD, frame);
-    figures(readings, frame);
+    figures(readings, age, frame);
 }
 
 pub fn starting(step: Step, spinner: Spinner, frame: &mut Frame) {
@@ -33,10 +34,10 @@ pub fn starting(step: Step, spinner: Spinner, frame: &mut Frame) {
 const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, i32::midpoint(BODY, BOTTOM));
 
 /// The balance and the lines under it.
-fn figures(readings: &Readings, frame: &mut Frame) {
+fn figures(readings: &Readings, age: Synced, frame: &mut Frame) {
     text("On-chain balance", BODY_FONT, MUTED, BODY + 48, frame);
     let font = figure(&readings.total.to_string(), TEXT, BALANCE_TOP, frame);
-    details(readings)
+    details(readings, age)
         .iter()
         .zip(detail_rows(font))
         .for_each(|(line, y)| {
@@ -54,11 +55,11 @@ fn detail_rows(font: &MonoFont<'_>) -> impl Iterator<Item = i32> {
 }
 
 /// The lines under the balance.
-fn details(readings: &Readings) -> [String; 3] {
+fn details(readings: &Readings, age: Synced) -> [String; 3] {
     [
         format!("spendable {}", readings.spendable),
         format!("peers {}", readings.peers),
-        readings.synced.to_string(),
+        age.to_string(),
     ]
 }
 
@@ -66,7 +67,7 @@ fn details(readings: &Readings) -> [String; 3] {
 mod tests {
     use super::*;
     use crate::amount::Sats;
-    use crate::model::{Model, Network, Phase, Synced, Time};
+    use crate::model::{Model, Network, Phase, Time};
     use crate::spinner::{self, STEP};
     use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS};
     use crate::text::columns;
@@ -76,23 +77,24 @@ mod tests {
         let readings = Readings {
             peers: usize::MAX,
             spendable: Sats(u64::MAX),
-            synced: Synced::Ago { minutes: u64::MAX },
+            synced: None,
             total: Sats(u64::MAX),
         };
-        assert!(details(&readings).iter().all(|line| {
+        let oldest = Synced::Ago { minutes: u64::MAX };
+        assert!(details(&readings, oldest).iter().all(|line| {
             line.chars().count() <= columns(fitting(line, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
         }));
     }
 
     #[test]
     fn the_figures_end_above_the_receive_button() {
-        let lines = details(&Readings {
+        let readings = Readings {
             peers: 0,
             spendable: Sats(0),
-            synced: Synced::Never,
+            synced: None,
             total: Sats(0),
-        })
-        .len();
+        };
+        let lines = details(&readings, Synced::Never).len();
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
