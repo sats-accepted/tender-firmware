@@ -160,8 +160,7 @@ fn main() -> Result<Infallible, Error> {
     }
 }
 
-/// What bringing the node up keeps running, held by main so that a failure is on the screen
-/// before any of it is torn down.
+/// What bringing the node up keeps running, which main drops only after reporting a halt.
 #[derive(Default)]
 struct Link {
     reasons: Option<EspSubscription<'static, System>>,
