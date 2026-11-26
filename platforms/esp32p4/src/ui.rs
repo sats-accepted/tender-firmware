@@ -117,7 +117,8 @@ impl Backer {
 }
 
 /// The clock as the model reads it; a clock before 1970 reads as 1970.
-fn now() -> Time {
+#[must_use]
+pub fn now() -> Time {
     Time(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

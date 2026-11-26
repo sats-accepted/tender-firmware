@@ -107,20 +107,22 @@ flash port="/dev/ttyACM0" *flags: build
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
 
-# Build only the UI-only image, without relinking the node's
-build-ui:
-    cargo build {{firmware}} --bin emlit-esp32p4-ui
+# Build only the UI-only image, without relinking the node's, behind a fake node following
+# scenario (boot, halted, address-fails), or showing each sample once (samples)
+build-ui scenario="boot":
+    EMLIT_UI_SCENARIO={{quote(scenario)}} cargo build {{firmware}} --bin emlit-esp32p4-ui
 
-# Flash the UI-only image: sample screens, no node, no Wi-Fi, nothing secret
-flash-ui port="/dev/ttyACM0" *flags: build-ui
+# Flash the UI-only image for scenario: no node, no Wi-Fi, nothing secret
+flash-ui scenario="boot" port="/dev/ttyACM0" *flags: (build-ui scenario)
     {{espflash_flash}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4-ui
 
-# Flash the UI-only image, then print the console from the first boot until interrupted
-run-ui port="/dev/ttyACM0": (flash-ui port "--monitor" headless_after_flash)
+# Flash the UI-only image for scenario, then print the console from the first boot until
+# interrupted
+run-ui scenario="boot" port="/dev/ttyACM0": (flash-ui scenario port "--monitor" headless_after_flash)
 
-# Reset the board and save the next count frames it dumps to the console as dir/<name>.png, each
-# compared with the host's render of its sample
-dump count="8" dir="target/dumps" port="/dev/ttyACM0":
+# Flash the UI-only image's samples, then save the count frames it dumps to the console as
+# dir/<name>.png, each compared with the host's render of its sample
+dump count="8" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
     #!/usr/bin/env bash
     set -eu
     cargo build --release -p emlit-ui --bin emlit-dump

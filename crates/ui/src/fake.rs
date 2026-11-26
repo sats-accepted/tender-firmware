@@ -2,7 +2,6 @@
 //! since boot and the UI's requests, giving the reports and answers the node would, with the
 //! node's measured delays and ldk-node's balance rules (spec 01, Evidence).
 
-use core::str::FromStr;
 use core::time::Duration;
 
 use crate::amount::Sats;
@@ -59,22 +58,36 @@ impl Scenario {
             Self::Halted => "halted",
         }
     }
+
+    /// The scenario named `name`, if any; const, so a build can refuse a name that is none.
+    #[must_use]
+    pub const fn named(name: &str) -> Option<Self> {
+        let mut at = 0;
+        while at < Self::ALL.len() {
+            if same(Self::ALL[at].name(), name) {
+                return Some(Self::ALL[at]);
+            }
+            at += 1;
+        }
+        None
+    }
 }
 
-/// A name that is not a scenario's.
-#[derive(Debug, thiserror::Error)]
-#[error("no scenario named {0:?}")]
-pub struct UnknownScenario(pub String);
-
-impl FromStr for Scenario {
-    type Err = UnknownScenario;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        Self::ALL
-            .into_iter()
-            .find(|scenario| scenario.name() == name)
-            .ok_or_else(|| UnknownScenario(name.to_owned()))
+/// Whether `a` and `b` are the same text, in a const context, which `==` on `str` is not.
+#[must_use]
+pub const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
     }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
 }
 
 /// The fake node, as of its last request.
@@ -241,9 +254,10 @@ mod tests {
         assert!(
             Scenario::ALL
                 .iter()
-                .all(|scenario| { scenario.name().parse::<Scenario>().ok() == Some(*scenario) })
+                .all(|&scenario| Scenario::named(scenario.name()) == Some(scenario))
         );
-        assert!("samples".parse::<Scenario>().is_err());
+        assert_eq!(Scenario::named("samples"), None);
+        assert!(!same("boot", "boots") && !same("halte", "halted") && same("", ""));
     }
 
     #[test]
