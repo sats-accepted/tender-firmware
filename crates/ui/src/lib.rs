@@ -13,6 +13,7 @@ mod model;
 mod receive;
 mod sample;
 mod status;
+mod style;
 mod text;
 mod touch;
 
@@ -28,23 +29,17 @@ pub use touch::Touch;
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {
-    let network = model.network;
-    let button = Button::on(model);
-    // Where wrapped text ends: clear of the button, if the screen has one.
-    let bottom = button.map_or(layout::BOTTOM, |_| button::ABOVE);
+    let body = layout::screen(model.network, Button::on(model), frame);
     match &model.phase {
-        Phase::Halted { error } => status::halted(network, error, bottom, frame),
+        Phase::Halted { error } => status::halted(error, body, frame),
         Phase::Running {
             screen: Screen::Receive(receive),
             ..
-        } => receive::draw(network, receive, bottom, frame),
+        } => receive::draw(receive, body, frame),
         Phase::Running {
             readings,
             screen: Screen::Status,
-        } => status::running(network, readings, frame),
-        Phase::Starting(step) => status::starting(network, *step, frame),
-    }
-    if let Some(button) = button {
-        button.draw(frame);
+        } => status::running(readings, frame),
+        Phase::Starting(step) => status::starting(*step, frame),
     }
 }

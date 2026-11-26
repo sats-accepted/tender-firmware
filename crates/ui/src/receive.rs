@@ -8,8 +8,9 @@ use qrcode::{Color, EcLevel, QrCode, Version};
 
 use crate::address::Address;
 use crate::frame::{Frame, WIDTH};
-use crate::layout::{RULE, blank, failure, paragraph};
-use crate::model::{Network, Receive};
+use crate::layout::{Body, RULE};
+use crate::model::Receive;
+use crate::style::TEXT;
 
 /// A QR code's quiet zone, in modules on each side.
 const QUIET: u32 = 4;
@@ -19,6 +20,9 @@ const TOP: i32 = RULE + 8;
 const GROUP: usize = 4;
 /// Pixels between the QR code and the address as text.
 const GAP: i32 = 12;
+/// A QR code's colours, whatever the screen's.
+const DARK: Rgb565 = Rgb565::BLACK;
+const LIGHT: Rgb565 = Rgb565::WHITE;
 
 /// A QR code's modules, row by row, light or dark.
 struct Code {
@@ -27,23 +31,20 @@ struct Code {
     modules: u32,
 }
 
-/// The receive screen, its text ending above row `bottom`.
-pub fn draw(network: Network, receive: &Receive, bottom: i32, frame: &mut Frame) {
-    blank(network, frame);
+pub fn draw(receive: &Receive, body: Body, frame: &mut Frame) {
     match receive {
         Receive::Address(address) => match encode(address) {
-            None => failure(
+            None => body.failure(
                 "No address",
                 &format!("{address} does not fit in a QR code"),
-                bottom,
                 frame,
             ),
             Some(code) => {
                 let below = code_drawn(&code, frame);
-                paragraph(&grouped(address), Rgb565::WHITE, below + GAP, bottom, frame);
+                body.paragraph(&grouped(address), TEXT, below + GAP, frame);
             }
         },
-        Receive::Failed { error } => failure("No address", error, bottom, frame),
+        Receive::Failed { error } => body.failure("No address", error, frame),
     }
 }
 
@@ -82,10 +83,7 @@ fn code_drawn(code: &Code, frame: &mut Frame) -> i32 {
     let scale = scale(code.modules);
     let side = side(code.modules);
     let corner = Point::new(((WIDTH - side) / 2).cast_signed(), TOP);
-    let Ok(()) = frame.fill_solid(
-        &Rectangle::new(corner, Size::new_equal(side)),
-        Rgb565::WHITE,
-    );
+    let Ok(()) = frame.fill_solid(&Rectangle::new(corner, Size::new_equal(side)), LIGHT);
     let origin = corner + Point::new_equal((QUIET * scale).cast_signed());
     let modules = code.modules.cast_signed();
     let dark = (0..)
@@ -94,7 +92,7 @@ fn code_drawn(code: &Code, frame: &mut Frame) -> i32 {
         .filter(|(_, color)| **color == Color::Dark);
     dark.for_each(|(at, _)| {
         let module = Rectangle::new(origin + at * scale.cast_signed(), Size::new_equal(scale));
-        let Ok(()) = frame.fill_solid(&module, Rgb565::BLACK);
+        let Ok(()) = frame.fill_solid(&module, DARK);
     });
     TOP + side.cast_signed()
 }
@@ -119,11 +117,12 @@ mod tests {
     use std::error::Error;
 
     use bech32::segwit::{self, VERSION_1};
-    use profont::PROFONT_12_POINT;
 
     use super::*;
     use crate::button;
     use crate::layout::{LINE, rows};
+    use crate::model::Network;
+    use crate::style::BODY_FONT;
     use crate::text::{columns, wrap};
 
     const P2WPKH: &str = "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg";
@@ -181,12 +180,7 @@ mod tests {
         let longest = Address::new(&longest, Network::Mutinynet)?;
         assert_eq!(longest.as_ref().len(), 74);
         let code = encode(&longest).ok_or("no QR code")?;
-        let lines = wrap(
-            &grouped(&longest),
-            columns(&PROFONT_12_POINT, LINE),
-            usize::MAX,
-        )
-        .len();
+        let lines = wrap(&grouped(&longest), columns(BODY_FONT, LINE), usize::MAX).len();
         assert_eq!(code.modules, 33, "version 4");
         assert!(lines <= rows(TOP + side(code.modules).cast_signed() + GAP, button::ABOVE));
         Ok(())

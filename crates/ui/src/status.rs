@@ -1,59 +1,35 @@
 //! Spec 01, Screens: the status screen.
 
 use embedded_graphics::mono_font::MonoFont;
-use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
-use profont::{
-    PROFONT_9_POINT, PROFONT_12_POINT, PROFONT_14_POINT, PROFONT_18_POINT, PROFONT_24_POINT,
-};
 
 use crate::frame::Frame;
-use crate::layout::{
-    BODY, GOOD, LINE, LINE_HEIGHT, MUTED, SUBTITLE, WAIT, blank, failure, text, title,
-};
-use crate::model::{Network, Readings, Step};
+use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
+use crate::model::{Readings, Step};
+use crate::style::{BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
 use crate::text::fitting;
 
-/// Fonts for the balance, largest first, and the one it falls back to.
-const BALANCE: [&MonoFont<'static>; 3] = [&PROFONT_24_POINT, &PROFONT_18_POINT, &PROFONT_14_POINT];
-const BALANCE_FALLBACK: &MonoFont<'static> = &PROFONT_12_POINT;
 /// Fonts for the lines under the balance, which fit a `u64` at the fallback.
-const DETAIL: [&MonoFont<'static>; 1] = [&PROFONT_12_POINT];
-const DETAIL_FALLBACK: &MonoFont<'static> = &PROFONT_9_POINT;
+const DETAIL: [&MonoFont<'static>; 1] = [BODY_FONT];
+const DETAIL_FALLBACK: &MonoFont<'static> = SMALL_FONT;
 
-/// The halted screen, its error ending above row `bottom`.
-pub fn halted(network: Network, error: &str, bottom: i32, frame: &mut Frame) {
-    blank(network, frame);
-    failure("Halted", error, bottom, frame);
+pub fn halted(error: &str, body: Body, frame: &mut Frame) {
+    body.failure("Halted", error, frame);
 }
 
-pub fn running(network: Network, readings: &Readings, frame: &mut Frame) {
-    titled(network, "Running", GOOD, frame);
+pub fn running(readings: &Readings, frame: &mut Frame) {
+    title("Running", GOOD, frame);
     figures(readings, frame);
 }
 
-pub fn starting(network: Network, step: Step, frame: &mut Frame) {
-    titled(network, "Starting", WAIT, frame);
-    text(&step.to_string(), &PROFONT_12_POINT, MUTED, SUBTITLE, frame);
-}
-
-/// A blank frame with the header and the phase's name.
-fn titled(network: Network, phase: &str, color: Rgb565, frame: &mut Frame) {
-    blank(network, frame);
-    title(phase, color, frame);
+pub fn starting(step: Step, frame: &mut Frame) {
+    title("Starting", WAIT, frame);
+    text(&step.to_string(), BODY_FONT, MUTED, SUBTITLE, frame);
 }
 
 /// The balance and the lines under it.
 fn figures(readings: &Readings, frame: &mut Frame) {
-    text(
-        "On-chain balance",
-        &PROFONT_12_POINT,
-        MUTED,
-        BODY + 48,
-        frame,
-    );
-    let total = readings.total.to_string();
-    let font = fitting(&total, LINE, &BALANCE, BALANCE_FALLBACK);
-    text(&total, font, Rgb565::WHITE, BALANCE_TOP, frame);
+    text("On-chain balance", BODY_FONT, MUTED, BODY + 48, frame);
+    let font = figure(&readings.total.to_string(), TEXT, BALANCE_TOP, frame);
     details(readings)
         .iter()
         .zip(detail_rows(font))
@@ -85,6 +61,7 @@ mod tests {
     use super::*;
     use crate::amount::Sats;
     use crate::model::Synced;
+    use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS};
     use crate::text::columns;
 
     #[test]
@@ -109,7 +86,7 @@ mod tests {
             total: Sats(0),
         })
         .len();
-        let fonts = BALANCE.iter().copied().chain([BALANCE_FALLBACK]);
+        let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
                 last + DETAIL[0].character_size.height.cast_signed() <= crate::button::ABOVE
@@ -122,7 +99,7 @@ mod tests {
         let total = Sats(u64::MAX).to_string();
         assert!(
             total.chars().count()
-                <= columns(fitting(&total, LINE, &BALANCE, BALANCE_FALLBACK), LINE)
+                <= columns(fitting(&total, LINE, &FIGURE_FONTS, FIGURE_FALLBACK), LINE)
         );
     }
 }

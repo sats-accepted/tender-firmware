@@ -1,5 +1,9 @@
 //! Spec 01, Screens: the buttons a tap acts on, one at most on a screen, across its bottom.
 
+use crate::frame::Frame;
+use crate::layout::{BOTTOM, LINE, MARGIN};
+use crate::model::{Model, Phase, Screen};
+use crate::style::{ACCENT, HEADING_FONT};
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::prelude::{Point, Primitive, Size};
@@ -7,11 +11,6 @@ use embedded_graphics::primitives::{
     PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
-use profont::PROFONT_14_POINT;
-
-use crate::frame::Frame;
-use crate::layout::{ACCENT, BOTTOM, LINE, MARGIN};
-use crate::model::{Model, Phase, Screen};
 
 /// A button, named by what a tap on it shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,7 +61,7 @@ impl Button {
         let Ok(_) = Text::with_text_style(
             self.label(),
             AREA.center(),
-            MonoTextStyle::new(&PROFONT_14_POINT, ACCENT),
+            MonoTextStyle::new(HEADING_FONT, ACCENT),
             centred,
         )
         .draw(frame);
