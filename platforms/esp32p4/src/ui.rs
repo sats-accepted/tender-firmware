@@ -56,11 +56,22 @@ pub struct Ui {
     slot: Arc<Slot>,
 }
 
+/// Reports to the UI: the backer's, and a clone for whatever outlives it.
+#[derive(Clone)]
+pub struct Reporter(Arc<Slot>);
+
+impl Reporter {
+    /// Replaces the report the UI has not read yet, if any.
+    pub fn report(&self, report: Report) {
+        self.0.put(report);
+    }
+}
+
 /// The backer's end of the boundary: the node's, or a fake's.
 pub struct Backer {
     answers: SyncSender<Answer>,
+    reporter: Reporter,
     requests: Receiver<Request>,
-    slot: Arc<Slot>,
 }
 
 /// The two ends of one boundary.
@@ -76,16 +87,17 @@ pub fn boundary() -> (Ui, Backer) {
     };
     let backer = Backer {
         answers: answered,
+        reporter: Reporter(slot),
         requests: asked,
-        slot,
     };
     (ui, backer)
 }
 
 impl Backer {
-    /// Replaces the report the UI has not read yet, if any.
-    pub fn report(&self, report: Report) {
-        self.slot.put(report);
+    /// Reports into the UI's slot, for the backer and whoever outlives it.
+    #[must_use]
+    pub fn reporter(&self) -> Reporter {
+        self.reporter.clone()
     }
 
     /// The next request, if one comes within `timeout`.

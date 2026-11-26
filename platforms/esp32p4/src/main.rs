@@ -20,7 +20,7 @@ use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
-use emlit_esp32p4::ui::{self, Backer, Ui};
+use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, psram};
 
 /// The stack of the thread that calls into ldk-node, which needs about 100 KB of it.
@@ -146,13 +146,14 @@ fn main() -> Result<Infallible, Error> {
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let (ui, backer) = ui::boundary();
+    let reporter = backer.reporter();
     start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
     heap::log();
     let mut link = None;
-    let Err(error) = bring_up(peripherals.modem, &backer, &mut link);
+    let Err(error) = bring_up(peripherals.modem, &reporter, backer, &mut link);
     let error = chain(&error);
     log::error!("halted: {error}");
-    backer.report(Report::Halted { error });
+    reporter.report(Report::Halted { error });
     drop(link);
     loop {
         std::thread::park();
@@ -187,14 +188,15 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
     }
 }
 
-/// Joins Wi-Fi into `link`, sets the clock and runs the node, reporting each step to `backer`,
-/// and keeps the link up while the node runs; returns only on a failure.
+/// Joins Wi-Fi into `link`, sets the clock and runs the node behind `backer`, reporting each
+/// step to `reporter`, and keeps the link up while the node runs; returns only on a failure.
 fn bring_up(
     modem: Modem<'static>,
-    backer: &Backer,
+    reporter: &Reporter,
+    backer: Backer,
     link: &mut Option<Link>,
 ) -> Result<Infallible, Error> {
-    backer.report(Report::Starting(Step::Wifi));
+    reporter.report(Report::Starting(Step::Wifi));
     let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
     let provision = node::Provision::from_build().map_err(Error::Provision)?;
     // Debug form shows what .env.local parsing left of the SSID; the password stays out.
@@ -240,7 +242,7 @@ fn bring_up(
         Err(error) => log::warn!("reading the access point's details: {error}"),
     }
 
-    backer.report(Report::Starting(Step::Clock));
+    reporter.report(Report::Starting(Step::Clock));
     let sntp = EspSntp::new_default().map_err(Error::Sntp)?;
     wait_for_clock(&sntp)?;
     log::info!(
@@ -250,7 +252,7 @@ fn bring_up(
             .map_or(0, |since| since.as_secs())
     );
 
-    backer.report(Report::Starting(Step::Node));
+    reporter.report(Report::Starting(Step::Node));
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     // Nothing is sent: the sender drops as the node's thread ends, waking the loop, or once a
     // rejoin it is in returns, up to 30 s later.
@@ -259,7 +261,7 @@ fn bring_up(
         .stack_size(NODE_STACK)
         .spawn(move || {
             let _done = done;
-            node::run(provision)
+            node::run(provision, &backer)
         })
         .map_err(Error::Spawn)?;
     // Rejoins the network whenever the link drops, for as long as the node runs.

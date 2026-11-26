@@ -3,7 +3,10 @@
 use core::convert::Infallible;
 use core::str::FromStr;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
+
+use emlit_ui::{Answer, NoAddress, Readings, Report, Request, Sats, Time, chain};
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::EspError;
@@ -14,6 +17,7 @@ use ldk_node::entropy::NodeEntropy;
 use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
+use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_esp32p4::{heap, psram};
 
 /// The node's BIP 39 seed phrase, compiled in from the build environment.
@@ -51,6 +55,10 @@ const WORKER_STACK: usize = 256 * 1024;
 const EVENTFDS: usize = 8;
 /// How often the running node logs its state and dials gossip peers it does not yet keep.
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
+/// How long the node waits for the UI's next request before reading its figures again.
+const POLL: Duration = Duration::from_secs(1);
+/// The stack of the thread that dials gossip peers, which calls into ldk-node as the node's does.
+const GOSSIP_STACK: usize = 160 * 1024;
 
 /// A step of running the node that failed.
 #[derive(Debug, thiserror::Error)]
@@ -165,11 +173,11 @@ fn log_status(node: &Node) {
     let graph = node.network_graph();
     let balances = node.list_balances();
     log::info!(
-        "node {}: running {}, {} peers, graph {} nodes and {} channels, wallet synced at {:?}, \
-         on-chain {} sat of which {} spendable",
+        "node {}: running {}, {} peers connected, graph {} nodes and {} channels, wallet synced at \
+         {:?}, on-chain {} sat of which {} spendable",
         node.node_id(),
         status.is_running,
-        node.list_peers().len(),
+        connected(node),
         graph.list_nodes().len(),
         graph.list_channels().len(),
         status.latest_onchain_wallet_sync_timestamp,
@@ -179,11 +187,12 @@ fn log_status(node: &Node) {
     heap::log();
 }
 
-/// Starts the node and keeps it running; returns only if it cannot start.
+/// Starts the node and keeps it running behind `backer`, reporting its readings whenever they
+/// change and answering the UI's requests; returns only if it cannot start.
 ///
 /// # Errors
 /// When the eventfd VFS, the runtime or the node cannot be set up or started.
-pub fn run(Provision { keys, vss_url }: Provision) -> Result<Infallible, Error> {
+pub fn run(Provision { keys, vss_url }: Provision, backer: &Backer) -> Result<Infallible, Error> {
     let peers = gossip_peers()?;
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     // tokio's threads, started from here, take this config; the node thread's own comes back after.
@@ -222,18 +231,90 @@ pub fn run(Provision { keys, vss_url }: Provision) -> Result<Infallible, Error> 
         node.node_id()
     );
 
-    match node.onchain_payment().new_address() {
-        Ok(address) => log::info!("on-chain address {address}"),
-        Err(error) => log::warn!("deriving an on-chain address: {error}"),
+    let node = Arc::new(node);
+    if let Err(error) = start_gossip(Arc::clone(&node), peers) {
+        log::warn!("no gossip dial or status log: {}", chain(&error));
+    }
+    if let Err(error) = psram::spawn_threads_in_psram(c"node") {
+        log::warn!("naming the node's next threads node again: {error}");
     }
 
-    connect_gossip_peers(&node, &peers);
-    if let Err(error) = node.sync_wallets() {
-        log::warn!("syncing the wallets: {error}");
-    }
+    let reporter = backer.reporter();
+    let mut last = None;
     loop {
-        connect_gossip_peers(&node, &peers);
-        log_status(&node);
-        std::thread::sleep(STATUS_INTERVAL);
+        let now = readings(&node);
+        if last.as_ref() != Some(&now) {
+            reporter.report(Report::Running(now.clone()));
+            last = Some(now);
+        }
+        // With the UI stopped, nothing will ask, and the wait is a sleep.
+        let request = backer.request(POLL).unwrap_or_else(|Stopped| {
+            std::thread::sleep(POLL);
+            None
+        });
+        if let Some(Request::Address) = request
+            && let Err(error) = backer.answer(Answer::Address(address(&node)))
+        {
+            log::warn!("answering the UI: {error}");
+        }
     }
+}
+
+/// The running node's figures for the status screen.
+fn readings(node: &Node) -> Readings {
+    let balances = node.list_balances();
+    Readings {
+        peers: connected(node),
+        spendable: Sats(balances.spendable_onchain_balance_sats),
+        synced: node
+            .status()
+            .latest_onchain_wallet_sync_timestamp
+            .map(|seconds| Time(Duration::from_secs(seconds))),
+        total: Sats(balances.total_onchain_balance_sats),
+    }
+}
+
+/// Why the thread that dials gossip peers and logs the node's status did not start.
+#[derive(Debug, thiserror::Error)]
+enum NoGossip {
+    #[error("naming its task gossip, with its stack in PSRAM")]
+    Config(#[source] EspError),
+    #[error("starting its thread")]
+    Spawn(#[source] std::io::Error),
+}
+
+/// Dials the gossip peers ldk-node does not keep and logs the node's status, every
+/// [`STATUS_INTERVAL`], on a thread of its own, as a dial can block for seconds.
+fn start_gossip(node: Arc<Node>, peers: Vec<Peer>) -> Result<(), NoGossip> {
+    psram::spawn_threads_in_psram(c"gossip").map_err(NoGossip::Config)?;
+    std::thread::Builder::new()
+        .stack_size(GOSSIP_STACK)
+        .spawn(move || {
+            loop {
+                connect_gossip_peers(&node, &peers);
+                log_status(&node);
+                std::thread::sleep(STATUS_INTERVAL);
+            }
+        })
+        .map_err(NoGossip::Spawn)?;
+    Ok(())
+}
+
+fn connected(node: &Node) -> usize {
+    node.list_peers()
+        .iter()
+        .filter(|peer| peer.is_connected)
+        .count()
+}
+
+/// A new on-chain address from the node, logged as handed out, as the receive screen shows it.
+fn address(node: &Node) -> Result<emlit_ui::Address, NoAddress> {
+    let address = node
+        .onchain_payment()
+        .new_address()
+        .map_err(|error| NoAddress::Node {
+            reason: error.to_string(),
+        })?;
+    log::info!("handed out on-chain address {address}");
+    emlit_ui::Address::new(&address.to_string(), SCREEN_NETWORK).map_err(NoAddress::Invalid)
 }
