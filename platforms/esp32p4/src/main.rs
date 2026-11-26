@@ -25,8 +25,7 @@ use emlit_esp32p4::{heap, psram};
 
 /// The stack of the thread that calls into ldk-node, which needs about 100 KB of it.
 const NODE_STACK: usize = 160 * 1024;
-/// The UI thread's stack, in internal RAM: twice the main task's 8 KiB, on which the UI-only
-/// image runs the same loop.
+/// The UI thread's stack, in internal RAM.
 const UI_STACK: usize = 16 * 1024;
 
 /// How often the link is checked, and rejoined if down.
@@ -149,7 +148,7 @@ fn main() -> Result<Infallible, Error> {
     let (ui, backer) = ui::boundary();
     start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
     heap::log();
-    let mut link = Link::default();
+    let mut link = None;
     let Err(error) = bring_up(peripherals.modem, &backer, &mut link);
     let error = chain(&error);
     log::error!("halted: {error}");
@@ -160,12 +159,11 @@ fn main() -> Result<Infallible, Error> {
     }
 }
 
-/// What bringing the node up keeps running, which main drops only after reporting a halt.
-#[derive(Default)]
+/// Wi-Fi, which main drops only after reporting a halt.
 struct Link {
-    reasons: Option<EspSubscription<'static, System>>,
-    sntp: Option<EspSntp<'static>>,
-    wifi: Option<BlockingWifi<EspWifi<'static>>>,
+    /// Logs why the station drops, for as long as it runs.
+    _reasons: EspSubscription<'static, System>,
+    wifi: BlockingWifi<EspWifi<'static>>,
 }
 
 /// Runs the UI on its own thread if the panel comes up; the node runs either way.
@@ -189,10 +187,13 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
     }
 }
 
-/// Joins Wi-Fi, sets the clock and runs the node, reporting each step to `backer` and keeping
-/// in `link` what must keep running, and keeps the link up while the node runs; returns only on
-/// a failure.
-fn bring_up(modem: Modem<'static>, backer: &Backer, link: &mut Link) -> Result<Infallible, Error> {
+/// Joins Wi-Fi into `link`, sets the clock and runs the node, reporting each step to `backer`,
+/// and keeps the link up while the node runs; returns only on a failure.
+fn bring_up(
+    modem: Modem<'static>,
+    backer: &Backer,
+    link: &mut Option<Link>,
+) -> Result<Infallible, Error> {
     backer.report(Report::Starting(Step::Wifi));
     let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
     let provision = node::Provision::from_build().map_err(Error::Provision)?;
@@ -203,18 +204,18 @@ fn bring_up(modem: Modem<'static>, backer: &Backer, link: &mut Link) -> Result<I
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
     let driver = EspWifi::new(modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
     // A failed join surfaces as a bare timeout; only this event carries ESP-IDF's reason.
-    link.reasons = Some(
-        sys_loop
-            .subscribe::<WifiEvent, _>(|event| {
-                if let WifiEvent::StaDisconnected(disconnected) = event {
-                    log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
-                }
-            })
-            .map_err(Error::WifiReasons)?,
-    );
-    let wifi = link
-        .wifi
-        .insert(BlockingWifi::wrap(driver, sys_loop).map_err(Error::WifiEvents)?);
+    let reasons = sys_loop
+        .subscribe::<WifiEvent, _>(|event| {
+            if let WifiEvent::StaDisconnected(disconnected) = event {
+                log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
+            }
+        })
+        .map_err(Error::WifiReasons)?;
+    let wifi = BlockingWifi::wrap(driver, sys_loop).map_err(Error::WifiEvents)?;
+    let Link { wifi, .. } = link.insert(Link {
+        _reasons: reasons,
+        wifi,
+    });
 
     wifi.set_configuration(&Configuration::Client(station))
         .map_err(Error::WifiConfigure)?;
@@ -240,10 +241,8 @@ fn bring_up(modem: Modem<'static>, backer: &Backer, link: &mut Link) -> Result<I
     }
 
     backer.report(Report::Starting(Step::Clock));
-    let sntp = link
-        .sntp
-        .insert(EspSntp::new_default().map_err(Error::Sntp)?);
-    wait_for_clock(sntp)?;
+    let sntp = EspSntp::new_default().map_err(Error::Sntp)?;
+    wait_for_clock(&sntp)?;
     log::info!(
         "clock set, unix time {}",
         SystemTime::now()
