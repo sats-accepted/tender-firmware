@@ -12,6 +12,7 @@ mod layout;
 mod model;
 mod receive;
 mod sample;
+mod spinner;
 mod status;
 mod style;
 mod text;
@@ -23,8 +24,9 @@ pub use button::Button;
 pub use embedded_graphics::prelude::Point;
 pub use frame::{Frame, HEIGHT, PIXELS, WIDTH};
 pub use image::write_png;
-pub use model::{Model, Network, Phase, Readings, Receive, Screen, Step, Synced};
+pub use model::{Model, Network, Phase, Readings, Receive, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
+pub use spinner::Spinner;
 pub use touch::Touch;
 
 /// Draws the model's screen, and its button, over the whole frame.
@@ -40,6 +42,6 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             readings,
             screen: Screen::Status,
         } => status::running(readings, frame),
-        Phase::Starting(step) => status::starting(*step, frame),
+        Phase::Starting { spinner, step } => status::starting(*step, *spinner, frame),
     }
 }

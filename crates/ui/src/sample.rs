@@ -3,6 +3,7 @@
 use crate::address::Address;
 use crate::amount::Sats;
 use crate::model::{Model, Network, Phase, Readings, Receive, Screen, Step, Synced};
+use crate::spinner::Spinner;
 
 /// A model with the name its golden PNG goes by.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,7 +35,10 @@ pub fn samples() -> [Sample; 7] {
     [
         Sample {
             name: "status-starting",
-            model: model(Phase::Starting(Step::Wifi)),
+            model: model(Phase::Starting {
+                spinner: Spinner::default(),
+                step: Step::Wifi,
+            }),
         },
         Sample {
             name: "status-running",

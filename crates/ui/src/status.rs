@@ -1,10 +1,12 @@
 //! Spec 01, Screens: the status screen.
 
 use embedded_graphics::mono_font::MonoFont;
+use embedded_graphics::prelude::Point;
 
-use crate::frame::Frame;
-use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
+use crate::frame::{Frame, WIDTH};
+use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
 use crate::model::{Readings, Step};
+use crate::spinner::Spinner;
 use crate::style::{BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
 use crate::text::fitting;
 
@@ -21,10 +23,14 @@ pub fn running(readings: &Readings, frame: &mut Frame) {
     figures(readings, frame);
 }
 
-pub fn starting(step: Step, frame: &mut Frame) {
+pub fn starting(step: Step, spinner: Spinner, frame: &mut Frame) {
     title("Starting", WAIT, frame);
     text(&step.to_string(), BODY_FONT, MUTED, SUBTITLE, frame);
+    spinner.draw(SPINNER, frame);
 }
+
+/// The starting screen's spinner, centred in the body.
+const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, i32::midpoint(BODY, BOTTOM));
 
 /// The balance and the lines under it.
 fn figures(readings: &Readings, frame: &mut Frame) {
@@ -60,7 +66,8 @@ fn details(readings: &Readings) -> [String; 3] {
 mod tests {
     use super::*;
     use crate::amount::Sats;
-    use crate::model::Synced;
+    use crate::model::{Model, Network, Phase, Synced, Time};
+    use crate::spinner::{self, STEP};
     use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS};
     use crate::text::columns;
 
@@ -91,6 +98,33 @@ mod tests {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
                 last + DETAIL[0].character_size.height.cast_signed() <= crate::button::ABOVE
             })
+        }));
+    }
+
+    #[test]
+    fn a_spinner_step_redraws_only_its_square() {
+        let drawn = |step| {
+            let model = Model {
+                network: Network::Mutinynet,
+                phase: Phase::Starting {
+                    spinner: Spinner::at(Time(STEP * step)),
+                    step: Step::Wifi,
+                },
+            };
+            let mut frame = Frame::new();
+            crate::draw(&model, &mut frame);
+            frame
+        };
+        let first = drawn(0);
+        let square = spinner::area(SPINNER);
+        assert!((1..8).all(|step| {
+            let next = drawn(step);
+            let mut changed = (0..)
+                .zip(first.pixels().iter().zip(next.pixels()))
+                .filter(|(_, (was, is))| was != is)
+                .map(|(at, _)| Point::new(at % WIDTH.cast_signed(), at / WIDTH.cast_signed()))
+                .peekable();
+            changed.peek().is_some() && changed.all(|at| square.contains(at))
         }));
     }
 

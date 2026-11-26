@@ -20,6 +20,8 @@ pub const FIGURE_FALLBACK: &MonoFont<'static> = BODY_FONT;
 pub const ACCENT: Rgb565 = Rgb565::new(31, 41, 0);
 pub const BACKGROUND: Rgb565 = Rgb565::BLACK;
 pub const BAD: Rgb565 = Rgb565::new(31, 12, 8);
+/// A spinner's dots away from its head.
+pub const FAINT: Rgb565 = Rgb565::new(6, 12, 6);
 pub const GOOD: Rgb565 = Rgb565::new(8, 50, 12);
 pub const MUTED: Rgb565 = Rgb565::new(16, 32, 16);
 pub const TEXT: Rgb565 = Rgb565::WHITE;

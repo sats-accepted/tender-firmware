@@ -44,6 +44,7 @@ mod tests {
     use crate::model::{Phase, Step};
     use crate::sample::address;
     use crate::sample::samples;
+    use crate::spinner::Spinner;
 
     const ON: Point = Point::new(AREA.top_left.x + 1, AREA.top_left.y + 1);
     /// The row above the button.
@@ -91,7 +92,10 @@ mod tests {
     #[test]
     fn a_screen_without_a_button_takes_no_taps() {
         let starting = Model {
-            phase: Phase::Starting(Step::Wifi),
+            phase: Phase::Starting {
+                spinner: Spinner::default(),
+                step: Step::Wifi,
+            },
             ..status()
         };
         assert_eq!(tapped(&starting, &[Some(ON), None]), []);

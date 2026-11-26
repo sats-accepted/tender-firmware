@@ -32,7 +32,7 @@ impl Button {
     /// The button on the model's screen, if it has one.
     pub(crate) fn on(model: &Model) -> Option<Self> {
         match model.phase {
-            Phase::Halted { .. } | Phase::Starting(_) => None,
+            Phase::Halted { .. } | Phase::Starting { .. } => None,
             Phase::Running {
                 screen: Screen::Receive(_),
                 ..

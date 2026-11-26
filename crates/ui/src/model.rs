@@ -1,12 +1,14 @@
 //! Spec 01, Rendering: the view model, a pure value the shell builds from the node's readings.
 
 use core::fmt;
+use core::time::Duration;
 
 use bech32::{Hrp, hrp};
 
 use crate::address::Address;
 use crate::amount::Sats;
 use crate::button::Button;
+use crate::spinner::Spinner;
 
 /// What the screens show.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,7 +33,20 @@ impl Model {
         }
         self
     }
+
+    /// The model at `now`: a waiting screen's spinner on its step then.
+    #[must_use]
+    pub fn ticked(mut self, now: Time) -> Self {
+        if let Phase::Starting { spinner, .. } = &mut self.phase {
+            *spinner = Spinner::at(now);
+        }
+        self
+    }
 }
+
+/// Time since the Unix epoch, as the shell's clock reads it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Time(pub Duration);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Network {
@@ -66,7 +81,11 @@ pub enum Phase {
         readings: Readings,
         screen: Screen,
     },
-    Starting(Step),
+    /// The boot step under way, and the spinner while it is.
+    Starting {
+        spinner: Spinner,
+        step: Step,
+    },
 }
 
 /// The running node's screen.
@@ -152,5 +171,17 @@ mod tests {
         assert_eq!(asked(&running, Button::Back), (running, 0));
         assert_eq!(asked(&halted, Button::Receive), (halted, 0));
         assert_eq!(asked(&starting, Button::Receive), (starting, 0));
+    }
+
+    #[test]
+    fn only_a_waiting_screen_changes_with_time() {
+        let later = Time(crate::spinner::STEP);
+        let [starting, others @ ..] = samples().map(|sample| sample.model);
+        assert_ne!(starting.clone().ticked(later), starting);
+        assert!(
+            others
+                .into_iter()
+                .all(|model| model.clone().ticked(later) == model)
+        );
     }
 }
