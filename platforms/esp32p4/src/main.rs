@@ -135,8 +135,9 @@ impl TryFrom<&Credentials> for ClientConfiguration {
     }
 }
 
-/// Brings the board up behind the UI. A failure it returns shows as the halt, then Wi-Fi is
-/// dropped, until the board is reset; a panic reboots it.
+/// Brings the board up behind the UI. A failure once the UI is started shows as the halt, then
+/// Wi-Fi is dropped, until the board is reset. A failure before is only returned, and a panic
+/// reboots the board.
 fn main() -> Result<Infallible, Error> {
     // Without it, esp-idf-sys's runtime patches are dropped at link time.
     esp_idf_svc::sys::link_patches();
