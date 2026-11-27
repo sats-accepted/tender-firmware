@@ -119,14 +119,12 @@ mod tests {
         };
         let first = drawn(0);
         let square = spinner::area(SPINNER);
+        let corner = |x: u16, y: u16| Point::new(x.into(), y.into());
         assert!((1..8).all(|step| {
-            let next = drawn(step);
-            let mut changed = (0..)
-                .zip(first.pixels().iter().zip(next.pixels()))
-                .filter(|(_, (was, is))| was != is)
-                .map(|(at, _)| Point::new(at % WIDTH.cast_signed(), at / WIDTH.cast_signed()))
-                .peekable();
-            changed.peek().is_some() && changed.all(|at| square.contains(at))
+            drawn(step).changed(&first).is_some_and(|region| {
+                square.contains(corner(region.left(), region.top()))
+                    && square.contains(corner(region.right(), region.bottom()))
+            })
         }));
     }
 

@@ -9,7 +9,9 @@ use std::time::Instant;
 use emlit_esp32p4::display::{self, Panel};
 use emlit_esp32p4::heap;
 use emlit_esp32p4::ui::{self, Backer};
-use emlit_ui::{Fake, Frame, Model, Network, Report, Scenario, Time, draw, dump, same, samples};
+use emlit_ui::{
+    Fake, Frame, Model, Network, Report, Scenario, Time, Update, draw, dump, same, samples,
+};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
@@ -127,7 +129,7 @@ fn show(
     draw(model, frame);
     let drawn = start.elapsed();
     panel
-        .show(frame)
+        .show(Update::whole(frame))
         .map_err(|source| Error::Sample { name, source })?;
     let shown = start.elapsed();
     let mut console = std::io::stdout().lock();

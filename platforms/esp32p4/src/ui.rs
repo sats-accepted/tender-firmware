@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use emlit_ui::{
-    Answer, Frame, Model, Network, NoAddress, ROOM, Report, Request, Time, Touch, Unsent, chain,
+    Answer, Frames, Model, Network, NoAddress, ROOM, Report, Request, Time, Touch, Unsent, chain,
     draw,
 };
 use esp_idf_svc::hal::gpio::Pins;
@@ -224,7 +224,7 @@ pub fn run(
         failed: false,
         touch: Touch::Up,
     });
-    let mut frame = Frame::new();
+    let mut frames = Frames::default();
     let mut model: Option<Model> = None;
     let mut shown: Option<Model> = None;
     loop {
@@ -250,9 +250,11 @@ pub fn run(
         };
         let current = current.ticked(now);
         if shown.as_ref() != Some(&current) {
-            draw(&current, &mut frame);
-            // Returning drops the panel, whose backlight pin then floats to its pull-down.
-            panel.show(&frame)?;
+            draw(&current, frames.drawn());
+            if let Some(update) = frames.update() {
+                // Returning drops the panel, whose backlight pin then floats to its pull-down.
+                panel.show(update)?;
+            }
             shown = Some(current.clone());
         }
         model = Some(current);

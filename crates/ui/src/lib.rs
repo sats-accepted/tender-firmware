@@ -20,6 +20,7 @@ mod status;
 mod style;
 mod text;
 mod touch;
+mod update;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
@@ -28,12 +29,13 @@ pub use button::Button;
 pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
-pub use frame::{Frame, HEIGHT, PIXELS, WIDTH};
+pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use image::write_png;
 pub use model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
 pub use touch::Touch;
+pub use update::{Frames, Update};
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {

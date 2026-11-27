@@ -1,0 +1,117 @@
+//! Spec 01, Rendering: what of a frame goes to the panel, the whole frame first and then the
+//! smallest rectangle holding what changed.
+
+use embedded_graphics::pixelcolor::Rgb565;
+
+use crate::frame::{Frame, Region};
+
+/// A frame and the region of it to send the panel.
+#[derive(Clone, Copy, Debug)]
+pub struct Update<'a> {
+    frame: &'a Frame,
+    region: Region,
+}
+
+impl<'a> Update<'a> {
+    /// All of `frame`.
+    pub const fn whole(frame: &'a Frame) -> Self {
+        Self {
+            frame,
+            region: Region::WHOLE,
+        }
+    }
+
+    pub const fn region(&self) -> Region {
+        self.region
+    }
+
+    /// The pixels inside the region, row by row from its top left.
+    pub fn pixels(&self) -> impl Iterator<Item = Rgb565> + 'a {
+        self.frame.pixels_in(self.region)
+    }
+}
+
+/// The frame being drawn and the one last sent, both allocated up front.
+#[derive(Debug, Default)]
+pub struct Frames {
+    drawn: Frame,
+    sent: Frame,
+    any_sent: bool,
+}
+
+impl Frames {
+    /// The frame to draw the next screen into, every pixel of it, as its contents are stale.
+    pub fn drawn(&mut self) -> &mut Frame {
+        &mut self.drawn
+    }
+
+    /// What takes the panel from the frame last sent to the one drawn, taking it as sent: the
+    /// whole frame the first time, else the smallest rectangle holding what changed, if any.
+    /// An update the panel did not take leaves later ones wrong, so a failed send ends their use.
+    pub fn update(&mut self) -> Option<Update<'_>> {
+        let region = if self.any_sent {
+            self.drawn.changed(&self.sent)?
+        } else {
+            Region::WHOLE
+        };
+        core::mem::swap(&mut self.drawn, &mut self.sent);
+        self.any_sent = true;
+        Some(Update {
+            frame: &self.sent,
+            region,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use embedded_graphics::pixelcolor::RgbColor;
+    use embedded_graphics::prelude::{DrawTarget, Pixel, Point};
+
+    use super::*;
+
+    fn dot(frames: &mut Frames, at: Point) {
+        let Ok(()) = frames.drawn().clear(Rgb565::BLACK);
+        let Ok(()) = frames.drawn().draw_iter([Pixel(at, Rgb565::WHITE)]);
+    }
+
+    #[test]
+    fn the_first_update_is_the_whole_frame_even_unchanged_from_black() {
+        let mut frames = Frames::default();
+        let update = frames.update().map(|update| update.region());
+        assert_eq!(update, Some(Region::WHOLE));
+    }
+
+    #[test]
+    fn a_frame_unchanged_since_the_last_sent_updates_nothing() {
+        let mut frames = Frames::default();
+        dot(&mut frames, Point::new(3, 4));
+        let _ = frames.update();
+        dot(&mut frames, Point::new(3, 4));
+        assert!(frames.update().is_none());
+    }
+
+    #[test]
+    fn a_later_update_is_the_rectangle_that_changed_with_the_drawn_pixels() {
+        let mut frames = Frames::default();
+        dot(&mut frames, Point::new(3, 4));
+        let _ = frames.update();
+        dot(&mut frames, Point::new(5, 4));
+        let update = frames.update();
+        assert_eq!(
+            update.map(|update| update.pixels().collect::<Vec<_>>()),
+            Some(vec![Rgb565::BLACK, Rgb565::BLACK, Rgb565::WHITE])
+        );
+    }
+
+    #[test]
+    fn each_update_is_against_the_frame_last_sent() {
+        let mut frames = Frames::default();
+        dot(&mut frames, Point::new(3, 4));
+        let _ = frames.update();
+        dot(&mut frames, Point::new(5, 4));
+        let _ = frames.update();
+        dot(&mut frames, Point::new(5, 4));
+        assert!(frames.update().is_none());
+    }
+}

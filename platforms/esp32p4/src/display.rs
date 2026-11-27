@@ -1,6 +1,6 @@
-//! Spec 01, Boundaries: the panel, an ST7796 on SPI2, and its backlight. Sends whole frames.
+//! Spec 01, Boundaries: the panel, an ST7796 on SPI2, and its backlight.
 
-use emlit_ui::{Frame, HEIGHT, WIDTH};
+use emlit_ui::Update;
 use esp_idf_svc::hal::delay::Delay;
 use esp_idf_svc::hal::gpio::{
     Gpio20, Gpio21, Gpio23, Gpio26, Gpio27, Gpio28, GpioError, Output, PinDriver,
@@ -16,9 +16,6 @@ use mipidsi::{Builder, Display, InitError};
 
 /// The bytes the SPI driver moves per transfer, and mipidsi gathers pixels into.
 const TRANSFER: usize = 4092;
-const RIGHT: u16 = 319;
-const BOTTOM: u16 = 479;
-const _: () = assert!(RIGHT as u32 + 1 == WIDTH && BOTTOM as u32 + 1 == HEIGHT);
 
 type Spi = SpiDeviceDriver<'static, SpiDriver<'static>>;
 type Pin = PinDriver<'static, Output>;
@@ -98,13 +95,21 @@ impl Panel {
         })
     }
 
-    /// Sends the whole frame, then turns the backlight on if this was the first.
+    /// Sends `update`, then turns the backlight on if it is not yet. The first update must be
+    /// whole, as the panel's power-on contents are not known.
     ///
     /// # Errors
     /// When the transfer or the backlight's pin fails.
-    pub fn show(&mut self, frame: &Frame) -> Result<(), Error> {
+    pub fn show(&mut self, update: Update<'_>) -> Result<(), Error> {
+        let region = update.region();
         self.display
-            .set_pixels(0, 0, RIGHT, BOTTOM, frame.pixels().iter().copied())
+            .set_pixels(
+                region.left(),
+                region.top(),
+                region.right(),
+                region.bottom(),
+                update.pixels(),
+            )
             .map_err(Error::Send)?;
         if !self.lit {
             self.backlight.set_high().map_err(Error::TurnOn)?;
