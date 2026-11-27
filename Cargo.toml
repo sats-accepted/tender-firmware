@@ -1,7 +1,13 @@
 [workspace]
-members = ["benchmarks/graph", "crates/routing", "crates/ui", "platforms/esp32p4"]
+members = [
+    "benchmarks/graph",
+    "crates/boot",
+    "crates/routing",
+    "crates/ui",
+    "platforms/esp32p4",
+]
 # The firmware builds only for its chip, through the recipes.
-default-members = ["benchmarks/graph", "crates/routing", "crates/ui"]
+default-members = ["benchmarks/graph", "crates/boot", "crates/routing", "crates/ui"]
 # Vendored forks are dependencies, not members, and keep their own lints.
 exclude = ["vendor"]
 resolver = "3"

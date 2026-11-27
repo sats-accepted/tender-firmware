@@ -8,14 +8,16 @@ use core::time::Duration;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use emlit_boot::{Next, Reset};
 use emlit_ui::{Report, Step, chain};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::gpio::Pins;
 use esp_idf_svc::hal::i2c::I2C0;
 use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::hal::reset::{self, ResetReason};
 use esp_idf_svc::hal::spi::SPI2;
-use esp_idf_svc::nvs::EspDefaultNvsPartition;
+use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
@@ -31,9 +33,12 @@ const UI_STACK: usize = 16 * 1024;
 /// How often the link is checked, and rejoined if down.
 const LINK_CHECK: Duration = Duration::from_secs(10);
 
-/// How long DHCP may take to give the station an address; ESP-IDF's lwIP resends its discover
-/// every 4 s meanwhile (spec 00, Evidence).
-const DHCP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long to wait for DHCP's address; lwIP keeps sending discovers after the wait gives up
+/// (spec 00, Evidence).
+const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
+
+const RESTARTS_NAMESPACE: &str = "emlit";
+const RESTARTS_KEY: &str = "join_restarts";
 
 /// How long SNTP's first sync may take before startup gives up.
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,6 +83,23 @@ enum Error {
     Peripherals(#[source] EspError),
     #[error("reading the node's provisioning from the build")]
     Provision(#[source] node::ProvisionError),
+    #[error("opening NVS namespace {RESTARTS_NAMESPACE:?} for the count of restarts to join")]
+    RestartsOpen(#[source] EspError),
+    #[error("reading the count of restarts to join from NVS key {RESTARTS_KEY:?}")]
+    RestartsRead(#[source] EspError),
+    #[error("still failing to join after {} restarts in a row", emlit_boot::LIMIT)]
+    RestartsSpent(#[source] Box<Error>),
+    #[error(
+        "recording restart {taken} of {} in NVS key {RESTARTS_KEY:?}, after {}",
+        emlit_boot::LIMIT,
+        chain(join.as_ref())
+    )]
+    RestartsWrite {
+        taken: u8,
+        join: Box<Error>,
+        #[source]
+        cause: EspError,
+    },
     #[error("starting SNTP")]
     Sntp(#[source] EspError),
     #[error("starting the node's thread")]
@@ -139,8 +161,8 @@ impl TryFrom<&Credentials> for ClientConfiguration {
 }
 
 /// Brings the board up behind the UI. A failure once the UI is started shows as the halt, then
-/// Wi-Fi is dropped, until the board is reset. A failure before is only returned, and a panic
-/// reboots the board.
+/// Wi-Fi is dropped, until the board is reset; a failed join restarts the board instead while
+/// [`emlit_boot::next`] allows. A failure before is only returned, and a panic reboots the board.
 fn main() -> Result<Infallible, Error> {
     // Without it, esp-idf-sys's runtime patches are dropped at link time.
     esp_idf_svc::sys::link_patches();
@@ -193,7 +215,8 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
 }
 
 /// Joins Wi-Fi into `link`, sets the clock and runs the node behind `backer`, reporting each
-/// step to `reporter`, and keeps the link up while the node runs; returns only on a failure.
+/// step to `reporter`, and keeps the link up while the node runs; returns only on a failure, or
+/// restarts the board on a failed join while [`emlit_boot::next`] allows.
 fn bring_up(
     modem: Modem<'static>,
     reporter: &Reporter,
@@ -208,6 +231,9 @@ fn bring_up(
     let station = ClientConfiguration::try_from(credentials)?;
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
+    let count = Count::open(nvs.clone())
+        .inspect_err(|error| log::warn!("joining without restarts: {}", chain(error)))
+        .ok();
     let driver = EspWifi::new(modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
     // A failed join surfaces as a bare timeout; only this event carries ESP-IDF's reason.
     let reasons = sys_loop
@@ -226,8 +252,15 @@ fn bring_up(
     wifi.set_configuration(&Configuration::Client(station))
         .map_err(Error::WifiConfigure)?;
     wifi.start().map_err(Error::WifiStart)?;
-    wifi.connect().map_err(Error::WifiConnect)?;
-    wait_for_address(wifi).map_err(Error::WifiNetif)?;
+    let join = wifi
+        .connect()
+        .map_err(Error::WifiConnect)
+        .and_then(|()| wait_for_address(wifi).map_err(Error::WifiNetif));
+    // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
+    match count {
+        None => join,
+        Some((count, stored)) => count.follow(emlit_boot::next(stored, this_boot(), join)),
+    }?;
     let ip = wifi
         .wifi()
         .sta_netif()
@@ -259,7 +292,7 @@ fn bring_up(
     reporter.report(Report::Starting(Step::Node));
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     // Nothing is sent: the sender drops as the node's thread ends, waking the loop, or once a
-    // rejoin it is in returns, up to 75 s later.
+    // rejoin it is in returns, up to 35 s later.
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
@@ -279,6 +312,61 @@ fn bring_up(
     node.join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         .map_err(Error::Node)
+}
+
+/// The count of restarts to join Wi-Fi, kept in NVS across them.
+struct Count(EspNvs<NvsDefault>);
+
+impl Count {
+    /// Opens the count, returning it with its stored value, zero if none.
+    fn open(partition: EspDefaultNvsPartition) -> Result<(Self, u8), Error> {
+        let nvs = EspNvs::new(partition, RESTARTS_NAMESPACE, true).map_err(Error::RestartsOpen)?;
+        let stored = nvs
+            .get_u8(RESTARTS_KEY)
+            .map_err(Error::RestartsRead)?
+            .unwrap_or(0);
+        Ok((Self(nvs), stored))
+    }
+
+    /// Does what `next` says, storing the count it gives; returns only when the boot carries on
+    /// or halts.
+    fn follow(self, next: Next<Error>) -> Result<(), Error> {
+        match next {
+            Next::Halt(error) => Err(Error::RestartsSpent(Box::new(error))),
+            Next::Joined { clear } => {
+                if clear && let Err(error) = self.0.set_u8(RESTARTS_KEY, 0) {
+                    log::warn!(
+                        "clearing NVS key {RESTARTS_NAMESPACE:?}/{RESTARTS_KEY:?}, the count of \
+                         restarts to join: {error}"
+                    );
+                }
+                Ok(())
+            }
+            Next::Restart { taken, error } => {
+                if let Err(cause) = self.0.set_u8(RESTARTS_KEY, taken) {
+                    return Err(Error::RestartsWrite {
+                        taken,
+                        join: Box::new(error),
+                        cause,
+                    });
+                }
+                log::error!(
+                    "{}; restarting, {taken} of {}",
+                    chain(&error),
+                    emlit_boot::LIMIT
+                );
+                reset::restart()
+            }
+        }
+    }
+}
+
+/// How this boot began, as the count of restarts to join reads it.
+fn this_boot() -> Reset {
+    match ResetReason::get() {
+        ResetReason::Software => Reset::Software,
+        _ => Reset::Other,
+    }
 }
 
 /// Rejoins the network if the link is down, and waits for DHCP if it has no address.

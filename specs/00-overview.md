@@ -167,6 +167,20 @@ client's retries run out, and the firmware logs the error, shows it as the
 halt (spec 01), drops Wi-Fi, as nothing uses it once the node has halted, and
 waits for a reset.
 
+A boot whose station does not associate, or has no address 20 s after it does,
+restarts the board, which resets the C6 with it (Evidence). 20 s is twice the
+longest wait for DHCP measured on a boot that joined. It restarts at most
+three times in a row, counted in NVS, then halts as above, saying so, and
+leaves the count as stored. The count carries only across software restarts,
+the board's own and those ESP-Hosted's host takes when the C6 stops answering
+over SDIO (Evidence): any other reset, by hand, by power or by a panic, starts
+it over, and a boot that joins clears it. If the count's NVS namespace cannot
+be opened or read, the boot logs why and joins without restarts; if a restart
+cannot be recorded, the boot halts, with that error and the join's. A restart
+comes before the node starts, so a passing Wi-Fi fault never restarts a
+running node. Once the node runs, a dropped link is rejoined without a
+restart.
+
 ## Constraints
 
 - Chip revision v1.3; ESP-IDF v5.5.2 builds v1.x images by default, and from
@@ -256,6 +270,28 @@ waits for a reset.
   `BlockingWifi::connect` waits 15 s for the association. Checked
   2026-11-27: ESP-IDF v5.5.2 `components/lwip/port/include/lwipopts.h:395`;
   esp-idf-svc 0.53.0 `src/wifi.rs:2698`, `:2769` and `:2848`.
+- Boots that associate but get no address from DHCP get none for the rest of
+  the boot: waiting 60 s, and a disconnect and rejoin 20 s in, did not recover
+  one (spec 01, Evidence, for what set them off). Boots that joined had an
+  address within 10 s of associating; in 12 boots of a draft of the restarting
+  image that waited 15 s, 1.7 to 2.3 s, and none needed a restart. Separately,
+  about one boot in ten fails to associate, with `wifi_err_reason_t` 202
+  (AUTH_FAIL), with and without the UI. At each boot ESP-Hosted's host pulses
+  the C6's reset line before bringing up the transport, so a restart of the P4
+  restarts the C6: after each software reset the console shows "Reset slave
+  using GPIO[54]" and the station associates again. With every join made to
+  fail, the board restarted three times, logging "1 of 3" to "3 of 3", and
+  halted on the fourth boot; a reset by `just monitor` after the halt, with
+  the count left at 3 in NVS, counted from "1 of 3" again, and so did one
+  after the second restart in a draft, the console reading `POWERON` for those
+  resets and `SW_CPU_RESET` for the board's own. In one of those runs a boot
+  failed to associate on its own, and the boot after its restart associated.
+  ESP-Hosted's host also calls `esp_restart` itself when the C6 stops
+  answering over SDIO. Checked 2026-11-27: `just flash`, `just monitor`, the
+  forced failure in a build not committed; esp_hosted 1.4.7
+  `host/drivers/transport/transport_drv.c` (`transport_drv_reconfigure`,
+  `reset_slave`), `host/port/src/os_wrapper.c` (`hosted_restart_host`) and
+  `host/drivers/transport/sdio/sdio_drv.c` (its three callers).
 - Newer nightlies cannot build std for ESP-IDF after libc 0.2.191 renamed the
   `stat` fields; esp-rs pins nightly-2026-10-19. Checked 2026-11-14:
   esp-rs/esp-idf `ci.yml`.

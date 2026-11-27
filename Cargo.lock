@@ -827,10 +827,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "emlit-boot"
+version = "0.0.1"
+
+[[package]]
 name = "emlit-esp32p4"
 version = "0.0.1"
 dependencies = [
  "embuild",
+ "emlit-boot",
  "emlit-ui",
  "esp-idf-svc",
  "ft6x36",
