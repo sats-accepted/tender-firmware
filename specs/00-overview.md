@@ -167,19 +167,19 @@ client's retries run out, and the firmware logs the error, shows it as the
 halt (spec 01), drops Wi-Fi, as nothing uses it once the node has halted, and
 waits for a reset.
 
-A boot whose station does not associate, or has no address 20 s after it does,
+A boot whose station fails to start or has not reported started 15 s after the
+start call returns, does not associate, or has no address 20 s after it does,
 restarts the board, which resets the C6 with it (Evidence). 20 s is twice the
-longest wait for DHCP measured on a boot that joined. It restarts at most
-three times in a row, counted in NVS, then halts as above, saying so, and
-leaves the count as stored. The count carries only across software restarts,
-the board's own and those ESP-Hosted's host takes when the C6 stops answering
-over SDIO (Evidence): any other reset, by hand, by power or by a panic, starts
-it over, and a boot that joins clears it. If the count's NVS namespace cannot
-be opened or read, the boot logs why and joins without restarts; if a restart
-cannot be recorded, the boot halts, with that error and the join's. A restart
-comes before the node starts, so a passing Wi-Fi fault never restarts a
-running node. Once the node runs, a dropped link is rejoined without a
-restart.
+longest wait for DHCP measured on a boot that joined. It restarts at most three
+times in a row, counted in NVS, then halts as above, saying so, and leaves the
+count as stored. The count carries only across software restarts, the board's
+own and those ESP-Hosted's host takes when the C6 stops answering over SDIO
+(Evidence): any other reset, by hand, by power or by a panic, starts it over,
+and a boot that joins clears it. If the count's NVS namespace cannot be opened
+or read, the boot logs why and joins without restarts; if a restart cannot be
+recorded, the boot halts, with that error and the join's. A restart comes
+before the node starts, so a passing Wi-Fi fault never restarts a running node.
+Once the node runs, a dropped link is rejoined without a restart.
 
 ## Constraints
 
@@ -292,6 +292,27 @@ restart.
   `host/drivers/transport/transport_drv.c` (`transport_drv_reconfigure`,
   `reset_slave`), `host/port/src/os_wrapper.c` (`hosted_restart_host`) and
   `host/drivers/transport/sdio/sdio_drv.c` (its three callers).
+- In 2 of about 48 boots the console stopped after "system_api: 1 mac type is
+  incorrect (not found)" and printed nothing more, where boots that join log
+  `esp_wifi_remote_connect` 0.2 s later; a reset brought the next boot up.
+  Between the two the firmware sets the station's configuration and starts it.
+  esp-idf-svc's `BlockingWifi::start` waits for the station to report started
+  with no bound, and ESP-Hosted's host gives each synchronous RPC, the start
+  among them, 5 s to answer, so the hang is that wait (inferred). Either the
+  started event never came from the C6, or it came and the wait missed it: the
+  event loop's handler wakes the wait without holding the lock the wait checks
+  under, so a wakeup between the check and the wait is lost (inferred; not told
+  apart). esp-idf-svc's timed waits restart their timeout on every Wi-Fi event,
+  so they bound nothing while events keep coming. On boots that join, the
+  station already reports started when the start returns: a build that gave it
+  no time at all still joined. With the firmware's own check of the station's
+  started flag made always false, the board restarted three times, logging "the
+  station did not report started within 15s", and halted on the fourth boot.
+  Checked 2026-11-28: `just run`, `just monitor`, those two builds, not
+  committed; esp-idf-svc 0.53.0 `src/wifi.rs:2757`, `src/eventloop.rs:861` and
+  `src/private/waitable.rs:87`; esp_hosted 1.4.7
+  `host/drivers/rpc/wrap/rpc_wrap.c:58` and
+  `host/drivers/rpc/core/rpc_core.c:782`.
 - Newer nightlies cannot build std for ESP-IDF after libc 0.2.191 renamed the
   `stat` fields; esp-rs pins nightly-2026-10-19. Checked 2026-11-14:
   esp-rs/esp-idf `ci.yml`.

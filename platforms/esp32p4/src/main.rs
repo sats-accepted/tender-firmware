@@ -30,6 +30,9 @@ const NODE_STACK: usize = 160 * 1024;
 /// The UI thread's stack, in internal RAM.
 const UI_STACK: usize = 16 * 1024;
 
+/// How long the station may take to report started once the start call returns.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How often the link is checked, and rejoined if down.
 const LINK_CHECK: Duration = Duration::from_secs(10);
 
@@ -124,6 +127,10 @@ enum Error {
     WifiReasons(#[source] EspError),
     #[error("starting Wi-Fi")]
     WifiStart(#[source] EspError),
+    #[error("reading whether the station has started")]
+    WifiStatus(#[source] EspError),
+    #[error("the station did not report started within {waited:?}")]
+    WifiUnstarted { waited: Duration },
 }
 
 /// Waits for SNTP's first sync: the clock starts at 1970, and the node keys its randomness with it.
@@ -251,10 +258,8 @@ fn bring_up(
 
     wifi.set_configuration(&Configuration::Client(station))
         .map_err(Error::WifiConfigure)?;
-    wifi.start().map_err(Error::WifiStart)?;
-    let join = wifi
-        .connect()
-        .map_err(Error::WifiConnect)
+    let join = start(wifi)
+        .and_then(|()| wifi.connect().map_err(Error::WifiConnect))
         .and_then(|()| wait_for_address(wifi).map_err(Error::WifiNetif));
     // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
     match count {
@@ -389,6 +394,28 @@ fn keep_up(wifi: &mut BlockingWifi<EspWifi<'static>>) {
             log::warn!("reading the Wi-Fi link's state: {error}");
         }
     }
+}
+
+/// Starts the station, then waits up to [`START_TIMEOUT`] for it to report started.
+fn start(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<(), Error> {
+    // BlockingWifi's waits could hang the boot here: start's has no bound, a timed one restarts on
+    // each Wi-Fi event (esp-idf-svc 0.53.0 `src/wifi.rs:2757`, `src/private/waitable.rs:87`).
+    wifi.wifi_mut().start().map_err(Error::WifiStart)?;
+    let begun = Instant::now();
+    while !wifi
+        .wifi()
+        .driver()
+        .is_sta_started()
+        .map_err(Error::WifiStatus)?
+    {
+        if begun.elapsed() >= START_TIMEOUT {
+            return Err(Error::WifiUnstarted {
+                waited: START_TIMEOUT,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 /// Waits up to [`DHCP_TIMEOUT`] for the station's address.
