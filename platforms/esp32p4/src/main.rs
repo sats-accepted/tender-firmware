@@ -20,7 +20,7 @@ use esp_idf_svc::hal::spi::SPI2;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::EspError;
-use esp_idf_svc::wifi::{BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent};
+use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, psram};
@@ -32,6 +32,9 @@ const UI_STACK: usize = 16 * 1024;
 
 /// How long the station may take to report started once the start call returns.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the station may take to associate once the connect call returns.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How often the link is checked, and rejoined if down.
 const LINK_CHECK: Duration = Duration::from_secs(10);
@@ -45,6 +48,9 @@ const RESTARTS_KEY: &str = "join_restarts";
 
 /// How long SNTP's first sync may take before startup gives up.
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a wait checks whether what it waits for has happened.
+const POLL: Duration = Duration::from_millis(100);
 
 /// The network to join, compiled in from the build environment.
 struct Credentials {
@@ -113,36 +119,53 @@ enum Error {
     StackConfig(#[source] EspError),
     #[error("setting RUST_MIN_STACK, the size of threads spawned without one")]
     StackDefault(#[source] std::io::Error),
+    #[error("reading whether the station is associated")]
+    WifiAssociated(#[source] EspError),
     #[error("configuring Wi-Fi as a station")]
     WifiConfigure(#[source] EspError),
     #[error("joining the network")]
     WifiConnect(#[source] EspError),
     #[error("creating the Wi-Fi driver")]
     WifiDriver(#[source] EspError),
-    #[error("subscribing to Wi-Fi events")]
-    WifiEvents(#[source] EspError),
-    #[error("waiting {DHCP_TIMEOUT:?} for an address from DHCP")]
+    #[error("reading whether the station has an address")]
     WifiNetif(#[source] EspError),
     #[error("subscribing to Wi-Fi disconnect reasons")]
     WifiReasons(#[source] EspError),
     #[error("starting Wi-Fi")]
     WifiStart(#[source] EspError),
     #[error("reading whether the station has started")]
-    WifiStatus(#[source] EspError),
+    WifiStarted(#[source] EspError),
+    #[error("no address from DHCP within {waited:?}")]
+    WifiUnaddressed { waited: Duration },
+    #[error("the station did not associate within {waited:?}")]
+    WifiUnassociated { waited: Duration },
     #[error("the station did not report started within {waited:?}")]
     WifiUnstarted { waited: Duration },
 }
 
 /// Waits for SNTP's first sync: the clock starts at 1970, and the node keys its randomness with it.
 fn wait_for_clock(sntp: &EspSntp) -> Result<(), Error> {
-    let start = Instant::now();
-    while !matches!(sntp.get_sync_status(), SyncStatus::Completed) {
-        if start.elapsed() >= CLOCK_TIMEOUT {
-            return Err(Error::ClockUnset {
-                waited: CLOCK_TIMEOUT,
-            });
+    poll(
+        CLOCK_TIMEOUT,
+        || Ok(matches!(sntp.get_sync_status(), SyncStatus::Completed)),
+        |waited| Error::ClockUnset { waited },
+    )
+}
+
+/// Checks `done` every [`POLL`] until it holds, or fails with `late` once `timeout` has passed.
+fn poll<E>(
+    timeout: Duration,
+    mut done: impl FnMut() -> Result<bool, E>,
+    late: impl FnOnce(Duration) -> E,
+) -> Result<(), E> {
+    // Not esp-idf-svc's timed waits: they restart their timeout on every event (esp-idf-svc
+    // 0.53.0 `src/private/waitable.rs:87`).
+    let begun = Instant::now();
+    while !done()? {
+        if begun.elapsed() >= timeout {
+            return Err(late(timeout));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(POLL);
     }
     Ok(())
 }
@@ -197,7 +220,7 @@ fn main() -> Result<Infallible, Error> {
 struct Link {
     /// Logs why the station drops, for as long as it runs.
     _reasons: EspSubscription<'static, System>,
-    wifi: BlockingWifi<EspWifi<'static>>,
+    wifi: EspWifi<'static>,
 }
 
 /// Runs the UI on its own thread if the panel comes up; the node runs either way.
@@ -241,8 +264,8 @@ fn bring_up(
     let count = Count::open(nvs.clone())
         .inspect_err(|error| log::warn!("joining without restarts: {}", chain(error)))
         .ok();
-    let driver = EspWifi::new(modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
-    // A failed join surfaces as a bare timeout; only this event carries ESP-IDF's reason.
+    let wifi = EspWifi::new(modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
+    // Only this event carries ESP-IDF's reason for a failed association.
     let reasons = sys_loop
         .subscribe::<WifiEvent, _>(|event| {
             if let WifiEvent::StaDisconnected(disconnected) = event {
@@ -250,7 +273,6 @@ fn bring_up(
             }
         })
         .map_err(Error::WifiReasons)?;
-    let wifi = BlockingWifi::wrap(driver, sys_loop).map_err(Error::WifiEvents)?;
     let Link { wifi, .. } = link.insert(Link {
         _reasons: reasons,
         wifi,
@@ -259,21 +281,17 @@ fn bring_up(
     wifi.set_configuration(&Configuration::Client(station))
         .map_err(Error::WifiConfigure)?;
     let join = start(wifi)
-        .and_then(|()| wifi.connect().map_err(Error::WifiConnect))
-        .and_then(|()| wait_for_address(wifi).map_err(Error::WifiNetif));
+        .and_then(|()| connect(wifi))
+        .and_then(|()| wait_for_address(wifi));
     // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
     match count {
         None => join,
         Some((count, stored)) => count.follow(emlit_boot::next(stored, this_boot(), join)),
     }?;
-    let ip = wifi
-        .wifi()
-        .sta_netif()
-        .get_ip_info()
-        .map_err(Error::IpInfo)?;
+    let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
     // Diagnostics: a failed read is logged, never fatal.
-    match wifi.wifi().get_ap_info() {
+    match wifi.get_ap_info() {
         Ok(ap) => log::info!(
             "link: channel {}, {} dBm, {:?}, {:?}",
             ap.channel,
@@ -297,7 +315,7 @@ fn bring_up(
     reporter.report(Report::Starting(Step::Node));
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     // Nothing is sent: the sender drops as the node's thread ends, waking the loop, or once a
-    // rejoin it is in returns, up to 35 s later.
+    // rejoin it is in returns.
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
@@ -375,19 +393,19 @@ fn this_boot() -> Reset {
 }
 
 /// Rejoins the network if the link is down, and waits for DHCP if it has no address.
-fn keep_up(wifi: &mut BlockingWifi<EspWifi<'static>>) {
-    match (wifi.is_connected(), wifi.is_up()) {
+fn keep_up(wifi: &mut EspWifi<'static>) {
+    match (wifi.driver().is_sta_connected(), wifi.sta_netif().is_up()) {
         (Ok(true), Ok(true)) => {}
         (Ok(true), Ok(false)) => {
             log::warn!("Wi-Fi associated without an address, waiting for DHCP");
             if let Err(error) = wait_for_address(wifi) {
-                log::warn!("waiting for an address: {error}");
+                log::warn!("waiting for an address: {}", chain(&error));
             }
         }
         (Ok(false), _) => {
             log::warn!("Wi-Fi link down, rejoining");
-            if let Err(error) = wifi.connect().and_then(|()| wait_for_address(wifi)) {
-                log::warn!("rejoining the network: {error}");
+            if let Err(error) = connect(wifi).and_then(|()| wait_for_address(wifi)) {
+                log::warn!("rejoining the network: {}", chain(&error));
             }
         }
         (Err(error), _) | (_, Err(error)) => {
@@ -397,28 +415,37 @@ fn keep_up(wifi: &mut BlockingWifi<EspWifi<'static>>) {
 }
 
 /// Starts the station, then waits up to [`START_TIMEOUT`] for it to report started.
-fn start(wifi: &mut BlockingWifi<EspWifi<'static>>) -> Result<(), Error> {
-    // BlockingWifi's waits could hang the boot here: start's has no bound, a timed one restarts on
-    // each Wi-Fi event (esp-idf-svc 0.53.0 `src/wifi.rs:2757`, `src/private/waitable.rs:87`).
-    wifi.wifi_mut().start().map_err(Error::WifiStart)?;
-    let begun = Instant::now();
-    while !wifi
-        .wifi()
-        .driver()
-        .is_sta_started()
-        .map_err(Error::WifiStatus)?
-    {
-        if begun.elapsed() >= START_TIMEOUT {
-            return Err(Error::WifiUnstarted {
-                waited: START_TIMEOUT,
-            });
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Ok(())
+fn start(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
+    wifi.start().map_err(Error::WifiStart)?;
+    let driver = wifi.driver();
+    poll(
+        START_TIMEOUT,
+        || driver.is_sta_started().map_err(Error::WifiStarted),
+        |waited| Error::WifiUnstarted { waited },
+    )
+}
+
+/// Asks the station to associate, then waits up to [`CONNECT_TIMEOUT`] for it to.
+fn connect(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
+    wifi.connect().map_err(Error::WifiConnect)?;
+    let driver = wifi.driver();
+    poll(
+        CONNECT_TIMEOUT,
+        || driver.is_sta_connected().map_err(Error::WifiAssociated),
+        |waited| Error::WifiUnassociated { waited },
+    )
 }
 
 /// Waits up to [`DHCP_TIMEOUT`] for the station's address.
-fn wait_for_address(wifi: &BlockingWifi<EspWifi<'static>>) -> Result<(), EspError> {
-    wifi.ip_wait_while(|| wifi.is_up().map(|up| !up), Some(DHCP_TIMEOUT))
+fn wait_for_address(wifi: &EspWifi<'static>) -> Result<(), Error> {
+    let driver = wifi.driver();
+    let netif = wifi.sta_netif();
+    poll(
+        DHCP_TIMEOUT,
+        || {
+            let associated = driver.is_sta_connected().map_err(Error::WifiAssociated)?;
+            Ok(associated && netif.is_up().map_err(Error::WifiNetif)?)
+        },
+        |waited| Error::WifiUnaddressed { waited },
+    )
 }

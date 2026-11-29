@@ -168,18 +168,19 @@ halt (spec 01), drops Wi-Fi, as nothing uses it once the node has halted, and
 waits for a reset.
 
 A boot whose station fails to start or has not reported started 15 s after the
-start call returns, does not associate, or has no address 20 s after it does,
-restarts the board, which resets the C6 with it (Evidence). 20 s is twice the
-longest wait for DHCP measured on a boot that joined. It restarts at most three
-times in a row, counted in NVS, then halts as above, saying so, and leaves the
-count as stored. The count carries only across software restarts, the board's
-own and those ESP-Hosted's host takes when the C6 stops answering over SDIO
-(Evidence): any other reset, by hand, by power or by a panic, starts it over,
-and a boot that joins clears it. If the count's NVS namespace cannot be opened
-or read, the boot logs why and joins without restarts; if a restart cannot be
-recorded, the boot halts, with that error and the join's. A restart comes
-before the node starts, so a passing Wi-Fi fault never restarts a running node.
-Once the node runs, a dropped link is rejoined without a restart.
+start call returns, fails to connect or has not associated 15 s after the
+connect call returns, or has no address 20 s after it associates, restarts the
+board, which resets the C6 with it (Evidence). 20 s is twice the longest wait
+for DHCP measured on a boot that joined. It restarts at most three times in a
+row, counted in NVS, then halts as above, saying so, and leaves the count as
+stored. The count carries only across software restarts, the board's own and
+those ESP-Hosted's host takes when the C6 stops answering over SDIO (Evidence):
+any other reset, by hand, by power or by a panic, starts it over, and a boot
+that joins clears it. If the count's NVS namespace cannot be opened or read,
+the boot logs why and joins without restarts; if a restart cannot be recorded,
+the boot halts, with that error and the join's. A restart comes before the node
+starts, so a passing Wi-Fi fault never restarts a running node. Once the node
+runs, a dropped link is rejoined without a restart.
 
 ## Constraints
 
@@ -307,8 +308,10 @@ Once the node runs, a dropped link is rejoined without a restart.
   station already reports started when the start returns: a build that gave it
   no time at all still joined. With the firmware's own check of the station's
   started flag made always false, the board restarted three times, logging "the
-  station did not report started within 15s", and halted on the fourth boot.
-  Checked 2026-11-28: `just run`, `just monitor`, those two builds, not
+  station did not report started within 15s", and halted on the fourth boot; so
+  did a build whose check for an address was made always false, logging "no
+  address from DHCP within 20s", each of its boots having associated. Checked
+  2026-11-28 and 2026-11-29: `just run`, `just monitor`, those builds, not
   committed; esp-idf-svc 0.53.0 `src/wifi.rs:2757`, `src/eventloop.rs:861` and
   `src/private/waitable.rs:87`; esp_hosted 1.4.7
   `host/drivers/rpc/wrap/rpc_wrap.c:58` and
