@@ -47,7 +47,7 @@ impl Frames {
 
     /// What takes the panel from the frame last sent to the one drawn, taking it as sent: the
     /// whole frame the first time, else the smallest rectangle holding what changed, if any.
-    /// An update the panel did not take leaves later ones wrong, so a failed send ends their use.
+    /// An update the panel did not take leaves later ones wrong: after one, drop the frames.
     pub fn update(&mut self) -> Option<Update<'_>> {
         let region = if self.any_sent {
             self.drawn.changed(&self.sent)?

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use emlit_ui::dump::Decoder;
 use emlit_ui::{Frame, chain, draw, samples, write_png};
 
-/// The longest console line read; a dump's lines are 109 B.
+/// The longest console line read; a longer one is an error.
 const MAX_LINE: u64 = 4096;
 
 #[derive(Debug, thiserror::Error)]
@@ -113,8 +113,7 @@ fn run() -> Result<Tally, Error> {
     Ok(tally)
 }
 
-/// The next console line, lossily as UTF-8, as the boot ROM's bytes need not be; `None` at the
-/// end of the input.
+/// The next console line, lossily as UTF-8; `None` at the end of the input.
 fn read_line(input: &mut impl BufRead) -> Result<Option<String>, Error> {
     let mut line = Vec::new();
     let read = input

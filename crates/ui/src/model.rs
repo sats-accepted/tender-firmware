@@ -93,7 +93,7 @@ impl Model {
     }
 
     /// The model after `report` at `now`. A running report keeps the running screen; any other
-    /// leaves it, as the receive screen exists only while the node runs.
+    /// leaves it.
     #[must_use]
     pub fn reported(self, report: Report, now: Time) -> Self {
         let screen = match self.phase {
@@ -138,7 +138,7 @@ pub enum Network {
 }
 
 impl Network {
-    /// Its segwit addresses' human-readable part: mutinynet is a signet.
+    /// Its segwit addresses' human-readable part: mutinynet is a signet (specs 00, 01 Evidence).
     pub const fn hrp(self) -> Hrp {
         match self {
             Self::Mutinynet => hrp::TB,

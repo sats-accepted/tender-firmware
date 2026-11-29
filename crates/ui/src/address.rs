@@ -14,9 +14,6 @@ pub struct Address(String);
 
 impl Address {
     /// Parses `address` as a segwit address on `network`.
-    ///
-    /// # Errors
-    /// When it is not a segwit address, or is one for another network.
     pub fn new(address: &str, network: Network) -> Result<Self, ParseAddressError> {
         let owned = || address.to_owned();
         let segwit = SegwitHrpstring::new(address).map_err(|cause| ParseAddressError::Segwit {

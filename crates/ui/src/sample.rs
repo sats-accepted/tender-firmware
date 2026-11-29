@@ -101,9 +101,6 @@ pub fn samples() -> [Sample; 9] {
 }
 
 /// The receive screen's sample: BIP 321's example testnet address.
-///
-/// # Errors
-/// Only if the address no longer parses.
 pub fn address() -> Result<Address, NoAddress> {
     Address::new("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", NETWORK).map_err(NoAddress::Invalid)
 }

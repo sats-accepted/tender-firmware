@@ -154,7 +154,8 @@ mod tests {
         let [first, second, ..] = bytes.as_slice() else {
             return Err("fewer than two bytes".into());
         };
-        // The mode indicator's 4 bits, then a 9-bit character count, as versions 1 to 9 have.
+        // The mode indicator's 4 bits, then a 9-bit character count, as versions 1 to 9 have
+        // (qrcode 0.15.0 `src/types.rs`, `Mode::length_bits_count`).
         let header = (
             first >> 4,
             (u16::from(first & 0x0F) << 5) | u16::from(second >> 3),
@@ -190,7 +191,7 @@ mod tests {
     #[test]
     fn the_longest_address_fits_whole_between_its_code_and_the_button() -> Result<(), Box<dyn Error>>
     {
-        // Segwit's longest program, 40 bytes.
+        // Segwit's longest program, 40 bytes (spec 01, Evidence).
         let longest = segwit::encode(Network::Mutinynet.hrp(), VERSION_1, &[0; 40])?;
         let longest = Address::new(&longest, Network::Mutinynet)?;
         assert_eq!(longest.as_ref().len(), 74);

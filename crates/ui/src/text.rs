@@ -26,8 +26,7 @@ pub fn fitting<'a>(
 }
 
 /// `text` broken at spaces into lines of at most `columns` characters, words longer than a line
-/// split, and cut to `rows` lines, the last ending in "..." when something was cut. Stops
-/// wrapping once it has more lines than it returns.
+/// split, and cut to `rows` lines, the last ending in "..." when something was cut.
 pub fn wrap(text: &str, columns: usize, rows: usize) -> Vec<String> {
     if columns == 0 {
         return Vec::new();

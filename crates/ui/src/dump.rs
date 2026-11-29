@@ -9,7 +9,7 @@ use embedded_graphics::pixelcolor::raw::{RawData, RawU16};
 
 use crate::frame::{Frame, PIXELS};
 
-/// Every line of a dump starts with this, so the decoder can pick them out of a log.
+/// Every line of a dump starts with this.
 const PREFIX: &str = "EMLIT-FRAME ";
 const BEGIN: &str = "BEGIN";
 const END: &str = "END";

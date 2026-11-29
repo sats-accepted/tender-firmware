@@ -18,18 +18,18 @@ const CLOCK: Duration = Duration::from_millis(2_690);
 const NODE: Duration = Duration::from_millis(11_730);
 /// From the node's start to its first wallet sync, peers connected.
 const FIRST_SYNC: Duration = Duration::from_millis(6_460);
-/// Between wallet syncs: ldk-node's floor, not its default of 80 s, so a payment shows soon.
+/// Between wallet syncs: ldk-node's floor (spec 01, Evidence).
 const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 /// `new_address` with VSS up.
 const NEW_ADDRESS: Duration = Duration::from_millis(270);
-/// A write to an unreachable VSS, before it fails: `VssStore`'s retries.
+/// A write to an unreachable VSS, before it fails: `VssStore`'s retries (spec 01, Evidence).
 const VSS_DOWN: Duration = Duration::from_secs(165);
 const PEERS: usize = 2;
 /// What the wallet holds once synced.
 const HELD: Sats = Sats(30_000);
 /// The payment to the first address handed out, and when after the handing out it is seen and
-/// confirmed: chosen, as the payer sets them. Confirming a sync interval later means some sync
-/// always shows it unconfirmed.
+/// confirmed (spec 01, Evidence). Confirming a sync interval later means some sync always shows
+/// it unconfirmed.
 const PAYMENT: Sats = Sats(10_000);
 const PAID: Duration = Duration::from_secs(5);
 const CONFIRMED: Duration = SYNC_INTERVAL;
@@ -116,7 +116,7 @@ impl Fake {
     }
 
     /// The fake once the UI asks for `request` at `elapsed` since boot. A request while one is
-    /// out is the same request, and one before the node runs goes unanswered, as no node takes it.
+    /// out is the same request, and one before the node runs goes unanswered.
     #[must_use]
     pub fn asked(self, request: Request, elapsed: Duration) -> Self {
         let Request::Address = request;
@@ -215,7 +215,7 @@ impl Fake {
         Readings {
             peers: PEERS,
             // ldk-node counts a payment from another wallet in the total while unconfirmed,
-            // and in spendable only once confirmed.
+            // and in spendable only once confirmed (spec 01, Evidence).
             spendable: with(HELD, seen(PAID + CONFIRMED)),
             synced: Some(Time(self.boot.0 + synced)),
             total: with(HELD, seen(PAID)),

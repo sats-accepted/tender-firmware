@@ -32,7 +32,7 @@ pub enum Request {
     Address,
 }
 
-/// The backer's answer to a [`Request`], or why it has none, as the screen shows it.
+/// The backer's answer to a [`Request`], or why it has none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
     Address(Result<Address, NoAddress>),
@@ -50,8 +50,7 @@ pub enum NoAddress {
     Unsent(#[source] Unsent),
 }
 
-/// Requests of one kind the queue to the backer holds at once, as the core waits for one at a
-/// time; answers have as much room.
+/// Requests of one kind the queue to the backer holds at once; answers have as much room.
 pub const ROOM: usize = 1;
 
 /// Why something sent across the boundary, a request or an answer, did not cross it.
