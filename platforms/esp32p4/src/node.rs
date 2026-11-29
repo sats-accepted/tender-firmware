@@ -4,12 +4,13 @@ use core::convert::Infallible;
 use core::str::FromStr;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use emlit_ui::{Answer, NoAddress, Readings, Report, Request, Sats, Time, chain};
 
 use esp_idf_svc::io::vfs::MountedEventfs;
-use esp_idf_svc::sys::EspError;
+use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use ldk_node::bip39::{self, Mnemonic};
 use ldk_node::bitcoin::Network;
 use ldk_node::bitcoin::secp256k1::{self, PublicKey};
@@ -205,10 +206,13 @@ pub fn run(
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     // tokio's threads, started from here, take this config; the node thread's own comes back after.
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
+    let node_started = NodeStarted::default();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
         .max_blocking_threads(BLOCKING_THREADS)
         .thread_stack_size(WORKER_STACK)
+        .on_thread_start(node_started.hook())
+        .on_thread_unpark(node_started.hook())
         .enable_all()
         .build()
         .map_err(Error::Runtime)?;
@@ -241,6 +245,8 @@ pub fn run(
     if !started() {
         return Err(Error::Halted);
     }
+    node_started.set();
+    share_core_with_idle();
 
     let node = Arc::new(node);
     if let Err(error) = start_gossip(Arc::clone(&node), peers) {
@@ -301,6 +307,7 @@ fn start_gossip(node: Arc<Node>, peers: Vec<Peer>) -> Result<(), NoGossip> {
     std::thread::Builder::new()
         .stack_size(GOSSIP_STACK)
         .spawn(move || {
+            share_core_with_idle();
             loop {
                 connect_gossip_peers(&node, &peers);
                 log_status(&node);
@@ -309,6 +316,36 @@ fn start_gossip(node: Arc<Node>, peers: Vec<Peer>) -> Result<(), NoGossip> {
         })
         .map_err(NoGossip::Spawn)?;
     Ok(())
+}
+
+#[derive(Default)]
+struct NodeStarted(Arc<AtomicBool>);
+
+impl NodeStarted {
+    fn set(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Lowers the calling thread on every call that reads the flag set; repeats change nothing.
+    fn hook(&self) -> impl Fn() + Send + Sync + 'static {
+        let started = Arc::clone(&self.0);
+        move || {
+            if started.load(Ordering::Relaxed) {
+                share_core_with_idle();
+            }
+        }
+    }
+}
+
+/// Moves the calling thread to `ESP_TASK_PRIO_MIN`, the idle tasks' (spec 00, Constraints).
+fn share_core_with_idle() {
+    // Moving priority 0 into ThreadSpawnConfiguration panics, and ESP-IDF would read it as unset
+    // (esp-idf-hal 0.47.0 `src/task.rs:451`, ESP-IDF v5.5.2 `components/pthread/pthread.c:336`).
+    // SAFETY: a null handle names the calling task, and the minimum is a valid priority.
+    #[allow(unsafe_code)]
+    unsafe {
+        vTaskPrioritySet(core::ptr::null_mut(), ESP_TASK_PRIO_MIN);
+    }
 }
 
 fn connected(node: &Node) -> usize {

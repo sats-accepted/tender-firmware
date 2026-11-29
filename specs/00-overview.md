@@ -213,6 +213,18 @@ Once the node runs, a dropped link is rejoined without a restart.
 - A found route takes about 0.7 s at the median; the slowest of a
   1,000-payment sample, a failed one, took 2.6 s. Routing back to back starves
   an idle task, which the task watchdog expects to run within 5 s.
+- Once the node has started, the thread calling into it and the gossip
+  thread run at FreeRTOS's idle priority, 0, as do tokio's workers from their
+  next unpark and the blocking threads tokio starts from then on. A busy one
+  shares its core with the idle task the task watchdog watches, and every
+  task above 0 outranks it. Until then they run at ESP-IDF's pthread
+  default, 5, as at 0 the node takes 3 to 7 s longer to build and start.
+  ldk-node's own threads, VssStore's runtime among them, stay at 5, as does
+  a blocking thread tokio started before, until its next unpark as a
+  worker or its exit. Each thread lowers itself: ESP-IDF's pthread spawn
+  configuration cannot carry priority 0. A thread at 5 waiting on one at 0,
+  on a std `RwLock` it holds or for a tokio task's result, waits as long as
+  tasks above 0 keep both cores busy.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
 - Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf`.
 - Threads that run ldk-node keep their stacks in PSRAM: about 100 KB for the
@@ -552,6 +564,51 @@ Once the node runs, a dropped link is rejoined without a restart.
   verifying the gossip's signatures is what keeps the core busy is inferred.
   With 96 KiB tokio stacks, LDK's peer handler overflowed one, with a single
   frame of over 40 KB. Checked 2026-11-19: the board's console.
+- On a fresh VSS store, with the node's threads at priority 5, the gossip
+  catch-up trips the task watchdog six times in each of two runs, every 5 s
+  from 29.6 to 54.6 s after boot, each naming CPU 0's idle task with tokio's
+  worker running on CPU 0, and the graph holds its final 260 nodes and 669
+  channels 31 to 41 s after the node starts; ldk-node builds in 3.1 and 3.05 s
+  and starts in 3.2 and 3.7 s. With them at 0 from their start, it trips none
+  in two runs of 330 and 365 s, the graph takes 52 to 73 s, and ldk-node
+  builds in 5.4 and 6.9 s and starts in 4.8 and 6.5 s. With the calling thread
+  lowered only after the start and tokio's still at 0 from theirs, in one run,
+  it trips none in 490 s, builds in 3.4 s and starts in 6.75 s. With tokio's
+  threads lowered only after it too, it trips none in two runs of 628 and
+  515 s, builds in 2.98 and 3.11 s and starts in 2.92 and 4.71 s, 20.5 and
+  25.0 s after boot, holds 260 nodes and 672 channels 62 to 72 s after the
+  start in the run that logged its graph every 10 s, and internal RAM falls at
+  worst to 341,243 B free. The screen's spinner and UI looked smooth at 5 and
+  at 0 from the start. ESP-IDF's idle task, given its turn, halts its core
+  until the next interrupt, and does not yield within its tick; that a busy
+  thread at 0 therefore gets about half its core, as the catch-up's doubling
+  fits, is inferred. Routing at 0 is unmeasured. Checked 2026-11-30:
+  `just run`, the board's console, with the store id changed in local builds.
+- ESP-IDF v5.5.2's FreeRTOS time-slices ready tasks of equal priority on each
+  core, best effort, as a core skips a task pinned to the other. Its
+  `pthread_create` takes a configured priority of 0 as unset and uses
+  `CONFIG_PTHREAD_TASK_PRIO_DEFAULT`, 5; esp-idf-hal's
+  `ThreadSpawnConfiguration::set` panics on a priority below 1;
+  `vTaskPrioritySet` takes 0, and changes nothing when the base priority is
+  already the one asked for. std's `RwLock` on ESP-IDF is its queue lock,
+  without priority inheritance; its `Mutex` is a pthread mutex, a FreeRTOS
+  mutex, which has it. tokio calls `on_thread_unpark` on its workers only, and
+  `on_thread_start` on its blocking threads too. Checked 2026-11-30: ESP-IDF
+  v5.5.2 `components/freertos/config/include/freertos/FreeRTOSConfig.h:94`
+  (`configUSE_TIME_SLICING`),
+  `components/freertos/FreeRTOS-Kernel/tasks.c:3373` (core 0),
+  `components/freertos/esp_additions/freertos_tasks_c_additions.h:105`
+  (core 1), `docs/en/api-reference/system/freertos_idf.rst` (Best Effort Round
+  Robin), `components/esp_system/freertos_hooks.c:57`
+  (`esp_cpu_wait_for_intr`, without `CONFIG_PM_ENABLE`), `FreeRTOSConfig.h:96`
+  (`configIDLE_SHOULD_YIELD` 0), `components/pthread/pthread.c:336`;
+  esp-idf-hal 0.47.0 `src/task.rs:451`; ESP-IDF v5.5.2 `tasks.c`
+  (`vTaskPrioritySet`) and `components/pthread/pthread.c:650`
+  (`xSemaphoreCreateMutex`); std on the pinned nightly
+  `library/std/src/sys/sync/rwlock/mod.rs:19`,
+  `library/std/src/sys/sync/mutex/mod.rs`; tokio 1.54.1
+  `src/runtime/scheduler/multi_thread/worker.rs:864`,
+  `src/runtime/blocking/pool.rs:758`.
 - std on ESP-IDF sets no stack size for a thread spawned without one unless
   `RUST_MIN_STACK` names one, read once at the first such spawn, but it still
   initializes the thread's attributes, and ESP-IDF takes the attributes' size,
