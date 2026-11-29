@@ -35,7 +35,7 @@ candidate ldk-node builds on) that lets the caller size the graph, boxes those
 messages and the node announcement, and drops the x86-64 cache-line alignment
 of the graph's entries under a `compact-graph` feature. The graph is then 8 MB
 empty on the board. The fork also counts lightning-net-tokio's connections
-with a mutex, as the target has no 64-bit atomics.
+with a mutex on targets without 64-bit atomics, such as the board's.
 
 **Rejected: plain LDK as the node's base.** Plain LDK leaves the integration
 to the caller: persistence order, event handling, sweeping, the on-chain
@@ -488,8 +488,8 @@ Once the node runs, a dropped link is rejoined without a restart.
   `src/config.rs`, `src/gossip.rs`; the console.
 - ring 0.17.14's C code identifies a 32-bit target by `__ILP32__`, which the
   ESP RISC-V GCC 14.2 does not define, and stops with "Unknown target CPU";
-  lightning-net-tokio counts connections with an `AtomicU64`, which the target
-  lacks. Checked 2026-11-17: ring `include/ring-core/target.h`;
+  upstream lightning-net-tokio counts connections with an `AtomicU64`, which
+  the target lacks. Checked 2026-11-17: ring `include/ring-core/target.h`;
   `riscv32-esp-elf-gcc -dM -E`; the build.
 - On espidf, mio's waker is an eventfd, created with `eventfd(0, 0)`, so
   tokio's I/O driver needs ESP-IDF's eventfd VFS, which esp-idf-svc registers
@@ -579,9 +579,13 @@ Once the node runs, a dropped link is rejoined without a restart.
   backoff, so each attempt was refused rather than timed out, which is
   inferred. Checked 2026-11-24: `just monitor`; the board's console.
 - Upstream VssStore numbers its writes from an `AtomicU64`, which
-  `riscv32imafc-esp-espidf` lacks; the ldk-node fork's c622b2c uses a
-  `Mutex<u64>` instead. Checked 2026-11-24: ldk-node `src/io/vss_store.rs`
-  (fork 349779e, c622b2c); the firmware build.
+  `riscv32imafc-esp-espidf` lacks; the ldk-node fork's bd9ed91 uses a
+  `Mutex<u64>` instead only where `target_has_atomic = "64"` does not hold,
+  as the rust-lightning fork's 3ec4cc1 does for lightning-net-tokio.
+  Checked 2026-11-29: ldk-node `src/io/vss_store.rs` (fork bd9ed91);
+  rust-lightning `lightning-net-tokio/src/lib.rs` (fork 3ec4cc1); rustc
+  1.101.0-nightly b6eeb93c9 `--print cfg --target riscv32imafc-esp-espidf`;
+  `just check`, which lints the firmware for the device.
 - ldk-node's `build_with_vss_store` authenticates with VSS's signature
   scheme, which vss-server applies when no JWT key is configured; that scheme
   "isolates storage by public key, but does not decide who may create a new
