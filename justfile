@@ -195,9 +195,6 @@ wt-rm branch:
     case "$branch" in *..*|-*) echo "invalid branch name: $branch" >&2; exit 1;; esac
     main="$(git rev-parse --path-format=absolute --git-common-dir)"; main="${main%/.git}"
     dir="$main/.worktrees/$branch"
-    for f in {{wt_links}}; do
-        if [ -L "$dir/$f" ]; then rm "$dir/$f"; fi
-    done
     git worktree remove "$dir"
     echo "removed worktree $dir"
     if git branch -d "$branch" 2> /dev/null; then
