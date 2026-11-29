@@ -119,10 +119,11 @@ nothing and would make desktop and device measurements incomparable.
 
 Owns: keys and signing, channel state, peer connections, route computation.
 
-Does not own: the Bitcoin chain. Chain data comes from a remote source, still
-to be chosen. During development it does not own durable storage either: a
-VSS server holds the node's state, which the node encrypts with keys derived
-from its seed.
+Does not own: the Bitcoin chain. During development chain data comes from a
+Fulcrum server the developer runs on mutinynet, over the Electrum protocol on
+plain TCP, as VSS is reached over plain HTTP. During development it does not
+own durable storage either: a VSS server holds the node's state, which the node
+encrypts with keys derived from its seed.
 
 Assumes: ESP-IDF and FreeRTOS underneath, the C6 running ESP-Hosted slave
 firmware, a 2.4 GHz network in reach. On mainnet an RGS server supplies the
@@ -147,6 +148,27 @@ being broadcast; that the node would broadcast it is inferred. One board runs
 on a seed at a time: VssStore writes every key unconditionally, the last
 write winning, so two boards on one seed overwrite each other's channel
 monitors (inferred to end the same way).
+
+During development the Fulcrum server and the network between them are trusted
+with chain data. Requests and answers go unencrypted. The node checks that a
+transaction the server reports confirmed sits in a block header the server
+supplied, but not those headers themselves, and nothing makes the server report
+everything, so the server, or anyone on that network, can hide or delay a
+transaction, its confirmation or a block, and can drop what the node
+broadcasts. A revoked commitment the peer broadcasts is such a transaction: the
+node can take the peer's output of it at once, but once that output's delay
+runs out, the `to_self_delay` the node set for its peer counted from the
+commitment's confirmation, the peer can spend it first. A hidden block or
+confirmation also costs HTLCs: one the node was offered and holds the preimage
+for must be claimed on-chain before the peer can time it out at its
+`cltv_expiry`, and one the node offered must be timed out on-chain before it
+can fail back the incoming HTLC it forwarded, which must happen before that one
+expires (Evidence; the last deadline inferred). The server also learns, tied to
+the node's network address, every script the node watches (each address the
+wallet has revealed, on a full scan the ones past those on each of its two
+keychains, until 20 unused in a row, up to 24 of those, and each channel's
+outputs), every transaction it fetches, and every transaction it broadcasts, as
+the node's own.
 
 ## Failure Modes
 
@@ -697,6 +719,130 @@ Once the node runs, a dropped link is rejoined without a restart.
   Checked 2026-11-20: LDK `lightning/src/util/persist.rs` (fork 3c64e4b);
   ldk-node `src/lib.rs` (fork 349779e); `rustc --print target-spec-json`;
   ESP-IDF v5.5.2 `components/esp_system/Kconfig`.
+- BOLT 2, The `open_channel` Message: "`to_self_delay` is the number of blocks
+  that the other node's to-self outputs must be delayed, using
+  `OP_CHECKSEQUENCEVERIFY` delays; this is how long it will have to wait in
+  case of breakdown before redeeming its own funds". BOLT 3, `to_local` Output:
+  it "must be timelocked using `OP_CHECKSEQUENCEVERIFY`. It can be claimed,
+  without delay, by the other party if they know the revocation private key",
+  and its owner spends it "with `nSequence` field set to `to_self_delay` (which
+  can only be valid after that duration has passed)". BOLT 5, Requirements: a
+  node "MUST monitor the blockchain for transactions that spend any output that
+  is NOT *irrevocably resolved*". BOLT 5, HTLC Output Handling: an HTLC output
+  "has *timed out* once the height of the latest block is equal to or greater
+  than the HTLC `cltv_expiry`" (Local Commitment sections; the Remote
+  Commitment ones say "depth of the latest block"); of a remote offer, "it's
+  the remote node's responsibility to spend the HTLC output once it's timed
+  out"; and, in the Local Offers Rationale, where an output can be both claimed
+  and timed out, "it is the responsibility of the recipient to spend it before
+  this occurs", and "The local HTLC-timeout transaction needs to be used to
+  time out the HTLC (to prevent the remote node fulfilling it and claiming the
+  funds) before the local node can back-fail any corresponding incoming HTLC".
+  Checked 2026-11-29: bkb, BOLT 2, BOLT 3 and BOLT 5.
+- Electrum clients look a script up by its script hash, the SHA-256 of its
+  scriptPubKey. BDK's incremental sync asks for the history of every script the
+  wallet has revealed; a full scan also walks past them, on each of the
+  wallet's two keychains (external and internal), until 20
+  (`full_scan_stop_gap` by default) unused ones in a row. It asks in batches of
+  5 (`BDK_ELECTRUM_CLIENT_BATCH_SIZE`), checking the gap script by script only
+  once a batch has been answered, so up to 24 unrevealed scripts per keychain
+  reach the server. LDK's Electrum sync asks for the scripts of the outputs and
+  transactions LDK registers, then fetches those transactions. Both check a
+  confirmed transaction's Merkle proof against the header the server sends;
+  neither checks the header itself, and that nothing else the node runs does is
+  inferred. That the server, indexing every script with history, can map such a
+  hash back to its address is inferred. Checked 2026-11-29: Electrum protocol
+  docs `docs/protocol-basics.rst`, Script Hashes (spesmilo/electrum-protocol
+  b3db795b3e); bdk_electrum 0.24.1 `src/bdk_electrum_client.rs` (`full_scan`,
+  `populate_with_spks`, `batch_script_get_history`, `validate_merkle_proof`);
+  ldk-node `src/wallet/mod.rs` (`get_full_scan_request`), `src/builder.rs`,
+  `src/chain/electrum.rs`, `src/config.rs` (fork 6c0cd1a); rust-lightning
+  `lightning-transaction-sync/src/electrum.rs` (fork 3ec4cc1).
+- ldk-node builds the node without contacting the Electrum server. Starting it
+  connects through electrum-client's `Client::from_config`, which tries once,
+  so a refused connection fails the start at once and an unanswered one after
+  the connect timeout of 10 s (`SyncTimeoutsConfig::per_request_timeout_secs`
+  by default). The start also fails if the first fee update or Lightning wallet
+  sync does. A later call gets four attempts (`ELECTRUM_CLIENT_NUM_RETRIES` is
+  3), each reconnect counting as one: after a failure the client sleeps 2, 4
+  and 8 s between reconnects and sends the call again only once one succeeds.
+  Each write and each read waits at most the same 10 s, and so does a connect
+  to one address (a host name with several splits it among them). A silent
+  server holds one call for 54 s, the call's read, then each reconnect's
+  connect or, if the connection is accepted, its `server.version` read, with
+  the sleeps between, and for up to 84 s when each connect is accepted only
+  near its timeout. A write that stalls adds to that, and so, for a host name,
+  does its lookup, which electrum-client's timeout does not bound; a call
+  queued behind another's reconnects holds its thread for longer. The 10 s
+  bounds each read, not the call: a server that keeps sending other lines,
+  notifications among them, holds a call without bound. These durations are
+  computed from the code, with std's socket timeouts taken to hold on ESP-IDF's
+  lwIP, and not yet measured on the board. A background sync or fee update that
+  fails is logged and runs again at its next interval: 30 s for the Lightning
+  wallet, 80 s on-chain, 10 minutes for fees. Checked 2026-11-29: ldk-node
+  `src/chain/electrum.rs`, `src/chain/mod.rs`, `src/lib.rs` (`start_inner`),
+  `src/config.rs` (fork 6c0cd1a); electrum-client 0.25.2 `src/client.rs`
+  (`impl_inner_call`, `ClientType::from_config`), `src/raw_client.rs`
+  (`connect_with_total_timeout`, `_reader_thread`).
+- electrum-client 0.25.2 asks for protocol 1.4 to 1.6, and "the server should
+  use the highest protocol version both support". Fulcrum v2.1.0 and v2.1.4
+  serve 1.4 to 1.6, and v2.0.0 serves 1.4 to 1.5.3. Observed on the developer's
+  server, which runs v2.1.4: it answered `server.version("emlit-check", ["1.4",
+  "1.6"])` with `["Fulcrum 2.1.4", "1.6"]`, and `server.features` with
+  mutinynet's block 0 as `genesis_hash` and `broadcast_package` true. ldk-node
+  needs 1.6 only for zero-fee commitments: when its config enables them, off by
+  default, or when the node already has a channel that uses them, its start
+  fails on a server below 1.6. Checked 2026-11-29: electrum-client 0.25.2
+  `src/raw_client.rs` (`PROTOCOL_VERSION_MIN`, `PROTOCOL_VERSION_MAX`);
+  Electrum protocol docs `docs/protocol-methods.rst`, server.version
+  (b3db795b3e); Fulcrum `src/ServerMisc.h` at v2.1.0 and v2.1.4,
+  `src/ServerMisc.cpp` at v2.0.0; those two requests, sent from the development
+  machine; ldk-node `src/chain/electrum.rs`
+  (`BROADCAST_PACKAGE_MIN_PROTOCOL_VERSION`), `src/lib.rs` (`start_inner`),
+  `src/config.rs` (fork 6c0cd1a).
+- ldk-node runs a full scan only on an on-chain sync with no
+  `latest_onchain_wallet_sync_timestamp` in the node's stored metrics, or with
+  `force_wallet_full_scan` set, over Esplora and Electrum alike; a node that
+  synced over Esplora has the timestamp, so its first sync over Electrum is
+  incremental. The wallet's stored state, its descriptors, network, local
+  chain, transaction graph, indexer and address pool, names blocks and
+  transactions, not the source that served them; that nothing else ldk-node
+  or LDK stores depends on the source is inferred from the store's keys.
+  Checked 2026-11-29: ldk-node `src/chain/electrum.rs`
+  (`sync_onchain_wallet_inner`), `src/chain/esplora.rs`, `src/io/mod.rs`
+  (fork 6c0cd1a).
+- The first connection runs on the thread that starts the node; every Electrum
+  call after it runs on the node's tokio runtime through `spawn_blocking`, and
+  a timeout that gives up on one leaves its thread running until the call
+  returns. The fee update and each broadcast give up after 10 s, the Lightning
+  wallet sync after 30 s and the on-chain sync after 60 s. VssStore's requests
+  run on a runtime of its own (`StoreRuntime`, with as many blocking threads as
+  its two workers), so Electrum calls cannot take its threads. One loop runs
+  the background on-chain sync, Lightning wallet sync and fee update, each to
+  its end or its timeout before the next; broadcasts run apart from it. LDK's
+  Electrum sync holds a lock for its whole run, so a sync started while an
+  abandoned one runs waits on its thread. ldk-node's `Runtime::block_on` enters
+  `block_in_place`, which hands the worker it is called on to a new thread from
+  the same blocking pool, and a task spawned on a full pool waits in its queue.
+  Inferred, not measured: a server that answers within those timeouts leaves no
+  call abandoned, so the pool holds only calls in progress, and a `block_on` on
+  a worker that makes Electrum calls takes one thread for the handoff and one
+  for each call. One that answers each request within 10 s but finishes a sync
+  past its timeout, or a silent one, which holds each call for 54 s or more,
+  leaves the fee update, the Lightning wallet sync and every broadcast
+  abandoned at each try, and the on-chain sync too once it queues behind one of
+  those or its connects are slow enough to pass its 60 s, so abandoned calls
+  can fill the pool. A `block_on` on the node's one worker then queues its
+  handoff, and every task on the node's runtime, peer messages and events among
+  them, waits until one of those calls returns. Checked 2026-11-29: ldk-node
+  `src/chain/electrum.rs`, `src/chain/mod.rs` (`start_tx_based_sync_loop`),
+  `src/config.rs` (`SyncTimeoutsConfig`), `src/lib.rs` (`start_inner`),
+  `src/runtime.rs` (`block_on`, `StoreRuntime`), `src/io/vss_store.rs` (fork
+  6c0cd1a); rust-lightning `lightning-transaction-sync/src/electrum.rs`
+  (`sync`, fork 3ec4cc1); tokio 1.54.1
+  `src/runtime/scheduler/multi_thread/worker.rs` (`block_in_place`),
+  `src/runtime/blocking/pool.rs` (`spawn_task`), `src/task/blocking.rs` ("tasks
+  spawned using `spawn_blocking` cannot be aborted").
 
 ## Open Questions
 
@@ -721,8 +867,12 @@ Once the node runs, a dropped link is rejoined without a restart.
 - **Snapshot download:** 9 to 68 s over the internet. Window scaling needs
   lwIP's buffers in PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`). Settled if
   the node fetches snapshots often enough for it to matter.
-- **Chain source:** Esplora, Electrum, or a bitcoind the owner runs. Settled
-  by what the device can afford in bandwidth and TLS.
+- **Chain source on mainnet:** a public Electrum endpoint over TLS, in place of
+  the developer's server on plain TCP; whether to trust that one server, which
+  can hide a revoked commitment or let an HTLC deadline pass (Boundaries), or
+  check what it says against others; and what Electrum's polling costs the
+  device in bandwidth, against Esplora's, neither of them measured. Settled
+  once the services are public.
 - **Storage on mainnet:** channel state on the microSD card (for flash wear),
   in wear-levelled flash, or in VSS behind a copy on the device, as LDK
   anticipates for remote backups. VSS alone, as in development, is unsafe for
