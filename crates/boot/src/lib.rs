@@ -39,7 +39,7 @@ pub fn after<E>(stored: u8, reset: Reset, error: E) -> Next<E> {
     }
 }
 
-/// How far a boot has got, as the boot, the node and the deadline see it.
+/// How far a boot has got.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Booting,
