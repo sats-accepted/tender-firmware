@@ -1,6 +1,6 @@
-//! Spec 00, route computation: the workload the desktop benchmark and
-//! the device both run. Loads a Rapid Gossip Sync snapshot into LDK's network
-//! graph and routes a fixed sample of payments; measuring is the caller's.
+//! Spec 00, Constraints: the routing workload behind the graph's and routes' measurements. Loads
+//! a Rapid Gossip Sync snapshot into LDK's network graph and routes a fixed sample of payments;
+//! measuring is the caller's.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, btree_map};
@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, btree_map};
 use lightning::bitcoin::Network;
 use lightning::bitcoin::hashes::{Hash, sha256};
 use lightning::bitcoin::secp256k1::PublicKey;
+use lightning::ln::channelmanager::MIN_FINAL_CLTV_EXPIRY_DELTA;
 pub use lightning::routing::gossip::{ChannelInfo, NodeInfo};
 use lightning::routing::gossip::{NetworkGraph, ReadOnlyNetworkGraph};
 use lightning::routing::router::{PaymentParameters, Route, RouteParameters, find_route};
@@ -18,24 +19,19 @@ use lightning::util::logger::{Level, Logger, Record};
 pub use lightning_rapid_gossip_sync::GraphSyncError;
 use lightning_rapid_gossip_sync::RapidGossipSync;
 
-/// Room for the public network (4,204 nodes, 24,403 channels on 2026-11-15) before regrowing.
+/// Room for the public network before the graph's tables regrow (spec 00, Evidence).
 const NODE_CAPACITY: usize = 5_000;
 const CHANNEL_CAPACITY: usize = 25_000;
 
-/// Payers need enough channels for a route to have somewhere to start.
 const MIN_PAYER_CHANNELS: usize = 8;
 
-/// The sample's size and seed, which both platforms route.
+/// Changing either invalidates the route counts and times spec 00's Evidence records.
 const PAYMENTS: usize = 1000;
 const SEED: u64 = 1;
 
-/// Amounts cycled through the sample: 1k, 100k and 1M sats.
 const AMOUNTS_MSAT: [u64; 3] = [1_000_000, 100_000_000, 1_000_000_000];
 
-/// The payee's final CLTV delta, LDK's minimum.
-const FINAL_CLTV_EXPIRY_DELTA: u32 = 18;
-
-/// Passes LDK's warnings and errors on to `log`; its traces would swamp the timings.
+/// Passes LDK's warnings and errors on to `log`.
 pub struct LdkLog;
 
 impl Logger for LdkLog {
@@ -53,14 +49,13 @@ static LDK_LOG: LdkLog = LdkLog;
 pub type Graph = NetworkGraph<&'static LdkLog>;
 pub type Scorer<'g> = ProbabilisticScorer<&'g Graph, &'static LdkLog>;
 
-/// One payment to route.
 pub struct Payment {
     pub amount_msat: u64,
     pub payee: PublicKey,
     pub payer: PublicKey,
 }
 
-/// The snapshot's sha256, which results cite: the server keeps only the current one.
+/// The snapshot's sha256.
 pub fn snapshot_id(snapshot: &[u8]) -> impl core::fmt::Display {
     sha256::Hash::hash(snapshot)
 }
@@ -71,15 +66,11 @@ pub fn graph() -> Graph {
 }
 
 /// Applies a snapshot to `graph`, returning the snapshot's timestamp.
-///
-/// # Errors
-/// LDK's error when the snapshot does not parse or does not apply.
 pub fn sync(graph: &Graph, snapshot: &[u8]) -> Result<u32, GraphSyncError> {
-    // No current time: the snapshot's age is not under test, and the device has no clock yet.
+    // A current time makes RGS refuse a snapshot over two weeks old (spec 00, Evidence).
     RapidGossipSync::new(graph, &LDK_LOG).update_network_graph_no_std(snapshot, None)
 }
 
-/// LDK's default probabilistic scorer over `graph`.
 pub fn scorer(graph: &Graph) -> Scorer<'_> {
     ProbabilisticScorer::new(
         ProbabilisticScoringDecayParameters::default(),
@@ -119,15 +110,11 @@ pub fn payments(graph: &Graph) -> Vec<Payment> {
 }
 
 /// Routes `payment` over `graph` as its payer would, with no channels of its own beyond the graph's.
-///
-/// # Errors
-/// LDK's reason when it finds no route.
 pub fn route(graph: &Graph, scorer: &Scorer<'_>, payment: &Payment) -> Result<Route, &'static str> {
     let parameters = RouteParameters::from_payment_params_and_value(
-        PaymentParameters::from_node_id(payment.payee, FINAL_CLTV_EXPIRY_DELTA),
+        PaymentParameters::from_node_id(payment.payee, MIN_FINAL_CLTV_EXPIRY_DELTA.into()),
         payment.amount_msat,
     );
-    // Fixed, so the same sample takes the same paths on every run.
     let random_seed_bytes = [0; 32];
     find_route(
         &payment.payer,
@@ -196,7 +183,6 @@ impl FromIterator<&'static str> for Failures {
     }
 }
 
-/// Route latencies, as both platforms report them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Latencies {
     pub max: Duration,
