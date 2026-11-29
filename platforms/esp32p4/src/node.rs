@@ -71,6 +71,8 @@ pub enum Error {
     },
     #[error("registering ESP-IDF's eventfd VFS with {EVENTFDS} descriptors")]
     Eventfd(#[source] EspError),
+    #[error("the node started after the boot had halted, so it is stopped again")]
+    Halted,
     #[error("parsing gossip peer address {address}")]
     PeerAddress {
         address: &'static str,
@@ -188,11 +190,17 @@ fn log_status(node: &Node) {
 }
 
 /// Starts the node and keeps it running behind `backer`, reporting its readings whenever they
-/// change and answering the UI's requests; returns only if it cannot start.
+/// change and answering the UI's requests; once it has started, stops it again if `started`
+/// returns false. Returns only if it cannot start or is stopped.
 ///
 /// # Errors
-/// When the eventfd VFS, the runtime or the node cannot be set up or started.
-pub fn run(Provision { keys, vss_url }: Provision, backer: &Backer) -> Result<Infallible, Error> {
+/// When the eventfd VFS, the runtime or the node cannot be set up or started, or when `started`
+/// returns false.
+pub fn run(
+    Provision { keys, vss_url }: Provision,
+    backer: &Backer,
+    started: impl FnOnce() -> bool,
+) -> Result<Infallible, Error> {
     let peers = gossip_peers()?;
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     // tokio's threads, started from here, take this config; the node thread's own comes back after.
@@ -230,6 +238,9 @@ pub fn run(Provision { keys, vss_url }: Provision, backer: &Backer) -> Result<In
         "node {} started on mutinynet, state in VSS at {vss_url}",
         node.node_id()
     );
+    if !started() {
+        return Err(Error::Halted);
+    }
 
     let node = Arc::new(node);
     if let Err(error) = start_gossip(Arc::clone(&node), peers) {

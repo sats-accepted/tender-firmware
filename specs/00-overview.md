@@ -171,16 +171,33 @@ A boot whose station fails to start or has not reported started 15 s after the
 start call returns, fails to connect or has not associated 15 s after the
 connect call returns, or has no address 20 s after it associates, restarts the
 board, which resets the C6 with it (Evidence). 20 s is twice the longest wait
-for DHCP measured on a boot that joined. It restarts at most three times in a
-row, counted in NVS, then halts as above, saying so, and leaves the count as
-stored. The count carries only across software restarts, the board's own and
-those ESP-Hosted's host takes when the C6 stops answering over SDIO (Evidence):
-any other reset, by hand, by power or by a panic, starts it over, and a boot
-that joins clears it. If the count's NVS namespace cannot be opened or read,
-the boot logs why and joins without restarts; if a restart cannot be recorded,
-the boot halts, with that error and the join's. A restart comes before the node
-starts, so a passing Wi-Fi fault never restarts a running node. Once the node
-runs, a dropped link is rejoined without a restart.
+for DHCP measured on a boot that joined.
+
+A boot never hangs. One whose node is not running 480 s after the firmware
+started, before the screen comes up, restarts the board the same way, whatever
+step it is stuck in, or halts if it is stuck before it has read its count.
+480 s is longer than a boot takes that halts on a VSS it cannot reach: about
+60 s for the Wi-Fi bounds above with ESP-Hosted's 5 s on each of their calls to
+the C6, at most 30 s for the clock, and the node's first request to VSS, whose
+retries run out after up to about five minutes (Evidence). The node's build
+makes several requests in turn, so a VSS that stops answering partway through
+can outlast the deadline, and the boot then restarts as a late one. Once a boot
+has halted, by the deadline or otherwise, it takes no further step and shows no
+second halt, only logging it: a stuck step that returns after the halt goes no
+further, and a node that starts as the halt comes is stopped again. A halt by
+the deadline leaves Wi-Fi up until the stuck step returns, as that step holds
+it.
+
+Both restart at most three times in a row, counted together in NVS, then halt
+as above, saying so, and leave the count as stored. The count carries only
+across software restarts, the board's own and those ESP-Hosted's host takes
+when the C6 stops answering over SDIO (Evidence): any other reset, by hand, by
+power or by a panic, starts it over, and a boot whose node runs clears it. If
+the count's NVS namespace cannot be opened or read, the boot logs why and boots
+without restarts, halting where it would have restarted; if a restart cannot be
+recorded, the boot halts, with that error and the failure's. A restart comes
+before the node runs, so a passing Wi-Fi fault never restarts a running node.
+Once the node runs, a dropped link is rejoined without a restart.
 
 ## Constraints
 
@@ -316,6 +333,12 @@ runs, a dropped link is rejoined without a restart.
   `src/private/waitable.rs:87`; esp_hosted 1.4.7
   `host/drivers/rpc/wrap/rpc_wrap.c:58` and
   `host/drivers/rpc/core/rpc_core.c:782`.
+- A flash write, an NVS one among them, turns the caches off, and ESP-IDF first
+  asserts that the calling task's stack is in internal DRAM, so a thread with
+  its stack in PSRAM, as the node's, cannot write NVS. A draft that cleared the
+  boot's restart count from the node's thread failed that assert as the node
+  started, on every boot. Checked 2026-11-29: `just monitor`; ESP-IDF v5.5.2
+  `components/spi_flash/cache_utils.c:56` and `:127`.
 - Newer nightlies cannot build std for ESP-IDF after libc 0.2.191 renamed the
   `stat` fields; esp-rs pins nightly-2026-10-19. Checked 2026-11-14:
   esp-rs/esp-idf `ci.yml`.

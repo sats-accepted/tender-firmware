@@ -1,7 +1,7 @@
-//! Spec 00, Failure Modes: what a boot does after joining Wi-Fi, restarting the board on a failed
-//! join a bounded number of times in a row.
+//! Spec 00, Failure Modes: what a boot does when it fails to join Wi-Fi or to reach a running node
+//! in time, restarting the board a bounded number of times in a row.
 
-/// Restarts in a row that a boot failing to join may take before it halts instead.
+/// Restarts in a row that a failing boot may take before it halts instead.
 pub const LIMIT: u8 = 3;
 
 /// How the boot began.
@@ -13,32 +13,74 @@ pub enum Reset {
     Software,
 }
 
-/// What the boot does once its join has returned.
+/// What a boot does once it has failed.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Next<E> {
-    /// Halts on the join's error, leaving the count as stored.
+    /// Halts on the error, leaving the count as stored.
     Halt(E),
-    /// Carries on, first storing a count of zero if `clear`.
-    Joined { clear: bool },
     /// Stores `taken` as the count, then restarts the board.
     Restart { taken: u8, error: E },
 }
 
-/// What follows `join`, given the count `stored` before it, zero if none, and how the boot began.
+/// What follows `error`, given the count `stored` before it, zero if none, and how the boot began.
 /// Only a software restart carries the count over; any other reset starts it at zero.
-pub fn next<E>(stored: u8, reset: Reset, join: Result<(), E>) -> Next<E> {
+pub fn after<E>(stored: u8, reset: Reset, error: E) -> Next<E> {
     let carried = match reset {
         Reset::Other => 0,
         Reset::Software => stored,
     };
-    match join {
-        Err(error) if carried < LIMIT => Next::Restart {
+    if carried < LIMIT {
+        Next::Restart {
             taken: carried + 1,
             error,
-        },
-        Err(error) => Next::Halt(error),
-        // `stored`, not `carried`: a count left before a reset other than a software one goes too.
-        Ok(()) => Next::Joined { clear: stored != 0 },
+        }
+    } else {
+        Next::Halt(error)
+    }
+}
+
+/// How far a boot has got, as the boot, the node and the deadline see it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    Booting,
+    Halted,
+    Running,
+}
+
+/// What the deadline does once it has passed, or once the boot has left [`Phase::Booting`].
+#[derive(Debug, Eq, PartialEq)]
+pub enum Deadline<C> {
+    /// Stores a count of zero over `C`.
+    Clear(C),
+    /// Fails the boot as late, through [`after`].
+    Fail,
+    Nothing,
+}
+
+impl Phase {
+    /// Whether the boot takes another step, restarts, or shows a halt: not once it has halted.
+    pub fn goes_on(self) -> bool {
+        self != Self::Halted
+    }
+
+    /// The phase once the node starts: a halted boot stays halted.
+    #[must_use]
+    pub fn ran(self) -> Self {
+        match self {
+            Self::Booting | Self::Running => Self::Running,
+            Self::Halted => Self::Halted,
+        }
+    }
+
+    /// What the deadline does in this phase, given the count, if one was read, and its value
+    /// stored when the boot began.
+    pub fn deadline<C>(self, count: Option<(C, u8)>) -> Deadline<C> {
+        match (self, count) {
+            (Self::Booting, _) => Deadline::Fail,
+            (Self::Halted, _) | (Self::Running, None | Some((_, 0))) => Deadline::Nothing,
+            // The stored count, not the one `after` carries: one left before any other reset goes.
+            (Self::Running, Some((count, _))) => Deadline::Clear(count),
+        }
     }
 }
 
@@ -47,10 +89,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_failed_join_restarts_until_the_limit_then_halts() {
-        let after = |stored| next(stored, Reset::Software, Err(()));
+    fn a_failed_boot_restarts_until_the_limit_then_halts() {
+        let failed = |stored| after(stored, Reset::Software, ());
         assert_eq!(
-            (0..=LIMIT).map(after).collect::<Vec<_>>(),
+            (0..=LIMIT).map(failed).collect::<Vec<_>>(),
             [
                 Next::Restart {
                     taken: 1,
@@ -72,7 +114,7 @@ mod tests {
     #[test]
     fn any_reset_but_a_software_one_starts_the_count_over() {
         assert_eq!(
-            next(LIMIT, Reset::Other, Err(())),
+            after(LIMIT, Reset::Other, ()),
             Next::Restart {
                 taken: 1,
                 error: ()
@@ -81,18 +123,41 @@ mod tests {
     }
 
     #[test]
-    fn a_join_clears_a_stored_count_whatever_the_reset() {
+    fn a_halted_boot_stays_halted_when_its_node_starts() {
         assert_eq!(
-            [Reset::Other, Reset::Software].map(|reset| next::<()>(LIMIT, reset, Ok(()))),
-            [Next::Joined { clear: true }, Next::Joined { clear: true }]
+            [Phase::Booting, Phase::Halted, Phase::Running].map(Phase::ran),
+            [Phase::Running, Phase::Halted, Phase::Running]
         );
     }
 
     #[test]
-    fn a_join_with_no_count_stores_nothing() {
+    fn a_halted_boot_goes_no_further() {
         assert_eq!(
-            next::<()>(0, Reset::Software, Ok(())),
-            Next::Joined { clear: false }
+            [Phase::Booting, Phase::Halted, Phase::Running].map(Phase::goes_on),
+            [true, false, true]
+        );
+    }
+
+    #[test]
+    fn the_deadline_fails_a_boot_still_booting_and_leaves_a_halted_one() {
+        assert_eq!(
+            [
+                Phase::Booting.deadline(Some(((), LIMIT))),
+                Phase::Halted.deadline(Some(((), LIMIT)))
+            ],
+            [Deadline::Fail, Deadline::Nothing]
+        );
+    }
+
+    #[test]
+    fn a_running_node_clears_a_stored_count_and_stores_nothing_without_one() {
+        assert_eq!(
+            [
+                Phase::Running.deadline(Some(((), LIMIT))),
+                Phase::Running.deadline(Some(((), 0))),
+                Phase::Running.deadline(None::<((), u8)>)
+            ],
+            [Deadline::Clear(()), Deadline::Nothing, Deadline::Nothing]
         );
     }
 }
