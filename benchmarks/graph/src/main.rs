@@ -1,6 +1,4 @@
-//! Spec 00, route computation, on the desktop: loads a Rapid Gossip
-//! Sync snapshot, routes a fixed sample of payments, and reports the time and
-//! heap each step takes.
+//! Spec 00, Constraints: the routing workload's time and heap, measured on the desktop.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
@@ -10,7 +8,6 @@ use std::time::{Duration, Instant};
 use emlit_routing::{Directions, Failures, GraphSyncError};
 use lightning::routing::gossip::{ChannelInfo, NodeInfo};
 
-/// The system allocator, counting live bytes and their peak.
 struct Counting;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -61,7 +58,6 @@ struct Cost {
     retained: isize,
 }
 
-/// Runs `step`, measuring its `Cost`.
 fn measure<T>(step: impl FnOnce() -> T) -> (T, Cost) {
     let before = LIVE.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
@@ -116,8 +112,8 @@ fn main() -> Result<(), Error> {
     println!("snapshot timestamp: {timestamp}");
     println!("graph nodes: {}", view.nodes().len());
     println!("graph channels: {}", view.channels().len());
-    // std LDK drops updates two weeks old by the clock, and RGS dates them a week back: a
-    // snapshot loses them all after about a week, silently, and shows it here.
+    // std LDK drops updates two weeks old by the clock, and RGS dates them a week back (spec 00,
+    // Evidence).
     let directions = Directions::from(&view);
     println!("channels with both directions: {}", directions.both);
     println!("channels with one direction: {}", directions.one);
@@ -164,7 +160,6 @@ fn report(step: &str, cost: &Cost) {
     println!("{step} heap peak above start: {} B", cost.peak);
 }
 
-/// Reports p50, p95 and max over `routes`' times.
 fn latencies<'a, T: 'a>(kind: &str, routes: impl Iterator<Item = &'a (T, Cost)>) {
     let latencies: emlit_routing::Latencies = routes.map(|(_, cost)| cost.elapsed).collect();
     println!("route latency {kind} p50: {:?}", latencies.p50);
