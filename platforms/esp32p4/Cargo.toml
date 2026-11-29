@@ -41,7 +41,7 @@ emlit-boot = { path = "../../crates/boot" }
 emlit-ui = { path = "../../crates/ui" }
 esp-idf-svc = "0.53"
 ft6x36 = { version = "0.6", default-features = false }
-ldk-node = { path = "../../vendor/ldk-node", default-features = false, features = ["chain-esplora", "storage-vss"] }
+ldk-node = { path = "../../vendor/ldk-node", default-features = false, features = ["chain-electrum", "storage-vss"] }
 log = "0.4"
 mipidsi = "0.10"
 # ldk-node's TLS needs ring's RNG, which ring trusts on ESP-IDF only behind this feature.

@@ -56,9 +56,11 @@ inherits = "release"
 lto = "fat"
 codegen-units = 1
 
+[patch.crates-io]
+# Upstream electrum-client 0.25.2 does not build for the device (spec 00, Evidence).
+electrum-client = { git = "https://github.com/amackillop/rust-electrum-client", rev = "3715872487cfe7c2e702b2fed1fa7803755c0c22" }
 # LDK with emlit's patches for a graph that fits on a device; branch emlit-0.3 of
 # https://github.com/amackillop/rust-lightning, on v0.3-rc3.
-[patch.crates-io]
 lightning = { path = "vendor/rust-lightning/lightning" }
 lightning-rapid-gossip-sync = { path = "vendor/rust-lightning/lightning-rapid-gossip-sync" }
 

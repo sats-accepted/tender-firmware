@@ -25,6 +25,8 @@ use emlit_esp32p4::{heap, psram};
 const SEED_PHRASE: Option<&str> = non_empty(option_env!("EMLIT_SEED_PHRASE"));
 /// The VSS server holding the node's state, compiled in from the build environment.
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
+/// The Electrum server for the node's chain data, compiled in from the build environment.
+const ELECTRUM_URL: Option<&str> = non_empty(option_env!("EMLIT_ELECTRUM_URL"));
 /// Separates the node's state from anything else stored under the same seed.
 const STORE_ID: &str = "emlit";
 
@@ -32,7 +34,6 @@ const STORE_ID: &str = "emlit";
 const NETWORK: Network = Network::Signet;
 /// [`NETWORK`] as the screen names it.
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
-const ESPLORA: &str = "https://mutinynet.com/api";
 /// mutinynet's best-connected clearnet nodes, whose gossip fills the graph.
 const GOSSIP_PEERS: [(&str, &str); 2] = [
     (
@@ -92,13 +93,20 @@ pub enum Error {
     RuntimeHandle(#[source] BuildError),
     #[error("putting tokio's thread stacks in PSRAM")]
     StackConfig(#[source] EspError),
-    #[error("starting the node")]
-    Start(#[source] NodeError),
+    #[error("starting the node, chain from Electrum at {electrum_url}, state in VSS at {vss_url}")]
+    Start {
+        electrum_url: &'static str,
+        #[source]
+        source: NodeError,
+        vss_url: &'static str,
+    },
 }
 
 /// What the build environment left out or got wrong.
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
+    #[error("no EMLIT_ELECTRUM_URL in the build environment")]
+    NoElectrumUrl,
     #[error("no EMLIT_SEED_PHRASE in the build environment")]
     NoSeedPhrase,
     #[error("no EMLIT_VSS_URL in the build environment")]
@@ -107,24 +115,27 @@ pub enum ProvisionError {
     SeedPhrase(#[source] bip39::Error),
 }
 
-/// What the build compiled in for the node: its keys and where its state lives.
+/// What the build compiled in for the node: its keys, where its state lives and where its chain
+/// data comes from.
 pub struct Provision {
+    electrum_url: &'static str,
     keys: NodeEntropy,
     vss_url: &'static str,
 }
 
 impl Provision {
-    /// Reads the seed phrase and VSS URL the build compiled in; bip39's errors name a word's
-    /// position, never the word.
+    /// Reads the seed phrase and the VSS and Electrum URLs the build compiled in; bip39's errors
+    /// name a word's position, never the word.
     ///
     /// # Errors
-    /// When the build had no seed phrase or VSS URL, or a phrase that does not parse.
+    /// When the build had no seed phrase, VSS URL or Electrum URL, or a phrase that does not parse.
     pub fn from_build() -> Result<Self, ProvisionError> {
         let mnemonic = SEED_PHRASE
             .ok_or(ProvisionError::NoSeedPhrase)?
             .parse::<Mnemonic>()
             .map_err(ProvisionError::SeedPhrase)?;
         Ok(Self {
+            electrum_url: ELECTRUM_URL.ok_or(ProvisionError::NoElectrumUrl)?,
             keys: NodeEntropy::from_bip39_mnemonic(mnemonic, None),
             vss_url: VSS_URL.ok_or(ProvisionError::NoVssUrl)?,
         })
@@ -198,7 +209,11 @@ fn log_status(node: &Node) {
 /// When the eventfd VFS, the runtime or the node cannot be set up or started, or when `started`
 /// returns false.
 pub fn run(
-    Provision { keys, vss_url }: Provision,
+    Provision {
+        electrum_url,
+        keys,
+        vss_url,
+    }: Provision,
     backer: &Backer,
     started: impl FnOnce() -> bool,
 ) -> Result<Infallible, Error> {
@@ -222,7 +237,7 @@ pub fn run(
     let mut builder = Builder::new();
     builder
         .set_network(NETWORK)
-        .set_chain_source_esplora(ESPLORA.to_owned(), None)
+        .set_chain_source_electrum(electrum_url.to_owned(), None)
         .set_gossip_source_p2p()
         .set_network_graph_capacity(GRAPH_NODES, GRAPH_CHANNELS)
         .set_log_facade_logger();
@@ -237,9 +252,14 @@ pub fn run(
             HashMap::new(),
         )
         .map_err(|source| Error::Build { vss_url, source })?;
-    node.start().map_err(Error::Start)?;
+    node.start().map_err(|source| Error::Start {
+        electrum_url,
+        source,
+        vss_url,
+    })?;
     log::info!(
-        "node {} started on mutinynet, state in VSS at {vss_url}",
+        "node {} started on mutinynet, state in VSS at {vss_url}, chain from Electrum at \
+         {electrum_url}",
         node.node_id()
     );
     if !started() {

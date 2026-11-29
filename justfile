@@ -1,5 +1,5 @@
-# EMLIT_WIFI_SSID, EMLIT_WIFI_PASSWORD, EMLIT_SEED_PHRASE and EMLIT_VSS_URL,
-# compiled into the firmware; gitignored.
+# EMLIT_WIFI_SSID, EMLIT_WIFI_PASSWORD, EMLIT_SEED_PHRASE, EMLIT_VSS_URL and
+# EMLIT_ELECTRUM_URL, compiled into the firmware; gitignored.
 # Single-quote the values: unquoted and double-quoted ones expand `$`.
 set dotenv-filename := ".env.local"
 

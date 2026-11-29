@@ -50,6 +50,11 @@ plain-LDK node would link most of it too, as the routing-only firmware uses
 little of it (inferred). Emlit builds ldk-node from a fork (branch `emlit` of
 https://github.com/amackillop/ldk-node) that lets the caller size the graph
 and set the RGS download timeout.
+Its Electrum client, electrum-client, comes from a fork too (branch `emlit` of
+https://github.com/amackillop/rust-electrum-client, on 0.25.2): upstream's
+ring-only TLS feature also turns on rustls's aws-lc-rs provider, whose C does
+not build for the device, and its SOCKS code calls `readv` and `writev`, which
+the libc crate does not declare for ESP-IDF.
 
 **Rejected: seeding a software DRBG once and turning the ADC source off.**
 ESP-IDF suggests it for an application that cannot keep the source on. LDK
@@ -78,9 +83,9 @@ nothing and would make desktop and device measurements incomparable.
   keys.
 - On mutinynet the node's keys come from a BIP 39 seed phrase compiled into
   the image, so every boot of an image is the same node, and the keys also sit
-  wherever the image is built. An image built without the phrase or a VSS URL,
-  or with a phrase that does not parse, does not start the node, and the error
-  names no word of the phrase.
+  wherever the image is built. An image built without the phrase, a VSS URL or
+  an Electrum URL, or with a phrase that does not parse, does not start the
+  node, and the error names no word of the phrase.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - On mutinynet the node keeps all its state, graph and scorer included, in a
@@ -168,7 +173,10 @@ the node's network address, every script the node watches (each address the
 wallet has revealed, on a full scan the ones past those on each of its two
 keychains, until 20 unused in a row, up to 24 of those, and each channel's
 outputs), every transaction it fetches, and every transaction it broadcasts, as
-the node's own.
+the node's own. The client reads each of the server's lines whole, with no limit
+on its length, so the server, or anyone on that network, can send a line that
+grows until an allocation fails, which aborts the firmware and reboots the board
+(Evidence).
 
 ## Failure Modes
 
@@ -189,6 +197,19 @@ client's retries run out, and the firmware logs the error, shows it as the
 halt (spec 01), drops Wi-Fi, as nothing uses it once the node has halted, and
 waits for a reset.
 
+Starting the node connects to the Electrum server once, with no retry, then
+updates its fee estimates and syncs the Lightning wallet. A refused or reset
+connect fails the start at once and an unanswered one after 10 s, and a first
+fee update or Lightning wallet sync that fails or times out fails it too; the
+firmware then halts as above (Evidence). ldk-node gives up on such a call at
+its timeout, but the call goes on through its reconnects, and the halt shows
+only once it returns: 44 s after a start that failed on its fee update, against
+a server that answered nothing after `server.version` (Evidence). Once the node
+runs, a sync or fee update that fails is logged and runs again at its next
+interval, unless a silent server holds all four of tokio's blocking threads
+with calls ldk-node has given up on, which stalls the whole node until one
+returns (Evidence; inferred).
+
 A boot whose station fails to start or has not reported started 15 s after the
 start call returns, fails to connect or has not associated 15 s after the
 connect call returns, or has no address 20 s after it associates, restarts the
@@ -201,10 +222,16 @@ step it is stuck in, or halts if it is stuck before it has read its count.
 480 s is longer than a boot takes that halts on a VSS it cannot reach: about
 60 s for the Wi-Fi bounds above with ESP-Hosted's 5 s on each of their calls to
 the C6, at most 30 s for the clock, and the node's first request to VSS, whose
-retries run out after up to about five minutes (Evidence). The node's build
-makes several requests in turn, so a VSS that stops answering partway through
-can outlast the deadline, and the boot then restarts as a late one. Once a boot
-has halted, by the deadline or otherwise, it takes no further step and shows no
+retries run out after up to about five minutes (Evidence). One that halts on an
+Electrum server that accepts and then stalls takes at most about two minutes
+after the build: the start fails within about 60 s, and the halt waits for the
+calls ldk-node gave up on, each done 54 to 84 s after its request (Evidence). A
+server that keeps sending lines or answers each request just inside its
+timeout, or a host name's lookup, holds the boot without bound. The node's
+build makes several requests in turn, so a VSS that stops answering partway
+through can outlast the deadline, and so can a slow build followed by a
+stalling Electrum server; the boot then restarts as a late one. Once a boot has
+halted, by the deadline or otherwise, it takes no further step and shows no
 second halt, only logging it: a stuck step that returns after the halt goes no
 further, and a node that starts as the halt comes is stopped again. A halt by
 the deadline leaves Wi-Fi up until the stuck step returns, as that step holds
@@ -719,6 +746,28 @@ Once the node runs, a dropped link is rejoined without a restart.
   Checked 2026-11-20: LDK `lightning/src/util/persist.rs` (fork 3c64e4b);
   ldk-node `src/lib.rs` (fork 349779e); `rustc --print target-spec-json`;
   ESP-IDF v5.5.2 `components/esp_system/Kconfig`.
+- electrum-client 0.25.2's `rustls-ring` feature lists `rustls/ring` and its
+  siblings without `?`, which also turns on the crate's own `rustls` feature
+  and with it `rustls/default`, so aws-lc-rs; aws-lc-sys 0.47.0 does not build
+  for the device ("riscv32-esp-elf-gcc: error: unrecognized command-line option
+  '-pthread'"). Upstream PR #220, for issue #219, writes them as `rustls?/ring`
+  and so on; both are open, and the fork carries the PR's commit as a1b38c5.
+  electrum-client's SOCKS code calls `libc::readv` and `libc::writev` on every
+  unix target, and libc 0.2.191 declares neither for espidf, though ESP-IDF
+  v5.5.2 declares both and lwIP implements them for sockets; the fork's 3715872
+  sends and receives through one buffer on espidf instead. Neither feature can
+  be dropped without patching a dependency: bdk_electrum and
+  lightning-transaction-sync ask for `proxy` unconditionally, and ldk-node's
+  `chain-electrum` asks for `proxy` and `use-rustls-ring` itself and turns on
+  the features of the other two that pass TLS over ring on to it.
+  Checked 2026-11-29: `just build`; `cargo tree -e features -i aws-lc-rs` for
+  the device; electrum-client 0.25.2 `Cargo.toml`, `src/socks/writev.rs`;
+  bitcoindevkit/rust-electrum-client #219 and #220; libc 0.2.191
+  `src/unix/newlib/espidf/`; ESP-IDF v5.5.2
+  `components/newlib/platform_include/sys/uio.h`,
+  `components/lwip/lwip/src/include/lwip/sockets.h`; ldk-node `Cargo.toml`
+  (fork 6c0cd1a); bdk_electrum 0.24.1 `Cargo.toml`; rust-lightning
+  `lightning-transaction-sync/Cargo.toml` (fork 3ec4cc1).
 - BOLT 2, The `open_channel` Message: "`to_self_delay` is the number of blocks
   that the other node's to-self outputs must be delayed, using
   `OP_CHECKSEQUENCEVERIFY` delays; this is how long it will have to wait in
@@ -762,8 +811,13 @@ Once the node runs, a dropped link is rejoined without a restart.
   connects through electrum-client's `Client::from_config`, which tries once,
   so a refused connection fails the start at once and an unanswered one after
   the connect timeout of 10 s (`SyncTimeoutsConfig::per_request_timeout_secs`
-  by default). The start also fails if the first fee update or Lightning wallet
-  sync does. A later call gets four attempts (`ELECTRUM_CLIENT_NUM_RETRIES` is
+  by default). The start then waits for the first fee update, at most 10 s, and
+  the first Lightning wallet sync, at most 30 s
+  (`SyncTimeoutsConfig::fee_rate_cache_update_timeout_secs` and
+  `lightning_wallet_sync_timeout_secs` by default), and fails if either does;
+  with the connect and its `server.version` read, a server that accepts and
+  then stalls holds the start for at most about 60 s. A later call gets four
+  attempts (`ELECTRUM_CLIENT_NUM_RETRIES` is
   3), each reconnect counting as one: after a failure the client sleeps 2, 4
   and 8 s between reconnects and sends the call again only once one succeeds.
   Each write and each read waits at most the same 10 s, and so does a connect
@@ -775,15 +829,47 @@ Once the node runs, a dropped link is rejoined without a restart.
   does its lookup, which electrum-client's timeout does not bound; a call
   queued behind another's reconnects holds its thread for longer. The 10 s
   bounds each read, not the call: a server that keeps sending other lines,
-  notifications among them, holds a call without bound. These durations are
+  notifications among them, holds a call without bound. The reader reads each
+  line into a `String` through `BufRead::read_line`, which has no limit, so a
+  line with no end grows without bound. These durations are
   computed from the code, with std's socket timeouts taken to hold on ESP-IDF's
-  lwIP, and not yet measured on the board. A background sync or fee update that
-  fails is logged and runs again at its next interval: 30 s for the Lightning
-  wallet, 80 s on-chain, 10 minutes for fees. Checked 2026-11-29: ldk-node
-  `src/chain/electrum.rs`, `src/chain/mod.rs`, `src/lib.rs` (`start_inner`),
-  `src/config.rs` (fork 6c0cd1a); electrum-client 0.25.2 `src/client.rs`
-  (`impl_inner_call`, `ClientType::from_config`), `src/raw_client.rs`
-  (`connect_with_total_timeout`, `_reader_thread`).
+  lwIP; the board measured only the first connect and one read (next item). A
+  background sync or fee update that fails is logged and runs again at its next
+  interval: 30 s for the Lightning wallet, 80 s on-chain, 10 minutes for fees.
+  Checked 2026-11-29: ldk-node `src/chain/electrum.rs`, `src/chain/mod.rs`,
+  `src/lib.rs` (`start_inner`), `src/config.rs` (fork 6c0cd1a); electrum-client
+  0.25.2 `src/client.rs` (`impl_inner_call`, `ClientType::from_config`),
+  `src/raw_client.rs` (`connect_with_total_timeout`, `_reader_thread`).
+- On the board, with its state in VSS and its chain from the developer's
+  Fulcrum, the node takes 430 ms from ldk-node's "Starting up" to "Startup
+  complete", its first fee update 174 ms and its first Lightning wallet sync 29
+  ms. Six incremental on-chain syncs, 80 s apart, took 2,186 to 2,701 ms. On an
+  image whose threads stayed at priority 5, the first two took 1,717 and 1,607
+  ms; that priority 0 costs the difference is inferred from one boot of each.
+  Over mutinynet's public Esplora, at priority 5 on the throwaway firmware
+  above, one took 3.0 s; the runs differ in server, network path and firmware
+  as well as in protocol, so the gap is not the protocol's alone (inferred).
+  Built for an address nothing answers (192.0.2.1, TEST-NET-1), the start
+  failed when the connect timed out 10.0 s after it began, and the firmware
+  halted 80 ms later. Built for a closed port on the board's loopback, the
+  connect failed within 10 ms with os error 104 (`ConnectionReset`), and the
+  firmware halted 90 ms later.
+  Against a server that accepts, answers `server.version` and then answers
+  nothing, the fee update's read timed out 10.0 s after the request, which lwIP
+  reports as os error 11 (`WouldBlock`), and the start failed on the fee
+  update's timeout 10.05 s after it. The abandoned call reconnected three
+  times, each reconnect answered and its read timed out, and it returned 54.4 s
+  after the request; the firmware halted then, 44.4 s after the start failed,
+  as dropping a tokio runtime blocks "indefinitely for spawned blocking tasks"
+  (tokio 1.54.1 `src/runtime/runtime.rs`, `shutdown_background`). The durations
+  are ldk-node's own debug lines, raised to info for the measurement, and the
+  console's timestamps. The image is 12,152,976 B of the 13,631,488 B factory
+  slot. Checked 2026-11-30: `just run`, one boot. The failing boots and the
+  stall, one boot each, ran on images that also kept the threads at 5 and
+  differed in log and error text; they fail before the start returns, and
+  nothing is lowered until it has. Checked 2026-11-29: `just run`, with
+  `EMLIT_ELECTRUM_URL` set in the environment for the two failing connects; the
+  stalling server was a script on Fulcrum's port in its place.
 - electrum-client 0.25.2 asks for protocol 1.4 to 1.6, and "the server should
   use the highest protocol version both support". Fulcrum v2.1.0 and v2.1.4
   serve 1.4 to 1.6, and v2.0.0 serves 1.4 to 1.5.3. Observed on the developer's
