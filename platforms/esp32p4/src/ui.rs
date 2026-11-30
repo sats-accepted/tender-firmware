@@ -1,6 +1,4 @@
-//! Spec 01, Rendering: the UI loop and its boundary with whatever backs it. Reports pass through
-//! one slot, requests and answers through queues of one; the loop redraws only a changed model
-//! and never dumps.
+//! Spec 01, Rendering: the UI loop and its boundary with whatever backs it.
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -36,12 +34,10 @@ impl Slot {
     }
 }
 
-/// The UI's end has stopped, so no request will come.
 #[derive(Debug, thiserror::Error)]
 #[error("the UI has stopped")]
 pub struct Stopped;
 
-/// Why `error`'s request or answer did not cross its queue.
 const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
     match error {
         TrySendError::Disconnected(_) => Unsent::Closed,
@@ -49,14 +45,12 @@ const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
     }
 }
 
-/// The UI's end of the boundary.
 pub struct Ui {
     answers: Receiver<Answer>,
     requests: SyncSender<Request>,
     slot: Arc<Slot>,
 }
 
-/// Reports to the UI: the backer's, and a clone for whatever outlives it.
 #[derive(Clone)]
 pub struct Reporter(Arc<Slot>);
 
@@ -67,14 +61,12 @@ impl Reporter {
     }
 }
 
-/// The backer's end of the boundary: the node's, or a fake's.
 pub struct Backer {
     answers: SyncSender<Answer>,
     reporter: Reporter,
     requests: Receiver<Request>,
 }
 
-/// The two ends of one boundary.
 #[must_use]
 pub fn boundary() -> (Ui, Backer) {
     let slot = Arc::new(Slot::default());
@@ -94,16 +86,11 @@ pub fn boundary() -> (Ui, Backer) {
 }
 
 impl Backer {
-    /// Reports into the UI's slot, for the backer and whoever outlives it.
     #[must_use]
     pub fn reporter(&self) -> Reporter {
         self.reporter.clone()
     }
 
-    /// The next request, if one comes within `timeout`.
-    ///
-    /// # Errors
-    /// When the UI has stopped.
     pub fn request(&self, timeout: Duration) -> Result<Option<Request>, Stopped> {
         match self.requests.recv_timeout(timeout) {
             Ok(request) => Ok(Some(request)),
@@ -112,11 +99,6 @@ impl Backer {
         }
     }
 
-    /// Passes `answer` to the UI.
-    ///
-    /// # Errors
-    /// When the UI has stopped, or holds as many answers as there can be requests, as when
-    /// answering one twice.
     pub fn answer(&self, answer: Answer) -> Result<(), Unsent> {
         self.answers
             .try_send(answer)
@@ -124,11 +106,6 @@ impl Backer {
     }
 }
 
-/// Brings up the touch controller and then the panel, as the board wires them. A touch
-/// controller that fails is logged and left out, as the screens draw without taps.
-///
-/// # Errors
-/// When the panel cannot be brought up.
 pub fn devices(
     spi: SPI2<'static>,
     i2c: I2C0<'static>,
@@ -156,7 +133,7 @@ pub fn devices(
     Ok((panel, controller))
 }
 
-/// The clock as the model reads it; a clock before 1970 reads as 1970.
+/// A clock before 1970 reads as 1970.
 #[must_use]
 pub fn now() -> Time {
     Time(
@@ -166,14 +143,12 @@ pub fn now() -> Time {
     )
 }
 
-/// What failing to send `request` answers, so the screen shows it.
 const fn unanswerable(request: Request, error: Unsent) -> Answer {
     match request {
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
     }
 }
 
-/// The touch controller and the finger as last read.
 struct Finger {
     controller: Controller,
     failed: bool,
@@ -181,11 +156,8 @@ struct Finger {
 }
 
 impl Finger {
-    /// Reads the finger at `now` and returns the model after any tap it made, and the tap's
-    /// request.
     fn read(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
         match self.controller.finger() {
-            // A failed read is skipped, the finger taken to be where it was.
             Err(error) => {
                 if !self.failed {
                     log::warn!(
@@ -208,11 +180,7 @@ impl Finger {
     }
 }
 
-/// Draws what `ui`'s backer reports on `panel` and acts on taps read from `controller`, if
-/// any, until sending a frame fails. Nothing shows before the first report.
-///
-/// # Errors
-/// When a frame cannot be sent to the panel.
+/// Nothing shows before the first report.
 pub fn run(
     mut panel: Panel,
     controller: Option<Controller>,
@@ -252,7 +220,8 @@ pub fn run(
         if shown.as_ref() != Some(&current) {
             draw(&current, frames.drawn());
             if let Some(update) = frames.update() {
-                // Returning drops the panel, whose backlight pin then floats to its pull-down.
+                // Returning drops the panel, leaving the backlight's gate to its pull-down (spec
+                // 01, Evidence).
                 panel.show(update)?;
             }
             shown = Some(current.clone());

@@ -21,20 +21,15 @@ use ldk_node::{BuildError, Builder, Node, NodeError};
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_esp32p4::{heap, psram};
 
-/// The node's BIP 39 seed phrase, compiled in from the build environment.
 const SEED_PHRASE: Option<&str> = non_empty(option_env!("EMLIT_SEED_PHRASE"));
-/// The VSS server holding the node's state, compiled in from the build environment.
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
-/// The Electrum server for the node's chain data, compiled in from the build environment.
 const ELECTRUM_URL: Option<&str> = non_empty(option_env!("EMLIT_ELECTRUM_URL"));
-/// Separates the node's state from anything else stored under the same seed.
 const STORE_ID: &str = "emlit";
 
-/// Mutinynet is a signet, sharing signet's genesis block.
+/// Mutinynet shares signet's genesis block (spec 00, Evidence).
 const NETWORK: Network = Network::Signet;
-/// [`NETWORK`] as the screen names it.
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
-/// mutinynet's best-connected clearnet nodes, whose gossip fills the graph.
+/// mutinynet's best-connected clearnet nodes (spec 00, Evidence).
 const GOSSIP_PEERS: [(&str, &str); 2] = [
     (
         "02465ed5be53d04fde66c9418ff14a5f2267723810176c9212b722e542dc1afb1b",
@@ -50,19 +45,15 @@ const GRAPH_CHANNELS: usize = 5_000;
 
 const WORKERS: usize = 1;
 const BLOCKING_THREADS: usize = 4;
-/// Stack for tokio's worker and blocking threads alike, in PSRAM with the caller's: LDK's peer
-/// handler overflowed 96 KiB handling gossip, with one frame over 40 KB.
+/// LDK's peer handler overflowed 96 KiB handling gossip (spec 00, Evidence).
 const WORKER_STACK: usize = 256 * 1024;
-/// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver wakes through.
+/// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver needs (spec 00, Evidence).
 const EVENTFDS: usize = 8;
-/// How often the running node logs its state and dials gossip peers it does not yet keep.
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
-/// How long the node waits for the UI's next request before reading its figures again.
 const POLL: Duration = Duration::from_secs(1);
-/// The stack of the thread that dials gossip peers, which calls into ldk-node as the node's does.
+/// Calls into ldk-node, which needs about 100 KB of stack (spec 00, Constraints).
 const GOSSIP_STACK: usize = 160 * 1024;
 
-/// A step of running the node that failed.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("building the node on VSS at {vss_url}")]
@@ -102,7 +93,6 @@ pub enum Error {
     },
 }
 
-/// What the build environment left out or got wrong.
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
     #[error("no EMLIT_ELECTRUM_URL in the build environment")]
@@ -115,8 +105,6 @@ pub enum ProvisionError {
     SeedPhrase(#[source] bip39::Error),
 }
 
-/// What the build compiled in for the node: its keys, where its state lives and where its chain
-/// data comes from.
 pub struct Provision {
     electrum_url: &'static str,
     keys: NodeEntropy,
@@ -124,11 +112,7 @@ pub struct Provision {
 }
 
 impl Provision {
-    /// Reads the seed phrase and the VSS and Electrum URLs the build compiled in; bip39's errors
-    /// name a word's position, never the word.
-    ///
-    /// # Errors
-    /// When the build had no seed phrase, VSS URL or Electrum URL, or a phrase that does not parse.
+    /// bip39's errors name a word's position, never the word (bip39 3.0.0 `src/lib.rs:115`).
     pub fn from_build() -> Result<Self, ProvisionError> {
         let mnemonic = SEED_PHRASE
             .ok_or(ProvisionError::NoSeedPhrase)?
@@ -165,8 +149,8 @@ fn gossip_peers() -> Result<Vec<Peer>, Error> {
         .collect()
 }
 
-/// Connects to each gossip peer ldk-node does not yet keep: it stores a peer only once a
-/// connection succeeds, and then reconnects it itself.
+/// ldk-node keeps a peer only once a connection succeeds, then reconnects it itself (ldk-node
+/// 6c0cd1a `src/lib.rs:1348`, `:590`).
 fn connect_gossip_peers(node: &Node, peers: &[Peer]) {
     let kept = node.list_peers();
     for (key, socket) in peers {
@@ -201,13 +185,8 @@ fn log_status(node: &Node) {
     heap::log();
 }
 
-/// Starts the node and keeps it running behind `backer`, reporting its readings whenever they
-/// change and answering the UI's requests; once it has started, stops it again if `started`
-/// returns false. Returns only if it cannot start or is stopped.
-///
-/// # Errors
-/// When the eventfd VFS, the runtime or the node cannot be set up or started, or when `started`
-/// returns false.
+/// Stops the node again, by dropping it (ldk-node 6c0cd1a `src/lib.rs:2819`), if `started` returns
+/// false once it has started.
 pub fn run(
     Provision {
         electrum_url,
@@ -219,7 +198,6 @@ pub fn run(
 ) -> Result<Infallible, Error> {
     let peers = gossip_peers()?;
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
-    // tokio's threads, started from here, take this config; the node thread's own comes back after.
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
     let node_started = NodeStarted::default();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -231,7 +209,6 @@ pub fn run(
         .enable_all()
         .build()
         .map_err(Error::Runtime)?;
-    // The node's threads, VssStore's runtime among them, take this config.
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
 
     let mut builder = Builder::new();
@@ -284,7 +261,6 @@ pub fn run(
             reporter.report(Report::Running(now.clone()));
             last = Some(now);
         }
-        // With the UI stopped, nothing will ask, and the wait is a sleep.
         let request = backer.request(POLL).unwrap_or_else(|Stopped| {
             std::thread::sleep(POLL);
             None
@@ -297,7 +273,6 @@ pub fn run(
     }
 }
 
-/// The running node's figures for the status screen.
 fn readings(node: &Node) -> Readings {
     let balances = node.list_balances();
     Readings {
@@ -311,7 +286,6 @@ fn readings(node: &Node) -> Readings {
     }
 }
 
-/// Why the thread that dials gossip peers and logs the node's status did not start.
 #[derive(Debug, thiserror::Error)]
 enum NoGossip {
     #[error("naming its task gossip, with its stack in PSRAM")]
@@ -320,8 +294,6 @@ enum NoGossip {
     Spawn(#[source] std::io::Error),
 }
 
-/// Dials the gossip peers ldk-node does not keep and logs the node's status, every
-/// [`STATUS_INTERVAL`], on a thread of its own, as a dial can block for seconds.
 fn start_gossip(node: Arc<Node>, peers: Vec<Peer>) -> Result<(), NoGossip> {
     psram::spawn_threads_in_psram(c"gossip").map_err(NoGossip::Config)?;
     std::thread::Builder::new()
@@ -375,7 +347,6 @@ fn connected(node: &Node) -> usize {
         .count()
 }
 
-/// A new on-chain address from the node, logged as handed out, as the receive screen shows it.
 fn address(node: &Node) -> Result<emlit_ui::Address, NoAddress> {
     let address = node
         .onchain_payment()

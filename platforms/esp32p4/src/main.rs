@@ -1,4 +1,4 @@
-//! The firmware: the shell that owns the board's peripherals.
+//! Specs 00 and 01: the node's image, which owns the board's peripherals.
 
 mod entropy;
 mod node;
@@ -26,40 +26,31 @@ use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, psram};
 
-/// The stack of the thread that calls into ldk-node, which needs about 100 KB of it.
+/// ldk-node needs about 100 KB of it (spec 00, Constraints).
 const NODE_STACK: usize = 160 * 1024;
-/// The UI thread's stack, in internal RAM.
+/// In internal RAM (spec 00, Constraints).
 const UI_STACK: usize = 16 * 1024;
-/// The boot deadline's thread's stack, in internal RAM.
 const DEADLINE_STACK: usize = 8 * 1024;
 
-/// How long a boot may take to reach a running node: longer than one that halts on a VSS it cannot
-/// reach (spec 00, Failure Modes).
+/// Longer than a boot takes to halt on a VSS it cannot reach (spec 00, Failure Modes).
 const BOOT_DEADLINE: Duration = Duration::from_secs(480);
 
-/// How long the station may take to report started once the start call returns.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How long the station may take to associate once the connect call returns.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// How often the link is checked, and rejoined if down.
 const LINK_CHECK: Duration = Duration::from_secs(10);
 
-/// How long to wait for DHCP's address; lwIP keeps sending discovers after the wait gives up
-/// (spec 00, Evidence).
+/// lwIP keeps sending discovers after this wait gives up (spec 00, Evidence).
 const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const RESTARTS_NAMESPACE: &str = "emlit";
 const RESTARTS_KEY: &str = "boot_restarts";
 
-/// How long SNTP's first sync may take before startup gives up.
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How often a wait checks whether what it waits for has happened.
 const POLL: Duration = Duration::from_millis(100);
 
-/// The network to join, compiled in from the build environment.
 struct Credentials {
     ssid: &'static str,
     password: &'static str,
@@ -76,7 +67,6 @@ const CREDENTIALS: Option<Credentials> = match (
     _ => None,
 };
 
-/// A step of bringing the board up that failed.
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("the boot did not reach a running node within {waited:?}")]
@@ -156,7 +146,6 @@ enum Error {
     WifiUnstarted { waited: Duration },
 }
 
-/// Waits for SNTP's first sync: the clock starts at 1970, and the node keys its randomness with it.
 fn wait_for_clock(sntp: &EspSntp) -> Result<(), Error> {
     poll(
         CLOCK_TIMEOUT,
@@ -165,14 +154,13 @@ fn wait_for_clock(sntp: &EspSntp) -> Result<(), Error> {
     )
 }
 
-/// Checks `done` every [`POLL`] until it holds, or fails with `late` once `timeout` has passed.
 fn poll<E>(
     timeout: Duration,
     mut done: impl FnMut() -> Result<bool, E>,
     late: impl FnOnce(Duration) -> E,
 ) -> Result<(), E> {
-    // Not esp-idf-svc's timed waits: they restart their timeout on every event (esp-idf-svc
-    // 0.53.0 `src/private/waitable.rs:87`).
+    // esp-idf-svc's timed waits restart their timeout on every event (esp-idf-svc 0.53.0
+    // `src/private/waitable.rs:87`).
     let begun = Instant::now();
     while !done()? {
         if begun.elapsed() >= timeout {
@@ -203,12 +191,9 @@ impl TryFrom<&Credentials> for ClientConfiguration {
     }
 }
 
-/// Brings the board up behind the UI. A failure once the UI is started shows as the halt, then
-/// Wi-Fi is dropped, until the board is reset; a failed join, or no running node within
-/// [`BOOT_DEADLINE`] of the deadline's start here, restarts the board instead while
-/// [`emlit_boot::after`] allows. A failure before is only returned, and a panic reboots the board.
 fn main() -> Result<Infallible, Error> {
-    // Without it, esp-idf-sys's runtime patches are dropped at link time.
+    // Without it, esp-idf-sys's Rust patches to ESP-IDF are not linked (esp-idf-sys 0.38.1
+    // `src/lib.rs:63`).
     esp_idf_svc::sys::link_patches();
     psram::size_unsized_threads().map_err(Error::StackDefault)?;
     entropy::enable();
@@ -236,7 +221,6 @@ fn main() -> Result<Infallible, Error> {
     }
 }
 
-/// The boot's phase and count of restarts, shared by main, the node's thread and the deadline's.
 struct Boot {
     phase: Mutex<Phase>,
     /// Woken as the phase leaves [`Phase::Booting`].
@@ -260,7 +244,6 @@ impl Boot {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Shows `step`, or fails if the boot has halted.
     fn step(&self, step: Step) -> Result<(), Error> {
         let phase = self.phase();
         if !phase.goes_on() {
@@ -270,8 +253,8 @@ impl Boot {
         Ok(())
     }
 
-    /// Restarts the board after `failure` while [`emlit_boot::after`] allows, the count was read
-    /// and the boot has not halted; otherwise returns the error to halt on.
+    /// Restarts the board, once it has stored the count, while the count was read, the boot has
+    /// not halted and [`emlit_boot::after`] allows.
     fn fail(&self, failure: Error) -> Error {
         self.fail_in(*self.phase(), failure)
     }
@@ -283,7 +266,6 @@ impl Boot {
         }
     }
 
-    /// Logs `error`, and shows it as the halt unless the boot has halted already.
     fn halt(&self, error: &Error) {
         self.halt_in(&mut self.phase(), error);
     }
@@ -300,7 +282,7 @@ impl Boot {
         self.left.notify_all();
     }
 
-    /// Records that the node has started; false if the boot had halted first.
+    /// False if the boot had halted first.
     fn ran(&self) -> bool {
         let mut phase = self.phase();
         *phase = phase.ran();
@@ -308,8 +290,6 @@ impl Boot {
         *phase == Phase::Running
     }
 
-    /// Waits up to [`BOOT_DEADLINE`] for the boot to leave [`Phase::Booting`], then does what
-    /// [`Phase::deadline`] says: clears the count, restarts the board under it, or halts.
     fn watch(&self) {
         let (mut phase, _) = self
             .left
@@ -335,14 +315,11 @@ impl Boot {
     }
 }
 
-/// Wi-Fi, which main drops only after reporting a halt.
 struct Link {
-    /// Logs why the station drops, for as long as it runs.
     _reasons: EspSubscription<'static, System>,
     wifi: EspWifi<'static>,
 }
 
-/// Runs the UI on its own thread if the panel comes up; the node runs either way.
 fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
     let (panel, controller) = match ui::devices(spi, i2c, pins) {
         Ok(devices) => devices,
@@ -363,10 +340,6 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
     }
 }
 
-/// Joins Wi-Fi into `link`, sets the clock and runs the node behind `backer`, reporting each
-/// step through `boot`, and keeps the link up while the node runs; returns only on a failure,
-/// including at the next step once `boot` has halted, or restarts the board on a failed join
-/// while [`emlit_boot::after`] allows.
 fn bring_up(
     modem: Modem<'static>,
     boot: &Arc<Boot>,
@@ -376,7 +349,7 @@ fn bring_up(
     boot.step(Step::Wifi)?;
     let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
     let provision = node::Provision::from_build().map_err(Error::Provision)?;
-    // Debug form shows what .env.local parsing left of the SSID; the password stays out.
+    // Never the password; Debug shows what .env.local parsing left of the SSID.
     log::info!("joining {:?}", credentials.ssid);
     let station = ClientConfiguration::try_from(credentials)?;
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
@@ -390,7 +363,6 @@ fn bring_up(
     };
 
     let wifi = EspWifi::new(modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
-    // Only this event carries ESP-IDF's reason for a failed association.
     let reasons = sys_loop
         .subscribe::<WifiEvent, _>(|event| {
             if let WifiEvent::StaDisconnected(disconnected) = event {
@@ -414,7 +386,6 @@ fn bring_up(
     }
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
-    // Diagnostics: a failed read is logged, never fatal.
     match wifi.get_ap_info() {
         Ok(ap) => log::info!(
             "link: channel {}, {} dBm, {:?}, {:?}",
@@ -438,8 +409,7 @@ fn bring_up(
 
     boot.step(Step::Node)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
-    // Nothing is sent: the sender drops as the node's thread ends, waking the loop, or once a
-    // rejoin it is in returns.
+    // The sender drops as the node's thread ends; the loop sees it at its next wait.
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let ran = Arc::clone(boot);
     let node = std::thread::Builder::new()
@@ -449,7 +419,6 @@ fn bring_up(
             node::run(provision, &backer, || ran.ran())
         })
         .map_err(Error::Spawn)?;
-    // Rejoins the network whenever the link drops, for as long as the node runs.
     loop {
         match ended.recv_timeout(LINK_CHECK) {
             Err(RecvTimeoutError::Disconnected) => break,
@@ -462,14 +431,14 @@ fn bring_up(
         .map_err(Error::Node)
 }
 
-/// The count of boot restarts, kept in NVS across them, with the value stored when the boot began.
 struct Count {
     nvs: Mutex<EspNvs<NvsDefault>>,
+    /// As this boot began.
     stored: u8,
 }
 
 impl Count {
-    /// Opens the count, reading its stored value, zero if none.
+    /// Zero if none is stored.
     fn open(partition: EspDefaultNvsPartition) -> Result<Self, Error> {
         let nvs = EspNvs::new(partition, RESTARTS_NAMESPACE, true).map_err(Error::RestartsOpen)?;
         let stored = nvs
@@ -489,8 +458,7 @@ impl Count {
             .set_u8(RESTARTS_KEY, count)
     }
 
-    /// Restarts the board after `failure` while [`emlit_boot::after`] allows, storing the count it
-    /// gives; otherwise returns the error to halt on.
+    /// Restarts the board, once it has stored the count, while [`emlit_boot::after`] allows.
     fn follow(&self, failure: Error) -> Error {
         match emlit_boot::after(self.stored, this_boot(), failure) {
             Next::Halt(error) => Error::RestartsSpent(Box::new(error)),
@@ -512,7 +480,6 @@ impl Count {
         }
     }
 
-    /// Stores a count of zero.
     fn clear(&self) {
         if let Err(error) = self.set(0) {
             log::warn!(
@@ -523,7 +490,6 @@ impl Count {
     }
 }
 
-/// How this boot began, as the count of boot restarts reads it.
 fn this_boot() -> Reset {
     match ResetReason::get() {
         ResetReason::Software => Reset::Software,
@@ -531,7 +497,6 @@ fn this_boot() -> Reset {
     }
 }
 
-/// Rejoins the network if the link is down, and waits for DHCP if it has no address.
 fn keep_up(wifi: &mut EspWifi<'static>) {
     match (wifi.driver().is_sta_connected(), wifi.sta_netif().is_up()) {
         (Ok(true), Ok(true)) => {}
@@ -553,7 +518,6 @@ fn keep_up(wifi: &mut EspWifi<'static>) {
     }
 }
 
-/// Starts the station, then waits up to [`START_TIMEOUT`] for it to report started.
 fn start(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
     wifi.start().map_err(Error::WifiStart)?;
     let driver = wifi.driver();
@@ -564,7 +528,6 @@ fn start(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
     )
 }
 
-/// Asks the station to associate, then waits up to [`CONNECT_TIMEOUT`] for it to.
 fn connect(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
     wifi.connect().map_err(Error::WifiConnect)?;
     let driver = wifi.driver();
@@ -575,7 +538,6 @@ fn connect(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
     )
 }
 
-/// Waits up to [`DHCP_TIMEOUT`] for the station's address.
 fn wait_for_address(wifi: &EspWifi<'static>) -> Result<(), Error> {
     let driver = wifi.driver();
     let netif = wifi.sta_netif();

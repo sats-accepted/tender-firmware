@@ -1,6 +1,4 @@
-//! Spec 01, the iteration loop: the UI-only image. Runs the UI loop behind a fake node following
-//! the scenario named at build in `EMLIT_UI_SCENARIO` (`boot` if unset), or, for `samples`, shows
-//! and dumps each sample screen once and stays. No node, no Wi-Fi and nothing secret compiled in.
+//! Spec 01, the iteration loop: the UI-only image, with nothing secret compiled in.
 
 use core::time::Duration;
 use std::io::Write;
@@ -15,7 +13,6 @@ use emlit_ui::{
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
-/// What the image shows.
 #[derive(Clone, Copy)]
 enum Image {
     Fake(Scenario),
@@ -32,9 +29,7 @@ const IMAGE: Image = match Scenario::named(NAME) {
     None if same(NAME, "samples") => Image::Samples,
     None => panic!("EMLIT_UI_SCENARIO names no scenario: samples, boot, halted, address-fails"),
 };
-/// How long each sample stays on screen.
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
-/// How often the fake node looks at the time when no request comes.
 const FAKE_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, thiserror::Error)]
@@ -57,7 +52,8 @@ enum Error {
 
 fn main() -> Result<(), Error> {
     let started = Instant::now();
-    // Without it, esp-idf-sys's runtime patches are dropped at link time.
+    // Without it, esp-idf-sys's Rust patches to ESP-IDF are not linked (esp-idf-sys 0.38.1
+    // `src/lib.rs:63`).
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {} UI-only, {NAME}", env!("CARGO_PKG_VERSION"));
@@ -93,8 +89,6 @@ fn main() -> Result<(), Error> {
     }
 }
 
-/// Runs `fake` against the time since `started`: takes the UI's requests as they come, and
-/// passes on each new report and each answer as it falls due, until the UI stops.
 fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
     let reporter = backer.reporter();
     let mut last: Option<Report> = None;
@@ -118,7 +112,6 @@ fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
     }
 }
 
-/// Draws `model`, sends it to the panel and dumps it under `name`.
 fn show(
     panel: &mut Panel,
     frame: &mut Frame,

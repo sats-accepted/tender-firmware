@@ -21,7 +21,7 @@ type Spi = SpiDeviceDriver<'static, SpiDriver<'static>>;
 type Pin = PinDriver<'static, Output>;
 type PanelError = SpiError<esp_idf_svc::hal::spi::SpiError, GpioError>;
 
-/// The board's panel pins, as the schematic wires them.
+/// The panel's pins, as the board's schematic wires them (spec 01, Evidence).
 pub struct Pins {
     pub backlight: Gpio28<'static>,
     pub cs: Gpio23<'static>,
@@ -49,7 +49,7 @@ pub enum Error {
     TurnOn(#[source] EspError),
 }
 
-/// The panel, dark until the first frame has been sent.
+/// Dark until its first frame is sent.
 pub struct Panel {
     display: Display<SpiInterface<'static, Spi, Pin>, ST7796, Pin>,
     backlight: Pin,
@@ -57,11 +57,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// Resets and initialises the panel in the orientation, colour order and inversion
-    /// Waveshare's BSP sets, leaving the backlight off.
-    ///
-    /// # Errors
-    /// When a pin or SPI2 cannot be taken, or the panel's initialisation fails.
+    /// Initialises the panel as Waveshare's BSP does (spec 01, Evidence), its backlight off.
     pub fn new(spi: SPI2<'static>, pins: Pins) -> Result<Self, Error> {
         let backlight = PinDriver::output(pins.backlight).map_err(Error::Backlight)?;
         let spi = SpiDeviceDriver::new_single(
@@ -76,7 +72,6 @@ impl Panel {
         .map_err(Error::Spi)?;
         let dc = PinDriver::output(pins.dc).map_err(Error::Dc)?;
         let reset = PinDriver::output(pins.reset).map_err(Error::Reset)?;
-        // Lives as long as the panel, which lives as long as the firmware.
         let buffer = Box::leak(vec![0; TRANSFER].into_boxed_slice());
         let display = Builder::new(ST7796, SpiInterface::new(spi, dc, buffer))
             .reset_pin(reset)
@@ -95,11 +90,7 @@ impl Panel {
         })
     }
 
-    /// Sends `update`, then turns the backlight on if it is not yet. The first update must be
-    /// whole, as the panel's power-on contents are not known.
-    ///
-    /// # Errors
-    /// When the transfer or the backlight's pin fails.
+    /// Lights the backlight after the first update, which must be whole.
     pub fn show(&mut self, update: Update<'_>) -> Result<(), Error> {
         let region = update.region();
         self.display

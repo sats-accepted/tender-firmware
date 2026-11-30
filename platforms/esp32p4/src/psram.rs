@@ -1,5 +1,5 @@
-//! Spec 00, Behavior and Constraints: Rust's allocations and the node's thread stacks in PSRAM,
-//! where the graph fits, while ESP-IDF's C components keep their own placement.
+//! Spec 00, Behavior and Constraints: Rust's allocations and the node's thread stacks in PSRAM;
+//! ESP-IDF's C components keep their own placement.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::CStr;
@@ -12,13 +12,14 @@ use esp_idf_svc::sys::{
 
 const CAPS: u32 = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
-/// 256 KiB, as LDK's gossip needs on tokio's threads; dependencies' own threads are unmeasured.
+/// 256 KiB in bytes, the stack spec 00's Constraints give a thread spawned without a size.
 const UNSIZED_STACK: &CStr = c"262144";
 
-/// The alignment every ESP-IDF heap block has, which `heap_caps_realloc` keeps.
+/// ESP-IDF's default block alignment, at or below which an aligned allocation is a plain one
+/// (v5.5.2 `components/heap/heap_caps_base.c:101`).
 const MIN_ALIGN: usize = 4;
 
-/// The global allocator: every Rust allocation from PSRAM, aligned as its layout asks.
+/// Takes every Rust allocation from PSRAM.
 pub struct Psram;
 
 // SAFETY: hands out PSRAM blocks of at least the layout's size and alignment, or null, and frees
@@ -26,8 +27,7 @@ pub struct Psram;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Psram {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: a layout's alignment is a power of two, as the call requires; at 4 or less
-        // ESP-IDF allocates as plain malloc does.
+        // SAFETY: a layout's alignment is a power of two, as the call requires.
         unsafe { heap_caps_aligned_alloc(layout.align(), layout.size(), CAPS) }.cast()
     }
 
@@ -38,8 +38,8 @@ unsafe impl GlobalAlloc for Psram {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if layout.align() <= MIN_ALIGN {
-            // SAFETY: `ptr` came from `alloc` at an alignment of 4 or less, a plain malloc block
-            // that heap_caps_realloc may grow in place.
+            // SAFETY: `ptr` came from `alloc` at an alignment of `MIN_ALIGN` or less, a plain
+            // block that heap_caps_realloc may grow in place.
             return unsafe { heap_caps_realloc(ptr.cast(), new_size, CAPS) }.cast();
         }
         // SAFETY: `realloc`'s contract makes this a valid, nonzero layout of the old alignment.
@@ -56,11 +56,8 @@ unsafe impl GlobalAlloc for Psram {
     }
 }
 
-/// Sizes every thread std spawns without a size, as dependencies' threads are, where ESP-IDF
-/// would give it 3 KiB; std reads the size once, at the first such spawn, so this runs first.
-///
-/// # Errors
-/// When the environment has no room for the variable.
+/// Must run before the first thread spawned without a size: std reads the size once, at that
+/// spawn (spec 00, Evidence).
 pub fn size_unsized_threads() -> Result<(), std::io::Error> {
     // SAFETY: two NUL-terminated strings; no other task reads or writes the environment yet.
     #[allow(unsafe_code)]
@@ -73,11 +70,7 @@ pub fn size_unsized_threads() -> Result<(), std::io::Error> {
 }
 
 /// Has the threads the calling thread starts from now on, and the threads they start, keep their
-/// stacks in PSRAM under `name`. Their size comes from std's thread attributes, which ESP-IDF takes
-/// over this configuration's.
-///
-/// # Errors
-/// ESP-IDF's error when it refuses the pthread configuration.
+/// stacks in PSRAM under `name`, sized by std, not by this configuration (spec 00, Evidence).
 pub fn spawn_threads_in_psram(name: &'static CStr) -> Result<(), EspError> {
     ThreadSpawnConfiguration {
         name: Some(name),

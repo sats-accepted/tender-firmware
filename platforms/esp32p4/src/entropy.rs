@@ -1,11 +1,9 @@
-//! Spec 00, Behavior: the hardware RNG's SAR ADC noise source, which ESP-IDF's bootloader turns off
-//! before the firmware starts.
+//! Spec 00, Behavior: the RNG's SAR ADC noise source, which ESP-IDF's bootloader turns off (spec
+//! 00, Evidence).
 
-/// Turns the RNG's SAR ADC noise source on. It stays on until sleep, an ADC driver or a
-/// temperature-sensor driver reconfigures the ADC; the firmware uses none of them.
 pub fn enable() {
-    // SAFETY: claims the SAR ADC for the RNG, as ESP-IDF's nvs_sec_provider does at run time; its
-    // clock and reset writes take no peripheral lock, so it runs once, first thing in main.
+    // SAFETY: main calls this once, before it starts a thread, as its clock and reset writes take
+    // no lock (ESP-IDF v5.5.2 `components/bootloader_support/src/bootloader_random_esp32p4.c:27`).
     #[allow(unsafe_code)]
     unsafe {
         esp_idf_svc::sys::bootloader_random_enable();

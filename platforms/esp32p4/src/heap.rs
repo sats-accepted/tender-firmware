@@ -1,5 +1,4 @@
-//! Spec 00, Constraints: ESP-IDF's heap counters for internal RAM and PSRAM, with their unsafe calls
-//! in one place.
+//! Spec 00, Constraints: ESP-IDF's heap counters for internal RAM and PSRAM.
 
 use core::fmt;
 
@@ -8,7 +7,6 @@ use esp_idf_svc::sys::{
     heap_caps_get_largest_free_block, heap_caps_get_minimum_free_size, heap_caps_get_total_size,
 };
 
-/// The two heaps the board draws on.
 #[derive(Clone, Copy, Debug)]
 pub enum Region {
     Internal,
@@ -68,7 +66,6 @@ impl fmt::Display for Region {
     }
 }
 
-/// Logs each region's total, free, lowest free since boot and largest free block.
 pub fn log() {
     for region in Region::ALL {
         log::info!(

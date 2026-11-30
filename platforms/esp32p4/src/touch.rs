@@ -1,5 +1,4 @@
-//! Spec 01, Boundaries and Failure Modes: the touch controller, an FT6336 on I2C0, polled for
-//! where the finger is. Logs which of the FT6336's and GT911's addresses answer.
+//! Spec 01, Boundaries and Failure Modes: the touch controller, an FT6336 on I2C0.
 
 use core::time::Duration;
 
@@ -11,18 +10,18 @@ use esp_idf_svc::hal::units::FromValueType;
 use esp_idf_svc::sys::EspError;
 use ft6x36::{Dimension, Ft6x36, TouchType};
 
-/// The FT6336's address, then the GT911's two.
+/// The FT6336's address, then the GT911's two (spec 01, Evidence).
 const ADDRESSES: [u8; 3] = [FT6336, 0x5D, 0x14];
 const FT6336: u8 = 0x38;
 /// Reset held, then the wait before the first read, as Espressif's `esp_lcd_touch_ft5x06` times
-/// them.
+/// them (spec 01, Evidence).
 const RESET: Duration = Duration::from_millis(10);
 const STARTUP: Duration = Duration::from_millis(10);
 const TIMEOUT: Duration = Duration::from_millis(10);
 #[expect(clippy::cast_possible_truncation, reason = "320 and 480")]
 const SIZE: Dimension = Dimension(WIDTH as u16, HEIGHT as u16);
 
-/// The board's touch pins, as the schematic wires them.
+/// The touch controller's pins, as the board's schematic wires them (spec 01, Evidence).
 pub struct Pins {
     pub reset: Gpio29<'static>,
     pub scl: Gpio8<'static>,
@@ -45,18 +44,13 @@ pub enum Error {
     Reset(#[source] EspError),
 }
 
-/// The FT6336, out of reset for as long as this lives, as the board pulls its reset line low.
+/// Out of reset for as long as this lives: the board pulls the reset line low (spec 01, Evidence).
 pub struct Controller {
     ft6336: Ft6x36<I2cDriver<'static>>,
     _reset: PinDriver<'static, Output>,
 }
 
 impl Controller {
-    /// Resets the touch controller, reads one byte from each of [`ADDRESSES`] and logs which
-    /// answered, then sets up the FT6336, in the panel's coordinates.
-    ///
-    /// # Errors
-    /// When the bus or the reset pin cannot be taken or driven, or the FT6336 does not answer.
     pub fn new(i2c: I2C0<'static>, pins: Pins) -> Result<Self, Error> {
         let mut reset = PinDriver::output(pins.reset).map_err(Error::Reset)?;
         reset.set_low().map_err(Error::Drive)?;
@@ -93,10 +87,7 @@ impl Controller {
         })
     }
 
-    /// Where the finger is, or `None` when the controller reports none down.
-    ///
-    /// # Errors
-    /// When the read fails.
+    /// `None` when no finger is down.
     pub fn finger(&mut self) -> Result<Option<Point>, Error> {
         let event = self.ft6336.get_touch_event().map_err(Error::Read)?;
         Ok(event.p1.and_then(|point| match point.touch_type {
