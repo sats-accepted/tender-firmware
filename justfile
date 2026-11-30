@@ -17,6 +17,8 @@ headless := "$( " + tty + " || echo --non-interactive)"
 headless_after_flash := "$( " + tty + " || echo --non-interactive --no-reset)"
 # The board's USB port is a CH343 bridge; espflash's default 115,200 baud takes 11 minutes
 flash_baud := "2000000"
+# The firmware's console rate (spec 01, Evidence)
+console_baud := "115200"
 espflash_flash := "espflash flash --baud " + flash_baud + " --bootloader " + out + "/build/bootloader.bin --partition-table platforms/esp32p4/partitions.csv"
 
 default:
@@ -143,6 +145,10 @@ dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
 # Reset the board and print its console until interrupted, symbolising with the image's ELF
 monitor port="/dev/ttyACM0" image="emlit-esp32p4":
     espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/{{image}}
+
+# Print the console until interrupted, unsymbolised, without a reset (spec 01, Evidence)
+console port="/dev/ttyACM0":
+    { stty {{console_baud}} cs8 -parenb -cstopb raw -echo; exec cat; } < {{quote(port)}}
 
 # Format code
 fmt:
