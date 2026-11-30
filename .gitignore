@@ -23,3 +23,5 @@ commit-message.txt
 !.cargo/
 !.envrc
 !.git*
+# Old submodule checkouts of the forks, which `git add -A` would commit as gitlinks
+/vendor/

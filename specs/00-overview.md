@@ -30,12 +30,13 @@ uses, and it joins a network from Rust.
 every channel entry holds its announcement and both updates inline, which RGS
 never fills: with 0.2.8 an empty graph took 162 MB on the desktop, and the
 board aborted allocating 151 MB of it. Emlit builds LDK from a fork
-(`vendor/rust-lightning`, branch `emlit-0.3`, on v0.3-rc3, the release
-candidate ldk-node builds on) that lets the caller size the graph, boxes those
-messages and the node announcement, and drops the x86-64 cache-line alignment
-of the graph's entries under a `compact-graph` feature. The graph is then 8 MB
-empty on the board. The fork also counts lightning-net-tokio's connections
-with a mutex on targets without 64-bit atomics, such as the board's.
+(branch `emlit-0.3` of https://github.com/amackillop/rust-lightning, on
+v0.3-rc3, the release candidate ldk-node builds on) that lets the caller size
+the graph, boxes those messages and the node announcement, and drops the x86-64
+cache-line alignment of the graph's entries under a `compact-graph` feature.
+The graph is then 8 MB empty on the board. The fork also counts
+lightning-net-tokio's connections with a mutex on targets without 64-bit
+atomics, such as the board's.
 
 **Rejected: plain LDK as the node's base.** Plain LDK leaves the integration
 to the caller: persistence order, event handling, sweeping, the on-chain

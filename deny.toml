@@ -16,6 +16,7 @@ ignore = [
 
 [bans]
 multiple-versions = "warn"
+deny = [{ crate = "lightning", deny-multiple-versions = true }]
 
 [licenses]
 allow = [
@@ -63,4 +64,8 @@ exceptions = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/amackillop/rust-electrum-client"]
+allow-git = [
+    "https://github.com/amackillop/ldk-node",
+    "https://github.com/amackillop/rust-electrum-client",
+    "https://github.com/amackillop/rust-lightning",
+]
