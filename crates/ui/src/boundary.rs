@@ -43,7 +43,6 @@ pub enum Answer {
 pub enum NoAddress {
     #[error("an address the screen will not show")]
     Invalid(#[source] ParseAddressError),
-    /// The node's own error, as text, as the core cannot name its type.
     #[error("asking the node for an address: {reason}")]
     Node { reason: String },
     #[error("asking for an address")]
