@@ -39,6 +39,7 @@ remote_component = { name = "espressif/esp_wifi_remote", version = "0.14.*" }
 [dependencies]
 emlit-boot = { path = "../../crates/boot" }
 emlit-ui = { path = "../../crates/ui" }
+emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
 ft6x36 = { version = "0.6", default-features = false }
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "6c0cd1a18a99e9d3eb61aed62ca1ec40744e3fec", default-features = false, features = ["chain-electrum", "storage-vss"] }

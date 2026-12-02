@@ -813,6 +813,7 @@ dependencies = [
  "embuild",
  "emlit-boot",
  "emlit-ui",
+ "emlit-wifi",
  "esp-idf-svc",
  "ft6x36",
  "ldk-node",
@@ -844,6 +845,13 @@ dependencies = [
  "profont",
  "qrcode",
  "rqrr",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "emlit-wifi"
+version = "0.0.1"
+dependencies = [
  "thiserror 2.0.21",
 ]
 

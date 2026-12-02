@@ -1,4 +1,4 @@
-//! Specs 00 and 01: the node's image, which owns the board's peripherals.
+//! Specs 00, 01 and 02: the node's image, which owns the board's peripherals.
 
 mod entropy;
 mod node;
@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::{Deadline, Next, Phase, Reset};
 use emlit_ui::{Report, Step, chain};
+use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::gpio::Pins;
 use esp_idf_svc::hal::i2c::I2C0;
@@ -44,33 +45,22 @@ const LINK_CHECK: Duration = Duration::from_secs(10);
 /// lwIP keeps sending discovers after this wait gives up (spec 00, Evidence).
 const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
-const RESTARTS_NAMESPACE: &str = "emlit";
+const NAMESPACE: &str = "emlit";
 const RESTARTS_KEY: &str = "boot_restarts";
+const WIFI_KEY: &str = "wifi";
 
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 const POLL: Duration = Duration::from_millis(100);
 
-struct Credentials {
-    ssid: &'static str,
-    password: &'static str,
-}
-
-const CREDENTIALS: Option<Credentials> = match (
-    option_env!("EMLIT_WIFI_SSID"),
-    option_env!("EMLIT_WIFI_PASSWORD"),
-) {
-    // An empty value in .env.local is unset, not an open network.
-    (Some(ssid), Some(password)) if !ssid.is_empty() && !password.is_empty() => {
-        Some(Credentials { ssid, password })
-    }
-    _ => None,
-};
-
 #[derive(Debug, thiserror::Error)]
 enum Error {
     #[error("the boot did not reach a running node within {waited:?}")]
     BootLate { waited: Duration },
+    #[error("EMLIT_WIFI_PASSWORD, set at build time")]
+    BuiltPassword(#[source] emlit_wifi::PasswordError),
+    #[error("EMLIT_WIFI_SSID, set at build time")]
+    BuiltSsid(#[source] emlit_wifi::SsidError),
     #[error(
         "the clock was not set within {waited:?}: the node needs a start time unique to this run"
     )]
@@ -83,7 +73,15 @@ enum Error {
     Halted,
     #[error("reading the station's IP address")]
     IpInfo(#[source] EspError),
-    #[error("EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD were not both set, non-empty, at build time")]
+    #[error(
+        "opening NVS namespace {NAMESPACE:?}, which holds the count of boot restarts and the Wi-Fi \
+         credentials"
+    )]
+    NamespaceOpen(#[source] EspError),
+    #[error(
+        "no Wi-Fi credentials in NVS, and EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD were not both \
+         set, non-empty, at build time"
+    )]
     NoCredentials,
     #[error("running the node")]
     Node(#[source] node::Error),
@@ -95,8 +93,6 @@ enum Error {
     Peripherals(#[source] EspError),
     #[error("reading the node's provisioning from the build")]
     Provision(#[source] node::ProvisionError),
-    #[error("opening NVS namespace {RESTARTS_NAMESPACE:?} for the count of boot restarts")]
-    RestartsOpen(#[source] EspError),
     #[error("reading the count of boot restarts from NVS key {RESTARTS_KEY:?}")]
     RestartsRead(#[source] EspError),
     #[error("still failing after {} restarts in a row", emlit_boot::LIMIT)]
@@ -171,23 +167,59 @@ fn poll<E>(
     Ok(())
 }
 
-impl TryFrom<&Credentials> for ClientConfiguration {
-    type Error = Error;
+fn station(credentials: &Credentials) -> Result<ClientConfiguration, Error> {
+    let ssid = credentials.ssid.as_str();
+    Ok(ClientConfiguration {
+        ssid: ssid
+            .try_into()
+            .map_err(|_| Error::SsidTooLong { len: ssid.len() })?,
+        password: credentials
+            .password
+            .reveal()
+            .try_into()
+            .map_err(|_| Error::PasswordTooLong)?,
+        ..ClientConfiguration::default()
+    })
+}
 
-    fn try_from(credentials: &Credentials) -> Result<Self, Self::Error> {
-        Ok(ClientConfiguration {
-            ssid: credentials
-                .ssid
-                .try_into()
-                .map_err(|_| Error::SsidTooLong {
-                    len: credentials.ssid.len(),
-                })?,
-            password: credentials
-                .password
-                .try_into()
-                .map_err(|_| Error::PasswordTooLong)?,
-            ..ClientConfiguration::default()
-        })
+/// None if NVS holds none, or none that reads; the console says why for the latter (spec 02).
+fn stored(nvs: &EspNvs<NvsDefault>) -> Option<Stored> {
+    let mut buffer = [0; emlit_wifi::STORED_MAX];
+    let read = nvs.blob_len(WIFI_KEY).and_then(|len| match len {
+        Some(len) if len > emlit_wifi::STORED_MAX => Ok(Some(Err(Unreadable::Long { len }))),
+        Some(_) => nvs
+            .get_blob(WIFI_KEY, &mut buffer)
+            .map(|bytes| bytes.map(Stored::try_from)),
+        None => Ok(None),
+    });
+    match read {
+        Ok(Some(Ok(stored))) => Some(stored),
+        Ok(Some(Err(unreadable))) => {
+            log::warn!(
+                "treating NVS key {NAMESPACE:?}/{WIFI_KEY:?} as absent: {}",
+                chain(&unreadable)
+            );
+            None
+        }
+        Ok(None) => None,
+        Err(error) => {
+            log::warn!("reading NVS key {NAMESPACE:?}/{WIFI_KEY:?}: {error}");
+            None
+        }
+    }
+}
+
+fn built() -> Result<Credentials, Error> {
+    // An empty value in .env.local is unset, not an open network.
+    match (
+        option_env!("EMLIT_WIFI_SSID").filter(|ssid| !ssid.is_empty()),
+        option_env!("EMLIT_WIFI_PASSWORD").filter(|password| !password.is_empty()),
+    ) {
+        (Some(ssid), Some(password)) => Ok(Credentials {
+            ssid: ssid.parse().map_err(Error::BuiltSsid)?,
+            password: password.parse().map_err(Error::BuiltPassword)?,
+        }),
+        _ => Err(Error::NoCredentials),
     }
 }
 
@@ -347,22 +379,34 @@ fn bring_up(
     link: &mut Option<Link>,
 ) -> Result<Infallible, Error> {
     boot.step(Step::Wifi)?;
-    let credentials = CREDENTIALS.as_ref().ok_or(Error::NoCredentials)?;
     let provision = node::Provision::from_build().map_err(Error::Provision)?;
-    // Never the password; Debug shows what .env.local parsing left of the SSID.
-    log::info!("joining {:?}", credentials.ssid);
-    let station = ClientConfiguration::try_from(credentials)?;
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
-    match Count::open(nvs.clone()) {
-        Ok(count) => boot.count.set(count).ok(),
-        Err(error) => {
+    let namespace = EspNvs::new(nvs, NAMESPACE, true)
+        .map_err(Error::NamespaceOpen)
+        .inspect_err(|error| {
+            log::warn!(
+                "no stored credentials, booting without restarts: {}",
+                chain(error)
+            );
+        })
+        .ok();
+    let (credentials, source) = match namespace.as_ref().and_then(stored) {
+        Some(stored) => (stored.credentials, "NVS"),
+        None => (built()?, "the build"),
+    };
+    log::info!("joining {:?}, from {source}", credentials.ssid.as_str());
+    let station = station(&credentials)?;
+    match namespace.map(Count::open) {
+        Some(Ok(count)) => boot.count.set(count).ok(),
+        Some(Err(error)) => {
             log::warn!("booting without restarts: {}", chain(&error));
             None
         }
+        None => None,
     };
 
-    let wifi = EspWifi::new(modem, sys_loop.clone(), Some(nvs)).map_err(Error::WifiDriver)?;
+    let wifi = EspWifi::new(modem, sys_loop.clone(), None).map_err(Error::WifiDriver)?;
     let reasons = sys_loop
         .subscribe::<WifiEvent, _>(|event| {
             if let WifiEvent::StaDisconnected(disconnected) = event {
@@ -439,8 +483,7 @@ struct Count {
 
 impl Count {
     /// Zero if none is stored.
-    fn open(partition: EspDefaultNvsPartition) -> Result<Self, Error> {
-        let nvs = EspNvs::new(partition, RESTARTS_NAMESPACE, true).map_err(Error::RestartsOpen)?;
+    fn open(nvs: EspNvs<NvsDefault>) -> Result<Self, Error> {
         let stored = nvs
             .get_u8(RESTARTS_KEY)
             .map_err(Error::RestartsRead)?
@@ -483,7 +526,7 @@ impl Count {
     fn clear(&self) {
         if let Err(error) = self.set(0) {
             log::warn!(
-                "clearing NVS key {RESTARTS_NAMESPACE:?}/{RESTARTS_KEY:?}, the count of boot \
+                "clearing NVS key {NAMESPACE:?}/{RESTARTS_KEY:?}, the count of boot \
                  restarts: {error}"
             );
         }

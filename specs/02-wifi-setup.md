@@ -55,9 +55,10 @@ well.
 
 ### Credentials
 
-- Credentials are an SSID of 1 to 32 bytes and a password of 8 to 63
-  printable ASCII characters, or exactly 64 hexadecimal digits. Anything
-  else is refused where it is entered or read, never truncated.
+- Credentials are an SSID of 1 to 32 bytes of UTF-8 with no NUL byte, and a
+  password of 8 to 63 printable ASCII characters, or exactly 64 hexadecimal
+  digits (Evidence). Anything else is refused where it is entered or read,
+  never truncated.
 - Credentials are either proven, having joined at least once, or unproven.
 - The board stores at most one set, in NVS namespace `emlit` under key
   `wifi`, as one value: a format version, whether it is proven, whether a
@@ -284,10 +285,10 @@ must already survive (spec 00).
 - The Wi-Fi driver stores its configuration in flash unless told otherwise
   (`WIFI_STORAGE_FLASH` by default), and esp-idf-svc 0.53.0 initialises it
   with `nvs_enable` set exactly when `EspWifi::new` is given an NVS
-  partition, as the firmware has given it. That the C6's slave firmware
-  then wrote the station's password to the C6's flash is inferred: the
-  slave's source and version are not known. Checked 2026-12-02: ESP-IDF
-  v5.5.2 `components/esp_wifi/include/esp_wifi.h`
+  partition, as the firmware gave it until 2026-12-02. That the C6's slave
+  firmware then wrote the station's password to the C6's flash is
+  inferred: the slave's source and version are not known. Checked
+  2026-12-02: ESP-IDF v5.5.2 `components/esp_wifi/include/esp_wifi.h`
   (`esp_wifi_set_storage`); esp-idf-svc 0.53.0 `src/wifi.rs:472` and
   `:546`.
 - esp-idf-svc 0.53.0's `get_scan_result_n` returns up to N access points and
@@ -309,6 +310,20 @@ must already survive (spec 00).
   `esp_wifi_types_generic.h:366` (`wifi_scan_threshold_t`),
   `components/esp_wifi/include/esp_wifi.h:610`, `docs/en/api-guides/wifi.rst`
   (Station Basic Configuration, `sort_method`).
+- ESP-IDF's wpa_supplicant describes a WPA2 network key as "either the
+  ASCII passphrase (8..63 characters) or the 32-octet PSK (64 hex
+  characters)", and its DPP parser refuses others. The station's own check
+  runs in the closed Wi-Fi library and is not seen. Printable ASCII is this
+  spec's rule, the characters the keyboard has. Checked 2026-12-02: ESP-IDF
+  v5.5.2 `components/wpa_supplicant/src/wps/wps.h:434`,
+  `components/wpa_supplicant/src/common/dpp.c:3839` and `:3849`.
+- The station's `wifi_sta_config_t.ssid` is 32 bytes with no length field,
+  where the access point's has `ssid_len`, and esp-idf-svc 0.53.0 copies the
+  SSID into a zeroed field with no terminator required; so the driver ends
+  the SSID at the first NUL (inferred). esp-idf-svc takes the SSID as a
+  `heapless::String`, UTF-8. Checked 2026-12-02: ESP-IDF v5.5.2
+  `esp_wifi_types_generic.h:526` and `:552`; esp-idf-svc 0.53.0
+  `src/wifi.rs:168` and `:200`.
 - NVS keys and namespace names are at most 15 characters
   (`NVS_KEY_NAME_MAX_SIZE` 16 with the terminator); strings at most 4,000
   bytes. A power-off at any point loses at most "the new key-value pair if
