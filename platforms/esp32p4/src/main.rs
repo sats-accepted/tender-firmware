@@ -6,12 +6,14 @@ mod setup;
 
 use core::convert::Infallible;
 use core::time::Duration;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::{Deadline, Next, Phase, Reset};
-use emlit_ui::{Filled, Report, Step, chain};
+use emlit_ui::{
+    Answer, Filled, NoAddress, NoJoin, NoScan, ROOM, Report, Request, Step, Unsent, chain,
+};
 use emlit_wifi::{Credentials, Proof, Setup, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::gpio::Pins;
@@ -231,12 +233,18 @@ fn main() -> Result<Infallible, Error> {
     let taps = start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
     heap::log();
     let mut link = None;
-    let Err(error) = bring_up(peripherals.modem, &boot, backer, &mut link, taps);
+    let mut held = None;
+    let Err(error) = bring_up(
+        peripherals.modem,
+        &boot,
+        &backer,
+        &mut link,
+        &mut held,
+        taps,
+    );
     boot.halt(&error);
     drop(link);
-    loop {
-        std::thread::park();
-    }
+    halted(&backer, held.as_ref(), &boot)
 }
 
 struct Boot {
@@ -269,6 +277,11 @@ impl Boot {
         }
         self.reporter.report(Report::Starting(step));
         Ok(())
+    }
+
+    /// Sets the restart count to zero, if it was read.
+    fn zero(&self) -> Result<(), EspError> {
+        self.count.get().map_or(Ok(()), |count| count.set(0))
     }
 
     /// Enters setup's phase, in which the deadline does not run; an error if the boot halted.
@@ -416,7 +429,7 @@ impl Waiting<'_> {
         }
         let scan = setup::scan(wifi);
         self.boot.reporter.report(Report::Setup { filled, scan });
-        let zero = || self.boot.count.get().map_or(Ok(()), |count| count.set(0));
+        let zero = || self.boot.zero();
         Error::SetupStopped(setup::wait(wifi, self.backer, self.namespace, proven, zero))
     }
 }
@@ -479,23 +492,22 @@ fn join(
         };
         return Err(setup.open(wifi, Some(filled), None));
     }
-    if stored.proof == Proof::Unproven {
-        let proven = Stored {
-            proof: Proof::Proven,
-            ..stored
-        };
-        if let Err(error) = setup::put(setup.namespace, &proven) {
-            log::warn!("marking the credentials as joined in NVS: {error}");
-        }
-    }
     Ok(())
+}
+
+/// The namespace and the value read from it, then marked proven when that was stored, kept
+/// past a halt for the halted screen's Wi-Fi button.
+struct Held {
+    namespace: EspNvs<NvsDefault>,
+    stored: Option<Stored>,
 }
 
 fn bring_up(
     modem: Modem<'static>,
     boot: &Arc<Boot>,
-    backer: Backer,
+    backer: &Backer,
     link: &mut Option<Link>,
+    held: &mut Option<Held>,
     taps: Taps,
 ) -> Result<Infallible, Error> {
     boot.step(Step::Wifi)?;
@@ -504,6 +516,13 @@ fn bring_up(
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
     let stored = stored(&namespace)?;
+    let Held {
+        namespace,
+        stored: kept,
+    } = held.insert(Held {
+        namespace,
+        stored: stored.clone(),
+    });
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
         Err(error) => {
@@ -529,12 +548,22 @@ fn bring_up(
     });
     let setup = Waiting {
         boot,
-        backer: &backer,
-        namespace: &namespace,
+        backer,
+        namespace,
         taps,
     };
 
     join(wifi, &setup, stored, &reason)?;
+    if let Some(kept) = kept.as_mut().filter(|kept| kept.proof == Proof::Unproven) {
+        let proven = Stored {
+            proof: Proof::Proven,
+            ..kept.clone()
+        };
+        match setup::put(namespace, &proven) {
+            Ok(()) => *kept = proven,
+            Err(error) => log::warn!("marking the credentials as joined in NVS: {error}"),
+        }
+    }
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
     match wifi.get_ap_info() {
@@ -560,26 +589,106 @@ fn bring_up(
 
     boot.step(Step::Node)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
-    // The sender drops as the node's thread ends; the loop sees it at its next wait.
+    // The sender drops as the node's thread ends; the loop sees it at its next look.
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
+    let (forward, addresses) = mpsc::sync_channel(ROOM);
     let ran = Arc::clone(boot);
+    let reporter = boot.reporter.clone();
+    let answerer = backer.answerer();
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
         .spawn(move || {
             let _done = done;
-            node::run(provision, &backer, || ran.ran())
+            node::run(provision, &reporter, &addresses, &answerer, || ran.ran())
         })
         .map_err(Error::Spawn)?;
-    loop {
-        match ended.recv_timeout(LINK_CHECK) {
-            Err(RecvTimeoutError::Disconnected) => break,
-            Err(RecvTimeoutError::Timeout) => keep_up(wifi),
-            Ok(never) => match never {},
+    let mut checked = Instant::now();
+    while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
+        if checked.elapsed() >= LINK_CHECK {
+            keep_up(wifi);
+            checked = Instant::now();
         }
+        serve(wifi, backer, &forward, namespace, kept.as_ref(), boot);
     }
     node.join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         .map_err(Error::Node)
+}
+
+/// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
+/// address from the node, and the rest from main, which owns Wi-Fi and NVS (spec 02).
+fn serve(
+    wifi: &mut EspWifi<'static>,
+    backer: &Backer,
+    forward: &SyncSender<()>,
+    namespace: &EspNvs<NvsDefault>,
+    stored: Option<&Stored>,
+    boot: &Boot,
+) {
+    let request = match backer.request(POLL) {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(ui::Stopped) => {
+            std::thread::sleep(POLL);
+            return;
+        }
+    };
+    let proven = stored
+        .filter(|stored| stored.proof == Proof::Proven)
+        .map(|stored| &stored.credentials);
+    let answer = match request {
+        Request::Address => forward
+            .try_send(())
+            .err()
+            .map(|error| Answer::Address(Err(NoAddress::Unsent(ui::unsent(&error))))),
+        Request::Join(credentials) => {
+            Some(setup::join(namespace, credentials, proven, || boot.zero()))
+        }
+        Request::Scan => {
+            // ESP-IDF refuses a scan while the station connects (spec 02, Evidence).
+            if !wifi.driver().is_sta_connected().unwrap_or(false)
+                && let Err(error) = wifi.disconnect()
+            {
+                log::warn!("stopping the station's rejoin before the scan: {error}");
+            }
+            Some(Answer::Scan(setup::scan(wifi)))
+        }
+        Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
+    };
+    if let Some(answer) = answer
+        && let Err(error) = backer.answer(answer)
+    {
+        log::warn!("answering the UI: {error}");
+    }
+}
+
+/// Answers the UI after a halt: the halted screen's Wi-Fi button, and nothing else (spec 02).
+fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
+    loop {
+        let request = match backer.request(POLL) {
+            Ok(Some(request)) => request,
+            Ok(None) => continue,
+            Err(ui::Stopped) => loop {
+                std::thread::park();
+            },
+        };
+        let answer = match request {
+            Request::Address => Answer::Address(Err(NoAddress::Unsent(Unsent::Closed))),
+            Request::Join(_) => Answer::Join(NoJoin::Unsent(Unsent::Closed)),
+            Request::Scan => Answer::Scan(Err(NoScan::Unsent(Unsent::Closed))),
+            Request::Setup => held.map_or_else(
+                || {
+                    Answer::Setup(NoJoin::Store {
+                        reason: "the boot halted before it read the stored credentials".to_owned(),
+                    })
+                },
+                |held| setup::ask(&held.namespace, held.stored.as_ref(), || boot.zero()),
+            ),
+        };
+        if let Err(error) = backer.answer(answer) {
+            log::warn!("answering the UI: {error}");
+        }
+    }
 }
 
 struct Count {
@@ -647,19 +756,17 @@ fn this_boot() -> Reset {
     }
 }
 
+/// Asks to rejoin a dropped link and returns, as main answers the UI between checks.
 fn keep_up(wifi: &mut EspWifi<'static>) {
     match (wifi.driver().is_sta_connected(), wifi.sta_netif().is_up()) {
         (Ok(true), Ok(true)) => {}
         (Ok(true), Ok(false)) => {
-            log::warn!("Wi-Fi associated without an address, waiting for DHCP");
-            if let Err(error) = wait_for_address(wifi) {
-                log::warn!("waiting for an address: {}", chain(&error));
-            }
+            log::warn!("Wi-Fi associated without an address yet");
         }
         (Ok(false), _) => {
             log::warn!("Wi-Fi link down, rejoining");
-            if let Err(error) = connect(wifi).and_then(|()| wait_for_address(wifi)) {
-                log::warn!("rejoining the network: {}", chain(&error));
+            if let Err(error) = wifi.connect() {
+                log::warn!("rejoining the network: {error}");
             }
         }
         (Err(error), _) | (_, Err(error)) => {

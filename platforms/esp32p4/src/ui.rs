@@ -38,7 +38,7 @@ impl Slot {
 #[error("the UI has stopped")]
 pub struct Stopped;
 
-const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
+pub const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
     match error {
         TrySendError::Disconnected(_) => Unsent::Closed,
         TrySendError::Full(_) => Unsent::Full,
@@ -62,9 +62,19 @@ impl Reporter {
 }
 
 pub struct Backer {
-    answers: SyncSender<Answer>,
+    answers: Answerer,
     reporter: Reporter,
     requests: Receiver<Request>,
+}
+
+/// Sends the UI its answers, from whichever thread has one.
+#[derive(Clone)]
+pub struct Answerer(SyncSender<Answer>);
+
+impl Answerer {
+    pub fn answer(&self, answer: Answer) -> Result<(), Unsent> {
+        self.0.try_send(answer).map_err(|error| unsent(&error))
+    }
 }
 
 #[must_use]
@@ -78,7 +88,7 @@ pub fn boundary() -> (Ui, Backer) {
         slot: Arc::clone(&slot),
     };
     let backer = Backer {
-        answers: answered,
+        answers: Answerer(answered),
         reporter: Reporter(slot),
         requests: asked,
     };
@@ -100,9 +110,12 @@ impl Backer {
     }
 
     pub fn answer(&self, answer: Answer) -> Result<(), Unsent> {
-        self.answers
-            .try_send(answer)
-            .map_err(|error| unsent(&error))
+        self.answers.answer(answer)
+    }
+
+    #[must_use]
+    pub fn answerer(&self) -> Answerer {
+        self.answers.clone()
     }
 }
 

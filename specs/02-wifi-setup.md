@@ -65,11 +65,12 @@ well.
   person asked for setup, the SSID and the password. Changing any of them
   writes the whole value again, so a reset during the write leaves the old
   value or the new one, never a mix.
-- Join on the setup screen sets the boot's restart count to zero, as the
-  count bounds restarts nobody asked for, then stores the credentials with
-  no setup asked for, then restarts the board. They are stored unproven,
-  unless they are the stored proven ones unchanged, which stay proven. A reset
-  between the two writes leaves the old value with a count of zero.
+- Join on the setup screen, and the halted screen's Wi-Fi button, set the
+  boot's restart count to zero, as the count bounds restarts nobody asked
+  for. Join then stores the credentials with no setup asked for, and
+  restarts the board. They are stored unproven, unless they are the stored
+  proven ones unchanged, which stay proven. A reset between the two writes
+  leaves the old value with a count of zero.
 - A boot marks its credentials proven once the station has an address.
 - A stored value that does not parse, a format version the firmware does
   not know, an SSID or a password outside the bounds above, is treated as
@@ -229,6 +230,9 @@ configuration (Evidence, inferred; Open Questions).
   after it does what the stored value says. A reset between Join's two
   writes leaves the old value with a count of zero.
 - **A stored entry that will not parse:** setup opens, as for no entry.
+- **A request the screen gave up on:** a Join or a request for setup that
+  main takes after the screen's 15 s, while a step held it, still stores
+  and restarts, as the person asked.
 - **Marking credentials proven fails:** the console says so and they stay
   unproven, so a later boot whose association fails opens setup instead of
   restarting; the next boot that joins marks them again.

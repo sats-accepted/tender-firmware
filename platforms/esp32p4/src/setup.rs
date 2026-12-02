@@ -150,7 +150,7 @@ pub fn wait(
 
 /// Zeroes the restart count, stores `credentials`, proven only if they are `proven`, and
 /// restarts; the answer is why it could not.
-fn join(
+pub fn join(
     nvs: &EspNvs<NvsDefault>,
     credentials: Credentials,
     proven: Option<&Credentials>,
@@ -178,5 +178,31 @@ fn join(
     match written {
         Ok(()) => reset::restart(),
         Err(reason) => Answer::Join(NoJoin::Store { reason }),
+    }
+}
+
+/// Zeroes the restart count, marks `stored`, if any, as asking for setup, and restarts, into
+/// setup either way; the answer is why it could not.
+pub fn ask(
+    nvs: &EspNvs<NvsDefault>,
+    stored: Option<&Stored>,
+    zero: impl Fn() -> Result<(), EspError>,
+) -> Answer {
+    log::info!("asking for setup at the next boot, then restarting");
+    let asked = zero()
+        .map_err(|error| format!("clearing the count of boot restarts: {error}"))
+        .and_then(|()| {
+            stored.map_or(Ok(()), |stored| {
+                let asked = Stored {
+                    setup: Setup::Asked,
+                    ..stored.clone()
+                };
+                put(nvs, &asked)
+                    .map_err(|error| format!("writing the request for setup to NVS: {error}"))
+            })
+        });
+    match asked {
+        Ok(()) => reset::restart(),
+        Err(reason) => Answer::Setup(NoJoin::Store { reason }),
     }
 }

@@ -5,9 +5,10 @@ use core::str::FromStr;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-use emlit_ui::{Answer, NoAddress, Readings, Report, Request, Sats, Time, chain};
+use emlit_ui::{Answer, NoAddress, Readings, Report, Sats, Time, chain};
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
@@ -18,7 +19,7 @@ use ldk_node::entropy::NodeEntropy;
 use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
-use emlit_esp32p4::ui::{Backer, Stopped};
+use emlit_esp32p4::ui::{Answerer, Reporter};
 use emlit_esp32p4::{heap, psram};
 
 const SEED_PHRASE: Option<&str> = non_empty(option_env!("EMLIT_SEED_PHRASE"));
@@ -193,7 +194,9 @@ pub fn run(
         keys,
         vss_url,
     }: Provision,
-    backer: &Backer,
+    reporter: &Reporter,
+    addresses: &Receiver<()>,
+    answerer: &Answerer,
     started: impl FnOnce() -> bool,
 ) -> Result<Infallible, Error> {
     let peers = gossip_peers()?;
@@ -253,7 +256,6 @@ pub fn run(
         log::warn!("naming the node's next threads node again: {error}");
     }
 
-    let reporter = backer.reporter();
     let mut last = None;
     loop {
         let now = readings(&node);
@@ -261,14 +263,15 @@ pub fn run(
             reporter.report(Report::Running(now.clone()));
             last = Some(now);
         }
-        let request = backer.request(POLL).unwrap_or_else(|Stopped| {
-            std::thread::sleep(POLL);
-            None
-        });
-        if let Some(Request::Address) = request
-            && let Err(error) = backer.answer(Answer::Address(address(&node)))
-        {
-            log::warn!("answering the UI: {error}");
+        match addresses.recv_timeout(POLL) {
+            Ok(()) => {
+                if let Err(error) = answerer.answer(Answer::Address(address(&node))) {
+                    log::warn!("answering the UI: {error}");
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            // Main dropped its sender, so no address request can come.
+            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
         }
     }
 }
