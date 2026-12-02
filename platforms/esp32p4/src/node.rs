@@ -1,7 +1,6 @@
-//! Spec 00: the node, ldk-node on mutinynet with its state in VSS and its graph from gossip.
+//! Spec 00: the node, ldk-node on mutinynet with its state in VSS and its graph from RGS.
 
 use core::convert::Infallible;
-use core::str::FromStr;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,9 +13,7 @@ use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use ldk_node::bip39::{self, Mnemonic};
 use ldk_node::bitcoin::Network;
-use ldk_node::bitcoin::secp256k1::{self, PublicKey};
 use ldk_node::entropy::NodeEntropy;
-use ldk_node::lightning::ln::msgs::{SocketAddress, SocketAddressParseError};
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
 use emlit_esp32p4::ui::{Answerer, Reporter};
@@ -25,22 +22,13 @@ use emlit_esp32p4::{heap, psram};
 const SEED_PHRASE: Option<&str> = non_empty(option_env!("EMLIT_SEED_PHRASE"));
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
 const ELECTRUM_URL: Option<&str> = non_empty(option_env!("EMLIT_ELECTRUM_URL"));
+/// ldk-node appends `/<timestamp>` (ldk-node 6c0cd1a `src/gossip.rs:93`).
+const RGS_URL: Option<&str> = non_empty(option_env!("EMLIT_RGS_URL"));
 const STORE_ID: &str = "emlit";
 
 /// Mutinynet shares signet's genesis block (spec 00, Evidence).
 const NETWORK: Network = Network::Signet;
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
-/// mutinynet's best-connected clearnet nodes (spec 00, Evidence).
-const GOSSIP_PEERS: [(&str, &str); 2] = [
-    (
-        "02465ed5be53d04fde66c9418ff14a5f2267723810176c9212b722e542dc1afb1b",
-        "45.79.52.207:9735",
-    ),
-    (
-        "032ae843e4d7d177f151d021ac8044b0636ec72b1ce3ffcde5c04748db2517ab03",
-        "45.79.201.241:9735",
-    ),
-];
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
 
@@ -53,7 +41,7 @@ const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 /// Calls into ldk-node, which needs about 100 KB of stack (spec 00, Constraints).
-const GOSSIP_STACK: usize = 160 * 1024;
+const STATUS_STACK: usize = 160 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -67,18 +55,6 @@ pub enum Error {
     Eventfd(#[source] EspError),
     #[error("the node started after the boot had halted, so it is stopped again")]
     Halted,
-    #[error("parsing gossip peer address {address}")]
-    PeerAddress {
-        address: &'static str,
-        #[source]
-        source: SocketAddressParseError,
-    },
-    #[error("parsing gossip peer node id {node_id}")]
-    PeerKey {
-        node_id: &'static str,
-        #[source]
-        source: secp256k1::Error,
-    },
     #[error("building the tokio runtime, {WORKERS} worker and {BLOCKING_THREADS} blocking threads")]
     Runtime(#[source] std::io::Error),
     #[error("handing ldk-node the tokio runtime")]
@@ -98,6 +74,8 @@ pub enum Error {
 pub enum ProvisionError {
     #[error("no EMLIT_ELECTRUM_URL in the build environment")]
     NoElectrumUrl,
+    #[error("no EMLIT_RGS_URL in the build environment")]
+    NoRgsUrl,
     #[error("no EMLIT_SEED_PHRASE in the build environment")]
     NoSeedPhrase,
     #[error("no EMLIT_VSS_URL in the build environment")]
@@ -109,6 +87,7 @@ pub enum ProvisionError {
 pub struct Provision {
     electrum_url: &'static str,
     keys: NodeEntropy,
+    rgs_url: &'static str,
     vss_url: &'static str,
 }
 
@@ -122,6 +101,7 @@ impl Provision {
         Ok(Self {
             electrum_url: ELECTRUM_URL.ok_or(ProvisionError::NoElectrumUrl)?,
             keys: NodeEntropy::from_bip39_mnemonic(mnemonic, None),
+            rgs_url: RGS_URL.ok_or(ProvisionError::NoRgsUrl)?,
             vss_url: VSS_URL.ok_or(ProvisionError::NoVssUrl)?,
         })
     }
@@ -135,50 +115,19 @@ const fn non_empty(value: Option<&'static str>) -> Option<&'static str> {
     }
 }
 
-type Peer = (PublicKey, SocketAddress);
-
-fn gossip_peers() -> Result<Vec<Peer>, Error> {
-    GOSSIP_PEERS
-        .iter()
-        .map(|&(node_id, address)| {
-            let key = PublicKey::from_str(node_id)
-                .map_err(|source| Error::PeerKey { node_id, source })?;
-            let socket = SocketAddress::from_str(address)
-                .map_err(|source| Error::PeerAddress { address, source })?;
-            Ok((key, socket))
-        })
-        .collect()
-}
-
-/// ldk-node keeps a peer only once a connection succeeds, then reconnects it itself (ldk-node
-/// 6c0cd1a `src/lib.rs:1348`, `:590`).
-fn connect_gossip_peers(node: &Node, peers: &[Peer]) {
-    let kept = node.list_peers();
-    for (key, socket) in peers {
-        if kept
-            .iter()
-            .any(|peer| peer.node_id == *key && peer.is_persisted)
-        {
-            continue;
-        }
-        if let Err(error) = node.connect(*key, socket.clone(), true) {
-            log::warn!("connecting to gossip peer {key}@{socket}: {error}");
-        }
-    }
-}
-
 fn log_status(node: &Node) {
     let status = node.status();
     let graph = node.network_graph();
     let balances = node.list_balances();
     log::info!(
-        "node {}: running {}, {} peers connected, graph {} nodes and {} channels, wallet synced at \
-         {:?}, on-chain {} sat of which {} spendable",
+        "node {}: running {}, {} peers connected, graph {} nodes and {} channels, RGS snapshot of {:?}, \
+         wallet synced at {:?}, on-chain {} sat of which {} spendable",
         node.node_id(),
         status.is_running,
         connected(node),
         graph.list_nodes().len(),
         graph.list_channels().len(),
+        status.latest_rgs_snapshot_timestamp,
         status.latest_onchain_wallet_sync_timestamp,
         balances.total_onchain_balance_sats,
         balances.spendable_onchain_balance_sats,
@@ -192,6 +141,7 @@ pub fn run(
     Provision {
         electrum_url,
         keys,
+        rgs_url,
         vss_url,
     }: Provision,
     reporter: &Reporter,
@@ -199,7 +149,6 @@ pub fn run(
     answerer: &Answerer,
     started: impl FnOnce() -> bool,
 ) -> Result<Infallible, Error> {
-    let peers = gossip_peers()?;
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
     let node_started = NodeStarted::default();
@@ -218,7 +167,7 @@ pub fn run(
     builder
         .set_network(NETWORK)
         .set_chain_source_electrum(electrum_url.to_owned(), None)
-        .set_gossip_source_p2p()
+        .set_gossip_source_rgs(rgs_url.to_owned())
         .set_network_graph_capacity(GRAPH_NODES, GRAPH_CHANNELS)
         .set_log_facade_logger();
     builder
@@ -239,7 +188,7 @@ pub fn run(
     })?;
     log::info!(
         "node {} started on mutinynet, state in VSS at {vss_url}, chain from Electrum at \
-         {electrum_url}",
+         {electrum_url}, graph from RGS at {rgs_url}",
         node.node_id()
     );
     if !started() {
@@ -249,8 +198,8 @@ pub fn run(
     share_core_with_idle();
 
     let node = Arc::new(node);
-    if let Err(error) = start_gossip(Arc::clone(&node), peers) {
-        log::warn!("no gossip dial or status log: {}", chain(&error));
+    if let Err(error) = start_status_log(Arc::clone(&node)) {
+        log::warn!("no status log: {}", chain(&error));
     }
     if let Err(error) = psram::spawn_threads_in_psram(c"node") {
         log::warn!("naming the node's next threads node again: {error}");
@@ -290,26 +239,25 @@ fn readings(node: &Node) -> Readings {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum NoGossip {
-    #[error("naming its task gossip, with its stack in PSRAM")]
+enum NoStatusLog {
+    #[error("naming its task status, with its stack in PSRAM")]
     Config(#[source] EspError),
     #[error("starting its thread")]
     Spawn(#[source] std::io::Error),
 }
 
-fn start_gossip(node: Arc<Node>, peers: Vec<Peer>) -> Result<(), NoGossip> {
-    psram::spawn_threads_in_psram(c"gossip").map_err(NoGossip::Config)?;
+fn start_status_log(node: Arc<Node>) -> Result<(), NoStatusLog> {
+    psram::spawn_threads_in_psram(c"status").map_err(NoStatusLog::Config)?;
     std::thread::Builder::new()
-        .stack_size(GOSSIP_STACK)
+        .stack_size(STATUS_STACK)
         .spawn(move || {
             share_core_with_idle();
             loop {
-                connect_gossip_peers(&node, &peers);
                 log_status(&node);
                 std::thread::sleep(STATUS_INTERVAL);
             }
         })
-        .map_err(NoGossip::Spawn)?;
+        .map_err(NoStatusLog::Spawn)?;
     Ok(())
 }
 

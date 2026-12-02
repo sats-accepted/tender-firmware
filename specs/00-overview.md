@@ -15,8 +15,7 @@ Wi-Fi. The layout leaves room for other chip families, each under
 The node manages its channels and signs for itself, persists channel state on
 the device, reaches Lightning peers over Wi-Fi, takes chain data from a remote
 source, and recovers from a crash at any point. It computes its own routes
-over the public graph, which Rapid Gossip Sync (RGS) delivers on mainnet and
-peer gossip on mutinynet.
+over the public graph, which a Rapid Gossip Sync (RGS) server delivers.
 
 **Rejected: no_std on esp-hal.** Pure Rust on a stable toolchain, and the
 simplest build. esp-hal does not support the board's chip revision (v1.3).
@@ -84,9 +83,9 @@ nothing and would make desktop and device measurements incomparable.
   keys.
 - On mutinynet the node's keys come from a BIP 39 seed phrase compiled into
   the image, so every boot of an image is the same node, and the keys also sit
-  wherever the image is built. An image built without the phrase, a VSS URL or
-  an Electrum URL, or with a phrase that does not parse, does not start the
-  node, and the error names no word of the phrase.
+  wherever the image is built. An image built without the phrase, a VSS URL,
+  an Electrum URL or an RGS URL, or with a phrase that does not parse, does
+  not start the node, and the error names no word of the phrase.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - On mutinynet the node keeps all its state, graph and scorer included, in a
@@ -133,13 +132,12 @@ own durable storage either: a VSS server holds the node's state, which the node
 encrypts with keys derived from its seed.
 
 Assumes: ESP-IDF and FreeRTOS underneath, the C6 running ESP-Hosted slave
-firmware, a 2.4 GHz network in reach. On mainnet an RGS server supplies the
-graph and is semi-trusted: it can omit channels, so routes fail, or bloat the
-graph until the device runs out of memory. On mutinynet, the development
-network, the graph comes from peer gossip instead, as its public RGS server
-has stopped updating; without a chain lookup the node takes a channel
-announcement on its signatures alone, so a gossip peer can bloat the graph the
-same way.
+firmware, a 2.4 GHz network in reach. An RGS server supplies the graph and is
+semi-trusted: it can omit channels, so routes fail, or bloat the graph until
+the device runs out of memory. On mutinynet, the development network, it is one
+the developer runs, as mutinynet's public one has stopped updating. The node
+reaches it over plain HTTP, so anyone on the network between the two can do
+the same.
 
 During development the VSS server is reachable whenever the node runs, and
 it and the network between them are trusted with the node's state. The
@@ -271,7 +269,7 @@ Once the node runs, a dropped link is rejoined without a restart.
 - A found route takes about 0.7 s at the median; the slowest of a
   1,000-payment sample, a failed one, took 2.6 s. Routing back to back starves
   an idle task, which the task watchdog expects to run within 5 s.
-- Once the node has started, the thread calling into it and the gossip
+- Once the node has started, the thread calling into it and the status
   thread run at FreeRTOS's idle priority, 0, as do tokio's workers from their
   next unpark and the blocking threads tokio starts from then on. A busy one
   shares its core with the idle task the task watchdog watches, and every
@@ -611,6 +609,31 @@ Once the node runs, a dropped link is rejoined without a restart.
   empty. Its Esplora answers, and its explorer counts 944 channels and 379
   nodes. Checked 2026-11-19: the snapshot's header; the board's console;
   https://mutinynet.com/api/v1/lightning/statistics/latest.
+- The developer's mutinynet RGS server runs
+  lightningdevkit/rapid-gossip-sync-server 3980d6e with PR #109 and writes a
+  new snapshot every three hours, by its operator's account. It serves RGS
+  version 2 snapshots at `/snapshot/v2/<timestamp>`, `0` for the full graph.
+  Its full snapshot of 2026-12-02 09:00 UTC is 21,143 B, carries signet's
+  chain hash, the genesis block above, and lists 154 channel announcements and
+  85 nodes, 58 of them at the ends of those channels, against the explorer's
+  378 nodes and 941 channels that day. Checked 2026-12-02: the snapshot over
+  the LAN, its header and counts decoded by hand after
+  lightning-rapid-gossip-sync 0.3.0-rc3 `processing.rs`;
+  https://mutinynet.com/api/v1/lightning/statistics/latest.
+- ldk-node asks its RGS server for `<url>/<timestamp>`, the timestamp of the
+  last snapshot it applied, 0 for a graph that has none, as it starts and then
+  hourly, giving each download 5 s and up to 15 MiB; a failed sync is logged
+  and waits for the next hour. Under RGS it hands its peers' gossip to an
+  `IgnoringMessageHandler`, so no peer adds to the graph. Checked 2026-12-02:
+  ldk-node 6c0cd1a `src/gossip.rs` (`update_rgs_snapshot`), `src/lib.rs` (the
+  RGS sync task), `src/config.rs`, `src/builder.rs` (`msg_handler`).
+- On a fresh VSS store the node syncs that snapshot in 0.69 s as it starts and
+  holds 58 nodes and 154 channels, and logs no RGS error in 14 minutes. On the
+  store that held the gossip-built graph, 269 nodes and 690 channels, the same
+  snapshot syncs in 0.58 s and adds one channel. ldk-node reconnects the peers
+  it kept, so a former gossip peer connects again. Checked 2026-12-02:
+  `just run`, the board's console, the first run with the store id changed in
+  a local build.
 - On mutinynet with gossip from two peers (the explorer's best-connected
   clearnet nodes), the node, its graph sized for 1,000 nodes and 5,000
   channels, starts 17 to 20 s after boot and holds 263 to 265 nodes and 671 to
@@ -945,10 +968,9 @@ Once the node runs, a dropped link is rejoined without a restart.
   5,000 channels; on mainnet a graph sized for 5,000 nodes and 25,000
   channels, as the routing measurements used, sits 609 channels above today's
   network. Past that its key vectors grow, and past about 7,200 nodes or
-  28,700 channels its tables grow by copying, holding old and new at once. On
-  mutinynet, where the graph comes from gossip, nothing bounds it at all. The
-  bounds RGS has on mainnet are loose. ldk-node accepts a 15 MiB snapshot,
-  about ten times today's network from an honest server, and a hostile one can
+  28,700 channels its tables grow by copying, holding old and new at once. The
+  bounds RGS has are loose. ldk-node accepts a 15 MiB snapshot, about ten
+  times today's network from an honest server, and a hostile one can
   encode an announcement in a few bytes, so RGS's 630,000 channels, about 26
   times today's, bind first (inferred from the format). That either would
   exhaust PSRAM is inferred. Settled by a bound on the graph, chosen with a
@@ -978,11 +1000,11 @@ Once the node runs, a dropped link is rejoined without a restart.
   block headers).
 - **Backups and recovery:** on mainnet, VSS behind the copy on the device
   (Storage on mainnet), or a watchtower.
-- **Provisioning:** how the seed phrase, the VSS URL and the Electrum URL
-  reach the device; Wi-Fi credentials are entered on its screen (spec 02).
-  Compiled into the image, the seed phrase sits in plain text while flash
-  encryption is off, as the Wi-Fi password does in NVS, and anyone who reads
-  the flash holds the node's keys and its VSS store.
+- **Provisioning:** how the seed phrase, the VSS URL, the Electrum URL and
+  the RGS URL reach the device; Wi-Fi credentials are entered on its screen
+  (spec 02). Compiled into the image, the seed phrase sits in plain text while
+  flash encryption is off, as the Wi-Fi password does in NVS, and anyone who
+  reads the flash holds the node's keys and its VSS store.
 - **Partition table and updates:** ldk-node's image is about 12 MB, so
   ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
   slot being under 8 MiB. Either the image shrinks without slowing payments,
