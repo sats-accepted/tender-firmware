@@ -62,6 +62,15 @@ pub fn wrap(text: &str, columns: usize, rows: usize) -> Vec<String> {
     lines
 }
 
+/// `line` as it is if it fits `columns`, else cut to end in "...".
+pub fn cut(line: &str, columns: usize) -> String {
+    if line.chars().count() <= columns {
+        line.to_owned()
+    } else {
+        ellipsized(line, columns)
+    }
+}
+
 /// `line` ending in "...", within `columns`, cut further only if it must be.
 fn ellipsized(line: &str, columns: usize) -> String {
     let kept = columns.saturating_sub(ELLIPSIS.len());

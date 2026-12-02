@@ -1,4 +1,4 @@
-//! Spec 01: the user interface's pure core. A view model and the screens drawn from it into a
+//! Specs 01 and 02: the user interface's pure core. A view model and the screens drawn from it into a
 //! 320x480 RGB565 frame, the same on the host and on the device; and, for the host, the frame
 //! as a PNG.
 
@@ -15,6 +15,7 @@ mod layout;
 mod model;
 mod receive;
 mod sample;
+mod setup;
 mod spinner;
 mod status;
 mod style;
@@ -24,8 +25,8 @@ mod update;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
-pub use boundary::{Answer, NoAddress, ROOM, Readings, Report, Request, Unsent};
-pub use button::Button;
+pub use boundary::{Answer, NoAddress, NoScan, ROOM, Readings, Report, Request, Unsent};
+pub use button::{Bar, Button};
 pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
@@ -33,13 +34,14 @@ pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use image::write_png;
 pub use model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
+pub use setup::{Found, Networks, Setup};
 pub use spinner::Spinner;
 pub use touch::Touch;
 pub use update::{Frames, Update};
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {
-    let body = layout::screen(model.network, Button::on(model), frame);
+    let body = layout::screen(model.network, Bar::on(model), frame);
     match &model.phase {
         Phase::Halted { error } => status::halted(error, body, frame),
         Phase::Running {
@@ -51,6 +53,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             readings,
             screen: Screen::Status(_),
         } => status::running(readings, *age, frame),
+        Phase::Setup(setup) => setup::draw(setup, body, frame),
         Phase::Starting { spinner, step } => status::starting(*step, *spinner, frame),
     }
 }

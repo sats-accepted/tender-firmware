@@ -8,6 +8,7 @@ use bech32::{Hrp, hrp};
 use crate::address::Address;
 use crate::boundary::{Answer, NoAddress, Readings, Report, Request};
 use crate::button::Button;
+use crate::setup::Setup;
 use crate::spinner::Spinner;
 
 /// How long the receive screen waits for an address before giving up on it.
@@ -70,6 +71,10 @@ impl Model {
                 };
                 (phase, request)
             }
+            (button, Phase::Setup(setup)) => {
+                let (setup, request) = setup.tapped(button, now);
+                (Phase::Setup(setup), request)
+            }
             (_, phase) => (phase, None),
         };
         (Self { network, phase }, request)
@@ -78,32 +83,38 @@ impl Model {
     /// The model once the backer answers: shown if the receive screen is waiting for it, else
     /// kept for its next visit. An answer nothing asked for changes nothing.
     #[must_use]
-    pub fn answered(mut self, answer: Answer) -> Self {
-        let Answer::Address(address) = answer;
-        if let Phase::Running { screen, .. } = &mut self.phase {
-            match screen {
-                Screen::Receive(receive @ Receive::Asking { .. }) => *receive = address.into(),
-                Screen::Status(kept @ Kept::Asking { .. }) => {
-                    *kept = address.map_or(Kept::Nothing, Kept::Address);
-                }
-                Screen::Receive(_) | Screen::Status(_) => {}
-            }
-        }
-        self
+    pub fn answered(self, answer: Answer) -> Self {
+        let phase = match (answer, self.phase) {
+            (
+                Answer::Address(address),
+                Phase::Running {
+                    age,
+                    readings,
+                    screen,
+                },
+            ) => Phase::Running {
+                age,
+                readings,
+                screen: screen.answered(address),
+            },
+            (Answer::Scan(scan), Phase::Setup(setup)) => Phase::Setup(setup.answered(scan)),
+            (_, phase) => phase,
+        };
+        Self { phase, ..self }
     }
 
-    /// The model after `report` at `now`. A running report keeps the running screen; any other
-    /// leaves it.
+    /// The model after `report` at `now`. A running report keeps the running screen, and a
+    /// setup report the setup screen; any other leaves them.
     #[must_use]
     pub fn reported(self, report: Report, now: Time) -> Self {
-        let screen = match self.phase {
-            Phase::Running { screen, .. } => Some(screen),
-            Phase::Halted { .. } | Phase::Starting { .. } => None,
+        let phase = match (self.phase, report) {
+            (Phase::Running { screen, .. }, report) => Phase::after(report, now, Some(screen)),
+            (Phase::Setup(setup), Report::Setup { .. }) => Phase::Setup(setup),
+            (Phase::Halted { .. } | Phase::Setup(_) | Phase::Starting { .. }, report) => {
+                Phase::after(report, now, None)
+            }
         };
-        Self {
-            phase: Phase::after(report, now, screen),
-            ..self
-        }
+        Self { phase, ..self }
     }
 
     /// The model at `now`: the sync age in whole minutes then, a waiting screen's spinner on its
@@ -119,6 +130,7 @@ impl Model {
                 readings,
                 screen: screen.ticked(now),
             },
+            Phase::Setup(setup) => Phase::Setup(setup.ticked(now)),
             Phase::Starting { step, .. } => Phase::Starting {
                 spinner: Spinner::at(now),
                 step,
@@ -165,6 +177,8 @@ pub enum Phase {
         readings: Readings,
         screen: Screen,
     },
+    /// The boot waits on setup (spec 02).
+    Setup(Setup),
     /// The boot step under way, and the spinner while it is.
     Starting { spinner: Spinner, step: Step },
 }
@@ -179,6 +193,7 @@ impl Phase {
                 readings,
                 screen: screen.unwrap_or(Screen::Status(Kept::Nothing)),
             },
+            Report::Setup { scan } => Self::Setup(Setup::scanned(scan)),
             Report::Starting(step) => Self::Starting {
                 spinner: Spinner::at(now),
                 step,
@@ -196,6 +211,18 @@ pub enum Screen {
 }
 
 impl Screen {
+    /// The screen once an address request is answered: shown if the receive screen waits for
+    /// it, kept if the status screen does.
+    fn answered(self, address: Result<Address, NoAddress>) -> Self {
+        match self {
+            Self::Receive(Receive::Asking { .. }) => Self::Receive(address.into()),
+            Self::Status(Kept::Asking { .. }) => {
+                Self::Status(address.map_or(Kept::Nothing, Kept::Address))
+            }
+            screen @ (Self::Receive(_) | Self::Status(_)) => screen,
+        }
+    }
+
     fn ticked(self, now: Time) -> Self {
         match self {
             Self::Receive(receive) => Self::Receive(receive.ticked(now)),
@@ -245,7 +272,7 @@ impl Kept {
 
 /// Whether a request made at `since` is still waited for at `now`; a clock that reads earlier
 /// than the request waits on.
-fn waiting(since: Time, now: Time) -> bool {
+pub(crate) fn waiting(since: Time, now: Time) -> bool {
     now.0.saturating_sub(since.0) < ANSWER_WITHIN
 }
 
@@ -342,8 +369,11 @@ impl fmt::Display for Synced {
 mod tests {
     use super::*;
     use crate::amount::Sats;
+    use crate::button::Bar;
     use crate::sample::{NOW, address, samples};
+    use crate::setup::Networks;
     use crate::spinner::STEP;
+    use emlit_wifi::Scan;
 
     fn status() -> Model {
         let [_, running, ..] = samples();
@@ -373,7 +403,7 @@ mod tests {
 
     #[test]
     fn only_a_tap_on_the_shown_receive_button_asks_for_an_address() {
-        let [starting, running, _, _, halted, receive, _, asking, _] =
+        let [starting, running, _, _, halted, receive, _, asking, ..] =
             samples().map(|sample| sample.model);
         assert_eq!(
             running.clone().tapped(Button::Receive, NOW),
@@ -406,7 +436,7 @@ mod tests {
 
     #[test]
     fn the_receive_screen_shows_the_answer_it_waits_for() {
-        let [.., receive, failed_screen, _, _] = samples().map(|sample| sample.model);
+        let [_, _, _, _, _, receive, failed_screen, ..] = samples().map(|sample| sample.model);
         let (asking, _) = status().tapped(Button::Receive, NOW);
         assert_eq!(asking.clone().answered(answered()), receive);
         let failure = asking.answered(failed());
@@ -417,7 +447,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(Button::on(&failure), Button::on(&failed_screen));
+        assert_eq!(Bar::on(&failure), Bar::on(&failed_screen));
     }
 
     #[test]
@@ -462,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_request_unanswered_for_15_s_is_given_up_on() {
-        let [.., unanswered] = samples().map(|sample| sample.model);
+        let [_, _, _, _, _, _, _, _, unanswered, ..] = samples().map(|sample| sample.model);
         let (asking, _) = status().tapped(Button::Receive, NOW);
         let before = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
         assert!(matches!(
@@ -556,6 +586,15 @@ mod tests {
     }
 
     #[test]
+    fn a_setup_report_keeps_the_setup_screen() {
+        let [.., more, _, _, _, _] = samples().map(|sample| sample.model);
+        let report = Report::Setup {
+            scan: Ok(Scan::default()),
+        };
+        assert_eq!(more.clone().reported(report, NOW), more);
+    }
+
+    #[test]
     fn a_node_that_starts_running_shows_the_status_screen() {
         let [starting, ..] = samples().map(|sample| sample.model);
         let reported = starting.reported(Report::Running(readings(None)), NOW);
@@ -570,10 +609,10 @@ mod tests {
 
     #[test]
     fn a_halt_leaves_the_receive_screen_for_the_halted_one() {
-        let [.., halted, receive, _, _, _] = samples().map(|sample| sample.model);
+        let [_, _, _, _, halted, receive, ..] = samples().map(|sample| sample.model);
         let error = match &halted.phase {
             Phase::Halted { error } => Some(error.clone()),
-            Phase::Running { .. } | Phase::Starting { .. } => None,
+            Phase::Running { .. } | Phase::Setup(_) | Phase::Starting { .. } => None,
         };
         assert_eq!(
             error.map(|error| receive.reported(Report::Halted { error }, NOW)),
@@ -609,6 +648,9 @@ mod tests {
                         screen: Screen::Receive(Receive::Asking { .. }),
                         ..
                     }
+                    | Phase::Setup(Setup {
+                        networks: Networks::Asking { .. }
+                    })
             )
         };
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);

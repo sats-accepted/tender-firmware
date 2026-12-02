@@ -129,6 +129,76 @@ pub struct Credentials {
     pub password: Password,
 }
 
+/// Access points a scan keeps: the bound passed to the driver (spec 02, Constraints).
+pub const SCAN_MAX: usize = 20;
+
+/// At most [`SCAN_MAX`] access points a scan found.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Scan(Vec<AccessPoint>);
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("the scan holds {found} access points, more than {SCAN_MAX}")]
+pub struct TooMany {
+    pub found: usize,
+}
+
+impl TryFrom<Vec<AccessPoint>> for Scan {
+    type Error = TooMany;
+
+    fn try_from(points: Vec<AccessPoint>) -> Result<Self, Self::Error> {
+        match points.len() {
+            found if found > SCAN_MAX => Err(TooMany { found }),
+            _ => Ok(Self(points)),
+        }
+    }
+}
+
+impl From<Scan> for Vec<AccessPoint> {
+    fn from(scan: Scan) -> Self {
+        scan.0
+    }
+}
+
+/// An access point a scan found.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccessPoint {
+    pub auth: Auth,
+    /// In dBm.
+    pub rssi: i8,
+    pub ssid: Ssid,
+}
+
+/// An access point's security, as a scan reports it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Auth {
+    Open,
+    /// The scan named none.
+    Unknown,
+    Wapi,
+    Wep,
+    Wpa,
+    Wpa2,
+    Wpa2Enterprise,
+    Wpa2Wpa3,
+    Wpa3,
+    WpaWpa2,
+}
+
+impl Auth {
+    /// Whether the station joins it: WPA2-Personal or stronger (spec 02, Credentials).
+    pub const fn supported(self) -> bool {
+        match self {
+            Self::Wpa2 | Self::Wpa2Wpa3 | Self::Wpa3 | Self::WpaWpa2 => true,
+            Self::Open
+            | Self::Unknown
+            | Self::Wapi
+            | Self::Wep
+            | Self::Wpa
+            | Self::Wpa2Enterprise => false,
+        }
+    }
+}
+
 /// Whether the credentials have joined at least once.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Proof {
@@ -374,6 +444,50 @@ mod tests {
             Err(Unreadable::Long {
                 len: STORED_MAX + 1
             })
+        );
+    }
+
+    #[test]
+    fn a_scan_holds_at_most_20_access_points() {
+        let points = |count| {
+            (0..count)
+                .filter_map(|at: usize| at.to_string().parse().ok())
+                .map(|ssid| AccessPoint {
+                    auth: Auth::Wpa2,
+                    rssi: -50,
+                    ssid,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(Scan::try_from(points(SCAN_MAX)).is_ok());
+        assert_eq!(
+            Scan::try_from(points(SCAN_MAX + 1)),
+            Err(TooMany {
+                found: SCAN_MAX + 1
+            })
+        );
+    }
+
+    #[test]
+    fn only_wpa2_personal_or_stronger_is_supported() {
+        let supported = [
+            Auth::Open,
+            Auth::Unknown,
+            Auth::Wapi,
+            Auth::Wep,
+            Auth::Wpa,
+            Auth::Wpa2,
+            Auth::Wpa2Enterprise,
+            Auth::Wpa2Wpa3,
+            Auth::Wpa3,
+            Auth::WpaWpa2,
+        ]
+        .map(Auth::supported);
+        assert_eq!(
+            supported,
+            [
+                false, false, false, false, false, true, false, true, true, true
+            ]
         );
     }
 

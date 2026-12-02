@@ -1,5 +1,7 @@
 //! Spec 01, Rendering: what passes between the UI and whatever backs it, the node or a fake.
 
+use emlit_wifi::Scan;
+
 use crate::address::{Address, ParseAddressError};
 use crate::amount::Sats;
 use crate::model::{Step, Time};
@@ -12,6 +14,10 @@ pub enum Report {
         error: String,
     },
     Running(Readings),
+    /// The boot waits on setup (spec 02), with the scan it made first.
+    Setup {
+        scan: Result<Scan, NoScan>,
+    },
     Starting(Step),
 }
 
@@ -30,12 +36,15 @@ pub struct Readings {
 pub enum Request {
     /// A new address to receive to.
     Address,
+    /// The access points in range (spec 02).
+    Scan,
 }
 
 /// The backer's answer to a [`Request`], or why it has none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
     Address(Result<Address, NoAddress>),
+    Scan(Result<Scan, NoScan>),
 }
 
 /// Why an address request got no address.
@@ -46,6 +55,16 @@ pub enum NoAddress {
     #[error("asking the node for an address: {reason}")]
     Node { reason: String },
     #[error("asking for an address")]
+    Unsent(#[source] Unsent),
+}
+
+/// Why a scan has no result.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoScan {
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("scanning: {reason}")]
+    Driver { reason: String },
+    #[error("asking for a scan")]
     Unsent(#[source] Unsent),
 }
 

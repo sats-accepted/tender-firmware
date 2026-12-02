@@ -7,7 +7,7 @@ use embedded_graphics::prelude::{DrawTarget, Point, Primitive};
 use embedded_graphics::primitives::{Line, PrimitiveStyle};
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 
-use crate::button::{self, Button};
+use crate::button::{self, Bar};
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::model::Network;
 use crate::style::{
@@ -36,16 +36,17 @@ pub struct Body {
     bottom: i32,
 }
 
-/// Clears the frame, draws the header and `button`, and returns the body between them.
-pub fn screen(network: Network, button: Option<Button>, frame: &mut Frame) -> Body {
+/// Clears the frame, draws the header and `bar`, and returns the body between them.
+pub fn screen(network: Network, bar: Bar, frame: &mut Frame) -> Body {
     let Ok(()) = frame.clear(BACKGROUND);
     header(network, frame);
-    button.map_or(Body { bottom: BOTTOM }, |button| {
-        button.draw(frame);
-        Body {
-            bottom: button::ABOVE,
-        }
-    })
+    bar.draw(frame);
+    Body {
+        bottom: match bar {
+            Bar::Empty => BOTTOM,
+            Bar::One(_) | Bar::Two(..) => button::ABOVE,
+        },
+    }
 }
 
 /// The app's name, the network, and a rule under them.

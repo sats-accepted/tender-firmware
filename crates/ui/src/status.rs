@@ -31,7 +31,7 @@ pub fn starting(step: Step, spinner: Spinner, frame: &mut Frame) {
 }
 
 /// The starting screen's spinner, centred in the body.
-const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, i32::midpoint(BODY, BOTTOM));
+pub(crate) const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, i32::midpoint(BODY, BOTTOM));
 
 /// The balance and the lines under it.
 fn figures(readings: &Readings, age: Synced, frame: &mut Frame) {

@@ -2,7 +2,7 @@
 
 use embedded_graphics::prelude::Point;
 
-use crate::button::{AREA, Button};
+use crate::button::{Bar, Button};
 use crate::model::Model;
 
 /// The finger between samples.
@@ -19,17 +19,17 @@ impl Touch {
     /// tapped, if lifting it made a tap on the model's screen.
     #[must_use]
     pub fn sampled(self, model: &Model, sample: Option<Point>) -> (Self, Option<Button>) {
-        let shown = Button::on(model);
+        let bar = Bar::on(model);
         match (self, sample) {
             (Self::Down { button, at }, None) => (
                 Self::Up,
-                button.filter(|&button| shown == Some(button) && AREA.contains(at)),
+                button.filter(|&button| bar.at(at) == Some(button)),
             ),
             (Self::Down { button, .. }, Some(at)) => (Self::Down { button, at }, None),
             (Self::Up, None) => (Self::Up, None),
             (Self::Up, Some(at)) => (
                 Self::Down {
-                    button: shown.filter(|_| AREA.contains(at)),
+                    button: bar.at(at),
                     at,
                 },
                 None,
@@ -41,6 +41,7 @@ impl Touch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::button::AREA;
     use crate::model::{Phase, Step};
     use crate::sample::{NOW, samples};
     use crate::spinner::Spinner;

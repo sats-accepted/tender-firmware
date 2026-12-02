@@ -27,7 +27,9 @@ const NAME: &str = match option_env!("EMLIT_UI_SCENARIO") {
 const IMAGE: Image = match Scenario::named(NAME) {
     Some(scenario) => Image::Fake(scenario),
     None if same(NAME, "samples") => Image::Samples,
-    None => panic!("EMLIT_UI_SCENARIO names no scenario: samples, boot, halted, address-fails"),
+    None => {
+        panic!("EMLIT_UI_SCENARIO names no scenario: samples, boot, halted, address-fails, setup")
+    }
 };
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 const FAKE_POLL: Duration = Duration::from_millis(50);

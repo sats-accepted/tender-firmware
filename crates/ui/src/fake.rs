@@ -22,6 +22,11 @@ const FIRST_SYNC: Duration = Duration::from_millis(6_460);
 const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 /// `new_address` with VSS up.
 const NEW_ADDRESS: Duration = Duration::from_millis(270);
+/// From the image's start to the boot's first scan done, as the board measured (spec 02,
+/// Evidence).
+const SCANNED: Duration = Duration::from_millis(9_720);
+/// A blocking scan before the station joins (spec 02, Evidence).
+const SCAN: Duration = Duration::from_millis(2_520);
 /// A write to an unreachable VSS, before it fails: `VssStore`'s retries (spec 01, Evidence).
 const VSS_DOWN: Duration = Duration::from_secs(165);
 const PEERS: usize = 2;
@@ -47,10 +52,12 @@ pub enum Scenario {
     Boot,
     /// VSS is down, so building the node fails.
     Halted,
+    /// A board with no credentials: the boot scans and waits on setup (spec 02).
+    Setup,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 3] = [Self::AddressFails, Self::Boot, Self::Halted];
+    pub const ALL: [Self; 4] = [Self::AddressFails, Self::Boot, Self::Halted, Self::Setup];
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -58,6 +65,7 @@ impl Scenario {
             Self::AddressFails => "address-fails",
             Self::Boot => "boot",
             Self::Halted => "halted",
+            Self::Setup => "setup",
         }
     }
 
@@ -99,9 +107,11 @@ pub struct Fake {
     boot: Time,
     /// When the first address went out, which the payment follows; a failure hands none out.
     handed: Option<Duration>,
-    /// When the request not yet answered came.
+    /// When the address request not yet answered came.
     pending: Option<Duration>,
     scenario: Scenario,
+    /// When the scan not yet answered was asked for.
+    scanning: Option<Duration>,
 }
 
 impl Fake {
@@ -112,24 +122,48 @@ impl Fake {
             handed: None,
             pending: None,
             scenario,
+            scanning: None,
         }
     }
 
-    /// The fake once the UI asks for `request` at `elapsed` since boot. A request while one is
-    /// out is the same request, and one before the node runs goes unanswered.
+    /// The fake once the UI asks for `request` at `elapsed` since boot. A request while one of
+    /// its kind is out is the same request; an address before the node runs, and a scan while
+    /// the boot does not wait on setup, go unanswered.
     #[must_use]
     pub fn asked(self, request: Request, elapsed: Duration) -> Self {
-        let Request::Address = request;
-        let running = matches!(self.report(elapsed), Report::Running(_));
-        Self {
-            pending: self.pending.or(running.then_some(elapsed)),
-            ..self
+        let report = self.report(elapsed);
+        match request {
+            Request::Address => Self {
+                pending: self
+                    .pending
+                    .or(matches!(report, Report::Running(_)).then_some(elapsed)),
+                ..self
+            },
+            Request::Scan => Self {
+                scanning: self
+                    .scanning
+                    .or(matches!(report, Report::Setup { .. }).then_some(elapsed)),
+                ..self
+            },
         }
     }
 
-    /// The fake at `elapsed` since boot: its report then, and the answer due by then, if any.
+    /// The fake at `elapsed` since boot: its report then, and an answer due by then, if any, a
+    /// scan's before an address's.
     #[must_use]
     pub fn at(self, elapsed: Duration) -> (Self, Report, Option<Answer>) {
+        if self.scanning.is_some_and(|asked| elapsed >= asked + SCAN) {
+            let fake = Self {
+                scanning: None,
+                ..self
+            };
+            let report = fake.report(elapsed);
+            return (
+                fake,
+                report,
+                Some(Answer::Scan(Ok(sample::access_points()))),
+            );
+        }
         let due = self
             .pending
             .filter(|&asked| elapsed >= asked + self.answering());
@@ -154,7 +188,7 @@ impl Fake {
     const fn answering(&self) -> Duration {
         match self.scenario {
             Scenario::AddressFails => VSS_DOWN,
-            Scenario::Boot | Scenario::Halted => NEW_ADDRESS,
+            Scenario::Boot | Scenario::Halted | Scenario::Setup => NEW_ADDRESS,
         }
     }
 
@@ -163,13 +197,21 @@ impl Fake {
             Scenario::AddressFails => Err(NoAddress::Node {
                 reason: PERSIST_FAILED.to_owned(),
             }),
-            Scenario::Boot | Scenario::Halted => sample::address(),
+            Scenario::Boot | Scenario::Halted | Scenario::Setup => sample::address(),
         }
     }
 
     fn report(&self, elapsed: Duration) -> Report {
         let node = WIFI + CLOCK;
-        if elapsed < WIFI {
+        if self.scenario == Scenario::Setup {
+            if elapsed < SCANNED {
+                Report::Starting(Step::Wifi)
+            } else {
+                Report::Setup {
+                    scan: Ok(sample::access_points()),
+                }
+            }
+        } else if elapsed < WIFI {
             Report::Starting(Step::Wifi)
         } else if elapsed < node {
             Report::Starting(Step::Clock)
@@ -249,7 +291,7 @@ mod tests {
     fn running(fake: &Fake, elapsed: Duration) -> Option<Readings> {
         match fake.clone().at(elapsed).1 {
             Report::Running(readings) => Some(readings),
-            Report::Halted { .. } | Report::Starting(_) => None,
+            Report::Halted { .. } | Report::Setup { .. } | Report::Starting(_) => None,
         }
     }
 
@@ -440,6 +482,38 @@ mod tests {
             Some(frame(Scenario::Boot, asked, asked)),
             sample_frame("receive-asking")
         );
+    }
+
+    #[test]
+    fn setup_waits_on_setup_with_its_scan_once_the_boot_has_scanned() {
+        assert_eq!(
+            report(Scenario::Setup, just_before(SCANNED)),
+            Report::Starting(Step::Wifi)
+        );
+        assert_eq!(
+            report(Scenario::Setup, SCANNED),
+            Report::Setup {
+                scan: Ok(sample::access_points())
+            }
+        );
+    }
+
+    #[test]
+    fn a_scan_is_answered_as_long_after_as_the_board_took() {
+        let asked = SCANNED + ms(1_000);
+        let fake = Fake::new(Scenario::Setup, BOOT).asked(Request::Scan, asked);
+        assert_eq!(fake.clone().at(just_before(asked + SCAN)).2, None);
+        let (fake, _, answer) = fake.at(asked + SCAN);
+        assert_eq!(answer, Some(Answer::Scan(Ok(sample::access_points()))));
+        assert_eq!(fake.at(asked + SCAN * 2).2, None);
+    }
+
+    #[test]
+    fn a_scan_while_the_boot_does_not_wait_on_setup_goes_unanswered() {
+        let early = Fake::new(Scenario::Setup, BOOT).asked(Request::Scan, ms(1_000));
+        assert_eq!(early.at(SCANNED + SCAN * 2).2, None);
+        let running = Fake::new(Scenario::Boot, BOOT).asked(Request::Scan, ms(40_000));
+        assert_eq!(running.at(ms(60_000)).2, None);
     }
 
     #[test]

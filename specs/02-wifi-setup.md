@@ -175,9 +175,11 @@ which stay spec 00's; the panel, touch reading and rendering, which stay
 spec 01's.
 
 The UI asks the Wi-Fi's owner, not the node, for a scan, a join and setup,
-as requests across spec 01's boundary. A scan's answer is the list of
-networks or why there is none; a join or setup request is answered by the
-restart, or by why the value could not be stored. NVS writes run on the
+as requests across spec 01's boundary. A scan's answer is at most 20
+access points (Constraints) or why there are none, ESP-IDF's error carried
+as its text, as the core cannot name ESP-IDF's error type; a join or setup
+request is answered by the restart, or by why the value could not be
+stored. NVS writes run on the
 thread that owns Wi-Fi, whose stack is in internal RAM (Evidence), never on
 the node's or the UI's; a halted boot's thread waits for that request
 rather than only for a reset.
@@ -271,10 +273,12 @@ must already survive (spec 00).
   has an address. Five scans over two boots: 4 or 5 access points each,
   none hidden (the default hides them), returned strongest first every
   time; 2.52 to 2.53 s each before the connect, 2.92 s once joined. The
-  main task's stack never had less than 3,048 B of its 8 KiB free through
-  the boot with the scans, whose records esp-idf-svc's `scan` keeps on the
-  heap. The first boot's connect, right after two scans, failed with 202
-  and the restart joined; one case, not a pattern. Checked 2026-12-02: a
+  first scan of each boot ended 9.50 and 9.72 s after the boot began, by
+  the console's clock. The main task's stack never had less than 3,048 B
+  of its 8 KiB free through the boot with the scans, whose records
+  esp-idf-svc's `scan` keeps on the heap. The first boot's connect, right
+  after two scans, failed with 202 and the restart joined; one case, not a
+  pattern. Checked 2026-12-02: a
   probe build of the node image, logging each scan's count, duration,
   order and the stack's high-water mark, not committed.
 - ESP-IDF's active scan dwells 120 ms per channel by default, about 1.6 s

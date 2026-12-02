@@ -2,10 +2,13 @@
 
 use core::time::Duration;
 
+use emlit_wifi::{AccessPoint, Auth, Scan};
+
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::boundary::{NoAddress, Readings};
+use crate::boundary::{NoAddress, NoScan, Readings};
 use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+use crate::setup::{Found, Networks, Setup};
 use crate::spinner::Spinner;
 
 /// A model with the name its golden PNG goes by.
@@ -20,7 +23,7 @@ const NETWORK: Network = Network::Mutinynet;
 pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
-pub fn samples() -> [Sample; 9] {
+pub fn samples() -> [Sample; 15] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -34,6 +37,9 @@ pub fn samples() -> [Sample; 9] {
     };
     let status = |readings| running_on(readings, Screen::Status(Kept::Nothing));
     let receive = |receive| running_on(running(), Screen::Receive(receive));
+    let setup = |networks| model(Phase::Setup(Setup { networks }));
+    let named = |name, model| Sample { name, model };
+    let found = || Found::from(access_points());
     [
         Sample {
             name: "status-starting",
@@ -97,7 +103,61 @@ pub fn samples() -> [Sample; 9] {
             name: "receive-unanswered",
             model: receive(Receive::Unanswered),
         },
+        named("setup-networks", setup(Networks::Found(found()))),
+        named(
+            "setup-networks-more",
+            setup(Networks::Found(found().next())),
+        ),
+        named(
+            "setup-scanning",
+            setup(Networks::Asking {
+                since: NOW,
+                spinner: Spinner::at(NOW),
+            }),
+        ),
+        named(
+            "setup-no-networks",
+            setup(Networks::Found(Found::default())),
+        ),
+        named("setup-scan-failed", setup(scan_failed())),
+        named("setup-unanswered", setup(Networks::Unanswered)),
     ]
+}
+
+/// A scan that failed, with an error ESP-IDF gives while the station is connecting.
+fn scan_failed() -> Networks {
+    Networks::Failed {
+        error: NoScan::Driver {
+            reason: "ESP_ERR_WIFI_STATE".to_owned(),
+        },
+    }
+}
+
+/// A scan's access points, made up: one SSID twice, names the font lacks glyphs for or too long
+/// for a row, networks the station cannot join, and more than a page.
+pub fn access_points() -> Scan {
+    [
+        ("Larkspur", -48, Auth::Wpa2),
+        ("Orchard Lane 2.4", -59, Auth::WpaWpa2),
+        ("café-guest", -63, Auth::Open),
+        ("茶室", -66, Auth::Wpa3),
+        ("a-network-name-of-thirty-two-cha", -70, Auth::Wpa2Wpa3),
+        ("Larkspur", -71, Auth::Wpa2),
+        ("DIRECT-printer", -74, Auth::Wpa2),
+        ("Office", -77, Auth::Wpa2Enterprise),
+        ("Workshop", -81, Auth::Wpa2),
+        ("OldRouter", -84, Auth::Wep),
+        ("Attic", -90, Auth::Wpa2),
+    ]
+    .into_iter()
+    .filter_map(|(ssid, rssi, auth)| {
+        ssid.parse()
+            .ok()
+            .map(|ssid| AccessPoint { auth, rssi, ssid })
+    })
+    .collect::<Vec<_>>()
+    .try_into()
+    .unwrap_or_default()
 }
 
 /// The receive screen's sample: BIP 321's example testnet address.
