@@ -1,0 +1,328 @@
+# Spec 02: Wi-Fi setup
+
+## Motivation
+
+The node needs a 2.4 GHz network to reach its peers, VSS and its chain
+source (spec 00). Compiled into the image, the network's name and password
+tie every image to one network, put the password wherever the image is
+built, and mean a new network costs a rebuild and a two-minute flash. A
+person holding the board should be able to choose a network on its
+touchscreen, once, and have the board remember it.
+
+The mechanism is a setup screen that lists the networks a scan finds, a
+keyboard for the password (and for the name of a hidden network), and one
+NVS entry holding what was entered. The boot joins from that entry, and
+only the boot joins: Join stores what was entered and restarts the board.
+Setup opens when there is no entry, when credentials just entered fail to
+associate, and by hand from the status and halted screens.
+
+**Rejected as the first path: a QR code read by the camera.** It would fill
+the same form as the keyboard, so it adds to the typed path and cannot
+replace it.
+
+**Rejected: credentials compiled in as a development default.** Two paths
+to the same state, one of which no user takes, so the typed path would be
+tested only by whoever remembers to clear the default.
+
+**Rejected: a provisioning access point or BLE.** Both need a phone and an
+app or a captive portal, and the C6 would run as an access point or BLE
+peripheral through ESP-Hosted, unmeasured on this board. The board has a
+touchscreen.
+
+**Rejected: choosing setup from the disconnect reason alone.** No reason
+code means wrong credentials on its own (Evidence). ESP-IDF lists 15, 201
+and 204 as possibly a wrong password, but 204 is also low signal, and 201
+is also an access point that is off or out of range. 202 (AUTH_FAIL) ends
+about one boot in ten on this board with correct credentials (spec 00,
+Evidence). A board whose router reboots, or that draws a 202, would open
+setup and wait for a person who is not there. So the rule turns on whether
+the credentials have ever joined, and the reason is only shown.
+
+**Rejected: joining in the boot that showed setup.** A 202 clears with a
+restart, which resets the C6 (spec 00, Evidence); a retry in the same boot
+may draw it again and read as a wrong password. A restart after Join costs
+a few seconds and leaves one way to join, from NVS at boot.
+
+**Rejected: open networks.** The node reaches VSS over plain HTTP, and
+VSS's token can be replayed for a day by anyone who sees one request (spec
+00, Boundaries). On an open network that is anyone in radio range. WEP and
+WPA (TKIP) are broken, and the station's threshold refuses them
+(Evidence). Enterprise networks need an identity, a CA certificate and often a
+client certificate, none of which a keyboard on a 3.5-inch screen enters
+well.
+
+## Behavior
+
+### Credentials
+
+- Credentials are an SSID of 1 to 32 bytes and a password of 8 to 63
+  printable ASCII characters, or exactly 64 hexadecimal digits. Anything
+  else is refused where it is entered or read, never truncated.
+- Credentials are either proven, having joined at least once, or unproven.
+- The board stores at most one set, in NVS namespace `emlit` under key
+  `wifi`, as one value: a format version, whether it is proven, whether a
+  person asked for setup, the SSID and the password. Changing any of them
+  writes the whole value again, so a reset during the write leaves the old
+  value or the new one, never a mix.
+- Join on the setup screen sets the boot's restart count to zero, as the
+  count bounds restarts nobody asked for, then stores the credentials with
+  no setup asked for, then restarts the board. They are stored unproven,
+  unless they are the stored proven ones unchanged, which stay proven. A reset
+  between the two writes leaves the old value with a count of zero.
+- A boot marks its credentials proven once the station has an address.
+- A stored value that does not parse, a format version the firmware does
+  not know, an SSID or a password outside the bounds above, is treated as
+  no credentials. The console logs why, naming the version and lengths and
+  never the contents, and the value stays until setup stores a new one.
+- A boot that cannot open the namespace, or cannot read the value for any
+  reason but its absence, halts with why, as setup could not store what it
+  entered.
+- No log, panic message or `Debug` impl carries the password, and only the
+  password screen draws it, while Show is on. A password type prints as
+  redacted through `Debug`. The console logs the SSID of the network being
+  joined, and of the scan only how many networks it found.
+- The station is configured with the stored SSID and password, accepting
+  WPA2-Personal or stronger. A WPA/WPA2, WPA2/WPA3 or WPA3 access point
+  joins under that threshold; an open, WEP or WPA-only one does not. The
+  password's bounds are WPA2's on every network, WPA3-only ones included.
+- The Wi-Fi driver is initialised with its own NVS storage off, so the
+  driver keeps its configuration in RAM rather than writing another copy.
+
+### When setup opens
+
+- A boot with no stored credentials starts the station, scans, and shows
+  the setup screen.
+- A boot whose stored value asks for setup starts the station, scans, and
+  shows the setup screen with the stored network chosen and its password
+  filled in and masked.
+- Credentials fail to associate when spec 00's connect call fails or the
+  station has not associated within its 15 s. The boot then disconnects
+  the station before it scans, as ESP-IDF refuses a scan while the station
+  is connecting (Evidence).
+- A boot whose unproven credentials fail to associate shows the setup screen
+  as above, with the disconnect reason. Join stores them again and
+  restarts.
+- A boot whose proven credentials fail to associate is a failed join, as
+  spec 00 Failure Modes describes: it restarts under the count, then halts.
+- A station that does not report started, or associates without an address,
+  is a failed join whichever credentials it holds, as a restart is what
+  clears both faults (spec 00, Evidence). The unproven credentials survive
+  the restart in NVS, and the boot after it tries them again.
+- The running status screen has a Wi-Fi button that opens setup while the
+  node runs. Setup opened this way has Back on its first screen and Cancel
+  on the later ones, which return to the status screen with nothing stored.
+  Its Join restarts the board, which stops the node as any reset does
+  (spec 00, Failure Modes).
+- The halted screen has a Wi-Fi button that marks the stored value as asking
+  for setup and restarts the board, as a halt has no station to scan with
+  (spec 00, Failure Modes). A request unanswered for 15 s fails, as a scan
+  does, and the halted screen says so.
+- The starting screen has no Wi-Fi button: the boot is joining.
+- Setup opened by the boot has no way back, as the boot has no network to
+  return to.
+
+### The boot while setup shows
+
+- While the boot waits on the setup screen it is in a phase of its own. The
+  480 s deadline does not run in it and the restart count does not change.
+  The phase ends in Join's restart, or in a halt if the UI stops (below).
+  A scan that fails in it shows its error, and Scan tries again.
+- Setup at boot needs the screen and the touch controller. If either did
+  not come up, or the UI stops, the boot halts with that reason instead of
+  waiting for taps that cannot come.
+- A running node is never restarted by a Wi-Fi fault (spec 00): only a
+  person's Join restarts it.
+
+### Screens
+
+- Every setup screen keeps the header naming the network the node runs on
+  (spec 01, Screens).
+- **Networks.** A scan's result, one row per SSID, the strongest access
+  point of each, strongest first. A row shows the SSID, its signal as one
+  to four bars, and whether it is supported. Rows that do not fit page with
+  a More button; a Scan button scans again. Networks that are open, WEP,
+  WPA-only or enterprise are drawn muted and take no taps. The last row is
+  "Other network", for a hidden SSID. A scan shows a spinner while it runs,
+  "No networks found" when it finds none, and the error when it fails.
+- An SSID is drawn in the font's glyphs: a character the font lacks is drawn
+  as `?`, and one too long for its row is cut with an ellipsis. Two rows
+  that draw alike are still two networks, chosen by position.
+- **Network name.** For Other network: a field and the keyboard, then Next.
+  The field takes printable ASCII only, so a hidden SSID with other bytes
+  cannot be entered.
+- **Password.** The SSID as the title, a masked field, a Show button that
+  draws the password plainly until tapped again or the screen is left, and
+  the keyboard. Join is drawn muted and takes no taps until the password is
+  within its bounds, and a line under the field states them.
+- **Keyboard.** Four layers, lower case, upper case, digits with common
+  symbols, and the other symbols, together printable ASCII (0x20 to 0x7E).
+  Ten columns of keys, a shift and layer key, space and backspace. A field
+  ignores keys once full: 32 characters for an SSID, 64 for a password.
+- **Restarting.** After Join, and after the halted screen's Wi-Fi button, a
+  screen saying the board restarts, until it does.
+- A tap is as spec 01 defines it, on whichever key or button the press
+  landed on.
+
+## Boundaries
+
+Owns: the credentials, their NVS entry, the scan's result as shown, the
+setup screens, and the choice between setup, restart and halt after a join
+fails.
+
+Does not own: the join's bounds, the restart count and the 480 s deadline,
+which stay spec 00's; the panel, touch reading and rendering, which stay
+spec 01's.
+
+The UI asks the Wi-Fi's owner, not the node, for a scan, a join and setup,
+as requests across spec 01's boundary. A scan's answer is the list of
+networks or why there is none; a join or setup request is answered by the
+restart, or by why the value could not be stored. NVS writes run on the
+thread that owns Wi-Fi, whose stack is in internal RAM (Evidence), never on
+the node's or the UI's; a halted boot's thread waits for that request
+rather than only for a reset.
+
+Assumes: the C6 scans and joins as ESP-Hosted forwards the calls; a person
+who opens setup can read and type the password.
+
+Exposure: with flash encryption off, the NVS entry is plain text in the
+board's flash. Anyone holding the board reads it over USB with espflash,
+without opening the case (inferred), as they can read the seed phrase
+compiled into the image (spec 00, Open Questions). Setup at boot fills in
+the stored password, which Show draws. The C6's own flash
+may also hold the password from boots whose Wi-Fi driver stored its
+configuration (Evidence, inferred; Open Questions).
+
+## Failure Modes
+
+- **No credentials, no screen:** the boot halts with the reason; it cannot
+  join without them, and nothing can enter them.
+- **The scan fails or finds nothing:** setup says so and offers Scan. A scan
+  unanswered for 15 s is given up on, as an address request is (spec 01).
+- **Wrong password, first join:** the station fails to associate, and setup
+  opens again with the reason, the password kept for editing.
+- **Right password, flaky association (202):** on unproven credentials,
+  setup opens and Join restarts the board, resetting the C6; on proven
+  ones, the board restarts under the count (spec 00).
+- **The router's password changed:** the proven credentials fail to
+  associate, the board restarts three times and halts; the halted screen's
+  Wi-Fi button restarts it into setup with the old credentials filled in.
+- **The access point is off at boot:** proven credentials restart under the
+  count; unproven ones open setup.
+- **A reset during setup:** setup stores nothing before Join, so the boot
+  after it does what the stored value says. A reset between Join's two
+  writes leaves the old value with a count of zero.
+- **A stored entry that will not parse:** setup opens, as for no entry.
+- **A WPA3-only network with a password under 8 characters:** it cannot be
+  entered, and the network cannot be joined.
+- **A halt whose thread is stuck in a step** (spec 00, a halt by the
+  deadline): nothing answers the Wi-Fi button's request, and it fails.
+
+Nothing here holds money. A restart from setup is a reset, which the node
+must already survive (spec 00).
+
+## Constraints
+
+- ESP-IDF's station takes an SSID of up to 32 bytes and a password of up to
+  64 (Evidence).
+- NVS keys and namespaces are at most 15 characters (Evidence).
+- The UI's thread has a 16 KiB stack in internal RAM (spec 01). The setup
+  model, its scan result and the keyboard's field live on the heap, in
+  PSRAM, as all Rust allocations do; drawing them must fit the stack.
+- A scan result holds at most 20 access points, the bound passed to the
+  driver; more are dropped, and the console logs how many. ESP-IDF states
+  no order for the records (Evidence), so a strong network can be among
+  those dropped; Other network still reaches it.
+- A thread whose stack is in PSRAM cannot write NVS (spec 00, Evidence).
+
+## Evidence
+
+- ESP-IDF's wrong-password table lists `4WAY_HANDSHAKE_TIMEOUT` (15),
+  `NO_AP_FOUND` (201) "setting password when STA connecting to an
+  unencrypted AP" or not setting one for an encrypted one, and
+  `HANDSHAKE_TIMEOUT` (204); its low-RSSI table also lists 204. Its reason
+  table: 201 "when the station fails to scan the target AP"; 202 "the
+  authentication fails, but not because of a timeout", the code for an AP
+  rejecting authentication (Auth Phase, s2.4); 15 "in ESP ... is replaced
+  with `WIFI_REASON_HANDSHAKE_TIMEOUT`"; 210, 211 and 212 for an AP found
+  whose security, auth threshold or RSSI does not fit. Checked 2026-12-02:
+  ESP-IDF v5.5.2 `docs/en/api-guides/wifi.rst` (Wi-Fi Reason Code; Wi-Fi
+  Reason code related to wrong password; related to low RSSI; Wi-Fi
+  Station Connecting), `components/esp_wifi/include/esp_wifi_types_generic.h`
+  (`wifi_err_reason_t`).
+- On this board a 5 GHz-only network fails with 201, and about one boot in
+  ten fails to associate with 202 with correct credentials, the next boot
+  joining. Checked 2026-11-14 and 2026-11-27: spec 00, Evidence.
+- `esp_wifi_scan_start` returns `ESP_ERR_WIFI_STATE` "WiFi still
+  connecting when invoke esp_wifi_scan_start". Checked 2026-12-02: ESP-IDF
+  v5.5.2 `components/esp_wifi/include/esp_wifi.h:522`.
+- esp_hosted 1.4.7's host forwards `esp_wifi_scan_start` as a synchronous
+  RPC, blocking or not as asked, and `esp_wifi_scan_get_ap_records`; each
+  synchronous RPC waits 5 s for its answer (`DEFAULT_RPC_RSP_TIMEOUT`). It
+  forwards the init configuration's `nvs_enable` and
+  `esp_wifi_set_storage` to the C6. Checked 2026-12-02: esp_hosted 1.4.7
+  `host/drivers/rpc/wrap/rpc_wrap.c` (`rpc_wifi_scan_start`,
+  `rpc_wifi_scan_get_ap_records`, `rpc_wifi_set_storage`),
+  `host/drivers/rpc/core/rpc_req.c:176`,
+  `host/drivers/rpc/slaveif/rpc_slave_if.h:48`. Whether a scan works
+  through it on this board, and how long it takes, is not measured.
+- ESP-IDF's active scan dwells 120 ms per channel by default, about 1.6 s
+  over 13 channels (computed). Checked 2026-12-02: ESP-IDF v5.5.2
+  `esp_wifi_types_generic.h` (`WIFI_ACTIVE_SCAN_MAX_DEFAULT_TIME`),
+  `docs/en/api-guides/wifi.rst` (Scan Configuration).
+- The Wi-Fi driver stores its configuration in flash unless told otherwise
+  (`WIFI_STORAGE_FLASH` by default), and esp-idf-svc 0.53.0 initialises it
+  with `nvs_enable` set exactly when `EspWifi::new` is given an NVS
+  partition, as the firmware has given it. That the C6's slave firmware
+  then wrote the station's password to the C6's flash is inferred: the
+  slave's source and version are not known. Checked 2026-12-02: ESP-IDF
+  v5.5.2 `components/esp_wifi/include/esp_wifi.h`
+  (`esp_wifi_set_storage`); esp-idf-svc 0.53.0 `src/wifi.rs:472` and
+  `:546`.
+- esp-idf-svc 0.53.0's `get_scan_result_n` returns up to N access points and
+  the count the driver found, and drops any whose SSID is not UTF-8; its
+  default scan configuration hides hidden networks. A `ClientConfiguration`
+  sets the threshold auth mode from its `auth_method`, WPA2-Personal by
+  default, and PMF `capable`, which ESP-IDF deprecates: "Device will always
+  connect in PMF mode if other device also advertises PMF capability".
+  Checked 2026-12-02: esp-idf-svc 0.53.0 `src/wifi.rs` (`ScanConfig`,
+  `get_scan_result_n`, `TryFrom<&ClientConfiguration>`); embedded-svc 0.29.0
+  `src/wifi.rs` (`AccessPointInfo`, `AuthMethod`); ESP-IDF v5.5.2
+  `esp_wifi_types_generic.h` (`wifi_pmf_config_t`).
+- ESP-IDF's scan threshold is "the weakest auth mode to accept", and with
+  a password of 8 or more characters and no threshold set it defaults to
+  WPA2, so "device won't connect to deprecated WEP/WPA networks". Neither
+  `esp_wifi_scan_get_ap_records` nor the Wi-Fi guide states an order for a
+  scan's records; the guide's sorting is `sort_method`'s, choosing which
+  access point to connect to. Checked 2026-12-02: ESP-IDF v5.5.2
+  `esp_wifi_types_generic.h:366` (`wifi_scan_threshold_t`),
+  `components/esp_wifi/include/esp_wifi.h:610`, `docs/en/api-guides/wifi.rst`
+  (Station Basic Configuration, `sort_method`).
+- NVS keys and namespace names are at most 15 characters
+  (`NVS_KEY_NAME_MAX_SIZE` 16 with the terminator); strings at most 4,000
+  bytes. A power-off at any point loses at most "the new key-value pair if
+  it was being written". Without NVS encryption, "anyone with physical
+  access to the flash chip" can alter, erase or add pairs. Checked
+  2026-12-02: ESP-IDF v5.5.2 `components/nvs_flash/include/nvs.h:61`,
+  `docs/en/api-reference/storage/nvs_flash.rst`.
+- The main task's stack is 8 KiB (`CONFIG_ESP_MAIN_TASK_STACK_SIZE`), and
+  it already writes the restart count to NVS before each restart, which the
+  board recorded (spec 00, Evidence); main owns Wi-Fi. Checked 2026-12-02:
+  `platforms/esp32p4/sdkconfig.defaults`; `platforms/esp32p4/src/main.rs`.
+- `just flash` writes the bootloader, the partition table and the app, the
+  app at 0x10000; NVS sits at 0x9000, 0x6000 long. That espflash leaves NVS
+  as it was is inferred: the recipe passes no erase flag. Checked
+  2026-12-02: `justfile` (`espflash_flash`),
+  `platforms/esp32p4/partitions.csv`.
+
+## Open Questions
+
+- **The C6's copy:** whether the C6's flash holds the development network's
+  password, and how to erase it. Settled by the slave firmware's source at
+  its version, or by reading the C6's NVS.
+- **Signal bars:** the RSSI at which each bar is drawn is a choice, not a
+  measurement. Settled by scanning near and far from an access point.
+- **Touch X mirroring:** whether the touch controller's X is the frame's
+  (spec 01, Evidence, inferred). Settled on the board by the keyboard, whose
+  keys sit side by side.
+- **Forgetting a network:** setup replaces the stored credentials but
+  cannot erase them. Settled if a board is ever handed on.

@@ -96,7 +96,8 @@ nothing and would make desktop and device measurements incomparable.
   written before it, and is durable once the server acknowledges it; until
   then LDK keeps the channel frozen and sends nothing that depends on the
   update.
-- The device reaches the network through the C6, on 2.4 GHz Wi-Fi only.
+- The device reaches the network through the C6, on 2.4 GHz Wi-Fi only, with
+  credentials entered on its screen and kept in NVS (spec 02).
 - The firmware runs on chip revision v1.x; an image for v3.x is a separate
   build.
 - The graph syncs only once the wall clock is set. LDK with std checks each
@@ -196,7 +197,7 @@ or scorer write is only logged. Building the node reads its state from VSS,
 so while the server is down the node cannot start: the build fails once the
 client's retries run out, and the firmware logs the error, shows it as the
 halt (spec 01), drops Wi-Fi, as nothing uses it once the node has halted, and
-waits for a reset.
+waits for a reset or for a person to ask for setup (spec 02).
 
 Starting the node connects to the Electrum server once, with no retry, then
 updates its fee estimates and syncs the Lightning wallet. A refused or reset
@@ -215,11 +216,16 @@ A boot whose station fails to start or has not reported started 15 s after the
 start call returns, fails to connect or has not associated 15 s after the
 connect call returns, or has no address 20 s after it associates, restarts the
 board, which resets the C6 with it (Evidence). 20 s is twice the longest wait
-for DHCP measured on a boot that joined.
+for DHCP measured on a boot that joined. A boot with no stored credentials,
+with a stored request for setup, or whose credentials have never joined and
+fail to associate opens the setup screen instead (spec 02).
 
-A boot never hangs. One whose node is not running 480 s after the firmware
-started, before the screen comes up, restarts the board the same way, whatever
-step it is stuck in, or halts if it is stuck before it has read its count.
+A boot never hangs, except while it waits for a person on the setup screen,
+where the deadline does not run and which ends in a restart, or in a halt if
+the screen stops (spec 02).
+One whose node is not running 480 s after the firmware started, before the
+screen comes up, restarts the board the same way, whatever step it is stuck in,
+or halts if it is stuck before it has read its count.
 480 s is longer than a boot takes that halts on a VSS it cannot reach: about
 60 s for the Wi-Fi bounds above with ESP-Hosted's 5 s on each of their calls to
 the C6, at most 30 s for the clock, and the node's first request to VSS, whose
@@ -232,19 +238,21 @@ timeout, or a host name's lookup, holds the boot without bound. The node's
 build makes several requests in turn, so a VSS that stops answering partway
 through can outlast the deadline, and so can a slow build followed by a
 stalling Electrum server; the boot then restarts as a late one. Once a boot has
-halted, by the deadline or otherwise, it takes no further step and shows no
-second halt, only logging it: a stuck step that returns after the halt goes no
-further, and a node that starts as the halt comes is stopped again. A halt by
-the deadline leaves Wi-Fi up until the stuck step returns, as that step holds
-it.
+halted, by the deadline or otherwise, it takes no further step but a person's
+request for setup (spec 02) and shows no second halt, only logging it: a stuck
+step that returns after the halt goes no further, and a node that starts as the
+halt comes is stopped again. A halt by the deadline leaves Wi-Fi up until the
+stuck step returns, as that step holds it.
 
 Both restart at most three times in a row, counted together in NVS, then halt
 as above, saying so, and leave the count as stored. The count carries only
 across software restarts, the board's own and those ESP-Hosted's host takes
 when the C6 stops answering over SDIO (Evidence): any other reset, by hand, by
-power or by a panic, starts it over, and a boot whose node runs clears it. If
-the count's NVS namespace cannot be opened or read, the boot logs why and boots
-without restarts, halting where it would have restarted; if a restart cannot be
+power or by a panic, starts it over, and a boot whose node runs clears it, as
+does Join on the setup screen (spec 02). If the count's NVS namespace cannot be
+opened, the boot halts with why, as its Wi-Fi credentials are kept there too
+(spec 02). If the count cannot be read, the boot logs why and boots without
+restarts, halting where it would have restarted; if a restart cannot be
 recorded, the boot halts, with that error and the failure's. A restart comes
 before the node runs, so a passing Wi-Fi fault never restarts a running node.
 Once the node runs, a dropped link is rejoined without a restart.
@@ -970,10 +978,11 @@ Once the node runs, a dropped link is rejoined without a restart.
   block headers).
 - **Backups and recovery:** on mainnet, VSS behind the copy on the device
   (Storage on mainnet), or a watchtower.
-- **Provisioning:** how Wi-Fi credentials and other secrets reach the device.
-  Compiled into the image, the password and the seed phrase sit in plain text
-  while flash encryption is off, and anyone who reads the flash holds the
-  node's keys and its VSS store.
+- **Provisioning:** how the seed phrase, the VSS URL and the Electrum URL
+  reach the device; Wi-Fi credentials are entered on its screen (spec 02).
+  Compiled into the image, the seed phrase sits in plain text while flash
+  encryption is off, as the Wi-Fi password does in NVS, and anyone who reads
+  the flash holds the node's keys and its VSS store.
 - **Partition table and updates:** ldk-node's image is about 12 MB, so
   ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
   slot being under 8 MiB. Either the image shrinks without slowing payments,
