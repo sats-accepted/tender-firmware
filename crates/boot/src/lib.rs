@@ -1,5 +1,8 @@
 //! Spec 00, Failure Modes: what a boot does when it fails to join Wi-Fi or to reach a running node
-//! in time, restarting the board a bounded number of times in a row.
+//! in time, restarting the board a bounded number of times in a row; and spec 02, When setup
+//! opens: which failed joins wait for a person on the setup screen instead.
+
+use emlit_wifi::Proof;
 
 /// Restarts in a row that a failing boot may take before it halts instead.
 pub const LIMIT: u8 = 3;
@@ -39,12 +42,27 @@ pub fn after<E>(stored: u8, reset: Reset, error: E) -> Next<E> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Failure {
+    /// The connect call failed, or the station did not associate in time.
+    Associate,
+    /// The station did not start, or associated without an address.
+    Other,
+}
+
+/// Whether a join that failed this way opens setup instead of restarting (spec 02).
+pub const fn opens_setup(proof: Proof, failure: Failure) -> bool {
+    matches!((proof, failure), (Proof::Unproven, Failure::Associate))
+}
+
 /// How far a boot has got.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
     Booting,
     Halted,
     Running,
+    /// Waiting for a person on the setup screen, which ends in a restart or a halt.
+    Setup,
 }
 
 /// What the deadline does once it has passed, or once the boot has left [`Phase::Booting`].
@@ -63,12 +81,24 @@ impl Phase {
         self != Self::Halted
     }
 
-    /// The phase once the node starts: a halted boot stays halted.
+    /// The phase once the node starts: a halted boot stays halted, and one waiting on setup
+    /// starts no node.
     #[must_use]
     pub fn ran(self) -> Self {
         match self {
             Self::Booting | Self::Running => Self::Running,
             Self::Halted => Self::Halted,
+            Self::Setup => Self::Setup,
+        }
+    }
+
+    /// The phase once the boot waits on setup: none but a booting one does.
+    #[must_use]
+    pub fn waits(self) -> Self {
+        match self {
+            Self::Booting | Self::Setup => Self::Setup,
+            Self::Halted => Self::Halted,
+            Self::Running => Self::Running,
         }
     }
 
@@ -77,7 +107,9 @@ impl Phase {
     pub fn deadline<C>(self, count: Option<(C, u8)>) -> Deadline<C> {
         match (self, count) {
             (Self::Booting, _) => Deadline::Fail,
-            (Self::Halted, _) | (Self::Running, None | Some((_, 0))) => Deadline::Nothing,
+            (Self::Halted | Self::Setup, _) | (Self::Running, None | Some((_, 0))) => {
+                Deadline::Nothing
+            }
             // The stored count, not the one `after` carries: one left before any other reset goes.
             (Self::Running, Some((count, _))) => Deadline::Clear(count),
         }
@@ -122,20 +154,40 @@ mod tests {
         );
     }
 
+    const PHASES: [Phase; 4] = [Phase::Booting, Phase::Halted, Phase::Running, Phase::Setup];
+
     #[test]
     fn a_halted_boot_stays_halted_when_its_node_starts() {
         assert_eq!(
-            [Phase::Booting, Phase::Halted, Phase::Running].map(Phase::ran),
-            [Phase::Running, Phase::Halted, Phase::Running]
+            PHASES.map(Phase::ran),
+            [Phase::Running, Phase::Halted, Phase::Running, Phase::Setup]
         );
     }
 
     #[test]
     fn a_halted_boot_goes_no_further() {
+        assert_eq!(PHASES.map(Phase::goes_on), [true, false, true, true]);
+    }
+
+    #[test]
+    fn only_a_booting_boot_comes_to_wait_on_setup() {
         assert_eq!(
-            [Phase::Booting, Phase::Halted, Phase::Running].map(Phase::goes_on),
-            [true, false, true]
+            PHASES.map(Phase::waits),
+            [Phase::Setup, Phase::Halted, Phase::Running, Phase::Setup]
         );
+    }
+
+    #[test]
+    fn the_deadline_does_not_run_while_setup_waits() {
+        assert_eq!(Phase::Setup.deadline(Some(((), LIMIT))), Deadline::Nothing);
+    }
+
+    #[test]
+    fn only_credentials_that_never_joined_and_failed_to_associate_open_setup() {
+        let opens = [Proof::Proven, Proof::Unproven].map(|proof| {
+            [Failure::Associate, Failure::Other].map(|failure| opens_setup(proof, failure))
+        });
+        assert_eq!(opens, [[false, false], [true, false]]);
     }
 
     #[test]

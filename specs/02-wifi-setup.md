@@ -227,6 +227,9 @@ configuration (Evidence, inferred; Open Questions).
   after it does what the stored value says. A reset between Join's two
   writes leaves the old value with a count of zero.
 - **A stored entry that will not parse:** setup opens, as for no entry.
+- **Marking credentials proven fails:** the console says so and they stay
+  unproven, so a later boot whose association fails opens setup instead of
+  restarting; the next boot that joins marks them again.
 - **A WPA3-only network with a password under 8 characters:** it cannot be
   entered, and the network cannot be joined.
 - **A halt whose thread is stuck in a step** (spec 00, a halt by the
@@ -243,11 +246,11 @@ must already survive (spec 00).
 - The UI's thread has a 16 KiB stack in internal RAM (spec 01). The setup
   model, its scan result and the keyboard's field live on the heap, in
   PSRAM, as all Rust allocations do; drawing them must fit the stack.
-- A scan result holds at most 20 access points, the bound passed to the
-  driver; more are dropped, and the console logs how many. ESP-IDF states
-  no order for the records, though the board's scans came strongest first
-  (Evidence), so a strong network can be among those dropped; Other
-  network still reaches it.
+- A scan result holds at most 20 access points: the first 20 records the
+  driver gives, read onto the heap rather than the main task's stack.
+  ESP-IDF states no order for them, though they came strongest first on
+  this board (Evidence), so a strong network can be among those dropped;
+  Other network still reaches it. The console logs how many there were.
 - A thread whose stack is in PSRAM cannot write NVS (spec 00, Evidence).
 
 ## Evidence
@@ -341,6 +344,11 @@ must already survive (spec 00).
   `heapless::String`, UTF-8. Checked 2026-12-02: ESP-IDF v5.5.2
   `esp_wifi_types_generic.h:526` and `:552`; esp-idf-svc 0.53.0
   `src/wifi.rs:168` and `:200`.
+- esp-idf-svc 0.53.0's `EspNvs::set_blob` erases the key before it writes
+  the new value, as does `EspKeyValueStorage::set_raw`, whose own comment
+  says a power-off between the two loses the key; the firmware calls
+  `nvs_set_blob` and `nvs_commit` itself. Checked 2026-12-02: esp-idf-svc
+  0.53.0 `src/nvs.rs:455` and `:999`.
 - NVS keys and namespace names are at most 15 characters
   (`NVS_KEY_NAME_MAX_SIZE` 16 with the terminator); strings at most 4,000
   bytes. A power-off at any point loses at most "the new key-value pair if

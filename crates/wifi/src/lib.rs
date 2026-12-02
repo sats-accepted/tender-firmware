@@ -158,6 +158,16 @@ impl TryFrom<Vec<AccessPoint>> for Scan {
     }
 }
 
+impl Scan {
+    /// The strongest [`SCAN_MAX`] of `points`, strongest first.
+    #[must_use]
+    pub fn kept(mut points: Vec<AccessPoint>) -> Self {
+        points.sort_by_key(|point| core::cmp::Reverse(point.rssi));
+        points.truncate(SCAN_MAX);
+        Self(points)
+    }
+}
+
 impl From<Scan> for Vec<AccessPoint> {
     fn from(scan: Scan) -> Self {
         scan.0
@@ -243,6 +253,27 @@ pub enum Unreadable {
     Ssid(#[source] SsidError),
     #[error("the stored value is format version {found}, not {VERSION}")]
     Version { found: u8 },
+}
+
+impl From<&Stored> for Vec<u8> {
+    fn from(stored: &Stored) -> Self {
+        let ssid = stored.credentials.ssid.as_str().as_bytes();
+        let flags = match stored.proof {
+            Proof::Proven => PROVEN,
+            Proof::Unproven => 0,
+        } | match stored.setup {
+            Setup::Asked => SETUP,
+            Setup::Unasked => 0,
+        };
+        const { assert!(SSID_MAX <= u8::MAX as usize) };
+        let len = u8::try_from(ssid.len()).unwrap_or(u8::MAX);
+        [
+            &[VERSION, flags, len][..],
+            ssid,
+            stored.credentials.password.reveal().as_bytes(),
+        ]
+        .concat()
+    }
 }
 
 impl TryFrom<&[u8]> for Stored {
@@ -385,6 +416,29 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_value_reads_back_as_written() {
+        let credentials = "Larkspur".parse().ok().zip(PASSWORD.parse().ok());
+        let all = credentials.map(|(ssid, password)| {
+            let credentials = Credentials { ssid, password };
+            [Proof::Proven, Proof::Unproven].map(|proof| {
+                [Setup::Asked, Setup::Unasked].map(|setup| Stored {
+                    credentials: credentials.clone(),
+                    proof,
+                    setup,
+                })
+            })
+        });
+        assert!(all.is_some_and(|all| all.iter().flatten().all(|stored| {
+            Stored::try_from(Vec::from(stored).as_slice()).as_ref() == Ok(stored)
+        })));
+        let written = stored(0b01, b"Larkspur", PASSWORD.as_bytes());
+        assert_eq!(
+            Stored::try_from(written.as_slice()).map(|stored| Vec::from(&stored)),
+            Ok(written)
+        );
+    }
+
+    #[test]
     fn stored_refuses_what_it_cannot_parse() {
         let read = |bytes: &[u8]| Stored::try_from(bytes).err();
         assert_eq!(read(&[]), Some(Unreadable::Short { len: 0 }));
@@ -471,6 +525,23 @@ mod tests {
                 found: SCAN_MAX + 1
             })
         );
+    }
+
+    #[test]
+    fn a_scan_keeps_the_strongest_20() {
+        let points = (0..30)
+            .filter_map(|at: i8| {
+                at.to_string().parse().ok().map(|ssid| AccessPoint {
+                    auth: Auth::Wpa2,
+                    rssi: -90 + at,
+                    ssid,
+                })
+            })
+            .collect();
+        let kept = Vec::from(Scan::kept(points));
+        assert_eq!(kept.len(), SCAN_MAX);
+        assert_eq!(kept.first().map(|point| point.rssi), Some(-61));
+        assert_eq!(kept.last().map(|point| point.rssi), Some(-80));
     }
 
     #[test]

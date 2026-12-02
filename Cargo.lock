@@ -805,6 +805,9 @@ dependencies = [
 [[package]]
 name = "emlit-boot"
 version = "0.0.1"
+dependencies = [
+ "emlit-wifi",
+]
 
 [[package]]
 name = "emlit-esp32p4"

@@ -2,6 +2,7 @@
 
 mod entropy;
 mod node;
+mod setup;
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -10,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::{Deadline, Next, Phase, Reset};
-use emlit_ui::{Report, Step, chain};
-use emlit_wifi::{Credentials, Stored, Unreadable};
+use emlit_ui::{Filled, Report, Step, chain};
+use emlit_wifi::{Credentials, Proof, Setup, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::gpio::Pins;
 use esp_idf_svc::hal::i2c::I2C0;
@@ -47,7 +48,10 @@ const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const NAMESPACE: &str = "emlit";
 const RESTARTS_KEY: &str = "boot_restarts";
-const WIFI_KEY: &str = "wifi";
+const WIFI_KEY: &str = match setup::KEY.to_str() {
+    Ok(key) => key,
+    Err(_) => panic!("setup::KEY is not UTF-8"),
+};
 
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -57,10 +61,6 @@ const POLL: Duration = Duration::from_millis(100);
 enum Error {
     #[error("the boot did not reach a running node within {waited:?}")]
     BootLate { waited: Duration },
-    #[error("EMLIT_WIFI_PASSWORD, set at build time")]
-    BuiltPassword(#[source] emlit_wifi::PasswordError),
-    #[error("EMLIT_WIFI_SSID, set at build time")]
-    BuiltSsid(#[source] emlit_wifi::SsidError),
     #[error(
         "the clock was not set within {waited:?}: the node needs a start time unique to this run"
     )]
@@ -78,11 +78,6 @@ enum Error {
          credentials"
     )]
     NamespaceOpen(#[source] EspError),
-    #[error(
-        "no Wi-Fi credentials in NVS, and EMLIT_WIFI_SSID and EMLIT_WIFI_PASSWORD were not both \
-         set, non-empty, at build time"
-    )]
-    NoCredentials,
     #[error("running the node")]
     Node(#[source] node::Error),
     #[error("taking the default NVS partition")]
@@ -108,6 +103,10 @@ enum Error {
         #[source]
         cause: EspError,
     },
+    #[error("the screen stopped while setup waited for Wi-Fi credentials")]
+    SetupStopped(#[source] ui::Stopped),
+    #[error("no screen or touch controller to enter Wi-Fi credentials on")]
+    SetupUntappable,
     #[error("starting SNTP")]
     Sntp(#[source] EspError),
     #[error("starting the node's thread")]
@@ -128,6 +127,8 @@ enum Error {
     WifiDriver(#[source] EspError),
     #[error("reading whether the station has an address")]
     WifiNetif(#[source] EspError),
+    #[error("reading the Wi-Fi credentials from NVS key {NAMESPACE:?}/{WIFI_KEY:?}")]
+    WifiRead(#[source] EspError),
     #[error("subscribing to Wi-Fi disconnect reasons")]
     WifiReasons(#[source] EspError),
     #[error("starting Wi-Fi")]
@@ -182,45 +183,30 @@ fn station(credentials: &Credentials) -> Result<ClientConfiguration, Error> {
     })
 }
 
-/// None if NVS holds none, or none that reads; the console says why for the latter (spec 02).
-fn stored(nvs: &EspNvs<NvsDefault>) -> Option<Stored> {
+/// None if NVS holds none, or none that reads, the console saying why for the latter; an error
+/// if NVS cannot be read (spec 02).
+fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     let mut buffer = [0; emlit_wifi::STORED_MAX];
-    let read = nvs.blob_len(WIFI_KEY).and_then(|len| match len {
-        Some(len) if len > emlit_wifi::STORED_MAX => Ok(Some(Err(Unreadable::Long { len }))),
-        Some(_) => nvs
-            .get_blob(WIFI_KEY, &mut buffer)
-            .map(|bytes| bytes.map(Stored::try_from)),
-        None => Ok(None),
-    });
-    match read {
-        Ok(Some(Ok(stored))) => Some(stored),
-        Ok(Some(Err(unreadable))) => {
-            log::warn!(
-                "treating NVS key {NAMESPACE:?}/{WIFI_KEY:?} as absent: {}",
-                chain(&unreadable)
-            );
-            None
-        }
-        Ok(None) => None,
-        Err(error) => {
-            log::warn!("reading NVS key {NAMESPACE:?}/{WIFI_KEY:?}: {error}");
-            None
-        }
-    }
-}
-
-fn built() -> Result<Credentials, Error> {
-    // An empty value in .env.local is unset, not an open network.
-    match (
-        option_env!("EMLIT_WIFI_SSID").filter(|ssid| !ssid.is_empty()),
-        option_env!("EMLIT_WIFI_PASSWORD").filter(|password| !password.is_empty()),
-    ) {
-        (Some(ssid), Some(password)) => Ok(Credentials {
-            ssid: ssid.parse().map_err(Error::BuiltSsid)?,
-            password: password.parse().map_err(Error::BuiltPassword)?,
-        }),
-        _ => Err(Error::NoCredentials),
-    }
+    let read = nvs
+        .blob_len(WIFI_KEY)
+        .and_then(|len| match len {
+            Some(len) if len > emlit_wifi::STORED_MAX => Ok(Some(Err(Unreadable::Long { len }))),
+            Some(_) => nvs
+                .get_blob(WIFI_KEY, &mut buffer)
+                .map(|bytes| bytes.map(Stored::try_from)),
+            None => Ok(None),
+        })
+        .map_err(Error::WifiRead)?;
+    Ok(read.and_then(|stored| {
+        stored
+            .inspect_err(|unreadable| {
+                log::warn!(
+                    "treating NVS key {NAMESPACE:?}/{WIFI_KEY:?} as absent: {}",
+                    chain(unreadable)
+                );
+            })
+            .ok()
+    }))
 }
 
 fn main() -> Result<Infallible, Error> {
@@ -242,10 +228,10 @@ fn main() -> Result<Infallible, Error> {
         .stack_size(DEADLINE_STACK)
         .spawn(move || deadline.watch())
         .map_err(Error::DeadlineSpawn)?;
-    start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
+    let taps = start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
     heap::log();
     let mut link = None;
-    let Err(error) = bring_up(peripherals.modem, &boot, backer, &mut link);
+    let Err(error) = bring_up(peripherals.modem, &boot, backer, &mut link, taps);
     boot.halt(&error);
     drop(link);
     loop {
@@ -282,6 +268,17 @@ impl Boot {
             return Err(Error::Halted);
         }
         self.reporter.report(Report::Starting(step));
+        Ok(())
+    }
+
+    /// Enters setup's phase, in which the deadline does not run; an error if the boot halted.
+    fn wait(&self) -> Result<(), Error> {
+        let mut phase = self.phase();
+        if !phase.goes_on() {
+            return Err(Error::Halted);
+        }
+        *phase = phase.waits();
+        self.left.notify_all();
         Ok(())
     }
 
@@ -352,13 +349,25 @@ struct Link {
     wifi: EspWifi<'static>,
 }
 
-fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
+/// Whether a person can tap the screen: it, its touch controller and the UI's thread all came up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Taps {
+    Read,
+    Unread,
+}
+
+fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) -> Taps {
     let (panel, controller) = match ui::devices(spi, i2c, pins) {
         Ok(devices) => devices,
         Err(error) => {
             log::warn!("no screen: {}", chain(&error));
-            return;
+            return Taps::Unread;
         }
+    };
+    let taps = if controller.is_some() {
+        Taps::Read
+    } else {
+        Taps::Unread
     };
     let spawned = std::thread::Builder::new()
         .name("ui".to_owned())
@@ -367,9 +376,119 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) {
             let Err(error) = ui::run(panel, controller, &ui, node::SCREEN_NETWORK);
             log::warn!("the screen stopped: {}", chain(&error));
         });
-    if let Err(error) = spawned {
-        log::warn!("no screen: starting the UI's thread: {error}");
+    match spawned {
+        Ok(_) => taps,
+        Err(error) => {
+            log::warn!("no screen: starting the UI's thread: {error}");
+            Taps::Unread
+        }
     }
+}
+
+const fn failure(error: &Error) -> emlit_boot::Failure {
+    match error {
+        Error::WifiConnect(_) | Error::WifiUnassociated { .. } => emlit_boot::Failure::Associate,
+        _ => emlit_boot::Failure::Other,
+    }
+}
+
+struct Waiting<'a> {
+    boot: &'a Boot,
+    backer: &'a Backer,
+    namespace: &'a EspNvs<NvsDefault>,
+    taps: Taps,
+}
+
+impl Waiting<'_> {
+    /// Shows setup, on `filled` if any, on a started station; Join restarts the board, so it
+    /// returns only why setup could not show or went on no longer.
+    fn open(
+        &self,
+        wifi: &mut EspWifi<'static>,
+        filled: Option<Filled>,
+        proven: Option<&Credentials>,
+    ) -> Error {
+        if self.taps == Taps::Unread {
+            return Error::SetupUntappable;
+        }
+        if let Err(error) = self.boot.wait() {
+            return error;
+        }
+        let scan = setup::scan(wifi);
+        self.boot.reporter.report(Report::Setup { filled, scan });
+        let zero = || self.boot.count.get().map_or(Ok(()), |count| count.set(0));
+        Error::SetupStopped(setup::wait(wifi, self.backer, self.namespace, proven, zero))
+    }
+}
+
+/// Joins with what NVS holds, or opens setup, as spec 02's When setup opens says.
+fn join(
+    wifi: &mut EspWifi<'static>,
+    setup: &Waiting<'_>,
+    stored: Option<Stored>,
+    reason: &Mutex<Option<u16>>,
+) -> Result<(), Error> {
+    let station = match &stored {
+        None
+        | Some(Stored {
+            setup: Setup::Asked,
+            ..
+        }) => ClientConfiguration::default(),
+        Some(stored) => station(&stored.credentials)?,
+    };
+    wifi.set_configuration(&Configuration::Client(station))
+        .map_err(Error::WifiConfigure)?;
+    if let Err(error) = start(wifi) {
+        return Err(setup.boot.fail(error));
+    }
+    let stored = match stored {
+        None => return Err(setup.open(wifi, None, None)),
+        Some(Stored {
+            credentials,
+            proof,
+            setup: Setup::Asked,
+        }) => {
+            let proven = (proof == Proof::Proven).then(|| credentials.clone());
+            let filled = Filled {
+                credentials,
+                reason: None,
+            };
+            return Err(setup.open(wifi, Some(filled), proven.as_ref()));
+        }
+        Some(stored) => stored,
+    };
+    log::info!("joining {:?}", stored.credentials.ssid.as_str());
+    let join = connect(wifi).and_then(|()| wait_for_address(wifi));
+    // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
+    if let Err(error) = join {
+        if !emlit_boot::opens_setup(stored.proof, failure(&error)) {
+            return Err(setup.boot.fail(error));
+        }
+        log::warn!(
+            "{}; credentials that never joined, so opening setup",
+            chain(&error)
+        );
+        // Before the disconnect, whose own event would overwrite it.
+        let reason = *reason.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = wifi.disconnect() {
+            log::warn!("stopping the station's connect before the scan: {error}");
+        }
+        let filled = Filled {
+            credentials: stored.credentials,
+            reason,
+        };
+        return Err(setup.open(wifi, Some(filled), None));
+    }
+    if stored.proof == Proof::Unproven {
+        let proven = Stored {
+            proof: Proof::Proven,
+            ..stored
+        };
+        if let Err(error) = setup::put(setup.namespace, &proven) {
+            log::warn!("marking the credentials as joined in NVS: {error}");
+        }
+    }
+    Ok(())
 }
 
 fn bring_up(
@@ -377,40 +496,30 @@ fn bring_up(
     boot: &Arc<Boot>,
     backer: Backer,
     link: &mut Option<Link>,
+    taps: Taps,
 ) -> Result<Infallible, Error> {
     boot.step(Step::Wifi)?;
     let provision = node::Provision::from_build().map_err(Error::Provision)?;
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
-    let namespace = EspNvs::new(nvs, NAMESPACE, true)
-        .map_err(Error::NamespaceOpen)
-        .inspect_err(|error| {
-            log::warn!(
-                "no stored credentials, booting without restarts: {}",
-                chain(error)
-            );
-        })
-        .ok();
-    let (credentials, source) = match namespace.as_ref().and_then(stored) {
-        Some(stored) => (stored.credentials, "NVS"),
-        None => (built()?, "the build"),
-    };
-    log::info!("joining {:?}, from {source}", credentials.ssid.as_str());
-    let station = station(&credentials)?;
-    match namespace.map(Count::open) {
-        Some(Ok(count)) => boot.count.set(count).ok(),
-        Some(Err(error)) => {
+    let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
+    let stored = stored(&namespace)?;
+    match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
+        Ok(count) => boot.count.set(count).ok(),
+        Err(error) => {
             log::warn!("booting without restarts: {}", chain(&error));
             None
         }
-        None => None,
     };
 
     let wifi = EspWifi::new(modem, sys_loop.clone(), None).map_err(Error::WifiDriver)?;
+    let reason = Arc::new(Mutex::new(None));
+    let heard = Arc::clone(&reason);
     let reasons = sys_loop
-        .subscribe::<WifiEvent, _>(|event| {
+        .subscribe::<WifiEvent, _>(move |event| {
             if let WifiEvent::StaDisconnected(disconnected) = event {
                 log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
+                *heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(disconnected.reason());
             }
         })
         .map_err(Error::WifiReasons)?;
@@ -418,16 +527,14 @@ fn bring_up(
         _reasons: reasons,
         wifi,
     });
+    let setup = Waiting {
+        boot,
+        backer: &backer,
+        namespace: &namespace,
+        taps,
+    };
 
-    wifi.set_configuration(&Configuration::Client(station))
-        .map_err(Error::WifiConfigure)?;
-    let join = start(wifi)
-        .and_then(|()| connect(wifi))
-        .and_then(|()| wait_for_address(wifi));
-    // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
-    if let Err(error) = join {
-        return Err(boot.fail(error));
-    }
+    join(wifi, &setup, stored, &reason)?;
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
     match wifi.get_ap_info() {
