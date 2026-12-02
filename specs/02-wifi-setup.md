@@ -261,6 +261,9 @@ must already survive (spec 00).
   this board (Evidence), so a strong network can be among those dropped;
   Other network still reaches it. The console logs how many there were.
 - A thread whose stack is in PSRAM cannot write NVS (spec 00, Evidence).
+- Each call to the C6 waits at most 5 s for its answer, so a scan fails
+  past about 5 s and holds main at most about 15 s, 20 s while the link is
+  down (Evidence, inferred).
 
 ## Evidence
 
@@ -292,6 +295,22 @@ must already survive (spec 00).
   `rpc_wifi_scan_get_ap_records`, `rpc_wifi_set_storage`),
   `host/drivers/rpc/core/rpc_req.c:176`,
   `host/drivers/rpc/slaveif/rpc_slave_if.h:48`.
+- Each call esp_hosted 1.4.7's host makes to the C6 waits at most 5 s for
+  its answer: `RPC_DEFAULT_REQ` sets every request's `rsp_timeout_sec` to
+  `DEFAULT_RPC_RSP_TIMEOUT`, 5, `rpc_wifi_scan_start` keeps it, and
+  `wait_for_sync_response` waits that long on the answer's semaphore.
+  Inferred from that: a blocking scan that takes the C6 more than about
+  5 s fails, where the board's took 2.5 to 2.9 s; the firmware's scan, a
+  start, a count and a read, three such calls, holds main at most about
+  15 s, 20 s with the disconnect before a scan while the link is down;
+  and at boot, where setup turns the 480 s deadline off before it scans,
+  this bound is what keeps a C6 that stops answering from holding the
+  boot there. Checked 2026-12-02: esp_hosted 1.4.7
+  `host/drivers/rpc/slaveif/rpc_slave_if.h:48`,
+  `host/drivers/rpc/wrap/rpc_wrap.c:52` and `:58` (`RPC_DEFAULT_REQ`),
+  `:1411` (`rpc_wifi_scan_start`), `:1440` and `:1473`,
+  `host/drivers/rpc/core/rpc_core.c:758` and `:782`
+  (`wait_for_sync_response`).
 - On this board a blocking scan through ESP-Hosted with esp-idf-svc's
   default configuration works, before the station connects and once it
   has an address. Five scans over two boots: 4 or 5 access points each,
