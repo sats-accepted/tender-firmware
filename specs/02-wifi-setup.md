@@ -230,8 +230,9 @@ must already survive (spec 00).
   PSRAM, as all Rust allocations do; drawing them must fit the stack.
 - A scan result holds at most 20 access points, the bound passed to the
   driver; more are dropped, and the console logs how many. ESP-IDF states
-  no order for the records (Evidence), so a strong network can be among
-  those dropped; Other network still reaches it.
+  no order for the records, though the board's scans came strongest first
+  (Evidence), so a strong network can be among those dropped; Other
+  network still reaches it.
 - A thread whose stack is in PSRAM cannot write NVS (spec 00, Evidence).
 
 ## Evidence
@@ -263,12 +264,23 @@ must already survive (spec 00).
   `host/drivers/rpc/wrap/rpc_wrap.c` (`rpc_wifi_scan_start`,
   `rpc_wifi_scan_get_ap_records`, `rpc_wifi_set_storage`),
   `host/drivers/rpc/core/rpc_req.c:176`,
-  `host/drivers/rpc/slaveif/rpc_slave_if.h:48`. Whether a scan works
-  through it on this board, and how long it takes, is not measured.
+  `host/drivers/rpc/slaveif/rpc_slave_if.h:48`.
+- On this board a blocking scan through ESP-Hosted with esp-idf-svc's
+  default configuration works, before the station connects and once it
+  has an address. Five scans over two boots: 4 or 5 access points each,
+  none hidden (the default hides them), returned strongest first every
+  time; 2.52 to 2.53 s each before the connect, 2.92 s once joined. The
+  main task's stack never had less than 3,048 B of its 8 KiB free through
+  the boot with the scans, whose records esp-idf-svc's `scan` keeps on the
+  heap. The first boot's connect, right after two scans, failed with 202
+  and the restart joined; one case, not a pattern. Checked 2026-12-02: a
+  probe build of the node image, logging each scan's count, duration,
+  order and the stack's high-water mark, not committed.
 - ESP-IDF's active scan dwells 120 ms per channel by default, about 1.6 s
-  over 13 channels (computed). Checked 2026-12-02: ESP-IDF v5.5.2
-  `esp_wifi_types_generic.h` (`WIFI_ACTIVE_SCAN_MAX_DEFAULT_TIME`),
-  `docs/en/api-guides/wifi.rst` (Scan Configuration).
+  over 13 channels (computed; 2.5 s measured on this board, above).
+  Checked 2026-12-02: ESP-IDF v5.5.2 `esp_wifi_types_generic.h`
+  (`WIFI_ACTIVE_SCAN_MAX_DEFAULT_TIME`), `docs/en/api-guides/wifi.rst`
+  (Scan Configuration).
 - The Wi-Fi driver stores its configuration in flash unless told otherwise
   (`WIFI_STORAGE_FLASH` by default), and esp-idf-svc 0.53.0 initialises it
   with `nvs_enable` set exactly when `EspWifi::new` is given an NVS
