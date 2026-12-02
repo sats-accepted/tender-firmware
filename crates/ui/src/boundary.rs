@@ -98,7 +98,7 @@ pub enum NoScan {
     Unsent(#[source] Unsent),
 }
 
-/// Requests of one kind the queue to the backer holds at once; answers have as much room.
+/// The room a shell gives its queue of requests to the backer, of any kind, and of answers back.
 pub const ROOM: usize = 1;
 
 /// Why something sent across the boundary, a request or an answer, did not cross it.

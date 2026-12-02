@@ -270,7 +270,7 @@ pub fn run(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
-            // Main dropped its sender, so no address request can come.
+            // Only once main has unwound; that returns at once, so without the sleep this spins.
             Err(RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
         }
     }

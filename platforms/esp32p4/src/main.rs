@@ -589,7 +589,6 @@ fn bring_up(
 
     boot.step(Step::Node)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
-    // The sender drops as the node's thread ends; the loop sees it at its next look.
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let (forward, addresses) = mpsc::sync_channel(ROOM);
     let ran = Arc::clone(boot);
@@ -598,6 +597,7 @@ fn bring_up(
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
         .spawn(move || {
+            // Not `let _ =`, which drops it now: its drop as the thread ends tells main.
             let _done = done;
             node::run(provision, &reporter, &addresses, &answerer, || ran.ran())
         })

@@ -197,7 +197,10 @@ request is answered by the restart, or by why the value could not be
 stored. NVS writes run on the
 thread that owns Wi-Fi, whose stack is in internal RAM (Evidence), never on
 the node's or the UI's; a halted boot's thread waits for that request
-rather than only for a reset.
+rather than only for a reset. That thread takes every request, and passes
+an address request on to the node's thread over a queue of its own with
+the same room, so one finds it full while the node is still answering the
+last, and fails as a full queue does (spec 01).
 
 Assumes: the C6 scans and joins as ESP-Hosted forwards the calls; a person
 who opens setup can read and type the password.
