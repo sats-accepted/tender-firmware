@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use emlit_ui::{Answer, NoAddress, Readings, Report, Sats, Time, chain};
+use emlit_ui::{Answer, NoAddress, Readings, Report, Sats, Time};
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
@@ -40,8 +40,6 @@ const WORKER_STACK: usize = 256 * 1024;
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
-/// Calls into ldk-node, which needs about 100 KB of stack (spec 00, Constraints).
-const STATUS_STACK: usize = 160 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -197,16 +195,13 @@ pub fn run(
     node_started.set();
     share_core_with_idle();
 
-    let node = Arc::new(node);
-    if let Err(error) = start_status_log(Arc::clone(&node)) {
-        log::warn!("no status log: {}", chain(&error));
-    }
-    if let Err(error) = psram::spawn_threads_in_psram(c"node") {
-        log::warn!("naming the node's next threads node again: {error}");
-    }
-
     let mut last = None;
+    let mut logged: Option<Instant> = None;
     loop {
+        if logged.is_none_or(|at| at.elapsed() >= STATUS_INTERVAL) {
+            log_status(&node);
+            logged = Some(Instant::now());
+        }
         let now = readings(&node);
         if last.as_ref() != Some(&now) {
             reporter.report(Report::Running(now.clone()));
@@ -236,29 +231,6 @@ fn readings(node: &Node) -> Readings {
             .map(|seconds| Time(Duration::from_secs(seconds))),
         total: Sats(balances.total_onchain_balance_sats),
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-enum NoStatusLog {
-    #[error("naming its task status, with its stack in PSRAM")]
-    Config(#[source] EspError),
-    #[error("starting its thread")]
-    Spawn(#[source] std::io::Error),
-}
-
-fn start_status_log(node: Arc<Node>) -> Result<(), NoStatusLog> {
-    psram::spawn_threads_in_psram(c"status").map_err(NoStatusLog::Config)?;
-    std::thread::Builder::new()
-        .stack_size(STATUS_STACK)
-        .spawn(move || {
-            share_core_with_idle();
-            loop {
-                log_status(&node);
-                std::thread::sleep(STATUS_INTERVAL);
-            }
-        })
-        .map_err(NoStatusLog::Spawn)?;
-    Ok(())
 }
 
 #[derive(Default)]

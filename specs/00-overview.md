@@ -269,9 +269,9 @@ Once the node runs, a dropped link is rejoined without a restart.
 - A found route takes about 0.7 s at the median; the slowest of a
   1,000-payment sample, a failed one, took 2.6 s. Routing back to back starves
   an idle task, which the task watchdog expects to run within 5 s.
-- Once the node has started, the thread calling into it and the status
-  thread run at FreeRTOS's idle priority, 0, as do tokio's workers from their
-  next unpark and the blocking threads tokio starts from then on. A busy one
+- Once the node has started, the thread calling into it runs at FreeRTOS's
+  idle priority, 0, as do tokio's workers from their next unpark and the
+  blocking threads tokio starts from then on. A busy one
   shares its core with the idle task the task watchdog watches, and every
   task above 0 outranks it. Until then they run at ESP-IDF's pthread
   default, 5, as at 0 the node takes 3 to 7 s longer to build and start.
