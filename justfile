@@ -193,7 +193,7 @@ wt branch base="HEAD":
 wt-list:
     @git worktree list
 
-# Remove the worktree at .worktrees/<branch>; deletes the branch too if merged
+# Remove the worktree at .worktrees/<branch>; deletes the branch too if merged into master
 wt-rm branch:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -203,8 +203,10 @@ wt-rm branch:
     dir="$main/.worktrees/$branch"
     git worktree remove "$dir"
     echo "removed worktree $dir"
-    if git branch -d "$branch" 2> /dev/null; then
-        echo "deleted branch $branch"
-    else
-        echo "branch $branch kept (unmerged); force-delete with: git branch -D $branch"
+    if ! git show-ref --verify --quiet "refs/heads/$branch"; then
+        echo "no branch $branch to delete"
+    elif ! git merge-base --is-ancestor "refs/heads/$branch" refs/heads/master; then
+        echo "branch $branch kept (not merged into master); force-delete with: git branch -D $branch"
+    elif ! git branch -D "$branch"; then
+        echo "branch $branch kept: git refused to delete it"
     fi
