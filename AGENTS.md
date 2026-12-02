@@ -55,9 +55,13 @@ branch, as the forks' branches move for their other users. To change a fork,
 push to it and move the rev. ldk-node's own `Cargo.toml` pins LDK's rev, so
 moving LDK moves ldk-node too. Use `nix develop -c "command"` if not already in
 the dev shell.
-DO NOT use `cargo` or `espflash` directly: the recipes are the single source of
-truth for targets, features and flags, and remembered invocations go stale. If
-a common workflow has no recipe, add one.
+Use the recipes for everything that is or should be one: building, checking,
+testing, linting, flashing, monitoring. They are the single source of truth for
+targets, features and flags, and remembered invocations go stale, so DO NOT run
+`cargo` for those, and run `espflash` only through a recipe. If a common
+workflow has no recipe, add one. A one-off `cargo` command outside them is
+fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
+<crate>` to move one dependency.
 
 ## Workflow
 ### Planning
