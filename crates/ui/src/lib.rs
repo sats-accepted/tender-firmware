@@ -42,21 +42,46 @@ pub use spinner::Spinner;
 pub use touch::Touch;
 pub use update::{Frames, Update};
 
+use model::ANSWER_WITHIN;
+use setup::Joining;
+
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {
     let body = layout::screen(model.network, Bar::on(model), frame);
     match &model.phase {
-        Phase::Halted { error } => status::halted(error, body, frame),
+        Phase::Halted {
+            restart: Some(restart @ Joining::Asking { .. }),
+            ..
+        } => setup::draw_joining(restart, body, frame),
+        Phase::Halted { error, restart } => {
+            let why = match restart {
+                Some(Joining::Failed { error }) => Some(chain(error)),
+                Some(Joining::Unanswered) => Some(format!(
+                    "no answer from the board in {} s",
+                    ANSWER_WITHIN.as_secs()
+                )),
+                Some(Joining::Asking { .. }) | None => None,
+            };
+            let shown = why.map_or_else(
+                || error.clone(),
+                |why| format!("{error}; asking for setup: {why}"),
+            );
+            status::halted(&shown, body, frame);
+        }
         Phase::Running {
             screen: Screen::Receive(receive),
             ..
         } => receive::draw(receive, body, frame),
         Phase::Running {
+            screen: Screen::Setup { setup, .. },
+            ..
+        }
+        | Phase::Setup(setup) => setup::draw(setup, body, frame),
+        Phase::Running {
             age,
             readings,
             screen: Screen::Status(_),
         } => status::running(readings, *age, frame),
-        Phase::Setup(setup) => setup::draw(setup, body, frame),
         Phase::Starting { spinner, step } => status::starting(*step, *spinner, frame),
     }
 }

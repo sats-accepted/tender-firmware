@@ -6,11 +6,11 @@ use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
 
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::boundary::{Filled, NoAddress, NoJoin, NoScan, Readings};
+use crate::boundary::{Answer, Filled, NoAddress, NoJoin, NoScan, Readings};
 use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
-use crate::setup::{Found, Networks, Setup, View};
+use crate::setup::{Found, Networks, Opened, Setup, View};
 use crate::spinner::Spinner;
 use crate::target::Target;
 
@@ -27,7 +27,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 23] {
+pub fn samples() -> [Sample; 25] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -44,6 +44,7 @@ pub fn samples() -> [Sample; 23] {
     let setup = |networks| {
         model(Phase::Setup(Setup {
             networks,
+            opened: Opened::Boot,
             view: View::Networks,
         }))
     };
@@ -85,14 +86,9 @@ pub fn samples() -> [Sample; 23] {
                 total: Sats(2_100_000_000_000_000),
             }),
         },
-        // An address from RFC 5737's documentation range.
         Sample {
             name: "status-halted",
-            model: model(Phase::Halted {
-                error: "building the node with its state in VSS at http://192.0.2.1:8080: \
-                        KVStoreSetupFailed"
-                    .to_owned(),
-            }),
+            model: halted(),
         },
         Sample {
             name: "receive",
@@ -157,7 +153,39 @@ pub fn samples() -> [Sample; 23] {
                 reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
             }))),
         ),
+        named("setup-by-hand", by_hand()),
+        named(
+            "status-halted-restarting",
+            halted().tapped(Button::Wifi, NOW).0,
+        ),
     ]
+}
+
+/// The halted screen, after a build with VSS at an address from RFC 5737's documentation range.
+fn halted() -> Model {
+    Model {
+        network: NETWORK,
+        phase: Phase::Halted {
+            error: "building the node with its state in VSS at http://192.0.2.1:8080: \
+                    KVStoreSetupFailed"
+                .to_owned(),
+            restart: None,
+        },
+    }
+}
+
+/// The running status sample after a tap on Wi-Fi and the sample scan's answer.
+fn by_hand() -> Model {
+    let status = Model {
+        network: NETWORK,
+        phase: Phase::Running {
+            age: Synced::at(running().synced, NOW),
+            readings: running(),
+            screen: Screen::Status(Kept::Nothing),
+        },
+    };
+    let (asking, _) = status.tapped(Button::Wifi, NOW);
+    asking.answered(Answer::Scan(Ok(access_points())))
 }
 
 /// The password screen of the sample scan's first row, `text` typed and then `keys`.
@@ -171,12 +199,16 @@ fn entered(text: &str, keys: &[Key]) -> Setup {
 
 /// Setup as the boot opens it after credentials that never joined failed with reason 15.
 fn join_failed() -> Setup {
+    Setup::opened(Ok(access_points()), stored(Some(15)))
+}
+
+/// Made-up stored credentials, for the sample scan's first row, and the reason they failed.
+pub(crate) fn stored(reason: Option<u16>) -> Option<Filled> {
     let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
-    let filled = credentials.map(|(ssid, password)| Filled {
+    credentials.map(|(ssid, password)| Filled {
         credentials: Credentials { ssid, password },
-        reason: Some(15),
-    });
-    Setup::opened(Ok(access_points()), filled)
+        reason,
+    })
 }
 
 /// The name screen from the empty scan's Other network row, `text` typed.

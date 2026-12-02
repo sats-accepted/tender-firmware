@@ -140,6 +140,7 @@ pub fn wait(
             })),
             Request::Join(credentials) => join(nvs, credentials, proven, &zero),
             Request::Scan => Answer::Scan(scan(wifi)),
+            Request::Setup => Answer::Setup(NoJoin::Showing),
         };
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");

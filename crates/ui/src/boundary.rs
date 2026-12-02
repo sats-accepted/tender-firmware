@@ -50,6 +50,9 @@ pub enum Request {
     Join(Credentials),
     /// The access points in range (spec 02).
     Scan,
+    /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
+    /// it cannot.
+    Setup,
 }
 
 /// The backer's answer to a [`Request`], or why it has none.
@@ -58,6 +61,7 @@ pub enum Answer {
     Address(Result<Address, NoAddress>),
     Join(NoJoin),
     Scan(Result<Scan, NoScan>),
+    Setup(NoJoin),
 }
 
 /// Why an address request got no address.
@@ -71,12 +75,15 @@ pub enum NoAddress {
     Unsent(#[source] Unsent),
 }
 
-/// Why a join's credentials were not stored, so the board did not restart.
+/// Why a join's credentials, or a request for setup, were not stored, so the board did not
+/// restart.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoJoin {
     /// ESP-IDF's error, as its text (spec 02, Boundaries).
     #[error("storing the credentials: {reason}")]
     Store { reason: String },
+    #[error("setup already shows")]
+    Showing,
     #[error("asking to join")]
     Unsent(#[source] Unsent),
 }

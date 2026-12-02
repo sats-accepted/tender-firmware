@@ -40,14 +40,15 @@ impl Touch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::button::{AREA, Button};
+    use crate::button::{Button, RIGHT};
     use crate::model::{Phase, Step};
     use crate::sample::{NOW, samples};
     use crate::spinner::Spinner;
 
-    const ON: Point = Point::new(AREA.top_left.x + 1, AREA.top_left.y + 1);
+    /// Inside the status screen's Receive button, and the receive screen's Back.
+    const ON: Point = Point::new(RIGHT.top_left.x + 1, RIGHT.top_left.y + 1);
     /// The row above the button.
-    const OFF: Point = Point::new(ON.x, AREA.top_left.y - 1);
+    const OFF: Point = Point::new(ON.x, RIGHT.top_left.y - 1);
 
     fn status() -> Model {
         let [_, running, ..] = samples();

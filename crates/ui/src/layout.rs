@@ -44,7 +44,7 @@ pub fn screen(network: Network, bar: Bar, frame: &mut Frame) -> Body {
     Body {
         bottom: match bar {
             Bar::Empty => BOTTOM,
-            Bar::One(_) | Bar::Two(..) => button::ABOVE,
+            Bar::One(_) | Bar::Three(..) | Bar::Two(..) => button::ABOVE,
         },
     }
 }

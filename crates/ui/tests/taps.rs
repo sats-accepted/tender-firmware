@@ -10,7 +10,7 @@ mod common;
 
 /// Each tap's point in panel coordinates, and the golden the frame after it matches.
 const SCRIPT: [(Point, &str); 3] = [
-    (Point::new(160, 444), "receive"),
+    (Point::new(237, 444), "receive"),
     (Point::new(160, 200), "receive"),
     (Point::new(160, 444), "status-running"),
 ];
@@ -21,7 +21,7 @@ fn tapped(model: Model, at: Point) -> Model {
     match touch.sampled(&model, None) {
         (_, None) => model,
         (_, Some(button)) => match model.tapped(button, Time(Duration::ZERO)) {
-            (model, None | Some(Request::Join(_) | Request::Scan)) => model,
+            (model, None | Some(Request::Join(_) | Request::Scan | Request::Setup)) => model,
             (model, Some(Request::Address)) => model.answered(Answer::Address(sample_address())),
         },
     }

@@ -4,7 +4,7 @@ use embedded_graphics::prelude::Point;
 
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
-use crate::model::{Model, Phase};
+use crate::model::{Model, Phase, Screen};
 
 /// What a tap on the model's screen acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,7 +30,11 @@ impl Target {
             .at(point)
             .map(Self::Button)
             .or_else(|| match &model.phase {
-                Phase::Setup(setup) => setup.at(point),
+                Phase::Running {
+                    screen: Screen::Setup { setup, .. },
+                    ..
+                }
+                | Phase::Setup(setup) => setup.at(point),
                 Phase::Halted { .. } | Phase::Running { .. } | Phase::Starting { .. } => None,
             })
     }

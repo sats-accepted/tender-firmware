@@ -111,8 +111,10 @@ pub struct Fake {
     boot: Time,
     /// When the first address went out, which the payment follows; a failure hands none out.
     handed: Option<Duration>,
-    /// When the Join that restarts the board came.
-    joined: Option<Duration>,
+    /// When the request that restarts the board came, and the scenario the board boots into.
+    restart: Option<(Duration, Scenario)>,
+    /// Whether this run's setup opens on the stored credentials, as a person asked for it.
+    asked: bool,
     /// Since the first run's start, when this run started.
     origin: Duration,
     /// When the address request not yet answered came.
@@ -126,24 +128,27 @@ impl Fake {
     #[must_use]
     pub const fn new(scenario: Scenario, boot: Time) -> Self {
         Self {
+            asked: false,
             boot,
             handed: None,
-            joined: None,
             origin: Duration::ZERO,
             pending: None,
+            restart: None,
             scenario,
             scanning: None,
         }
     }
 
-    /// The fake once the UI asks for `request` at `elapsed` since the image first started. A request while one of
-    /// its kind is out is the same request; an address before the node runs, and a scan or a
-    /// join while the boot does not wait on setup, go unanswered.
+    /// The fake once the UI asks for `request` at `elapsed` since the image first started. A
+    /// request while one of its kind is out is the same request. An address goes unanswered
+    /// before the node runs, a scan or a join unless setup or the node shows, and a request for
+    /// setup unless halted.
     #[must_use]
     pub fn asked(self, request: &Request, elapsed: Duration) -> Self {
         let elapsed = elapsed.saturating_sub(self.origin);
         let report = self.report(elapsed);
-        let setup = matches!(report, Report::Setup { .. });
+        let setup = matches!(report, Report::Running(_) | Report::Setup { .. });
+        let halted = matches!(report, Report::Halted { .. });
         match request {
             Request::Address => Self {
                 pending: self
@@ -152,31 +157,38 @@ impl Fake {
                 ..self
             },
             Request::Join(_) => Self {
-                joined: self.joined.or(setup.then_some(elapsed)),
+                restart: self.restart.or(setup.then_some((elapsed, Scenario::Boot))),
                 ..self
             },
             Request::Scan => Self {
                 scanning: self.scanning.or(setup.then_some(elapsed)),
                 ..self
             },
+            Request::Setup => Self {
+                restart: self
+                    .restart
+                    .or(halted.then_some((elapsed, Scenario::Setup))),
+                ..self
+            },
         }
     }
 
-    /// The fake at `elapsed` since the image first started: its report then, and an answer due by then, if any, a
-    /// scan's before an address's. A Join restarts it, [`RESTARTED`] later, as a board that
-    /// boots with what was stored.
+    /// The fake at `elapsed` since the image first started: its report then, and an answer due
+    /// by then, if any, a scan's before an address's. A Join, or a request for setup, restarts
+    /// it [`RESTARTED`] later, into a boot that joins or one that opens setup.
     #[must_use]
     pub fn at(self, elapsed: Duration) -> (Self, Report, Option<Answer>) {
         let since = elapsed.saturating_sub(self.origin);
-        if let Some(restart) = self
-            .joined
-            .map(|joined| joined + RESTARTED)
-            .filter(|&restart| since >= restart)
+        if let Some((restart, scenario)) = self
+            .restart
+            .map(|(asked, scenario)| (asked + RESTARTED, scenario))
+            .filter(|&(restart, _)| since >= restart)
         {
             let restarted = Self {
+                asked: self.scenario == Scenario::Halted,
                 boot: Time(self.boot.0 + restart),
                 origin: self.origin + restart,
-                ..Self::new(Scenario::Boot, self.boot)
+                ..Self::new(scenario, self.boot)
             };
             return restarted.at(elapsed);
         }
@@ -237,7 +249,11 @@ impl Fake {
                 Report::Starting(Step::Wifi)
             } else {
                 Report::Setup {
-                    filled: None,
+                    filled: if self.asked {
+                        sample::stored(None)
+                    } else {
+                        None
+                    },
                     scan: Ok(sample::access_points()),
                 }
             }
@@ -540,11 +556,32 @@ mod tests {
     }
 
     #[test]
-    fn a_scan_while_the_boot_does_not_wait_on_setup_goes_unanswered() {
+    fn a_scan_is_answered_only_while_setup_or_the_node_shows() {
         let early = Fake::new(Scenario::Setup, BOOT).asked(&Request::Scan, ms(1_000));
         assert_eq!(early.at(SCANNED + SCAN * 2).2, None);
         let running = Fake::new(Scenario::Boot, BOOT).asked(&Request::Scan, ms(40_000));
-        assert_eq!(running.at(ms(60_000)).2, None);
+        assert!(matches!(running.at(ms(60_000)).2, Some(Answer::Scan(_))));
+        let halted = WIFI + CLOCK + VSS_DOWN;
+        let stopped = Fake::new(Scenario::Halted, BOOT).asked(&Request::Scan, halted);
+        assert_eq!(stopped.at(halted + SCAN * 2).2, None);
+    }
+
+    #[test]
+    fn a_request_for_setup_while_halted_restarts_into_setup() {
+        let halted = WIFI + CLOCK + VSS_DOWN;
+        let fake = Fake::new(Scenario::Halted, BOOT).asked(&Request::Setup, halted);
+        let restart = halted + RESTARTED;
+        assert!(matches!(
+            fake.clone().at(just_before(restart)).1,
+            Report::Halted { .. }
+        ));
+        assert!(matches!(
+            fake.at(restart + SCANNED).1,
+            Report::Setup {
+                filled: Some(_),
+                ..
+            }
+        ));
     }
 
     #[test]

@@ -148,6 +148,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
         Request::Join(_) => Answer::Join(NoJoin::Unsent(error)),
         Request::Scan => Answer::Scan(Err(NoScan::Unsent(error))),
+        Request::Setup => Answer::Setup(NoJoin::Unsent(error)),
     }
 }
 

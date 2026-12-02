@@ -12,7 +12,7 @@ use emlit_wifi::{
     Ssid,
 };
 
-use crate::boundary::{Filled, NoJoin, NoScan, Request};
+use crate::boundary::{Answer, Filled, NoJoin, NoScan, Request};
 use crate::button::{self, Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
@@ -30,7 +30,15 @@ use crate::text::{columns, cut};
 pub struct Setup {
     /// The last scan, kept while a later screen shows.
     pub networks: Networks,
+    pub opened: Opened,
     pub view: View,
+}
+
+/// Who opened setup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Opened {
+    Boot,
+    Hand,
 }
 
 /// The setup screen showing.
@@ -228,16 +236,32 @@ impl Setup {
     pub(crate) fn opened(scan: Result<Scan, NoScan>, filled: Option<Filled>) -> Self {
         Self {
             networks: scan.into(),
+            opened: Opened::Boot,
             view: filled.map_or(View::Networks, |filled| {
                 View::Password(Entry::filled(filled))
             }),
         }
     }
 
+    /// Setup a person opened at `now`, waiting for the scan it asks for.
+    pub(crate) fn by_hand(now: Time) -> Self {
+        Self {
+            networks: Networks::Asking {
+                since: now,
+                spinner: Spinner::at(now),
+            },
+            opened: Opened::Hand,
+            view: View::Networks,
+        }
+    }
+
+    pub(crate) fn leaves(&self) -> bool {
+        self.opened == Opened::Hand && self.view == View::Networks
+    }
+
     pub(crate) fn bar(&self) -> Bar {
         match (&self.view, &self.networks) {
-            (View::Joining(Joining::Asking { .. }), _)
-            | (View::Networks, Networks::Asking { .. }) => Bar::Empty,
+            (View::Joining(Joining::Asking { .. }), _) => Bar::Empty,
             (View::Joining(Joining::Failed { .. } | Joining::Unanswered), _) => {
                 Bar::one(Button::Networks)
             }
@@ -245,13 +269,7 @@ impl Setup {
                 Shown::Live(Button::Networks),
                 live_if(name.ssid().is_some(), Button::Next),
             ),
-            (View::Networks, Networks::Found(found)) if found.pages() > 1 => {
-                Bar::two(Button::More, Button::Scan)
-            }
-            (
-                View::Networks,
-                Networks::Failed { .. } | Networks::Found(_) | Networks::Unanswered,
-            ) => Bar::one(Button::Scan),
+            (View::Networks, networks) => networks.bar(self.opened),
             (View::Password(entry), _) => Bar::Two(
                 Shown::Live(Button::Networks),
                 live_if(entry.valid(), Button::Join),
@@ -277,8 +295,12 @@ impl Setup {
     /// screen, a key types, Next takes the name to the password screen, Networks goes back to
     /// the networks screen, and Join asks to join.
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
-        let Self { networks, view } = self;
-        match (target, view) {
+        let Self {
+            networks,
+            opened,
+            view,
+        } = self;
+        let (networks, view, request) = match (target, view) {
             (Target::Button(Button::Join), View::Password(entry)) => {
                 match entry.typing.field.as_str().parse() {
                     Ok(password) => {
@@ -290,16 +312,10 @@ impl Setup {
                             since: now,
                             spinner: Spinner::at(now),
                         };
-                        let view = View::Joining(joining);
-                        (Self { networks, view }, Some(Request::Join(credentials)))
+                        let request = Some(Request::Join(credentials));
+                        (networks, View::Joining(joining), request)
                     }
-                    Err(_) => (
-                        Self {
-                            networks,
-                            view: View::Password(entry),
-                        },
-                        None,
-                    ),
+                    Err(_) => (networks, View::Password(entry), None),
                 }
             }
             (
@@ -307,43 +323,23 @@ impl Setup {
                 View::Joining(Joining::Failed { .. } | Joining::Unanswered)
                 | View::Name(_)
                 | View::Password(_),
-            ) => (
-                Self {
-                    networks,
-                    view: View::Networks,
-                },
-                None,
-            ),
+            ) => (networks, View::Networks, None),
             (Target::Button(Button::Next), View::Name(name)) => {
                 let view = name
                     .ssid()
                     .map_or(View::Name(name), |ssid| View::Password(Entry::new(ssid)));
-                (Self { networks, view }, None)
+                (networks, view, None)
             }
             (Target::Button(button), View::Networks) => {
                 let (networks, request) = networks.tapped(button, now);
-                (
-                    Self {
-                        networks,
-                        view: View::Networks,
-                    },
-                    request,
-                )
+                (networks, View::Networks, request)
             }
-            (Target::Key(key), View::Name(Name(typing))) => (
-                Self {
-                    networks,
-                    view: View::Name(Name(typing.pressed(key))),
-                },
-                None,
-            ),
-            (Target::Key(key), View::Password(entry)) => (
-                Self {
-                    networks,
-                    view: View::Password(entry.pressed(key)),
-                },
-                None,
-            ),
+            (Target::Key(key), View::Name(Name(typing))) => {
+                (networks, View::Name(Name(typing.pressed(key))), None)
+            }
+            (Target::Key(key), View::Password(entry)) => {
+                (networks, View::Password(entry.pressed(key)), None)
+            }
             (Target::Other, View::Networks) => {
                 let view = match &networks {
                     Networks::Found(found) if found.offers_other() => View::Name(Name::new()),
@@ -352,7 +348,7 @@ impl Setup {
                     | Networks::Found(_)
                     | Networks::Unanswered => View::Networks,
                 };
-                (Self { networks, view }, None)
+                (networks, view, None)
             }
             (Target::Row(row), View::Networks) => {
                 let view = match &networks {
@@ -363,9 +359,24 @@ impl Setup {
                         View::Networks
                     }
                 };
-                (Self { networks, view }, None)
+                (networks, view, None)
             }
-            (_, view) => (Self { networks, view }, None),
+            (_, view) => (networks, view, None),
+        };
+        let setup = Self {
+            networks,
+            opened,
+            view,
+        };
+        (setup, request)
+    }
+
+    /// Setup once `answer` comes: a join's refusal or a scan, each shown if waited for.
+    pub(crate) fn took(self, answer: Answer) -> Self {
+        match answer {
+            Answer::Join(error) => self.refused(error),
+            Answer::Scan(scan) => self.answered(scan),
+            Answer::Address(_) | Answer::Setup(_) => self,
         }
     }
 
@@ -407,7 +418,11 @@ impl Setup {
             View::Joining(Joining::Asking { .. }) => View::Joining(Joining::Unanswered),
             view => view,
         };
-        Self { networks, view }
+        Self {
+            networks,
+            opened: self.opened,
+            view,
+        }
     }
 }
 
@@ -420,6 +435,19 @@ const fn live_if(live: bool, button: Button) -> Shown {
 }
 
 impl Networks {
+    /// More while there are pages, Scan unless one runs, and Back first if a person opened it.
+    fn bar(&self, opened: Opened) -> Bar {
+        let paged = matches!(self, Self::Found(found) if found.pages() > 1);
+        match (opened, self, paged) {
+            (Opened::Boot, Self::Asking { .. }, _) => Bar::Empty,
+            (Opened::Boot, _, false) => Bar::one(Button::Scan),
+            (Opened::Boot, _, true) => Bar::two(Button::More, Button::Scan),
+            (Opened::Hand, Self::Asking { .. }, _) => Bar::one(Button::Back),
+            (Opened::Hand, _, false) => Bar::two(Button::Back, Button::Scan),
+            (Opened::Hand, _, true) => Bar::three(Button::Back, Button::More, Button::Scan),
+        }
+    }
+
     /// The networks after a tap on `button` at `now`, and the request it makes.
     fn tapped(self, button: Button, now: Time) -> (Self, Option<Request>) {
         match (button, self) {
@@ -474,7 +502,7 @@ pub fn draw(setup: &Setup, body: Body, frame: &mut Frame) {
     }
 }
 
-fn draw_joining(joining: &Joining, body: Body, frame: &mut Frame) {
+pub(crate) fn draw_joining(joining: &Joining, body: Body, frame: &mut Frame) {
     match joining {
         Joining::Asking { spinner, .. } => {
             title("Restarting", WAIT, frame);

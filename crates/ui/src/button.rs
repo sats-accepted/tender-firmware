@@ -3,6 +3,7 @@
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::model::{Model, Phase, Screen};
+use crate::setup::Joining;
 use crate::style::{ACCENT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -25,6 +26,8 @@ pub enum Button {
     Next,
     Receive,
     Scan,
+    /// Opens setup.
+    Wifi,
 }
 
 /// A button as a screen shows it: live, or muted and taking no taps.
@@ -39,6 +42,8 @@ pub enum Shown {
 pub enum Bar {
     Empty,
     One(Shown),
+    /// Three in thirds, left to right.
+    Three(Shown, Shown, Shown),
     Two(Shown, Shown),
 }
 
@@ -59,22 +64,50 @@ pub const RIGHT: Rectangle = Rectangle::new(
     ),
     Size::new(HALF, HEIGHT),
 );
+const THIRD: u32 = (LINE - 2 * MARGIN.unsigned_abs()) / 3;
+/// Where each of three buttons is drawn and a tap on it lands, left to right.
+const THIRDS: [Rectangle; 3] = [
+    Rectangle::new(AREA.top_left, Size::new(THIRD, HEIGHT)),
+    Rectangle::new(
+        Point::new(
+            AREA.top_left.x + (AREA.size.width.cast_signed() - THIRD.cast_signed()) / 2,
+            AREA.top_left.y,
+        ),
+        Size::new(THIRD, HEIGHT),
+    ),
+    Rectangle::new(
+        Point::new(
+            AREA.top_left.x + AREA.size.width.cast_signed() - THIRD.cast_signed(),
+            AREA.top_left.y,
+        ),
+        Size::new(THIRD, HEIGHT),
+    ),
+];
 /// The row text ends above on a screen with a button: a margin above the button.
 pub const ABOVE: i32 = AREA.top_left.y - MARGIN;
 
 impl Bar {
     pub(crate) fn on(model: &Model) -> Self {
         match &model.phase {
-            Phase::Halted { .. } | Phase::Starting { .. } => Self::Empty,
+            Phase::Halted {
+                restart: Some(Joining::Asking { .. }),
+                ..
+            }
+            | Phase::Starting { .. } => Self::Empty,
+            Phase::Halted { .. } => Self::one(Button::Wifi),
             Phase::Running {
                 screen: Screen::Receive(_),
                 ..
             } => Self::one(Button::Back),
             Phase::Running {
+                screen: Screen::Setup { setup, .. },
+                ..
+            }
+            | Phase::Setup(setup) => setup.bar(),
+            Phase::Running {
                 screen: Screen::Status(_),
                 ..
-            } => Self::one(Button::Receive),
-            Phase::Setup(setup) => setup.bar(),
+            } => Self::two(Button::Wifi, Button::Receive),
         }
     }
 
@@ -86,11 +119,21 @@ impl Bar {
         Self::Two(Shown::Live(left), Shown::Live(right))
     }
 
+    pub(crate) const fn three(left: Button, middle: Button, right: Button) -> Self {
+        Self::Three(Shown::Live(left), Shown::Live(middle), Shown::Live(right))
+    }
+
     fn placed(self) -> impl Iterator<Item = (Shown, Rectangle)> {
+        let [left, middle, right] = THIRDS;
         let placed = match self {
-            Self::Empty => [None, None],
-            Self::One(button) => [Some((button, AREA)), None],
-            Self::Two(left, right) => [Some((left, LEFT)), Some((right, RIGHT))],
+            Self::Empty => [None, None, None],
+            Self::One(button) => [Some((button, AREA)), None, None],
+            Self::Three(first, second, third) => [
+                Some((first, left)),
+                Some((second, middle)),
+                Some((third, right)),
+            ],
+            Self::Two(first, second) => [Some((first, LEFT)), Some((second, RIGHT)), None],
         };
         placed.into_iter().flatten()
     }
@@ -146,6 +189,7 @@ impl Button {
             Self::Next => "Next",
             Self::Receive => "Receive",
             Self::Scan => "Scan",
+            Self::Wifi => "Wi-Fi",
         }
     }
 }
@@ -158,7 +202,7 @@ mod tests {
     #[test]
     fn each_screen_shows_its_buttons() {
         let bars = samples().map(|sample| (sample.name, Bar::on(&sample.model)));
-        let receive = Bar::one(Button::Receive);
+        let status = Bar::two(Button::Wifi, Button::Receive);
         let back = Bar::one(Button::Back);
         let scan = Bar::one(Button::Scan);
         let paged = Bar::two(Button::More, Button::Scan);
@@ -169,10 +213,10 @@ mod tests {
             bars,
             [
                 ("status-starting", Bar::Empty),
-                ("status-running", receive),
-                ("status-never-synced", receive),
-                ("status-supply", receive),
-                ("status-halted", Bar::Empty),
+                ("status-running", status),
+                ("status-never-synced", status),
+                ("status-supply", status),
+                ("status-halted", Bar::one(Button::Wifi)),
                 ("receive", back),
                 ("receive-failed", back),
                 ("receive-asking", back),
@@ -191,6 +235,11 @@ mod tests {
                 ("setup-join-failed", join),
                 ("setup-restarting", Bar::Empty),
                 ("setup-not-stored", networks),
+                (
+                    "setup-by-hand",
+                    Bar::three(Button::Back, Button::More, Button::Scan)
+                ),
+                ("status-halted-restarting", Bar::Empty),
             ]
         );
     }

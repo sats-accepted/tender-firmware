@@ -172,7 +172,8 @@ well.
 - **Restarting.** After Join, and after the halted screen's Wi-Fi button, a
   screen saying the board restarts, until it does. If the credentials could
   not be stored, or nothing answers within 15 s, it says so instead and
-  offers Networks.
+  offers Networks; after the halted screen's Wi-Fi button, the halted
+  screen comes back with why after its error, and offers Wi-Fi again.
 - A tap is as spec 01 defines it, on whichever key or button the press
   landed on.
 
