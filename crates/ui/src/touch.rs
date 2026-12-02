@@ -2,34 +2,33 @@
 
 use embedded_graphics::prelude::Point;
 
-use crate::button::{Bar, Button};
 use crate::model::Model;
+use crate::target::Target;
 
 /// The finger between samples.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Touch {
-    /// Down since a press, on the button it landed on if any, last read at `at`.
-    Down { button: Option<Button>, at: Point },
+    /// Down since a press, on what it landed on if anything, last read at `at`.
+    Down { target: Option<Target>, at: Point },
     #[default]
     Up,
 }
 
 impl Touch {
-    /// The touch after the finger was read at `sample`, `None` if lifted, and the button it
-    /// tapped, if lifting it made a tap on the model's screen.
+    /// The touch after the finger was read at `sample`, `None` if lifted, and what it tapped,
+    /// if lifting it made a tap on the model's screen: a release on what the press landed on.
     #[must_use]
-    pub fn sampled(self, model: &Model, sample: Option<Point>) -> (Self, Option<Button>) {
-        let bar = Bar::on(model);
+    pub fn sampled(self, model: &Model, sample: Option<Point>) -> (Self, Option<Target>) {
         match (self, sample) {
-            (Self::Down { button, at }, None) => (
+            (Self::Down { target, at }, None) => (
                 Self::Up,
-                button.filter(|&button| bar.at(at) == Some(button)),
+                target.filter(|&target| Target::at(model, at) == Some(target)),
             ),
-            (Self::Down { button, .. }, Some(at)) => (Self::Down { button, at }, None),
+            (Self::Down { target, .. }, Some(at)) => (Self::Down { target, at }, None),
             (Self::Up, None) => (Self::Up, None),
             (Self::Up, Some(at)) => (
                 Self::Down {
-                    button: bar.at(at),
+                    target: Target::at(model, at),
                     at,
                 },
                 None,
@@ -41,7 +40,7 @@ impl Touch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::button::AREA;
+    use crate::button::{AREA, Button};
     use crate::model::{Phase, Step};
     use crate::sample::{NOW, samples};
     use crate::spinner::Spinner;
@@ -55,8 +54,8 @@ mod tests {
         running.model
     }
 
-    /// The buttons tapped as the finger is read at each of `samples` in turn.
-    fn tapped(model: &Model, samples: &[Option<Point>]) -> Vec<Button> {
+    /// What is tapped as the finger is read at each of `samples` in turn.
+    fn tapped(model: &Model, samples: &[Option<Point>]) -> Vec<Target> {
         samples
             .iter()
             .scan(Touch::Up, |touch, &sample| {
@@ -72,14 +71,14 @@ mod tests {
     fn a_press_and_release_inside_the_receive_button_taps_it() {
         assert_eq!(
             tapped(&status(), &[Some(ON), Some(ON), None]),
-            [Button::Receive]
+            [Target::from(Button::Receive)]
         );
     }
 
     #[test]
     fn the_release_is_where_the_finger_was_last_read() {
         let back_in = [Some(ON), Some(OFF), Some(ON), None];
-        assert_eq!(tapped(&status(), &back_in), [Button::Receive]);
+        assert_eq!(tapped(&status(), &back_in), [Target::from(Button::Receive)]);
         assert_eq!(tapped(&status(), &[Some(ON), Some(OFF), None]), []);
     }
 
@@ -104,7 +103,10 @@ mod tests {
     #[test]
     fn the_receive_screen_takes_a_tap_on_back() {
         let (receiving, _) = status().tapped(Button::Receive, NOW);
-        assert_eq!(tapped(&receiving, &[Some(ON), None]), [Button::Back]);
+        assert_eq!(
+            tapped(&receiving, &[Some(ON), None]),
+            [Target::from(Button::Back)]
+        );
     }
 
     #[test]

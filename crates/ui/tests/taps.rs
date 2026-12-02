@@ -21,7 +21,7 @@ fn tapped(model: Model, at: Point) -> Model {
     match touch.sampled(&model, None) {
         (_, None) => model,
         (_, Some(button)) => match model.tapped(button, Time(Duration::ZERO)) {
-            (model, None | Some(Request::Scan)) => model,
+            (model, None | Some(Request::Join(_) | Request::Scan)) => model,
             (model, Some(Request::Address)) => model.answered(Answer::Address(sample_address())),
         },
     }

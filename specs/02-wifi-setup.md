@@ -110,17 +110,19 @@ well.
   clears both faults (spec 00, Evidence). The unproven credentials survive
   the restart in NVS, and the boot after it tries them again.
 - The running status screen has a Wi-Fi button that opens setup while the
-  node runs. Setup opened this way has Back on its first screen and Cancel
-  on the later ones, which return to the status screen with nothing stored.
-  Its Join restarts the board, which stops the node as any reset does
-  (spec 00, Failure Modes).
+  node runs. Setup opened this way has Back on the networks screen, which
+  returns to the status screen with nothing stored. Its Join restarts the
+  board, which stops the node as any reset does (spec 00, Failure Modes).
 - The halted screen has a Wi-Fi button that marks the stored value as asking
   for setup and restarts the board, as a halt has no station to scan with
   (spec 00, Failure Modes). A request unanswered for 15 s fails, as a scan
   does, and the halted screen says so.
 - The starting screen has no Wi-Fi button: the boot is joining.
-- Setup opened by the boot has no way back, as the boot has no network to
+- Setup opened by the boot has no Back, as the boot has no network to
   return to.
+- The network name and password screens have a Networks button, which
+  returns to the networks screen with the scan it showed and nothing
+  stored, however setup opened.
 
 ### The boot while setup shows
 
@@ -148,19 +150,26 @@ well.
 - An SSID is drawn in the font's glyphs: a character the font lacks is drawn
   as `?`, and one too long for its row is cut with an ellipsis. Two rows
   that draw alike are still two networks, chosen by position.
-- **Network name.** For Other network: a field and the keyboard, then Next.
-  The field takes printable ASCII only, so a hidden SSID with other bytes
-  cannot be entered.
-- **Password.** The SSID as the title, a masked field, a Show button that
-  draws the password plainly until tapped again or the screen is left, and
-  the keyboard. Join is drawn muted and takes no taps until the password is
-  within its bounds, and a line under the field states them.
+- **Network name.** For Other network: a field and the keyboard, with
+  Networks and Next. Next is muted and takes no taps until the field holds
+  an SSID. The field takes printable ASCII only, so a hidden SSID with other
+  bytes cannot be entered.
+- **Password.** The SSID as the title, a masked field, a Show key that
+  draws the password plainly until tapped again or the screen is left, the
+  keyboard, and Networks and Join. Join is drawn muted and takes no taps
+  until the password is within its bounds, and a line under the field
+  states them.
 - **Keyboard.** Four layers, lower case, upper case, digits with common
   symbols, and the other symbols, together printable ASCII (0x20 to 0x7E).
-  Ten columns of keys, a shift and layer key, space and backspace. A field
-  ignores keys once full: 32 characters for an SSID, 64 for a password.
+  Letters in QWERTY order, ten columns of keys, a shift key that also
+  switches between the two symbol layers, a key between letters and
+  symbols, space and backspace. A layer stays until changed. A field
+  ignores keys once full: 32 characters for an SSID, 64 for a password, and
+  shows its end when longer than its line.
 - **Restarting.** After Join, and after the halted screen's Wi-Fi button, a
-  screen saying the board restarts, until it does.
+  screen saying the board restarts, until it does. If the credentials could
+  not be stored, or nothing answers within 15 s, it says so instead and
+  offers Networks.
 - A tap is as spec 01 defines it, on whichever key or button the press
   landed on.
 
@@ -274,7 +283,8 @@ must already survive (spec 00).
   none hidden (the default hides them), returned strongest first every
   time; 2.52 to 2.53 s each before the connect, 2.92 s once joined. The
   first scan of each boot ended 9.50 and 9.72 s after the boot began, by
-  the console's clock. The main task's stack never had less than 3,048 B
+  the console's clock, and the bootloader loaded the app 2.66 s after each
+  reset. The main task's stack never had less than 3,048 B
   of its 8 KiB free through the boot with the scans, whose records
   esp-idf-svc's `scan` keeps on the heap. The first boot's connect, right
   after two scans, failed with 202 and the restart joined; one case, not a

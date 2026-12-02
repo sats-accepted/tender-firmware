@@ -97,7 +97,7 @@ fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
     while let Ok(request) = backer.request(FAKE_POLL) {
         let elapsed = started.elapsed();
         if let Some(request) = request {
-            fake = fake.asked(request, elapsed);
+            fake = fake.asked(&request, elapsed);
         }
         let (next, report, answer) = fake.at(elapsed);
         fake = next;

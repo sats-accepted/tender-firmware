@@ -6,10 +6,13 @@ use emlit_wifi::{AccessPoint, Auth, Scan};
 
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::boundary::{NoAddress, NoScan, Readings};
+use crate::boundary::{NoAddress, NoJoin, NoScan, Readings};
+use crate::button::Button;
+use crate::keyboard::Key;
 use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
-use crate::setup::{Found, Networks, Setup};
+use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
+use crate::target::Target;
 
 /// A model with the name its golden PNG goes by.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -23,7 +26,8 @@ const NETWORK: Network = Network::Mutinynet;
 pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
-pub fn samples() -> [Sample; 15] {
+#[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
+pub fn samples() -> [Sample; 21] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -37,8 +41,18 @@ pub fn samples() -> [Sample; 15] {
     };
     let status = |readings| running_on(readings, Screen::Status(Kept::Nothing));
     let receive = |receive| running_on(running(), Screen::Receive(receive));
-    let setup = |networks| model(Phase::Setup(Setup { networks }));
+    let setup = |networks| {
+        model(Phase::Setup(Setup {
+            networks,
+            view: View::Networks,
+        }))
+    };
     let named = |name, model| Sample { name, model };
+    let entered = |text: &str, keys: &[Key]| model(Phase::Setup(entered(text, keys)));
+    let joined = || {
+        let (setup, _) = self::entered("correct horse", &[]).tapped(Button::Join.into(), NOW);
+        setup
+    };
     let found = || Found::from(access_points());
     [
         Sample {
@@ -121,7 +135,36 @@ pub fn samples() -> [Sample; 15] {
         ),
         named("setup-scan-failed", setup(scan_failed())),
         named("setup-unanswered", setup(Networks::Unanswered)),
+        named("setup-password", entered("correct horse", &[])),
+        named("setup-password-short", entered("seven77", &[Key::Shift])),
+        named(
+            "setup-password-shown",
+            entered("correct horse", &[Key::Show, Key::Layer]),
+        ),
+        named(
+            "setup-password-key",
+            entered(
+                &"0123456789abcdef".repeat(4),
+                &[Key::Show, Key::Layer, Key::Shift],
+            ),
+        ),
+        named("setup-restarting", model(Phase::Setup(joined()))),
+        named(
+            "setup-not-stored",
+            model(Phase::Setup(joined().refused(NoJoin::Store {
+                reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+            }))),
+        ),
     ]
+}
+
+/// The password screen of the sample scan's first row, `text` typed and then `keys`.
+fn entered(text: &str, keys: &[Key]) -> Setup {
+    let (open, _) = Setup::scanned(Ok(access_points())).tapped(Target::Row(0), NOW);
+    text.chars()
+        .map(|char| Target::Key(Key::Char(char)))
+        .chain(keys.iter().map(|&key| Target::Key(key)))
+        .fold(open, |setup, target| setup.tapped(target, NOW).0)
 }
 
 /// A scan that failed, with an error ESP-IDF gives while the station is connecting.

@@ -1,25 +1,95 @@
 //! Spec 02, Screens: the setup screens, from the networks a scan found.
 
 use embedded_graphics::Drawable;
+use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::prelude::{Point, Primitive, Size};
-use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use emlit_wifi::{AccessPoint, Scan};
+use embedded_graphics::primitives::{
+    PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, StrokeAlignment,
+};
+use embedded_graphics::text::{Baseline, Text};
+use emlit_wifi::{
+    AccessPoint, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password, Scan, Ssid,
+};
 
-use crate::boundary::{NoScan, Request};
-use crate::button::{self, Bar, Button};
+use crate::boundary::{NoJoin, NoScan, Request};
+use crate::button::{self, Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
+use crate::keyboard::{self, Field, Key, Layer};
 use crate::layout::{Body, LINE, MARGIN, SUBTITLE, text, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
-use crate::style::{ACCENT, BODY_FONT, FAINT, MUTED, TEXT};
+use crate::style::{ACCENT, BODY_FONT, FAINT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
+use crate::target::Target;
 use crate::text::{columns, cut};
 
 /// Setup's screens and what they hold.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Setup {
+    /// The last scan, kept while a later screen shows.
     pub networks: Networks,
+    pub view: View,
+}
+
+/// The setup screen showing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum View {
+    /// After Join, until the board restarts.
+    Joining(Joining),
+    Networks,
+    Password(Entry),
+}
+
+/// A password typed for a network.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Entry {
+    pub ssid: Ssid,
+    field: Field,
+    layer: Layer,
+    /// Whether the password is drawn plainly.
+    shown: bool,
+}
+
+impl Entry {
+    fn new(ssid: Ssid) -> Self {
+        Self {
+            ssid,
+            field: Field::new(KEY_LEN),
+            layer: Layer::default(),
+            shown: false,
+        }
+    }
+
+    /// Whether the password typed is within its bounds.
+    fn valid(&self) -> bool {
+        Password::check(self.field.as_str()).is_ok()
+    }
+
+    #[must_use]
+    fn pressed(self, key: Key) -> Self {
+        Self {
+            field: self.field.typed(key),
+            layer: self.layer.after(key),
+            shown: self.shown != (key == Key::Show),
+            ..self
+        }
+    }
+}
+
+/// The wait for the board to restart after Join, or why it did not.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Joining {
+    /// Waiting since `since` for the restart.
+    Asking {
+        since: Time,
+        spinner: Spinner,
+    },
+    Failed {
+        error: NoJoin,
+    },
+    /// No restart within [`ANSWER_WITHIN`].
+    Unanswered,
 }
 
 /// The networks screen: a scan's result, or the wait for one.
@@ -67,53 +137,167 @@ impl Found {
         let page = (self.page + 1) % self.pages();
         Self { page, ..self }
     }
+
+    /// The rows on the page shown, with their index among all rows and their tops.
+    fn shown(&self) -> impl Iterator<Item = (usize, &AccessPoint, i32)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .skip(self.page * PER_PAGE)
+            .take(PER_PAGE)
+            .zip((0..).map(|row| ROWS_TOP + row * ROW))
+            .map(|((at, point), top)| (at, point, top))
+    }
+
+    /// The row shown at `point`, if the station can join it.
+    fn at(&self, point: Point) -> Option<usize> {
+        self.shown()
+            .find(|&(_, _, top)| Rectangle::new(Point::new(0, top), ROW_SIZE).contains(point))
+            .filter(|(_, access, _)| access.auth.supported())
+            .map(|(at, _, _)| at)
+    }
+
+    /// The SSID of row `row`, if it is on the page shown and the station can join it.
+    fn joinable(&self, row: usize) -> Option<Ssid> {
+        self.shown()
+            .find(|&(at, _, _)| at == row)
+            .filter(|(_, point, _)| point.auth.supported())
+            .map(|(_, point, _)| point.ssid.clone())
+    }
 }
 
 impl Setup {
     pub(crate) fn scanned(scan: Result<Scan, NoScan>) -> Self {
         Self {
             networks: scan.into(),
+            view: View::Networks,
         }
     }
 
     pub(crate) fn bar(&self) -> Bar {
-        match &self.networks {
-            Networks::Asking { .. } => Bar::Empty,
-            Networks::Found(found) if found.pages() > 1 => Bar::Two(Button::More, Button::Scan),
-            Networks::Failed { .. } | Networks::Found(_) | Networks::Unanswered => {
-                Bar::One(Button::Scan)
+        match (&self.view, &self.networks) {
+            (View::Joining(Joining::Asking { .. }), _)
+            | (View::Networks, Networks::Asking { .. }) => Bar::Empty,
+            (View::Joining(Joining::Failed { .. } | Joining::Unanswered), _) => {
+                Bar::one(Button::Networks)
             }
+            (View::Networks, Networks::Found(found)) if found.pages() > 1 => {
+                Bar::two(Button::More, Button::Scan)
+            }
+            (
+                View::Networks,
+                Networks::Failed { .. } | Networks::Found(_) | Networks::Unanswered,
+            ) => Bar::one(Button::Scan),
+            (View::Password(entry), _) => Bar::Two(
+                Shown::Live(Button::Networks),
+                if entry.valid() {
+                    Shown::Live(Button::Join)
+                } else {
+                    Shown::Muted(Button::Join)
+                },
+            ),
         }
     }
 
-    /// Setup after a tap on `button` at `now`, and the request it makes: More shows the next
-    /// page, and Scan asks for a scan.
-    pub(crate) fn tapped(self, button: Button, now: Time) -> (Self, Option<Request>) {
-        let (networks, request) = match (button, self.networks) {
-            (Button::More, Networks::Found(found)) => (Networks::Found(found.next()), None),
-            (Button::Scan, Networks::Failed { .. } | Networks::Found(_) | Networks::Unanswered) => {
+    /// What a tap at `point` lands on besides the buttons: a row the station can join, or a key.
+    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+        match (&self.view, &self.networks) {
+            (View::Networks, Networks::Found(found)) => found.at(point).map(Target::Row),
+            (View::Password(entry), _) => keyboard::at(entry.layer, true, point).map(Target::Key),
+            (View::Joining(_) | View::Networks, _) => None,
+        }
+    }
+
+    /// Setup after a tap on `target` at `now`, and the request it makes. More shows the next
+    /// page, Scan asks for a scan, a row opens its password screen, a key types, Networks goes
+    /// back to the networks screen, and Join asks to join.
+    pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
+        let Self { networks, view } = self;
+        match (target, view) {
+            (Target::Button(Button::Join), View::Password(entry)) => {
+                match entry.field.as_str().parse() {
+                    Ok(password) => {
+                        let credentials = Credentials {
+                            ssid: entry.ssid,
+                            password,
+                        };
+                        let joining = Joining::Asking {
+                            since: now,
+                            spinner: Spinner::at(now),
+                        };
+                        let view = View::Joining(joining);
+                        (Self { networks, view }, Some(Request::Join(credentials)))
+                    }
+                    Err(_) => (
+                        Self {
+                            networks,
+                            view: View::Password(entry),
+                        },
+                        None,
+                    ),
+                }
+            }
+            (
+                Target::Button(Button::Networks),
+                View::Joining(Joining::Failed { .. } | Joining::Unanswered) | View::Password(_),
+            ) => (
+                Self {
+                    networks,
+                    view: View::Networks,
+                },
+                None,
+            ),
+            (Target::Button(button), View::Networks) => {
+                let (networks, request) = networks.tapped(button, now);
                 (
-                    Networks::Asking {
-                        since: now,
-                        spinner: Spinner::at(now),
+                    Self {
+                        networks,
+                        view: View::Networks,
                     },
-                    Some(Request::Scan),
+                    request,
                 )
             }
-            (_, networks) => (networks, None),
-        };
-        (Self { networks }, request)
-    }
-
-    /// Setup once a scan is answered: shown if it waits for one, else unchanged.
-    pub(crate) fn answered(self, scan: Result<Scan, NoScan>) -> Self {
-        match self.networks {
-            Networks::Asking { .. } => Self::scanned(scan),
-            networks => Self { networks },
+            (Target::Key(key), View::Password(entry)) => (
+                Self {
+                    networks,
+                    view: View::Password(entry.pressed(key)),
+                },
+                None,
+            ),
+            (Target::Row(row), View::Networks) => {
+                let view = match &networks {
+                    Networks::Found(found) => found
+                        .joinable(row)
+                        .map_or(View::Networks, |ssid| View::Password(Entry::new(ssid))),
+                    Networks::Asking { .. } | Networks::Failed { .. } | Networks::Unanswered => {
+                        View::Networks
+                    }
+                };
+                (Self { networks, view }, None)
+            }
+            (_, view) => (Self { networks, view }, None),
         }
     }
 
-    /// Setup at `now`: a wait on its spinner's step then, or given up on.
+    /// Setup once a scan is answered: shown if one is waited for, else unchanged.
+    pub(crate) fn answered(self, scan: Result<Scan, NoScan>) -> Self {
+        let networks = match self.networks {
+            Networks::Asking { .. } => scan.into(),
+            networks => networks,
+        };
+        Self { networks, ..self }
+    }
+
+    /// Setup once a join is refused: shown if Join waits, else unchanged.
+    pub(crate) fn refused(self, error: NoJoin) -> Self {
+        let view = match self.view {
+            View::Joining(Joining::Asking { .. }) => View::Joining(Joining::Failed { error }),
+            view => view,
+        };
+        Self { view, ..self }
+    }
+
+    /// Setup at `now`: each wait on its spinner's step then, or given up on.
     pub(crate) fn ticked(self, now: Time) -> Self {
         let networks = match self.networks {
             Networks::Asking { since, .. } if waiting(since, now) => Networks::Asking {
@@ -123,7 +307,34 @@ impl Setup {
             Networks::Asking { .. } => Networks::Unanswered,
             networks => networks,
         };
-        Self { networks }
+        let view = match self.view {
+            View::Joining(Joining::Asking { since, .. }) if waiting(since, now) => {
+                View::Joining(Joining::Asking {
+                    since,
+                    spinner: Spinner::at(now),
+                })
+            }
+            View::Joining(Joining::Asking { .. }) => View::Joining(Joining::Unanswered),
+            view => view,
+        };
+        Self { networks, view }
+    }
+}
+
+impl Networks {
+    /// The networks after a tap on `button` at `now`, and the request it makes.
+    fn tapped(self, button: Button, now: Time) -> (Self, Option<Request>) {
+        match (button, self) {
+            (Button::More, Self::Found(found)) => (Self::Found(found.next()), None),
+            (Button::Scan, Self::Failed { .. } | Self::Found(_) | Self::Unanswered) => (
+                Self::Asking {
+                    since: now,
+                    spinner: Spinner::at(now),
+                },
+                Some(Request::Scan),
+            ),
+            (_, networks) => (networks, None),
+        }
     }
 }
 
@@ -151,11 +362,97 @@ fn strongest(mut found: Vec<AccessPoint>) -> Vec<AccessPoint> {
 const ROW: i32 = 40;
 /// The first row's top, under a line for the page.
 const ROWS_TOP: i32 = SUBTITLE + 18;
+/// Where a row takes a tap: the screen's width and the row's height.
+const ROW_SIZE: Size = Size::new(WIDTH, ROW.unsigned_abs());
 /// Rows on a page, each ending above the buttons.
 const PER_PAGE: usize = ((button::ABOVE - ROWS_TOP) / ROW).unsigned_abs() as usize;
 
 pub fn draw(setup: &Setup, body: Body, frame: &mut Frame) {
-    match &setup.networks {
+    match &setup.view {
+        View::Joining(joining) => draw_joining(joining, body, frame),
+        View::Networks => draw_networks(&setup.networks, body, frame),
+        View::Password(entry) => draw_password(entry, frame),
+    }
+}
+
+fn draw_joining(joining: &Joining, body: Body, frame: &mut Frame) {
+    match joining {
+        Joining::Asking { spinner, .. } => {
+            title("Restarting", WAIT, frame);
+            text(
+                "storing, then restarting",
+                BODY_FONT,
+                MUTED,
+                SUBTITLE,
+                frame,
+            );
+            spinner.draw(SPINNER, frame);
+        }
+        Joining::Failed { error } => body.failure("Not stored", &chain(error), frame),
+        Joining::Unanswered => body.failure(
+            "No restart",
+            &format!("no answer from the board in {} s", ANSWER_WITHIN.as_secs()),
+            frame,
+        ),
+    }
+}
+
+/// The field's top, under the title.
+const FIELD_TOP: i32 = SUBTITLE;
+const FIELD_HEIGHT: i32 = 30;
+/// Inside the field's outline, each side.
+const FIELD_PAD: i32 = 6;
+
+/// The SSID, the password's field, its bounds, and the keyboard with Show.
+fn draw_password(entry: &Entry, frame: &mut Frame) {
+    title(
+        &cut(entry.ssid.as_str(), columns(HEADING_FONT, LINE)),
+        ACCENT,
+        frame,
+    );
+    let outline = PrimitiveStyleBuilder::new()
+        .stroke_color(MUTED)
+        .stroke_width(1)
+        .stroke_alignment(StrokeAlignment::Inside)
+        .build();
+    let Ok(()) = Rectangle::new(
+        Point::new(MARGIN, FIELD_TOP),
+        Size::new(LINE, FIELD_HEIGHT.unsigned_abs()),
+    )
+    .into_styled(outline)
+    .draw(frame);
+    let typed = entry.field.as_str();
+    let drawn: String = if entry.shown {
+        typed.to_owned()
+    } else {
+        "*".repeat(typed.len())
+    };
+    let room = columns(BODY_FONT, LINE - 2 * FIELD_PAD.unsigned_abs()) - 1;
+    let tail: String = drawn
+        .chars()
+        .skip(drawn.chars().count().saturating_sub(room))
+        .chain(['_'])
+        .collect();
+    let glyph = BODY_FONT.character_size.height.cast_signed();
+    let Ok(_) = Text::with_baseline(
+        &tail,
+        Point::new(MARGIN + FIELD_PAD, FIELD_TOP + (FIELD_HEIGHT - glyph) / 2),
+        MonoTextStyle::new(BODY_FONT, TEXT),
+        Baseline::Top,
+    )
+    .draw(frame);
+    text(
+        &format!("{PASSPHRASE_MIN} to {PASSPHRASE_MAX} characters, or {KEY_LEN} hex digits"),
+        BODY_FONT,
+        if entry.valid() { GOOD } else { MUTED },
+        FIELD_TOP + FIELD_HEIGHT + 8,
+        frame,
+    );
+    keyboard::draw(entry.layer, Some(entry.shown), frame);
+}
+
+fn draw_networks(networks: &Networks, body: Body, frame: &mut Frame) {
+    match networks {
         Networks::Asking { spinner, .. } => {
             title("Wi-Fi", ACCENT, frame);
             text("scanning for networks", BODY_FONT, MUTED, SUBTITLE, frame);
@@ -174,12 +471,8 @@ pub fn draw(setup: &Setup, body: Body, frame: &mut Frame) {
                 text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
             }
             found
-                .rows
-                .iter()
-                .skip(found.page * PER_PAGE)
-                .take(PER_PAGE)
-                .zip((0..).map(|row| ROWS_TOP + row * ROW))
-                .for_each(|(point, top)| draw_row(point, top, frame));
+                .shown()
+                .for_each(|(_, point, top)| draw_row(point, top, frame));
         }
         Networks::Unanswered => body.failure(
             "No scan",
@@ -281,31 +574,31 @@ mod tests {
             Networks::Asking { .. } | Networks::Failed { .. } | Networks::Unanswered => None,
         };
         let setup = found(PER_PAGE + 1);
-        assert_eq!(setup.bar(), Bar::Two(Button::More, Button::Scan));
-        let (second, _) = setup.tapped(Button::More, START);
+        assert_eq!(setup.bar(), Bar::two(Button::More, Button::Scan));
+        let (second, _) = setup.tapped(Button::More.into(), START);
         assert_eq!(page(&second), Some(1));
-        let (first, _) = second.tapped(Button::More, START);
+        let (first, _) = second.tapped(Button::More.into(), START);
         assert_eq!(page(&first), Some(0));
     }
 
     #[test]
     fn one_page_shows_only_scan() {
-        assert_eq!(found(PER_PAGE).bar(), Bar::One(Button::Scan));
-        assert_eq!(found(0).bar(), Bar::One(Button::Scan));
+        assert_eq!(found(PER_PAGE).bar(), Bar::one(Button::Scan));
+        assert_eq!(found(0).bar(), Bar::one(Button::Scan));
     }
 
     #[test]
     fn scan_asks_and_waits_without_buttons() {
-        let (asking, request) = found(1).tapped(Button::Scan, START);
+        let (asking, request) = found(1).tapped(Button::Scan.into(), START);
         assert_eq!(request, Some(Request::Scan));
         assert_eq!(asking.bar(), Bar::Empty);
-        let (again, request) = asking.clone().tapped(Button::Scan, START);
+        let (again, request) = asking.clone().tapped(Button::Scan.into(), START);
         assert_eq!((again, request), (asking, None));
     }
 
     #[test]
     fn a_scan_unanswered_for_15_s_is_given_up_on() {
-        let (asking, _) = found(1).tapped(Button::Scan, START);
+        let (asking, _) = found(1).tapped(Button::Scan.into(), START);
         let late = Time(ANSWER_WITHIN);
         assert_eq!(asking.ticked(late).networks, Networks::Unanswered);
     }
@@ -314,8 +607,119 @@ mod tests {
     fn only_a_waiting_scan_takes_an_answer() {
         let shown = found(1);
         assert_eq!(shown.clone().answered(Ok(Scan::default())), shown);
-        let (asking, _) = shown.tapped(Button::Scan, START);
+        let (asking, _) = shown.tapped(Button::Scan.into(), START);
         assert_eq!(asking.answered(Ok(Scan::default())), found(0));
+    }
+
+    fn tap(setup: Setup, target: Target) -> Setup {
+        setup.tapped(target, START).0
+    }
+
+    fn typed(setup: Setup, text: &str) -> Setup {
+        text.chars()
+            .map(|char| Target::Key(Key::Char(char)))
+            .fold(setup, tap)
+    }
+
+    fn view(setup: &Setup) -> &View {
+        &setup.view
+    }
+
+    /// The sample scan, on the password screen of its first row, "Larkspur".
+    fn password() -> Setup {
+        tap(
+            Setup::scanned(Ok(crate::sample::access_points())),
+            Target::Row(0),
+        )
+    }
+
+    #[test]
+    fn a_row_the_station_can_join_opens_its_password_screen() {
+        assert!(matches!(
+            view(&password()),
+            View::Password(entry) if entry.ssid.as_str() == "Larkspur"
+        ));
+        let open = Setup::scanned(Ok(crate::sample::access_points()));
+        assert_eq!(tap(open.clone(), Target::Row(2)), open);
+        assert_eq!(tap(open.clone(), Target::Row(99)), open);
+        assert_eq!(tap(open.clone(), Target::Row(PER_PAGE)), open);
+    }
+
+    #[test]
+    fn a_muted_row_takes_no_tap() {
+        let open = Setup::scanned(Ok(crate::sample::access_points()));
+        let row = |at: i32| Point::new(MARGIN, ROWS_TOP + at * ROW + 1);
+        assert_eq!(open.at(row(0)), Some(Target::Row(0)));
+        assert_eq!(open.at(row(2)), None);
+    }
+
+    #[test]
+    fn join_is_muted_until_the_password_is_within_its_bounds() {
+        let short = typed(password(), "seven77");
+        assert_eq!(
+            short.bar(),
+            Bar::Two(Shown::Live(Button::Networks), Shown::Muted(Button::Join))
+        );
+        assert_eq!(
+            short.clone().tapped(Button::Join.into(), START),
+            (short.clone(), None)
+        );
+        let long = typed(short, "8");
+        assert_eq!(long.bar(), Bar::two(Button::Networks, Button::Join));
+    }
+
+    #[test]
+    fn join_asks_to_join_with_what_was_typed_and_waits() {
+        let (joining, request) =
+            typed(password(), "correct horse").tapped(Button::Join.into(), START);
+        let credentials = match request {
+            Some(Request::Join(credentials)) => Some(credentials),
+            _ => None,
+        };
+        assert_eq!(
+            credentials.map(|c| (c.ssid.as_str().to_owned(), c.password.reveal().to_owned())),
+            Some(("Larkspur".to_owned(), "correct horse".to_owned()))
+        );
+        assert!(matches!(
+            view(&joining),
+            View::Joining(Joining::Asking { .. })
+        ));
+        assert_eq!(joining.bar(), Bar::Empty);
+    }
+
+    #[test]
+    fn a_refused_join_says_why_and_offers_networks() {
+        let (joining, _) = typed(password(), "correct horse").tapped(Button::Join.into(), START);
+        let error = NoJoin::Store {
+            reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+        };
+        let refused = joining.clone().refused(error.clone());
+        assert_eq!(view(&refused), &View::Joining(Joining::Failed { error }));
+        assert_eq!(refused.bar(), Bar::one(Button::Networks));
+        assert!(matches!(
+            view(&joining.ticked(Time(ANSWER_WITHIN))),
+            View::Joining(Joining::Unanswered)
+        ));
+    }
+
+    #[test]
+    fn networks_returns_to_the_scan_with_nothing_kept() {
+        let open = Setup::scanned(Ok(crate::sample::access_points()));
+        let back = tap(typed(password(), "abc"), Target::Button(Button::Networks));
+        assert_eq!(back, open);
+        assert!(
+            matches!(view(&tap(back, Target::Row(0))), View::Password(entry) if entry.field.as_str().is_empty())
+        );
+    }
+
+    #[test]
+    fn show_draws_the_password_until_tapped_again_or_the_screen_is_left() {
+        let shown = tap(password(), Target::Key(Key::Show));
+        assert!(matches!(view(&shown), View::Password(entry) if entry.shown));
+        let hidden = tap(shown.clone(), Target::Key(Key::Show));
+        assert!(matches!(view(&hidden), View::Password(entry) if !entry.shown));
+        let left = tap(tap(shown, Target::Button(Button::Networks)), Target::Row(0));
+        assert!(matches!(view(&left), View::Password(entry) if !entry.shown));
     }
 
     #[test]

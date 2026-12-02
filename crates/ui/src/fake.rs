@@ -27,6 +27,9 @@ const NEW_ADDRESS: Duration = Duration::from_millis(270);
 const SCANNED: Duration = Duration::from_millis(9_720);
 /// A blocking scan before the station joins (spec 02, Evidence).
 const SCAN: Duration = Duration::from_millis(2_520);
+/// From a restart to the image's start, as the bootloader logs it on the board (spec 02,
+/// Evidence).
+const RESTARTED: Duration = Duration::from_millis(2_660);
 /// A write to an unreachable VSS, before it fails: `VssStore`'s retries (spec 01, Evidence).
 const VSS_DOWN: Duration = Duration::from_secs(165);
 const PEERS: usize = 2;
@@ -100,13 +103,18 @@ pub const fn same(a: &str, b: &str) -> bool {
     true
 }
 
-/// The fake node, as of its last request.
+/// The fake node, as of its last request. Its times are since this run of the image started,
+/// `origin` after the first.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Fake {
-    /// The clock when the image started, from which its sync times are told.
+    /// The clock when this run of the image started, from which its sync times are told.
     boot: Time,
     /// When the first address went out, which the payment follows; a failure hands none out.
     handed: Option<Duration>,
+    /// When the Join that restarts the board came.
+    joined: Option<Duration>,
+    /// Since the first run's start, when this run started.
+    origin: Duration,
     /// When the address request not yet answered came.
     pending: Option<Duration>,
     scenario: Scenario,
@@ -120,18 +128,22 @@ impl Fake {
         Self {
             boot,
             handed: None,
+            joined: None,
+            origin: Duration::ZERO,
             pending: None,
             scenario,
             scanning: None,
         }
     }
 
-    /// The fake once the UI asks for `request` at `elapsed` since boot. A request while one of
-    /// its kind is out is the same request; an address before the node runs, and a scan while
-    /// the boot does not wait on setup, go unanswered.
+    /// The fake once the UI asks for `request` at `elapsed` since the image first started. A request while one of
+    /// its kind is out is the same request; an address before the node runs, and a scan or a
+    /// join while the boot does not wait on setup, go unanswered.
     #[must_use]
-    pub fn asked(self, request: Request, elapsed: Duration) -> Self {
+    pub fn asked(self, request: &Request, elapsed: Duration) -> Self {
+        let elapsed = elapsed.saturating_sub(self.origin);
         let report = self.report(elapsed);
+        let setup = matches!(report, Report::Setup { .. });
         match request {
             Request::Address => Self {
                 pending: self
@@ -139,19 +151,36 @@ impl Fake {
                     .or(matches!(report, Report::Running(_)).then_some(elapsed)),
                 ..self
             },
+            Request::Join(_) => Self {
+                joined: self.joined.or(setup.then_some(elapsed)),
+                ..self
+            },
             Request::Scan => Self {
-                scanning: self
-                    .scanning
-                    .or(matches!(report, Report::Setup { .. }).then_some(elapsed)),
+                scanning: self.scanning.or(setup.then_some(elapsed)),
                 ..self
             },
         }
     }
 
-    /// The fake at `elapsed` since boot: its report then, and an answer due by then, if any, a
-    /// scan's before an address's.
+    /// The fake at `elapsed` since the image first started: its report then, and an answer due by then, if any, a
+    /// scan's before an address's. A Join restarts it, [`RESTARTED`] later, as a board that
+    /// boots with what was stored.
     #[must_use]
     pub fn at(self, elapsed: Duration) -> (Self, Report, Option<Answer>) {
+        let since = elapsed.saturating_sub(self.origin);
+        if let Some(restart) = self
+            .joined
+            .map(|joined| joined + RESTARTED)
+            .filter(|&restart| since >= restart)
+        {
+            let restarted = Self {
+                boot: Time(self.boot.0 + restart),
+                origin: self.origin + restart,
+                ..Self::new(Scenario::Boot, self.boot)
+            };
+            return restarted.at(elapsed);
+        }
+        let elapsed = since;
         if self.scanning.is_some_and(|asked| elapsed >= asked + SCAN) {
             let fake = Self {
                 scanning: None,
@@ -349,7 +378,7 @@ mod tests {
     #[test]
     fn an_address_is_answered_270_ms_after_it_is_asked_for() {
         let asked = ms(40000);
-        let fake = Fake::new(Scenario::Boot, BOOT).asked(Request::Address, asked);
+        let fake = Fake::new(Scenario::Boot, BOOT).asked(&Request::Address, asked);
         let (fake, _, early) = fake.at(just_before(asked + NEW_ADDRESS));
         assert_eq!(early, None);
         let (fake, _, answer) = fake.at(asked + NEW_ADDRESS);
@@ -361,7 +390,7 @@ mod tests {
     fn the_payment_shows_in_the_total_then_in_spendable_once_confirmed() {
         let asked = STARTED + FIRST_SYNC;
         let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
-            .asked(Request::Address, asked)
+            .asked(&Request::Address, asked)
             .at(asked + NEW_ADDRESS);
         let balances = |syncs: u32| {
             running(&fake, asked + SYNC_INTERVAL * syncs)
@@ -379,7 +408,7 @@ mod tests {
             let asked = first + SYNC_INTERVAL / 100 * offset;
             let shown = asked + NEW_ADDRESS;
             let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
-                .asked(Request::Address, asked)
+                .asked(&Request::Address, asked)
                 .at(shown);
             let paid = Some(Sats(HELD.0 + PAYMENT.0));
             let after = |seconds| running(&fake, shown + Duration::from_secs(seconds));
@@ -394,7 +423,7 @@ mod tests {
         assert!((0..100).all(|offset| {
             let asked = first + SYNC_INTERVAL / 100 * offset;
             let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
-                .asked(Request::Address, asked)
+                .asked(&Request::Address, asked)
                 .at(asked + NEW_ADDRESS);
             (1..4).any(|syncs| {
                 running(&fake, first + SYNC_INTERVAL * syncs)
@@ -405,9 +434,9 @@ mod tests {
 
     #[test]
     fn a_request_before_the_node_runs_goes_unanswered() {
-        let early = Fake::new(Scenario::Boot, BOOT).asked(Request::Address, ms(10_000));
+        let early = Fake::new(Scenario::Boot, BOOT).asked(&Request::Address, ms(10_000));
         assert_eq!(early.at(ms(100_000)).2, None);
-        let halted = Fake::new(Scenario::Halted, BOOT).asked(Request::Address, ms(40_000));
+        let halted = Fake::new(Scenario::Halted, BOOT).asked(&Request::Address, ms(40_000));
         assert_eq!(halted.at(ms(400_000)).2, None);
     }
 
@@ -428,7 +457,7 @@ mod tests {
 
     #[test]
     fn address_fails_answers_with_the_persistence_error_once_vss_retries_run_out() {
-        let fake = Fake::new(Scenario::AddressFails, BOOT).asked(Request::Address, ms(40000));
+        let fake = Fake::new(Scenario::AddressFails, BOOT).asked(&Request::Address, ms(40000));
         assert_eq!(fake.clone().at(just_before(ms(40000) + VSS_DOWN)).2, None);
         let (fake, _, answer) = fake.at(ms(40000) + VSS_DOWN);
         assert_eq!(
@@ -451,7 +480,7 @@ mod tests {
         let (fake, first, _) = Fake::new(scenario, BOOT).at(asked);
         let model = Model::new(Network::Mutinynet, first, now(asked));
         let (model, request) = model.tapped(Button::Receive, now(asked));
-        let fake = request.map_or(fake.clone(), |request| fake.asked(request, asked));
+        let fake = request.map_or(fake.clone(), |request| fake.asked(&request, asked));
         let (_, report, answer) = fake.at(elapsed);
         let model = model.reported(report, now(elapsed));
         let model = answer.map_or(model.clone(), |answer| model.answered(answer));
@@ -501,7 +530,7 @@ mod tests {
     #[test]
     fn a_scan_is_answered_as_long_after_as_the_board_took() {
         let asked = SCANNED + ms(1_000);
-        let fake = Fake::new(Scenario::Setup, BOOT).asked(Request::Scan, asked);
+        let fake = Fake::new(Scenario::Setup, BOOT).asked(&Request::Scan, asked);
         assert_eq!(fake.clone().at(just_before(asked + SCAN)).2, None);
         let (fake, _, answer) = fake.at(asked + SCAN);
         assert_eq!(answer, Some(Answer::Scan(Ok(sample::access_points()))));
@@ -510,10 +539,32 @@ mod tests {
 
     #[test]
     fn a_scan_while_the_boot_does_not_wait_on_setup_goes_unanswered() {
-        let early = Fake::new(Scenario::Setup, BOOT).asked(Request::Scan, ms(1_000));
+        let early = Fake::new(Scenario::Setup, BOOT).asked(&Request::Scan, ms(1_000));
         assert_eq!(early.at(SCANNED + SCAN * 2).2, None);
-        let running = Fake::new(Scenario::Boot, BOOT).asked(Request::Scan, ms(40_000));
+        let running = Fake::new(Scenario::Boot, BOOT).asked(&Request::Scan, ms(40_000));
         assert_eq!(running.at(ms(60_000)).2, None);
+    }
+
+    #[test]
+    fn a_join_restarts_into_the_boot_of_a_board_that_stored_it() {
+        let joined = SCANNED + ms(30_000);
+        let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
+        let fake = credentials.map(|(ssid, password)| {
+            let credentials = emlit_wifi::Credentials { ssid, password };
+            Fake::new(Scenario::Setup, BOOT).asked(&Request::Join(credentials), joined)
+        });
+        let restart = joined + RESTARTED;
+        let reports = fake.map(|fake| {
+            [just_before(restart), restart, restart + STARTED].map(|at| fake.clone().at(at).1)
+        });
+        assert!(matches!(
+            reports,
+            Some([
+                Report::Setup { .. },
+                Report::Starting(Step::Wifi),
+                Report::Running(_)
+            ])
+        ));
     }
 
     #[test]

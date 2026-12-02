@@ -3,9 +3,10 @@
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::model::{Model, Phase, Screen};
-use crate::style::{ACCENT, HEADING_FONT};
+use crate::style::{ACCENT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
+use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
@@ -16,17 +17,27 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
     Back,
+    Join,
     More,
+    /// Back to the networks screen.
+    Networks,
     Receive,
     Scan,
+}
+
+/// A button as a screen shows it: live, or muted and taking no taps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Shown {
+    Live(Button),
+    Muted(Button),
 }
 
 /// The buttons across a screen's bottom: none, one across it, or two side by side.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bar {
     Empty,
-    One(Button),
-    Two(Button, Button),
+    One(Shown),
+    Two(Shown, Shown),
 }
 
 const HEIGHT: u32 = 48;
@@ -56,16 +67,24 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Receive(_),
                 ..
-            } => Self::One(Button::Back),
+            } => Self::one(Button::Back),
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
-            } => Self::One(Button::Receive),
+            } => Self::one(Button::Receive),
             Phase::Setup(setup) => setup.bar(),
         }
     }
 
-    fn placed(self) -> impl Iterator<Item = (Button, Rectangle)> {
+    pub(crate) const fn one(button: Button) -> Self {
+        Self::One(Shown::Live(button))
+    }
+
+    pub(crate) const fn two(left: Button, right: Button) -> Self {
+        Self::Two(Shown::Live(left), Shown::Live(right))
+    }
+
+    fn placed(self) -> impl Iterator<Item = (Shown, Rectangle)> {
         let placed = match self {
             Self::Empty => [None, None],
             Self::One(button) => [Some((button, AREA)), None],
@@ -74,23 +93,29 @@ impl Bar {
         placed.into_iter().flatten()
     }
 
+    /// The live button at `point`, if any.
     pub(crate) fn at(self, point: Point) -> Option<Button> {
         self.placed()
             .find(|(_, area)| area.contains(point))
-            .map(|(button, _)| button)
+            .and_then(|(shown, _)| match shown {
+                Shown::Live(button) => Some(button),
+                Shown::Muted(_) => None,
+            })
     }
 
     pub(crate) fn draw(self, frame: &mut Frame) {
-        self.placed()
-            .for_each(|(button, area)| button.draw(area, frame));
+        self.placed().for_each(|(shown, area)| match shown {
+            Shown::Live(button) => button.draw(area, ACCENT, frame),
+            Shown::Muted(button) => button.draw(area, MUTED, frame),
+        });
     }
 }
 
 impl Button {
-    /// Its outline, inside `area`, and its label.
-    fn draw(self, area: Rectangle, frame: &mut Frame) {
+    /// Its outline, inside `area`, and its label, in `color`.
+    fn draw(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
         let outline = PrimitiveStyleBuilder::new()
-            .stroke_color(ACCENT)
+            .stroke_color(color)
             .stroke_width(2)
             .stroke_alignment(StrokeAlignment::Inside)
             .build();
@@ -104,7 +129,7 @@ impl Button {
         let Ok(_) = Text::with_text_style(
             self.label(),
             area.center(),
-            MonoTextStyle::new(HEADING_FONT, ACCENT),
+            MonoTextStyle::new(HEADING_FONT, color),
             centred,
         )
         .draw(frame);
@@ -113,7 +138,9 @@ impl Button {
     const fn label(self) -> &'static str {
         match self {
             Self::Back => "Back",
+            Self::Join => "Join",
             Self::More => "More",
+            Self::Networks => "Networks",
             Self::Receive => "Receive",
             Self::Scan => "Scan",
         }
@@ -128,10 +155,13 @@ mod tests {
     #[test]
     fn each_screen_shows_its_buttons() {
         let bars = samples().map(|sample| (sample.name, Bar::on(&sample.model)));
-        let receive = Bar::One(Button::Receive);
-        let back = Bar::One(Button::Back);
-        let scan = Bar::One(Button::Scan);
-        let paged = Bar::Two(Button::More, Button::Scan);
+        let receive = Bar::one(Button::Receive);
+        let back = Bar::one(Button::Back);
+        let scan = Bar::one(Button::Scan);
+        let paged = Bar::two(Button::More, Button::Scan);
+        let join = Bar::two(Button::Networks, Button::Join);
+        let muted = Bar::Two(Shown::Live(Button::Networks), Shown::Muted(Button::Join));
+        let networks = Bar::one(Button::Networks);
         assert_eq!(
             bars,
             [
@@ -150,6 +180,12 @@ mod tests {
                 ("setup-no-networks", scan),
                 ("setup-scan-failed", scan),
                 ("setup-unanswered", scan),
+                ("setup-password", join),
+                ("setup-password-short", muted),
+                ("setup-password-shown", join),
+                ("setup-password-key", join),
+                ("setup-restarting", Bar::Empty),
+                ("setup-not-stored", networks),
             ]
         );
     }
@@ -162,7 +198,7 @@ mod tests {
             AREA.top_left.x + AREA.size.width.cast_signed()
         );
         assert!(LEFT.top_left.x + LEFT.size.width.cast_signed() < RIGHT.top_left.x);
-        let bar = Bar::Two(Button::More, Button::Scan);
+        let bar = Bar::two(Button::More, Button::Scan);
         assert_eq!(bar.at(LEFT.center()), Some(Button::More));
         assert_eq!(bar.at(RIGHT.center()), Some(Button::Scan));
         assert_eq!(bar.at(AREA.center()), None);

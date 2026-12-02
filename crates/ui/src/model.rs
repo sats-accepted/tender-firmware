@@ -10,6 +10,7 @@ use crate::boundary::{Answer, NoAddress, Readings, Report, Request};
 use crate::button::Button;
 use crate::setup::Setup;
 use crate::spinner::Spinner;
+use crate::target::Target;
 
 /// How long the receive screen waits for an address before giving up on it.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
@@ -31,15 +32,16 @@ impl Model {
         }
     }
 
-    /// The model after a tap on `button` at `now`, and the request it makes, if any: Back shows
+    /// The model after a tap on `target` at `now`, and the request it makes, if any: Back shows
     /// the status screen, Receive the receive screen, asking for an address only if none is kept
-    /// or waited for. A button the screen does not show changes nothing.
+    /// or waited for, and setup takes its own (spec 02). A target the screen does not show
+    /// changes nothing.
     #[must_use]
-    pub fn tapped(self, button: Button, now: Time) -> (Self, Option<Request>) {
+    pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
         let Self { network, phase } = self;
-        let (phase, request) = match (button, phase) {
+        let (phase, request) = match (target.into(), phase) {
             (
-                Button::Back,
+                Target::Button(Button::Back),
                 Phase::Running {
                     age,
                     readings,
@@ -55,7 +57,7 @@ impl Model {
                 (phase, None)
             }
             (
-                Button::Receive,
+                Target::Button(Button::Receive),
                 Phase::Running {
                     age,
                     readings,
@@ -71,8 +73,8 @@ impl Model {
                 };
                 (phase, request)
             }
-            (button, Phase::Setup(setup)) => {
-                let (setup, request) = setup.tapped(button, now);
+            (target, Phase::Setup(setup)) => {
+                let (setup, request) = setup.tapped(target, now);
                 (Phase::Setup(setup), request)
             }
             (_, phase) => (phase, None),
@@ -97,6 +99,7 @@ impl Model {
                 readings,
                 screen: screen.answered(address),
             },
+            (Answer::Join(error), Phase::Setup(setup)) => Phase::Setup(setup.refused(error)),
             (Answer::Scan(scan), Phase::Setup(setup)) => Phase::Setup(setup.answered(scan)),
             (_, phase) => phase,
         };
@@ -371,7 +374,7 @@ mod tests {
     use crate::amount::Sats;
     use crate::button::Bar;
     use crate::sample::{NOW, address, samples};
-    use crate::setup::Networks;
+    use crate::setup::{Joining, Networks, View};
     use crate::spinner::STEP;
     use emlit_wifi::Scan;
 
@@ -648,9 +651,15 @@ mod tests {
                         screen: Screen::Receive(Receive::Asking { .. }),
                         ..
                     }
-                    | Phase::Setup(Setup {
-                        networks: Networks::Asking { .. }
-                    })
+                    | Phase::Setup(
+                        Setup {
+                            networks: Networks::Asking { .. },
+                            ..
+                        } | Setup {
+                            view: View::Joining(Joining::Asking { .. }),
+                            ..
+                        }
+                    )
             )
         };
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);

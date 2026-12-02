@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use emlit_ui::{
-    Answer, Frames, Model, Network, NoAddress, NoScan, ROOM, Report, Request, Time, Touch, Unsent,
-    chain, draw,
+    Answer, Frames, Model, Network, NoAddress, NoJoin, NoScan, ROOM, Report, Request, Time, Touch,
+    Unsent, chain, draw,
 };
 use esp_idf_svc::hal::gpio::Pins;
 use esp_idf_svc::hal::i2c::I2C0;
@@ -143,9 +143,10 @@ pub fn now() -> Time {
     )
 }
 
-const fn unanswerable(request: Request, error: Unsent) -> Answer {
+const fn unanswerable(request: &Request, error: Unsent) -> Answer {
     match request {
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
+        Request::Join(_) => Answer::Join(NoJoin::Unsent(error)),
         Request::Scan => Answer::Scan(Err(NoScan::Unsent(error))),
     }
 }
@@ -174,7 +175,7 @@ impl Finger {
                 self.touch = touch;
                 match tapped {
                     None => (model, None),
-                    Some(button) => model.tapped(button, now),
+                    Some(target) => model.tapped(target, now),
                 }
             }
         }
@@ -214,7 +215,11 @@ pub fn run(
             None => current,
             Some(request) => match ui.requests.try_send(request) {
                 Ok(()) => current,
-                Err(error) => current.answered(unanswerable(request, unsent(&error))),
+                Err(error) => {
+                    let unsent = unsent(&error);
+                    let (TrySendError::Disconnected(request) | TrySendError::Full(request)) = error;
+                    current.answered(unanswerable(&request, unsent))
+                }
             },
         };
         let current = current.ticked(now);

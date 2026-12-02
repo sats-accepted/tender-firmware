@@ -94,22 +94,27 @@ impl fmt::Debug for Password {
     }
 }
 
-impl FromStr for Password {
-    type Err = PasswordError;
-
-    fn from_str(password: &str) -> Result<Self, Self::Err> {
+impl Password {
+    /// Whether `password` is within the bounds, without copying it.
+    pub fn check(password: &str) -> Result<(), PasswordError> {
         if !password.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
             return Err(PasswordError::Unprintable);
         }
         match password.len() {
             len if len < PASSPHRASE_MIN => Err(PasswordError::Short { len }),
-            PASSPHRASE_MIN..=PASSPHRASE_MAX => Ok(Self(password.to_owned())),
-            KEY_LEN if password.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
-                Ok(Self(password.to_owned()))
-            }
+            PASSPHRASE_MIN..=PASSPHRASE_MAX => Ok(()),
+            KEY_LEN if password.bytes().all(|byte| byte.is_ascii_hexdigit()) => Ok(()),
             KEY_LEN => Err(PasswordError::NotHex),
             len => Err(PasswordError::Long { len }),
         }
+    }
+}
+
+impl FromStr for Password {
+    type Err = PasswordError;
+
+    fn from_str(password: &str) -> Result<Self, Self::Err> {
+        Self::check(password).map(|()| Self(password.to_owned()))
     }
 }
 

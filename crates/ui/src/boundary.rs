@@ -1,6 +1,6 @@
 //! Spec 01, Rendering: what passes between the UI and whatever backs it, the node or a fake.
 
-use emlit_wifi::Scan;
+use emlit_wifi::{Credentials, Scan};
 
 use crate::address::{Address, ParseAddressError};
 use crate::amount::Sats;
@@ -32,10 +32,12 @@ pub struct Readings {
 }
 
 /// What the UI asks the backer for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
     /// A new address to receive to.
     Address,
+    /// Store these credentials and restart the board (spec 02); answered only if it cannot.
+    Join(Credentials),
     /// The access points in range (spec 02).
     Scan,
 }
@@ -44,6 +46,7 @@ pub enum Request {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
     Address(Result<Address, NoAddress>),
+    Join(NoJoin),
     Scan(Result<Scan, NoScan>),
 }
 
@@ -55,6 +58,16 @@ pub enum NoAddress {
     #[error("asking the node for an address: {reason}")]
     Node { reason: String },
     #[error("asking for an address")]
+    Unsent(#[source] Unsent),
+}
+
+/// Why a join's credentials were not stored, so the board did not restart.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoJoin {
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("storing the credentials: {reason}")]
+    Store { reason: String },
+    #[error("asking to join")]
     Unsent(#[source] Unsent),
 }
 
