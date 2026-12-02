@@ -150,10 +150,13 @@ well.
 - An SSID is drawn in the font's glyphs: a character the font lacks is drawn
   as `?`, and one too long for its row is cut with an ellipsis. Two rows
   that draw alike are still two networks, chosen by position.
-- **Network name.** For Other network: a field and the keyboard, with
+- **Network name.** For Other network: "Other network" as the title, a
+  field, a line under it stating its bounds, the keyboard without Show, and
   Networks and Next. Next is muted and takes no taps until the field holds
-  an SSID. The field takes printable ASCII only, so a hidden SSID with other
-  bytes cannot be entered.
+  an SSID, and opens the password screen for it. The field takes printable
+  ASCII only, so a hidden SSID with other bytes cannot be entered.
+- The Other network row is the networks screen's last, after every page of
+  networks, and shows when a scan finds none.
 - **Password.** The SSID as the title, a masked field, a Show key that
   draws the password plainly until tapped again or the screen is left, the
   keyboard, and Networks and Join. Join is drawn muted and takes no taps

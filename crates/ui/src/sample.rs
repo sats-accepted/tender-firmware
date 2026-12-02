@@ -27,7 +27,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 21] {
+pub fn samples() -> [Sample; 22] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -135,6 +135,7 @@ pub fn samples() -> [Sample; 21] {
         ),
         named("setup-scan-failed", setup(scan_failed())),
         named("setup-unanswered", setup(Networks::Unanswered)),
+        named("setup-name", model(Phase::Setup(named_hidden("Hidden")))),
         named("setup-password", entered("correct horse", &[])),
         named("setup-password-short", entered("seven77", &[Key::Shift])),
         named(
@@ -164,6 +165,14 @@ fn entered(text: &str, keys: &[Key]) -> Setup {
     text.chars()
         .map(|char| Target::Key(Key::Char(char)))
         .chain(keys.iter().map(|&key| Target::Key(key)))
+        .fold(open, |setup, target| setup.tapped(target, NOW).0)
+}
+
+/// The name screen from the empty scan's Other network row, `text` typed.
+fn named_hidden(text: &str) -> Setup {
+    let (open, _) = Setup::scanned(Ok(Scan::default())).tapped(Target::Other, NOW);
+    text.chars()
+        .map(|char| Target::Key(Key::Char(char)))
         .fold(open, |setup, target| setup.tapped(target, NOW).0)
 }
 

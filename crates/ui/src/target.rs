@@ -11,6 +11,8 @@ use crate::model::{Model, Phase};
 pub enum Target {
     Button(Button),
     Key(Key),
+    /// The networks screen's row for a hidden network.
+    Other,
     /// A network on the networks screen, by its index among all the scan's rows.
     Row(usize),
 }

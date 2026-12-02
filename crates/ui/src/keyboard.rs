@@ -111,6 +111,32 @@ impl Field {
     }
 }
 
+/// A field and the layer of the keyboard typing into it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Typing {
+    pub field: Field,
+    pub layer: Layer,
+}
+
+impl Typing {
+    /// An empty field of at most `max` characters, on the first layer.
+    pub const fn new(max: usize) -> Self {
+        Self {
+            field: Field::new(max),
+            layer: Layer::Lower,
+        }
+    }
+
+    /// After a tap on `key`, which may type and may change the layer.
+    #[must_use]
+    pub fn pressed(self, key: Key) -> Self {
+        Self {
+            field: self.field.typed(key),
+            layer: self.layer.after(key),
+        }
+    }
+}
+
 /// In half key widths: 20 span the line.
 const HALF: i32 = 15;
 const GAP: i32 = 4;

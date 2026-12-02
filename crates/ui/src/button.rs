@@ -21,6 +21,8 @@ pub enum Button {
     More,
     /// Back to the networks screen.
     Networks,
+    /// On to the password screen.
+    Next,
     Receive,
     Scan,
 }
@@ -141,6 +143,7 @@ impl Button {
             Self::Join => "Join",
             Self::More => "More",
             Self::Networks => "Networks",
+            Self::Next => "Next",
             Self::Receive => "Receive",
             Self::Scan => "Scan",
         }
@@ -180,6 +183,7 @@ mod tests {
                 ("setup-no-networks", scan),
                 ("setup-scan-failed", scan),
                 ("setup-unanswered", scan),
+                ("setup-name", Bar::two(Button::Networks, Button::Next)),
                 ("setup-password", join),
                 ("setup-password-short", muted),
                 ("setup-password-shown", join),

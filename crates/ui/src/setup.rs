@@ -8,14 +8,15 @@ use embedded_graphics::primitives::{
 };
 use embedded_graphics::text::{Baseline, Text};
 use emlit_wifi::{
-    AccessPoint, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password, Scan, Ssid,
+    AccessPoint, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password, SSID_MAX, Scan,
+    Ssid,
 };
 
 use crate::boundary::{NoJoin, NoScan, Request};
 use crate::button::{self, Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
-use crate::keyboard::{self, Field, Key, Layer};
+use crate::keyboard::{self, Key, Typing};
 use crate::layout::{Body, LINE, MARGIN, SUBTITLE, text, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::spinner::Spinner;
@@ -37,16 +38,40 @@ pub struct Setup {
 pub enum View {
     /// After Join, until the board restarts.
     Joining(Joining),
+    Name(Name),
     Networks,
     Password(Entry),
+}
+
+/// A hidden network's name, at most [`SSID_MAX`] characters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Name(Typing);
+
+impl Name {
+    const fn new() -> Self {
+        Self(Typing::new(SSID_MAX))
+    }
+
+    /// The SSID typed, if it is one.
+    fn ssid(&self) -> Option<Ssid> {
+        self.0.field.as_str().parse().ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Row<'a> {
+    /// The scan's row at this index.
+    Network(usize, &'a AccessPoint),
+    /// The last row, for a hidden network.
+    Other,
 }
 
 /// A password typed for a network.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
     pub ssid: Ssid,
-    field: Field,
-    layer: Layer,
+    /// At most [`KEY_LEN`] characters.
+    typing: Typing,
     /// Whether the password is drawn plainly.
     shown: bool,
 }
@@ -55,22 +80,20 @@ impl Entry {
     fn new(ssid: Ssid) -> Self {
         Self {
             ssid,
-            field: Field::new(KEY_LEN),
-            layer: Layer::default(),
+            typing: Typing::new(KEY_LEN),
             shown: false,
         }
     }
 
     /// Whether the password typed is within its bounds.
     fn valid(&self) -> bool {
-        Password::check(self.field.as_str()).is_ok()
+        Password::check(self.typing.field.as_str()).is_ok()
     }
 
     #[must_use]
     fn pressed(self, key: Key) -> Self {
         Self {
-            field: self.field.typed(key),
-            layer: self.layer.after(key),
+            typing: self.typing.pressed(key),
             shown: self.shown != (key == Key::Show),
             ..self
         }
@@ -108,8 +131,8 @@ pub enum Networks {
     Unanswered,
 }
 
-/// One access point per SSID, the strongest, strongest first, and the page of them shown, one
-/// of [`Found::pages`].
+/// One access point per SSID, the strongest, strongest first, and the page shown, one of
+/// [`Found::pages`]; the pages end with the Other network row, which `rows` does not hold.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Found {
     rows: Vec<AccessPoint>,
@@ -126,9 +149,9 @@ impl From<Scan> for Found {
 }
 
 impl Found {
-    /// Pages of rows, one when there are none.
+    /// Pages of rows, Other network's included.
     fn pages(&self) -> usize {
-        self.rows.len().div_ceil(PER_PAGE).max(1)
+        (self.rows.len() + 1).div_ceil(PER_PAGE)
     }
 
     /// The next page, the first after the last.
@@ -138,31 +161,40 @@ impl Found {
         Self { page, ..self }
     }
 
-    /// The rows on the page shown, with their index among all rows and their tops.
-    fn shown(&self) -> impl Iterator<Item = (usize, &AccessPoint, i32)> {
+    /// The rows on the page shown, and their tops.
+    fn shown(&self) -> impl Iterator<Item = (Row<'_>, i32)> {
         self.rows
             .iter()
             .enumerate()
+            .map(|(at, point)| Row::Network(at, point))
+            .chain([Row::Other])
             .skip(self.page * PER_PAGE)
             .take(PER_PAGE)
             .zip((0..).map(|row| ROWS_TOP + row * ROW))
-            .map(|((at, point), top)| (at, point, top))
     }
 
-    /// The row shown at `point`, if the station can join it.
-    fn at(&self, point: Point) -> Option<usize> {
+    /// What a tap at `point` lands on: a row the station can join, or Other network.
+    fn at(&self, point: Point) -> Option<Target> {
         self.shown()
-            .find(|&(_, _, top)| Rectangle::new(Point::new(0, top), ROW_SIZE).contains(point))
-            .filter(|(_, access, _)| access.auth.supported())
-            .map(|(at, _, _)| at)
+            .find(|&(_, top)| Rectangle::new(Point::new(0, top), ROW_SIZE).contains(point))
+            .and_then(|(row, _)| match row {
+                Row::Network(at, point) => point.auth.supported().then_some(Target::Row(at)),
+                Row::Other => Some(Target::Other),
+            })
     }
 
     /// The SSID of row `row`, if it is on the page shown and the station can join it.
     fn joinable(&self, row: usize) -> Option<Ssid> {
-        self.shown()
-            .find(|&(at, _, _)| at == row)
-            .filter(|(_, point, _)| point.auth.supported())
-            .map(|(_, point, _)| point.ssid.clone())
+        self.shown().find_map(|(shown, _)| match shown {
+            Row::Network(at, point) if at == row && point.auth.supported() => {
+                Some(point.ssid.clone())
+            }
+            Row::Network(..) | Row::Other => None,
+        })
+    }
+
+    fn offers_other(&self) -> bool {
+        self.page + 1 == self.pages()
     }
 }
 
@@ -181,6 +213,10 @@ impl Setup {
             (View::Joining(Joining::Failed { .. } | Joining::Unanswered), _) => {
                 Bar::one(Button::Networks)
             }
+            (View::Name(name), _) => Bar::Two(
+                Shown::Live(Button::Networks),
+                live_if(name.ssid().is_some(), Button::Next),
+            ),
             (View::Networks, Networks::Found(found)) if found.pages() > 1 => {
                 Bar::two(Button::More, Button::Scan)
             }
@@ -190,32 +226,33 @@ impl Setup {
             ) => Bar::one(Button::Scan),
             (View::Password(entry), _) => Bar::Two(
                 Shown::Live(Button::Networks),
-                if entry.valid() {
-                    Shown::Live(Button::Join)
-                } else {
-                    Shown::Muted(Button::Join)
-                },
+                live_if(entry.valid(), Button::Join),
             ),
         }
     }
 
-    /// What a tap at `point` lands on besides the buttons: a row the station can join, or a key.
+    /// What a tap at `point` lands on besides the buttons: on the networks screen a row the
+    /// station can join or Other network, on the name and password screens a key.
     pub(crate) fn at(&self, point: Point) -> Option<Target> {
         match (&self.view, &self.networks) {
-            (View::Networks, Networks::Found(found)) => found.at(point).map(Target::Row),
-            (View::Password(entry), _) => keyboard::at(entry.layer, true, point).map(Target::Key),
+            (View::Name(name), _) => keyboard::at(name.0.layer, false, point).map(Target::Key),
+            (View::Networks, Networks::Found(found)) => found.at(point),
+            (View::Password(entry), _) => {
+                keyboard::at(entry.typing.layer, true, point).map(Target::Key)
+            }
             (View::Joining(_) | View::Networks, _) => None,
         }
     }
 
     /// Setup after a tap on `target` at `now`, and the request it makes. More shows the next
-    /// page, Scan asks for a scan, a row opens its password screen, a key types, Networks goes
-    /// back to the networks screen, and Join asks to join.
+    /// page, Scan asks for a scan, a row opens its password screen and Other network the name
+    /// screen, a key types, Next takes the name to the password screen, Networks goes back to
+    /// the networks screen, and Join asks to join.
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
         let Self { networks, view } = self;
         match (target, view) {
             (Target::Button(Button::Join), View::Password(entry)) => {
-                match entry.field.as_str().parse() {
+                match entry.typing.field.as_str().parse() {
                     Ok(password) => {
                         let credentials = Credentials {
                             ssid: entry.ssid,
@@ -239,7 +276,9 @@ impl Setup {
             }
             (
                 Target::Button(Button::Networks),
-                View::Joining(Joining::Failed { .. } | Joining::Unanswered) | View::Password(_),
+                View::Joining(Joining::Failed { .. } | Joining::Unanswered)
+                | View::Name(_)
+                | View::Password(_),
             ) => (
                 Self {
                     networks,
@@ -247,6 +286,12 @@ impl Setup {
                 },
                 None,
             ),
+            (Target::Button(Button::Next), View::Name(name)) => {
+                let view = name
+                    .ssid()
+                    .map_or(View::Name(name), |ssid| View::Password(Entry::new(ssid)));
+                (Self { networks, view }, None)
+            }
             (Target::Button(button), View::Networks) => {
                 let (networks, request) = networks.tapped(button, now);
                 (
@@ -257,6 +302,13 @@ impl Setup {
                     request,
                 )
             }
+            (Target::Key(key), View::Name(Name(typing))) => (
+                Self {
+                    networks,
+                    view: View::Name(Name(typing.pressed(key))),
+                },
+                None,
+            ),
             (Target::Key(key), View::Password(entry)) => (
                 Self {
                     networks,
@@ -264,6 +316,16 @@ impl Setup {
                 },
                 None,
             ),
+            (Target::Other, View::Networks) => {
+                let view = match &networks {
+                    Networks::Found(found) if found.offers_other() => View::Name(Name::new()),
+                    Networks::Asking { .. }
+                    | Networks::Failed { .. }
+                    | Networks::Found(_)
+                    | Networks::Unanswered => View::Networks,
+                };
+                (Self { networks, view }, None)
+            }
             (Target::Row(row), View::Networks) => {
                 let view = match &networks {
                     Networks::Found(found) => found
@@ -321,6 +383,14 @@ impl Setup {
     }
 }
 
+const fn live_if(live: bool, button: Button) -> Shown {
+    if live {
+        Shown::Live(button)
+    } else {
+        Shown::Muted(button)
+    }
+}
+
 impl Networks {
     /// The networks after a tap on `button` at `now`, and the request it makes.
     fn tapped(self, button: Button, now: Time) -> (Self, Option<Request>) {
@@ -370,6 +440,7 @@ const PER_PAGE: usize = ((button::ABOVE - ROWS_TOP) / ROW).unsigned_abs() as usi
 pub fn draw(setup: &Setup, body: Body, frame: &mut Frame) {
     match &setup.view {
         View::Joining(joining) => draw_joining(joining, body, frame),
+        View::Name(name) => draw_name(name, frame),
         View::Networks => draw_networks(&setup.networks, body, frame),
         View::Password(entry) => draw_password(entry, frame),
     }
@@ -410,6 +481,29 @@ fn draw_password(entry: &Entry, frame: &mut Frame) {
         ACCENT,
         frame,
     );
+    let typed = entry.typing.field.as_str();
+    let drawn = if entry.shown {
+        typed.to_owned()
+    } else {
+        "*".repeat(typed.len())
+    };
+    draw_field(&drawn, frame);
+    let bounds =
+        format!("{PASSPHRASE_MIN} to {PASSPHRASE_MAX} characters, or {KEY_LEN} hex digits");
+    draw_bounds(&bounds, entry.valid(), frame);
+    keyboard::draw(entry.typing.layer, Some(entry.shown), frame);
+}
+
+fn draw_name(name: &Name, frame: &mut Frame) {
+    title("Other network", ACCENT, frame);
+    draw_field(name.0.field.as_str(), frame);
+    let bounds = format!("1 to {SSID_MAX} characters");
+    draw_bounds(&bounds, name.ssid().is_some(), frame);
+    keyboard::draw(name.0.layer, None, frame);
+}
+
+/// A field's outline and `drawn` with a cursor after it, only its end when longer than the line.
+fn draw_field(drawn: &str, frame: &mut Frame) {
     let outline = PrimitiveStyleBuilder::new()
         .stroke_color(MUTED)
         .stroke_width(1)
@@ -421,12 +515,6 @@ fn draw_password(entry: &Entry, frame: &mut Frame) {
     )
     .into_styled(outline)
     .draw(frame);
-    let typed = entry.field.as_str();
-    let drawn: String = if entry.shown {
-        typed.to_owned()
-    } else {
-        "*".repeat(typed.len())
-    };
     let room = columns(BODY_FONT, LINE - 2 * FIELD_PAD.unsigned_abs()) - 1;
     let tail: String = drawn
         .chars()
@@ -441,14 +529,18 @@ fn draw_password(entry: &Entry, frame: &mut Frame) {
         Baseline::Top,
     )
     .draw(frame);
+}
+
+/// The line under a field stating its bounds, green once they hold.
+fn draw_bounds(bounds: &str, held: bool, frame: &mut Frame) {
+    let color = if held { GOOD } else { MUTED };
     text(
-        &format!("{PASSPHRASE_MIN} to {PASSPHRASE_MAX} characters, or {KEY_LEN} hex digits"),
+        bounds,
         BODY_FONT,
-        if entry.valid() { GOOD } else { MUTED },
+        color,
         FIELD_TOP + FIELD_HEIGHT + 8,
         frame,
     );
-    keyboard::draw(entry.layer, Some(entry.shown), frame);
 }
 
 fn draw_networks(networks: &Networks, body: Body, frame: &mut Frame) {
@@ -459,20 +551,19 @@ fn draw_networks(networks: &Networks, body: Body, frame: &mut Frame) {
             spinner.draw(SPINNER, frame);
         }
         Networks::Failed { error } => body.failure("No scan", &chain(error), frame),
-        Networks::Found(found) if found.rows.is_empty() => {
-            title("Wi-Fi", ACCENT, frame);
-            text("No networks found", BODY_FONT, MUTED, SUBTITLE, frame);
-        }
         Networks::Found(found) => {
             title("Wi-Fi", ACCENT, frame);
             let pages = found.pages();
-            if pages > 1 {
+            if found.rows.is_empty() {
+                text("No networks found", BODY_FONT, MUTED, SUBTITLE, frame);
+            } else if pages > 1 {
                 let line = format!("page {} of {pages}", found.page + 1);
                 text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
             }
-            found
-                .shown()
-                .for_each(|(_, point, top)| draw_row(point, top, frame));
+            found.shown().for_each(|(row, top)| match row {
+                Row::Network(_, point) => draw_row(point, top, frame),
+                Row::Other => text("Other network", BODY_FONT, ACCENT, text_top(top), frame),
+            });
         }
         Networks::Unanswered => body.failure(
             "No scan",
@@ -490,11 +581,16 @@ const BARS_WIDTH: u32 = BARS as u32 * (BAR_WIDTH + BAR_GAP) - BAR_GAP;
 /// The width an SSID may take, left of the bars and a gap.
 const SSID_WIDTH: u32 = LINE - BARS_WIDTH - 2 * MARGIN.unsigned_abs();
 
+/// The top of a row's text, centred in the row whose top is `top`.
+fn text_top(top: i32) -> i32 {
+    top + (ROW - BODY_FONT.character_size.height.cast_signed()) / 2
+}
+
 /// The row's SSID, cut to fit, and its signal, muted if the station cannot join it.
 fn draw_row(point: &AccessPoint, top: i32, frame: &mut Frame) {
     let supported = point.auth.supported();
     let glyph = BODY_FONT.character_size.height.cast_signed();
-    let text_top = top + (ROW - glyph) / 2;
+    let text_top = text_top(top);
     let ssid = cut(point.ssid.as_str(), columns(BODY_FONT, SSID_WIDTH));
     text(
         &ssid,
@@ -583,8 +679,13 @@ mod tests {
 
     #[test]
     fn one_page_shows_only_scan() {
-        assert_eq!(found(PER_PAGE).bar(), Bar::one(Button::Scan));
+        assert_eq!(found(PER_PAGE - 1).bar(), Bar::one(Button::Scan));
         assert_eq!(found(0).bar(), Bar::one(Button::Scan));
+    }
+
+    #[test]
+    fn other_network_counts_toward_paging() {
+        assert_eq!(found(PER_PAGE).bar(), Bar::two(Button::More, Button::Scan));
     }
 
     #[test]
@@ -708,7 +809,7 @@ mod tests {
         let back = tap(typed(password(), "abc"), Target::Button(Button::Networks));
         assert_eq!(back, open);
         assert!(
-            matches!(view(&tap(back, Target::Row(0))), View::Password(entry) if entry.field.as_str().is_empty())
+            matches!(view(&tap(back, Target::Row(0))), View::Password(entry) if entry.typing.field.as_str().is_empty())
         );
     }
 
@@ -720,6 +821,33 @@ mod tests {
         assert!(matches!(view(&hidden), View::Password(entry) if !entry.shown));
         let left = tap(tap(shown, Target::Button(Button::Networks)), Target::Row(0));
         assert!(matches!(view(&left), View::Password(entry) if !entry.shown));
+    }
+
+    #[test]
+    fn other_network_is_the_last_row_and_opens_the_name_screen() {
+        let open = Setup::scanned(Ok(crate::sample::access_points()));
+        assert_eq!(tap(open.clone(), Target::Other), open);
+        let last = tap(open, Target::Button(Button::More));
+        let row = |at: i32| Point::new(MARGIN, ROWS_TOP + at * ROW + 1);
+        assert_eq!(last.at(row(3)), Some(Target::Other));
+        assert!(matches!(view(&tap(last, Target::Other)), View::Name(_)));
+        let empty = found(0);
+        assert_eq!(empty.at(row(0)), Some(Target::Other));
+    }
+
+    #[test]
+    fn next_is_muted_until_a_name_is_typed_then_opens_its_password_screen() {
+        let name = tap(found(0), Target::Other);
+        assert_eq!(
+            name.bar(),
+            Bar::Two(Shown::Live(Button::Networks), Shown::Muted(Button::Next))
+        );
+        let named = typed(name, "Hidden");
+        assert_eq!(named.bar(), Bar::two(Button::Networks, Button::Next));
+        assert!(matches!(
+            view(&tap(named, Target::Button(Button::Next))),
+            View::Password(entry) if entry.ssid.as_str() == "Hidden"
+        ));
     }
 
     #[test]
