@@ -380,6 +380,13 @@ must already survive (spec 00).
   `esp_wifi_scan_get_ap_records` at 20, the records past the sixth empty,
   so through ESP-Hosted that call does not write back how many it gave
   (inferred). Checked 2026-12-02 with the node image at 755d034.
+- Setup opened by hand on the board, with the node running and one peer
+  connected: each Wi-Fi tap's scan took 2.9 s on the joined station and
+  found 6, then 3, access points; Back returned to the status screen, and
+  the node's next report, 60 s later, still had it running with its peer.
+  Join on the same network stored, restarted, and the boot joined at
+  12.0 s without setup. Checked 2026-12-02 with the node image at dd398b3;
+  the halted screen's Wi-Fi button was not tried on the board.
 
 ## Open Questions
 
