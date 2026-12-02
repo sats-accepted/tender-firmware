@@ -1,6 +1,7 @@
 //! Spec 01, Screens: the look every screen shares, its fonts and colours, named by role.
 
 use embedded_graphics::mono_font::MonoFont;
+use embedded_graphics::mono_font::ascii::FONT_10X20;
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use profont::{
     PROFONT_9_POINT, PROFONT_12_POINT, PROFONT_14_POINT, PROFONT_18_POINT, PROFONT_24_POINT,
@@ -8,6 +9,10 @@ use profont::{
 
 /// The header, a body's title and a button's label.
 pub const HEADING_FONT: &MonoFont<'static> = &PROFONT_14_POINT;
+/// A keyboard's letter and digit keys.
+pub const KEY_FONT: &MonoFont<'static> = &PROFONT_18_POINT;
+/// A keyboard's symbol keys: `ProFont`'s `%` reads as another glyph at every size.
+pub const SYMBOL_FONT: &MonoFont<'static> = &FONT_10X20;
 /// Paragraphs, labels and the lines under a figure.
 pub const BODY_FONT: &MonoFont<'static> = &PROFONT_12_POINT;
 /// A line too long for [`BODY_FONT`].

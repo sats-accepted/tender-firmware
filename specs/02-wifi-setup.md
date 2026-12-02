@@ -101,8 +101,9 @@ well.
   the station before it scans, as ESP-IDF refuses a scan while the station
   is connecting (Evidence).
 - A boot whose unproven credentials fail to associate shows the setup screen
-  as above, with the disconnect reason. Join stores them again and
-  restarts.
+  as above, with the disconnect reason: in words as ESP-IDF's tables read
+  it, a question where they allow another cause (Evidence), and as its
+  code. Join stores them again and restarts.
 - A boot whose proven credentials fail to associate is a failed join, as
   spec 00 Failure Modes describes: it restarts under the count, then halts.
 - A station that does not report started, or associates without an address,

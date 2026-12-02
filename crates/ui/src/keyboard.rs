@@ -13,7 +13,7 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 use crate::button;
 use crate::frame::Frame;
 use crate::layout::MARGIN;
-use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED, TEXT};
+use crate::style::{ACCENT, BODY_FONT, KEY_FONT, MUTED, SYMBOL_FONT, TEXT};
 
 /// The characters a layer types.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -201,7 +201,14 @@ pub fn draw(layer: Layer, show: Option<bool>, frame: &mut Frame) {
         let mut glyph = [0; 4];
         let (label, font) = match key {
             Key::Backspace => ("del", BODY_FONT),
-            Key::Char(typed) => (&*typed.encode_utf8(&mut glyph), HEADING_FONT),
+            Key::Char(typed) => (
+                &*typed.encode_utf8(&mut glyph),
+                if typed.is_ascii_alphanumeric() {
+                    KEY_FONT
+                } else {
+                    SYMBOL_FONT
+                },
+            ),
             Key::Layer => (
                 match layer {
                     Layer::Digits | Layer::Symbols => "abc",
@@ -325,7 +332,7 @@ mod tests {
             keys(layer, true).all(|(key, area)| {
                 let wide = area.size.width;
                 match key {
-                    Key::Char(_) => columns(HEADING_FONT, wide) >= 1,
+                    Key::Char(_) => columns(KEY_FONT, wide) >= 1 && columns(SYMBOL_FONT, wide) >= 1,
                     Key::Backspace | Key::Layer | Key::Shift | Key::Show | Key::Space => {
                         columns(BODY_FONT, wide) >= 5
                     }

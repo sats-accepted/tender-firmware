@@ -548,14 +548,10 @@ fn draw_password(entry: &Entry, frame: &mut Frame) {
         format!("{PASSPHRASE_MIN} to {PASSPHRASE_MAX} characters, or {KEY_LEN} hex digits");
     draw_bounds(&bounds, entry.valid(), frame);
     if let Some(reason) = entry.reason {
-        let line = format!("join failed, wifi_err_reason_t {reason}");
-        text(
-            &line,
-            BODY_FONT,
-            BAD,
-            FIELD_TOP + FIELD_HEIGHT + 8 + LINE_HEIGHT,
-            frame,
-        );
+        let top = FIELD_TOP + FIELD_HEIGHT + 8 + LINE_HEIGHT;
+        text(failed(reason), BODY_FONT, BAD, top, frame);
+        let code = format!("wifi_err_reason_t {reason}");
+        text(&code, BODY_FONT, MUTED, top + LINE_HEIGHT, frame);
     }
     keyboard::draw(entry.typing.layer, Some(entry.shown), frame);
 }
@@ -607,6 +603,17 @@ fn draw_bounds(bounds: &str, held: bool, frame: &mut Frame) {
         FIELD_TOP + FIELD_HEIGHT + 8,
         frame,
     );
+}
+
+/// A failed join's `wifi_err_reason_t` in words, as ESP-IDF's tables read it; no code alone
+/// means a wrong password (spec 02, Evidence).
+const fn failed(reason: u16) -> &'static str {
+    match reason {
+        15 | 204 => "Wrong password?",
+        201 => "Network not found",
+        202 => "The network refused; try Join again",
+        _ => "Join failed",
+    }
 }
 
 fn draw_networks(networks: &Networks, body: Body, frame: &mut Frame) {
@@ -936,6 +943,26 @@ mod tests {
         assert!(
             opened.is_some_and(|setup| tap(setup, Target::Button(Button::Networks))
                 == Setup::scanned(Ok(crate::sample::access_points())))
+        );
+    }
+
+    #[test]
+    fn a_failed_join_reads_in_words_where_esp_idf_gives_some() {
+        assert_eq!(
+            [15, 204, 201, 202, 2].map(failed),
+            [
+                "Wrong password?",
+                "Wrong password?",
+                "Network not found",
+                "The network refused; try Join again",
+                "Join failed"
+            ]
+        );
+        assert!(
+            [15, 201, 202, 2]
+                .map(failed)
+                .iter()
+                .all(|line| line.len() <= columns(BODY_FONT, LINE))
         );
     }
 
