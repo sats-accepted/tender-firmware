@@ -14,11 +14,21 @@ pub enum Report {
         error: String,
     },
     Running(Readings),
-    /// The boot waits on setup (spec 02), with the scan it made first.
+    /// The boot waits on setup (spec 02), with the scan it made first, and the stored
+    /// credentials it opens on, if any.
     Setup {
+        filled: Option<Filled>,
         scan: Result<Scan, NoScan>,
     },
     Starting(Step),
+}
+
+/// Stored credentials setup opens on: those a person asked to change, or those that never
+/// joined and just failed to associate, with the station's `wifi_err_reason_t` then.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Filled {
+    pub credentials: Credentials,
+    pub reason: Option<u16>,
 }
 
 /// The running node's figures, as last read.

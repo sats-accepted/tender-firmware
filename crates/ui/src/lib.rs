@@ -27,7 +27,9 @@ mod update;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
-pub use boundary::{Answer, NoAddress, NoJoin, NoScan, ROOM, Readings, Report, Request, Unsent};
+pub use boundary::{
+    Answer, Filled, NoAddress, NoJoin, NoScan, ROOM, Readings, Report, Request, Unsent,
+};
 pub use button::{Bar, Button};
 pub use causes::chain;
 pub use embedded_graphics::prelude::Point;

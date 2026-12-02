@@ -196,7 +196,7 @@ impl Phase {
                 readings,
                 screen: screen.unwrap_or(Screen::Status(Kept::Nothing)),
             },
-            Report::Setup { scan } => Self::Setup(Setup::scanned(scan)),
+            Report::Setup { filled, scan } => Self::Setup(Setup::opened(scan, filled)),
             Report::Starting(step) => Self::Starting {
                 spinner: Spinner::at(now),
                 step,
@@ -592,6 +592,7 @@ mod tests {
     fn a_setup_report_keeps_the_setup_screen() {
         let [.., more, _, _, _, _] = samples().map(|sample| sample.model);
         let report = Report::Setup {
+            filled: None,
             scan: Ok(Scan::default()),
         };
         assert_eq!(more.clone().reported(report, NOW), more);

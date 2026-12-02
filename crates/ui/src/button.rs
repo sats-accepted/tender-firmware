@@ -188,6 +188,7 @@ mod tests {
                 ("setup-password-short", muted),
                 ("setup-password-shown", join),
                 ("setup-password-key", join),
+                ("setup-join-failed", join),
                 ("setup-restarting", Bar::Empty),
                 ("setup-not-stored", networks),
             ]

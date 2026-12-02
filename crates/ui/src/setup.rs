@@ -12,16 +12,16 @@ use emlit_wifi::{
     Ssid,
 };
 
-use crate::boundary::{NoJoin, NoScan, Request};
+use crate::boundary::{Filled, NoJoin, NoScan, Request};
 use crate::button::{self, Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::keyboard::{self, Key, Typing};
-use crate::layout::{Body, LINE, MARGIN, SUBTITLE, text, title};
+use crate::layout::{Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
-use crate::style::{ACCENT, BODY_FONT, FAINT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
+use crate::style::{ACCENT, BAD, BODY_FONT, FAINT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
 use crate::target::Target;
 use crate::text::{columns, cut};
 
@@ -74,6 +74,8 @@ pub struct Entry {
     typing: Typing,
     /// Whether the password is drawn plainly.
     shown: bool,
+    /// The `wifi_err_reason_t` with which these credentials last failed, if they did.
+    reason: Option<u16>,
 }
 
 impl Entry {
@@ -82,6 +84,25 @@ impl Entry {
             ssid,
             typing: Typing::new(KEY_LEN),
             shown: false,
+            reason: None,
+        }
+    }
+
+    /// The password screen for stored credentials, the password typed in, masked.
+    fn filled(filled: Filled) -> Self {
+        let Filled {
+            credentials: Credentials { ssid, password },
+            reason,
+        } = filled;
+        let typing = password
+            .reveal()
+            .chars()
+            .map(Key::Char)
+            .fold(Typing::new(KEY_LEN), Typing::pressed);
+        Self {
+            typing,
+            reason,
+            ..Self::new(ssid)
         }
     }
 
@@ -200,9 +221,16 @@ impl Found {
 
 impl Setup {
     pub(crate) fn scanned(scan: Result<Scan, NoScan>) -> Self {
+        Self::opened(scan, None)
+    }
+
+    /// Setup showing `scan`, or the password screen of `filled` when there is one.
+    pub(crate) fn opened(scan: Result<Scan, NoScan>, filled: Option<Filled>) -> Self {
         Self {
             networks: scan.into(),
-            view: View::Networks,
+            view: filled.map_or(View::Networks, |filled| {
+                View::Password(Entry::filled(filled))
+            }),
         }
     }
 
@@ -491,6 +519,16 @@ fn draw_password(entry: &Entry, frame: &mut Frame) {
     let bounds =
         format!("{PASSPHRASE_MIN} to {PASSPHRASE_MAX} characters, or {KEY_LEN} hex digits");
     draw_bounds(&bounds, entry.valid(), frame);
+    if let Some(reason) = entry.reason {
+        let line = format!("join failed, wifi_err_reason_t {reason}");
+        text(
+            &line,
+            BODY_FONT,
+            BAD,
+            FIELD_TOP + FIELD_HEIGHT + 8 + LINE_HEIGHT,
+            frame,
+        );
+    }
     keyboard::draw(entry.typing.layer, Some(entry.shown), frame);
 }
 
@@ -848,6 +886,29 @@ mod tests {
             view(&tap(named, Target::Button(Button::Next))),
             View::Password(entry) if entry.ssid.as_str() == "Hidden"
         ));
+    }
+
+    #[test]
+    fn stored_credentials_open_their_password_screen_filled_and_masked() {
+        let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
+        let opened = credentials.map(|(ssid, password)| {
+            let filled = Filled {
+                credentials: Credentials { ssid, password },
+                reason: Some(15),
+            };
+            Setup::opened(Ok(crate::sample::access_points()), Some(filled))
+        });
+        assert!(opened.as_ref().is_some_and(|setup| matches!(
+            view(setup),
+            View::Password(entry) if entry.ssid.as_str() == "Larkspur"
+                && entry.typing.field.as_str() == "correct horse"
+                && !entry.shown
+                && entry.reason == Some(15)
+        )));
+        assert!(
+            opened.is_some_and(|setup| tap(setup, Target::Button(Button::Networks))
+                == Setup::scanned(Ok(crate::sample::access_points())))
+        );
     }
 
     #[test]

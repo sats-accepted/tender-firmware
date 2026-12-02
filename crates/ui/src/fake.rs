@@ -237,6 +237,7 @@ impl Fake {
                 Report::Starting(Step::Wifi)
             } else {
                 Report::Setup {
+                    filled: None,
                     scan: Ok(sample::access_points()),
                 }
             }
@@ -522,6 +523,7 @@ mod tests {
         assert_eq!(
             report(Scenario::Setup, SCANNED),
             Report::Setup {
+                filled: None,
                 scan: Ok(sample::access_points())
             }
         );

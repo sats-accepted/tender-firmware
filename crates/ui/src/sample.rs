@@ -2,11 +2,11 @@
 
 use core::time::Duration;
 
-use emlit_wifi::{AccessPoint, Auth, Scan};
+use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
 
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::boundary::{NoAddress, NoJoin, NoScan, Readings};
+use crate::boundary::{Filled, NoAddress, NoJoin, NoScan, Readings};
 use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
@@ -27,7 +27,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 22] {
+pub fn samples() -> [Sample; 23] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -149,6 +149,7 @@ pub fn samples() -> [Sample; 22] {
                 &[Key::Show, Key::Layer, Key::Shift],
             ),
         ),
+        named("setup-join-failed", model(Phase::Setup(join_failed()))),
         named("setup-restarting", model(Phase::Setup(joined()))),
         named(
             "setup-not-stored",
@@ -166,6 +167,16 @@ fn entered(text: &str, keys: &[Key]) -> Setup {
         .map(|char| Target::Key(Key::Char(char)))
         .chain(keys.iter().map(|&key| Target::Key(key)))
         .fold(open, |setup, target| setup.tapped(target, NOW).0)
+}
+
+/// Setup as the boot opens it after credentials that never joined failed with reason 15.
+fn join_failed() -> Setup {
+    let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
+    let filled = credentials.map(|(ssid, password)| Filled {
+        credentials: Credentials { ssid, password },
+        reason: Some(15),
+    });
+    Setup::opened(Ok(access_points()), filled)
 }
 
 /// The name screen from the empty scan's Other network row, `text` typed.
