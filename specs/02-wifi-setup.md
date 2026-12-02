@@ -361,10 +361,19 @@ must already survive (spec 00).
   board recorded (spec 00, Evidence); main owns Wi-Fi. Checked 2026-12-02:
   `platforms/esp32p4/sdkconfig.defaults`; `platforms/esp32p4/src/main.rs`.
 - `just flash` writes the bootloader, the partition table and the app, the
-  app at 0x10000; NVS sits at 0x9000, 0x6000 long. That espflash leaves NVS
-  as it was is inferred: the recipe passes no erase flag. Checked
-  2026-12-02: `justfile` (`espflash_flash`),
+  app at 0x10000; NVS sits at 0x9000, 0x6000 long, and the recipe passes no
+  erase flag. Checked 2026-12-02: `justfile` (`espflash_flash`),
   `platforms/esp32p4/partitions.csv`.
+- Setup on the board, from a board with nothing stored: the networks
+  screen at 9.7 s; setup waited 13 minutes with no deadline; Join stored
+  and restarted. A wrong password failed with 15 at 12.8 s, did not
+  associate by 22 s, and setup opened with reason 15 and no restart. The
+  right one joined at 12.2 s, and so did the boots after a reset and after
+  `just flash`, each without setup: NVS survives `just flash`. Each scan
+  reported 6 access points found but left the count passed to
+  `esp_wifi_scan_get_ap_records` at 20, the records past the sixth empty,
+  so through ESP-Hosted that call does not write back how many it gave
+  (inferred). Checked 2026-12-02 with the node image at 755d034.
 
 ## Open Questions
 
@@ -373,8 +382,5 @@ must already survive (spec 00).
   its version, or by reading the C6's NVS.
 - **Signal bars:** the RSSI at which each bar is drawn is a choice, not a
   measurement. Settled by scanning near and far from an access point.
-- **Touch X mirroring:** whether the touch controller's X is the frame's
-  (spec 01, Evidence, inferred). Settled on the board by the keyboard, whose
-  keys sit side by side.
 - **Forgetting a network:** setup replaces the stored credentials but
   cannot erase them. Settled if a board is ever handed on.

@@ -79,6 +79,8 @@ pub fn scan(wifi: &mut EspWifi<'static>) -> Result<Scan, NoScan> {
         }
         return Err(driver(error));
     }
+    // Through ESP-Hosted the call leaves `kept` as passed (spec 02, Evidence).
+    let kept = kept.min(found);
     records.truncate(usize::from(kept));
     log::info!("scan found {found} access points, kept {kept}");
     Ok(Scan::kept(
