@@ -1,6 +1,7 @@
 //! Spec 01, Rendering: what passes between the UI and whatever backs it, the node or a fake.
 
 use emlit_seed::Entropy;
+use emlit_seed::words::Count;
 use emlit_wifi::{Credentials, Scan};
 
 use crate::address::{Address, ParseAddressError};
@@ -65,6 +66,9 @@ pub enum Request {
     Acknowledge(Entropy),
     /// A new address to receive to.
     Address,
+    /// Draw a seed of this many words, store it with its backup shown, and answer with it
+    /// (spec 03).
+    Create(Count),
     /// Store this seed, its backup acknowledged, and restart the board (spec 03); answered only
     /// if it cannot.
     Import(Entropy),
@@ -82,6 +86,7 @@ pub enum Request {
 pub enum Answer {
     Acknowledge(NoStore),
     Address(Result<Address, NoAddress>),
+    Create(Result<Entropy, NoCreate>),
     Import(NoStore),
     Join(NoJoin),
     Scan(Result<Scan, NoScan>),
@@ -96,6 +101,24 @@ pub enum NoAddress {
     #[error("asking the node for an address: {reason}")]
     Node { reason: String },
     #[error("asking for an address")]
+    Unsent(#[source] Unsent),
+}
+
+/// Why Create drew or stored no seed.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoCreate {
+    /// The firmware's reading of the RNG's entropy source, as its text (spec 03, Constraints).
+    #[error("refusing to draw a seed: {reason}")]
+    Off { reason: String },
+    /// The firmware's reason, as its text.
+    #[error("reading the seed's slot: {reason}")]
+    Read { reason: String },
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("storing the seed: {reason}")]
+    Store { reason: String },
+    #[error("a seed is already stored, and a seed is never replaced")]
+    Stored,
+    #[error("asking to create a seed")]
     Unsent(#[source] Unsent),
 }
 

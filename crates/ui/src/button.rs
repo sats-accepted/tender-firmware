@@ -18,6 +18,8 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
     Back,
+    /// Draws a new seed (spec 03).
+    Create,
     /// Stores the restored seed and restarts (spec 03).
     Import,
     Join,
@@ -192,6 +194,7 @@ impl Button {
     const fn label(self) -> &'static str {
         match self {
             Self::Back => "Back",
+            Self::Create => "Create",
             Self::Import => "Import",
             Self::Join => "Join",
             Self::More => "More",
@@ -254,7 +257,16 @@ mod tests {
                     Bar::three(Button::Back, Button::More, Button::Scan)
                 ),
                 ("status-halted-restarting", Bar::Empty),
-                ("seed-start", Bar::one(Button::Restore)),
+                ("seed-start", Bar::two(Button::Create, Button::Restore)),
+                (
+                    "seed-create-count",
+                    Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back)
+                ),
+                ("seed-creating", Bar::Empty),
+                (
+                    "seed-create-refused",
+                    Bar::two(Button::Create, Button::Restore)
+                ),
                 (
                     "seed-count",
                     Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back)

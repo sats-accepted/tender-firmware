@@ -376,9 +376,11 @@ impl Setup {
         match answer {
             Answer::Join(error) => self.refused(error),
             Answer::Scan(scan) => self.answered(scan),
-            Answer::Acknowledge(_) | Answer::Address(_) | Answer::Import(_) | Answer::Setup(_) => {
-                self
-            }
+            Answer::Acknowledge(_)
+            | Answer::Address(_)
+            | Answer::Create(_)
+            | Answer::Import(_)
+            | Answer::Setup(_) => self,
         }
     }
 

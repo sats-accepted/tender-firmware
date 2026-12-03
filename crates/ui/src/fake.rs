@@ -5,6 +5,9 @@
 
 use core::time::Duration;
 
+use emlit_seed::Entropy;
+use emlit_seed::words::Count;
+
 use crate::amount::Sats;
 use crate::boundary::{Answer, Halt, NoAddress, Readings, Report, Request};
 use crate::model::{Step, Time};
@@ -30,6 +33,8 @@ const SCAN: Duration = Duration::from_millis(2_520);
 /// From a restart to the image's start, as the bootloader logs it on the board (spec 02,
 /// Evidence).
 const RESTARTED: Duration = Duration::from_millis(2_660);
+/// Drawing and storing a seed: not measured on the board.
+const CREATED: Duration = Duration::from_millis(100);
 /// A write to an unreachable VSS, before it fails: `VssStore`'s retries (spec 01, Evidence).
 const VSS_DOWN: Duration = Duration::from_secs(165);
 const PEERS: usize = 2;
@@ -55,8 +60,8 @@ pub enum Scenario {
     Boot,
     /// VSS is down, so building the node fails.
     Halted,
-    /// A board with no seed: the boot waits on seed setup, and boots once one is imported
-    /// (spec 03).
+    /// A board with no seed: the boot waits on seed setup, and boots once one is imported or a
+    /// created one's backup is acknowledged (spec 03).
     Seed,
     /// A board with no credentials: the boot scans and waits on setup (spec 02).
     Setup,
@@ -96,6 +101,15 @@ impl Scenario {
     }
 }
 
+/// The entropy of BIP 39's published all-zero test vector of `count` words, never a real seed
+/// (spec 03, Secrets).
+const fn created(count: Count) -> Entropy {
+    match count {
+        Count::Twelve => Entropy::Twelve([0; 16]),
+        Count::TwentyFour => Entropy::TwentyFour([0; 32]),
+    }
+}
+
 /// Whether `a` and `b` are the same text, in a const context, which `==` on `str` is not.
 #[must_use]
 pub const fn same(a: &str, b: &str) -> bool {
@@ -127,6 +141,8 @@ pub struct Fake {
     asked: bool,
     /// Since the first run's start, when this run started.
     origin: Duration,
+    /// When a Create not yet answered came, and its word count.
+    creating: Option<(Duration, Count)>,
     /// When the address request not yet answered came.
     pending: Option<Duration>,
     scenario: Scenario,
@@ -140,6 +156,7 @@ impl Fake {
         Self {
             asked: false,
             boot,
+            creating: None,
             handed: None,
             origin: Duration::ZERO,
             pending: None,
@@ -169,6 +186,10 @@ impl Fake {
                 pending: self
                     .pending
                     .or(matches!(report, Report::Running(_)).then_some(elapsed)),
+                ..self
+            },
+            Request::Create(count) => Self {
+                creating: self.creating.or(seed.then_some((elapsed, *count))),
                 ..self
             },
             Request::Join(_) => Self {
@@ -208,6 +229,17 @@ impl Fake {
             return restarted.at(elapsed);
         }
         let elapsed = since;
+        if let Some((_, count)) = self
+            .creating
+            .filter(|&(asked, _)| elapsed >= asked + CREATED)
+        {
+            let fake = Self {
+                creating: None,
+                ..self
+            };
+            let report = fake.report(elapsed);
+            return (fake, report, Some(Answer::Create(Ok(created(count)))));
+        }
         if self.scanning.is_some_and(|asked| elapsed >= asked + SCAN) {
             let fake = Self {
                 scanning: None,
@@ -647,6 +679,25 @@ mod tests {
                 Report::Starting(Step::Wifi),
                 Report::Running(_)
             ]
+        ));
+    }
+
+    #[test]
+    fn a_create_answers_with_a_test_vector_and_its_acknowledgement_restarts_into_the_boot() {
+        let created = ms(60_000);
+        let fake = Fake::new(Scenario::Seed, BOOT).asked(&Request::Create(Count::Twelve), created);
+        assert_eq!(fake.clone().at(just_before(created + CREATED)).2, None);
+        let (fake, _, answer) = fake.at(created + CREATED);
+        assert_eq!(answer, Some(Answer::Create(Ok(Entropy::Twelve([0; 16])))));
+        let acknowledged = created + CREATED + ms(10_000);
+        let fake = fake.asked(
+            &Request::Acknowledge(Entropy::Twelve([0; 16])),
+            acknowledged,
+        );
+        let restart = acknowledged + RESTARTED;
+        assert!(matches!(
+            [restart, restart + STARTED].map(|at| fake.clone().at(at).1),
+            [Report::Starting(Step::Wifi), Report::Running(_)]
         ));
     }
 

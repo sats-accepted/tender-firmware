@@ -266,9 +266,9 @@ impl Phase {
                 readings,
                 screen: screen.unwrap_or(Screen::Status(Kept::Nothing)),
             },
-            Report::Seed { backup } => {
-                Self::Seed(backup.map_or(Seed::Start, |entropy| Seed::Backup(Backup::new(entropy))))
-            }
+            Report::Seed { backup } => Self::Seed(backup.map_or(Seed::Start(None), |entropy| {
+                Seed::Backup(Backup::new(entropy))
+            })),
             Report::Setup { filled, scan } => Self::Setup(Setup::opened(scan, filled)),
             Report::Starting(step) => Self::Starting {
                 spinner: Spinner::at(now),
@@ -906,10 +906,11 @@ mod tests {
             } => false,
             Phase::Seed(seed) => matches!(
                 seed,
-                Seed::Storing(Storing {
-                    state: Stored::Asking { .. },
-                    ..
-                })
+                Seed::Creating { .. }
+                    | Seed::Storing(Storing {
+                        state: Stored::Asking { .. },
+                        ..
+                    })
             ),
             Phase::Starting { .. } => true,
         };

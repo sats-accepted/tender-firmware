@@ -114,8 +114,10 @@ adds to the typed path and cannot replace it.
 - A request to store finds the slot as setup left it, or as an earlier
   request it gave up on left it. Acknowledge of the shown seed, or Import
   of entropy the slot already holds acknowledged, stores nothing more and
-  restarts as if it had stored. Any other request that finds a different
-  value is refused and stores nothing, as a seed is never replaced.
+  restarts as if it had stored. Create that finds a seed with its backup
+  shown draws nothing and answers with that seed, whatever count it asked
+  for, as the next boot would show its words anyway. Any other request that finds a different value
+  is refused and stores nothing, as a seed is never replaced.
 - A halt on the seed, before Wi-Fi, shows the halted screen without its
   Wi-Fi button (spec 02): setup restarts into the same halt.
 - A board with neither a seed nor Wi-Fi credentials sets up the seed,
@@ -128,7 +130,11 @@ adds to the typed path and cannot replace it.
   unless it is on (Constraints). It then takes the count's entropy, 16
   bytes or 32, from `esp_fill_random` and nothing else, never falling back
   to another source. A refusal shows why on the seed screen, and Restore
-  stays offered.
+  stays offered. With no answer within 15 s the seed screen says so. A
+  seed that comes after opens its backup screen from any seed screen but
+  a backup or the restart after one, as it is stored and an import over
+  it is refused, and a refusal that comes after replaces the seed
+  screen's line.
 - The seed is stored, its backup shown, before any of its words is drawn.
 - The backup screen shows the words, then "Written down". Its tap stores
   the backup as acknowledged and restarts. No screen shows the words
@@ -187,7 +193,8 @@ adds to the typed path and cannot replace it.
 - Every seed screen keeps the header naming the network the node runs on
   (spec 01, Screens).
 - **Seed.** That the node has no seed, and Create and Restore. A refused
-  Create's reason shows under them.
+  Create's reason, or that nothing answered within 15 s, shows under the
+  text.
 - **Backup.** The words numbered, twelve to a page in two columns of six;
   24 words page with a More button, as on the review screen. A line saying
   they are shown only this once, and "Written down" across the bottom,

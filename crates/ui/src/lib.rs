@@ -29,8 +29,8 @@ mod update;
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
 pub use boundary::{
-    Answer, Filled, Halt, NoAddress, NoJoin, NoScan, NoStore, ROOM, Readings, Report, Request,
-    Unsent,
+    Answer, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Readings, Report,
+    Request, Unsent,
 };
 pub use button::{Bar, Button};
 pub use causes::chain;

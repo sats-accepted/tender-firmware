@@ -26,6 +26,7 @@ fn tapped(model: Model, at: Point) -> Model {
                 None
                 | Some(
                     Request::Acknowledge(_)
+                    | Request::Create(_)
                     | Request::Import(_)
                     | Request::Join(_)
                     | Request::Scan

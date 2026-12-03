@@ -11,7 +11,7 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 use emlit_seed::Entropy;
 use emlit_seed::words::{Count, Letter, Letters, Live, OFFERED, Offer, Offered, Pool, Word};
 
-use crate::boundary::{Answer, NoStore, Request};
+use crate::boundary::{Answer, NoCreate, NoStore, Request};
 use crate::button::{Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
@@ -28,13 +28,32 @@ use crate::target::Target;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Seed {
     Backup(Backup),
-    Count,
+    Count(Goal),
+    /// After a count for Create, until the seed comes or the wait is given up.
+    Creating {
+        since: Time,
+        spinner: Spinner,
+    },
     Review(Review),
-    /// That the node has no seed, and Restore.
-    Start,
+    /// That the node has no seed, and why the last Create made none, if it did not.
+    Start(Option<Uncreated>),
     /// After Written down or Import, until the board restarts.
     Storing(Storing),
     Word(Typing),
+}
+
+/// What the word count is asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Goal {
+    Create,
+    Restore,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Uncreated {
+    Refused(NoCreate),
+    /// No seed within [`ANSWER_WITHIN`].
+    Unanswered,
 }
 
 /// A seed's words to back up; NVS holds it with its backup shown (spec 03).
@@ -180,7 +199,7 @@ impl Typing {
             Place::Changing { review, .. } => Seed::Review(review),
             Place::Next(mut phrase) => match phrase.words.pop() {
                 Some(_) => Seed::Word(Self::new(Place::Next(phrase))),
-                None => Seed::Count,
+                None => Seed::Count(Goal::Restore),
             },
         }
     }
@@ -264,6 +283,23 @@ pub enum Stored {
     Unanswered,
 }
 
+/// After `count` is tapped for `goal`: Create's wait and its request, or Restore's first word.
+fn counted(goal: Goal, count: Count, now: Time) -> (Seed, Option<Request>) {
+    match goal {
+        Goal::Create => {
+            let creating = Seed::Creating {
+                since: now,
+                spinner: Spinner::at(now),
+            };
+            (creating, Some(Request::Create(count)))
+        }
+        Goal::Restore => (
+            Seed::Word(Typing::new(Place::Next(Phrase::new(count)))),
+            None,
+        ),
+    }
+}
+
 impl Seed {
     pub(crate) fn bar(&self) -> Bar {
         match self {
@@ -274,7 +310,14 @@ impl Seed {
                     Bar::one(Button::Written)
                 }
             }
-            Self::Count => Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back),
+            Self::Count(_) => {
+                Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back)
+            }
+            Self::Creating { .. }
+            | Self::Storing(Storing {
+                state: Stored::Asking { .. },
+                ..
+            }) => Bar::Empty,
             Self::Review(review) => {
                 let import = live_if(review.phrase.entropy().is_some(), Button::Import);
                 if review.pages() > 1 {
@@ -283,11 +326,7 @@ impl Seed {
                     Bar::One(import)
                 }
             }
-            Self::Start => Bar::one(Button::Restore),
-            Self::Storing(Storing {
-                state: Stored::Asking { .. },
-                ..
-            }) => Bar::Empty,
+            Self::Start(_) => Bar::two(Button::Create, Button::Restore),
             Self::Storing(_) | Self::Word(_) => Bar::one(Button::Back),
         }
     }
@@ -303,20 +342,25 @@ impl Seed {
             Self::Word(typing) => offered_at(&typing.offer(), point)
                 .map(Target::Offered)
                 .or_else(|| key_at(typing.live(), point)),
-            Self::Backup(_) | Self::Count | Self::Start | Self::Storing(_) => None,
+            Self::Backup(_)
+            | Self::Count(_)
+            | Self::Creating { .. }
+            | Self::Start(_)
+            | Self::Storing(_) => None,
         }
     }
 
     /// Import asks to store the phrase's seed only once its checksum holds.
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
         let seed = match (target, self) {
-            (Target::Button(Button::Back), Self::Count) => Self::Start,
+            (Target::Button(Button::Back), Self::Count(_)) => Self::Start(None),
             (Target::Button(Button::Back), Self::Storing(Storing { before, state }))
                 if !matches!(state, Stored::Asking { .. }) =>
             {
                 before.into()
             }
             (Target::Button(Button::Back), Self::Word(typing)) => typing.back(),
+            (Target::Button(Button::Create), Self::Start(_)) => Self::Count(Goal::Create),
             (Target::Button(Button::Import), Self::Review(review)) => {
                 return match review.phrase.entropy() {
                     Some(entropy) => {
@@ -338,12 +382,12 @@ impl Seed {
                 page: (review.page + 1) % review.pages(),
                 ..review
             }),
-            (Target::Button(Button::Restore), Self::Start) => Self::Count,
-            (Target::Button(Button::TwelveWords), Self::Count) => {
-                Self::Word(Typing::new(Place::Next(Phrase::new(Count::Twelve))))
+            (Target::Button(Button::Restore), Self::Start(_)) => Self::Count(Goal::Restore),
+            (Target::Button(Button::TwelveWords), Self::Count(goal)) => {
+                return counted(goal, Count::Twelve, now);
             }
-            (Target::Button(Button::TwentyFourWords), Self::Count) => {
-                Self::Word(Typing::new(Place::Next(Phrase::new(Count::TwentyFour))))
+            (Target::Button(Button::TwentyFourWords), Self::Count(goal)) => {
+                return counted(goal, Count::TwentyFour, now);
             }
             (Target::Button(Button::Written), Self::Backup(backup)) => {
                 let request = Request::Acknowledge(backup.entropy.clone());
@@ -372,10 +416,24 @@ impl Seed {
         (seed, None)
     }
 
-    /// The seed screens once `answer` comes: a refusal to store, shown if the tap that asked
-    /// for it waits.
+    /// The seed screens once `answer` comes: a created seed's backup from any screen but a backup
+    /// or its acknowledgement's, as it is stored; Create's refusal while it waits or after its
+    /// wait was given up; a refusal to store, shown if the tap that asked for it waits.
     pub(crate) fn took(self, answer: Answer) -> Self {
         match (answer, self) {
+            (
+                Answer::Create(Ok(_)),
+                seed @ (Self::Backup(_)
+                | Self::Storing(Storing {
+                    before: Before::Backup(_),
+                    ..
+                })),
+            ) => seed,
+            (Answer::Create(Ok(entropy)), _) => Self::Backup(Backup::new(entropy)),
+            (
+                Answer::Create(Err(error)),
+                Self::Creating { .. } | Self::Start(Some(Uncreated::Unanswered)),
+            ) => Self::Start(Some(Uncreated::Refused(error))),
             (
                 Answer::Acknowledge(error),
                 Self::Storing(Storing {
@@ -400,6 +458,16 @@ impl Seed {
     /// The seed screens at `now`: the wait for the restart on its spinner's step, or given up.
     pub(crate) fn ticked(self, now: Time) -> Self {
         match self {
+            Self::Creating { since, .. } => {
+                if waiting(since, now) {
+                    Self::Creating {
+                        since,
+                        spinner: Spinner::at(now),
+                    }
+                } else {
+                    Self::Start(Some(Uncreated::Unanswered))
+                }
+            }
             Self::Storing(Storing {
                 before,
                 state: Stored::Asking { since, .. },
@@ -422,25 +490,57 @@ impl Seed {
 pub fn draw(seed: &Seed, body: Body, frame: &mut Frame) {
     match seed {
         Seed::Backup(backup) => draw_backup(backup, frame),
-        Seed::Count => {
-            title("Restore", ACCENT, frame);
-            body.paragraph("How many words has the phrase?", TEXT, SUBTITLE, frame);
-        }
-        Seed::Review(review) => draw_review(review, frame),
-        Seed::Start => {
-            title("No seed", ACCENT, frame);
+        Seed::Count(Goal::Create) => {
+            title("Create", ACCENT, frame);
             body.paragraph(
-                "This node has no seed yet. Restore one from the 12 or 24 words of its BIP 39 \
-                 phrase.",
+                "How many words should the phrase have?",
                 TEXT,
                 SUBTITLE,
                 frame,
             );
         }
+        Seed::Count(Goal::Restore) => {
+            title("Restore", ACCENT, frame);
+            body.paragraph("How many words has the phrase?", TEXT, SUBTITLE, frame);
+        }
+        Seed::Creating { spinner, .. } => {
+            title("Creating", WAIT, frame);
+            text(
+                "drawing and storing a seed",
+                BODY_FONT,
+                MUTED,
+                SUBTITLE,
+                frame,
+            );
+            spinner.draw(SPINNER, frame);
+        }
+        Seed::Review(review) => draw_review(review, frame),
+        Seed::Start(uncreated) => {
+            title("No seed", ACCENT, frame);
+            body.paragraph(
+                "This node has no seed yet. Create one, or restore one from the 12 or 24 words \
+                 of its BIP 39 phrase.",
+                TEXT,
+                SUBTITLE,
+                frame,
+            );
+            let why = uncreated.as_ref().map(|uncreated| match uncreated {
+                Uncreated::Refused(error) => chain(error),
+                Uncreated::Unanswered => {
+                    format!("no answer from the board in {} s", ANSWER_WITHIN.as_secs())
+                }
+            });
+            if let Some(why) = why {
+                body.paragraph(&why, BAD, REFUSAL, frame);
+            }
+        }
         Seed::Storing(storing) => draw_storing(&storing.state, body, frame),
         Seed::Word(typing) => draw_word(typing, frame),
     }
 }
+
+/// Under the seed screen's three lines, why Create made no seed.
+const REFUSAL: i32 = SUBTITLE + 4 * LINE_HEIGHT;
 
 fn draw_storing(state: &Stored, body: Body, frame: &mut Frame) {
     match state {
@@ -746,7 +846,7 @@ mod tests {
     }
 
     fn restored(words: &str, count: Button) -> Seed {
-        let start = tap(tap(Seed::Start, Button::Restore.into()), count.into());
+        let start = tap(tap(Seed::Start(None), Button::Restore.into()), count.into());
         words.split(' ').fold(start, typed)
     }
 
@@ -757,9 +857,12 @@ mod tests {
     fn typing(seed: &Seed) -> Option<&Typing> {
         match seed {
             Seed::Word(typing) => Some(typing),
-            Seed::Backup(_) | Seed::Count | Seed::Review(_) | Seed::Start | Seed::Storing(_) => {
-                None
-            }
+            Seed::Backup(_)
+            | Seed::Count(_)
+            | Seed::Creating { .. }
+            | Seed::Review(_)
+            | Seed::Start(_)
+            | Seed::Storing(_) => None,
         }
     }
 
@@ -772,9 +875,9 @@ mod tests {
 
     #[test]
     fn restore_asks_for_the_count_then_word_1_of_it() {
-        let count = tap(Seed::Start, Button::Restore.into());
-        assert_eq!(count, Seed::Count);
-        assert_eq!(tap(count.clone(), Button::Back.into()), Seed::Start);
+        let count = tap(Seed::Start(None), Button::Restore.into());
+        assert_eq!(count, Seed::Count(Goal::Restore));
+        assert_eq!(tap(count.clone(), Button::Back.into()), Seed::Start(None));
         let word = tap(count, Button::TwentyFourWords.into());
         assert_eq!(
             typing(&word).map(|typing| (typing.place.at(), typing.place.phrase().count)),
@@ -795,7 +898,7 @@ mod tests {
     #[test]
     fn a_word_is_never_taken_until_its_offered_button_is_tapped() {
         let word = tap(
-            tap(Seed::Start, Button::Restore.into()),
+            tap(Seed::Start(None), Button::Restore.into()),
             Button::TwelveWords.into(),
         );
         let typed = "zoo"
@@ -814,7 +917,7 @@ mod tests {
     #[test]
     fn a_dead_letter_types_nothing() {
         let word = tap(
-            tap(Seed::Start, Button::Restore.into()),
+            tap(Seed::Start(None), Button::Restore.into()),
             Button::TwelveWords.into(),
         );
         let after = letter('x').map_or(word.clone(), |x| tap(word.clone(), Target::Letter(x)));
@@ -825,7 +928,7 @@ mod tests {
     fn back_retypes_the_previous_word_and_from_word_1_returns_to_the_count() {
         let two = typed(
             tap(
-                tap(Seed::Start, Button::Restore.into()),
+                tap(Seed::Start(None), Button::Restore.into()),
                 Button::TwelveWords.into(),
             ),
             "abandon",
@@ -839,7 +942,7 @@ mod tests {
             )),
             Some((0, 0, true))
         );
-        assert_eq!(tap(back, Button::Back.into()), Seed::Count);
+        assert_eq!(tap(back, Button::Back.into()), Seed::Count(Goal::Restore));
     }
 
     #[test]
@@ -861,7 +964,7 @@ mod tests {
         let words: Vec<&str> = ZEROS_12.split(' ').collect();
         let last = words[..11].iter().fold(
             tap(
-                tap(Seed::Start, Button::Restore.into()),
+                tap(Seed::Start(None), Button::Restore.into()),
                 Button::TwelveWords.into(),
             ),
             |seed, word| typed(seed, word),
@@ -891,6 +994,55 @@ mod tests {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn create_asks_for_the_count_then_asks_to_create_a_seed_of_it() {
+        let count = tap(Seed::Start(None), Button::Create.into());
+        assert_eq!(count, Seed::Count(Goal::Create));
+        let (creating, request) = count.tapped(Button::TwentyFourWords.into(), NOW);
+        assert_eq!(request, Some(Request::Create(Count::TwentyFour)));
+        assert_eq!(creating.bar(), Bar::Empty);
+    }
+
+    #[test]
+    fn a_created_seed_opens_its_backup_and_a_refusal_shows_on_the_seed_screen() {
+        let (creating, _) =
+            tap(Seed::Start(None), Button::Create.into()).tapped(Button::TwelveWords.into(), NOW);
+        let created = Entropy::Twelve([0; 16]);
+        assert_eq!(
+            creating.clone().took(Answer::Create(Ok(created.clone()))),
+            Seed::Backup(Backup::new(created))
+        );
+        let off = NoCreate::Off {
+            reason: "Timer reads 0".to_owned(),
+        };
+        let refused = creating.took(Answer::Create(Err(off.clone())));
+        assert_eq!(refused, Seed::Start(Some(Uncreated::Refused(off))));
+        assert_eq!(refused.bar(), Bar::two(Button::Create, Button::Restore));
+    }
+
+    #[test]
+    fn a_create_unanswered_for_15_s_is_given_up_on_and_a_late_answer_still_shows() {
+        let (creating, _) =
+            tap(Seed::Start(None), Button::Create.into()).tapped(Button::TwelveWords.into(), NOW);
+        let unanswered = creating.ticked(Time(NOW.0 + ANSWER_WITHIN));
+        assert_eq!(unanswered, Seed::Start(Some(Uncreated::Unanswered)));
+        let created = Entropy::Twelve([0; 16]);
+        let importing = restored(ZEROS_12, Button::TwelveWords)
+            .tapped(Button::Import.into(), NOW)
+            .0;
+        assert_eq!(
+            importing.took(Answer::Create(Ok(created.clone()))),
+            Seed::Backup(Backup::new(created))
+        );
+        let off = NoCreate::Off {
+            reason: "Timer reads 0".to_owned(),
+        };
+        assert_eq!(
+            unanswered.took(Answer::Create(Err(off.clone()))),
+            Seed::Start(Some(Uncreated::Refused(off)))
+        );
     }
 
     #[test]

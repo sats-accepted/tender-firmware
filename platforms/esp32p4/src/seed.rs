@@ -1,16 +1,17 @@
-//! Spec 03: the seed NVS keeps, and the boot's side of seed setup, the imports and
-//! acknowledgements it stores.
+//! Spec 03: the seed NVS keeps, and the boot's side of seed setup, the seeds it creates and the
+//! imports and acknowledgements it stores.
 
 use core::ffi::CStr;
 
 use emlit_esp32p4::ui::{Backer, Stopped};
+use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
-use emlit_ui::{Answer, NoAddress, NoJoin, NoScan, NoStore, Request, Unsent, chain};
+use emlit_ui::{Answer, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request, Unsent, chain};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 
-use crate::nvs;
+use crate::{entropy, nvs};
 
 /// The NVS key of the seed in slot 0.
 pub const KEY: &CStr = c"seed0";
@@ -63,6 +64,7 @@ pub fn wait(
             Request::Address => Answer::Address(Err(NoAddress::Node {
                 reason: "the node has not started: the boot waits on seed setup".to_owned(),
             })),
+            Request::Create(count) => Answer::Create(create(namespace, count)),
             Request::Import(entropy) => {
                 Answer::Import(store(namespace, entropy, Over::Empty, &zero))
             }
@@ -74,6 +76,62 @@ pub fn wait(
             log::warn!("answering the UI: {error}");
         }
     }
+}
+
+/// Draws a seed of `count` words once the RNG's entropy source reads on, stores it with its
+/// backup shown, and answers with it; a slot already holding a shown seed answers with that one,
+/// whatever `count`, as the next boot would show it.
+fn create(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCreate> {
+    match read(namespace) {
+        Err(error) => {
+            return Err(NoCreate::Read {
+                reason: chain(&error),
+            });
+        }
+        Ok(Some(Stored {
+            backup: Backup::Shown,
+            entropy,
+        })) => {
+            log::info!("a seed is already stored with its backup shown; showing it");
+            return Ok(entropy);
+        }
+        Ok(Some(_)) => {
+            log::warn!("refusing to create a seed over another");
+            return Err(NoCreate::Stored);
+        }
+        Ok(None) => {}
+    }
+    entropy::check().map_err(|off| NoCreate::Off {
+        reason: off.to_string(),
+    })?;
+    let entropy = match count {
+        Count::Twelve => Entropy::Twelve(draw()),
+        Count::TwentyFour => Entropy::TwentyFour(draw()),
+    };
+    log::info!(
+        "storing a new seed of {} words, backup shown",
+        entropy.words()
+    );
+    let stored = Stored {
+        backup: Backup::Shown,
+        entropy,
+    };
+    nvs::put(namespace, KEY, &Vec::from(&stored)).map_err(|error| NoCreate::Store {
+        reason: format!("writing the seed to NVS: {error}"),
+    })?;
+    Ok(stored.entropy)
+}
+
+/// `N` bytes from the RNG alone, never another source (spec 03, Generating).
+fn draw<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    // SAFETY: `bytes` is valid for writes of `N` bytes, the length passed (ESP-IDF v5.5.2
+    // `components/esp_hw_support/include/esp_random.h:43`).
+    #[allow(unsafe_code)]
+    unsafe {
+        esp_idf_svc::sys::esp_fill_random(bytes.as_mut_ptr().cast(), N);
+    }
+    bytes
 }
 
 /// What the slot must hold for a store to write: nothing for an import, the same entropy with

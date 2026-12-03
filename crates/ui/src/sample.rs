@@ -9,7 +9,9 @@ use crate::address::Address;
 use crate::amount::Sats;
 use emlit_seed::words::Letter;
 
-use crate::boundary::{Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, Readings, Report};
+use crate::boundary::{
+    Answer, Filled, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Readings, Report,
+};
 use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time};
@@ -31,7 +33,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 39] {
+pub fn samples() -> [Sample; 42] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -163,6 +165,21 @@ pub fn samples() -> [Sample; 39] {
             halted().tapped(Button::Wifi, NOW).0,
         ),
         named("seed-start", restoring(&[], &[])),
+        named("seed-create-count", restoring(&[Button::Create], &[])),
+        named(
+            "seed-creating",
+            restoring(&[Button::Create, Button::TwelveWords], &[]),
+        ),
+        named(
+            "seed-create-refused",
+            restoring(&[Button::Create, Button::TwelveWords], &[]).answered(Answer::Create(Err(
+                NoCreate::Off {
+                    reason: "the RNG's SAR ADC entropy source is off: Sar1Digital reads 0, Timer \
+                             reads 0"
+                        .to_owned(),
+                },
+            ))),
+        ),
         named("seed-count", restoring(&[Button::Restore], &[])),
         named("seed-word", restoring(&TWELVE, &[letters("ab")])),
         named("seed-word-offered", restoring(&TWELVE, &[letters("abs")])),
@@ -244,7 +261,7 @@ fn backup(entropy: Entropy) -> Model {
 fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
         network: NETWORK,
-        phase: Phase::Seed(Seed::Start),
+        phase: Phase::Seed(Seed::Start(None)),
     };
     buttons
         .iter()

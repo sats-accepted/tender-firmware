@@ -15,8 +15,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use emlit_boot::{Deadline, Next, Phase, Reset};
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, Filled, Halt, NoAddress, NoJoin, NoScan, NoStore, ROOM, Report, Request, Step, Unsent,
-    chain,
+    Answer, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report, Request,
+    Step, Unsent, chain,
 };
 use emlit_wifi::{Credentials, Proof, Setup, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -731,6 +731,12 @@ fn serve(
             .try_send(())
             .err()
             .map(|error| Answer::Address(Err(NoAddress::Unsent(ui::unsent(&error))))),
+        Request::Create(_) => {
+            log::warn!(
+                "ignoring a seed's creation while the node runs: only seed setup asks for one"
+            );
+            None
+        }
         Request::Import(_) => {
             log::warn!("ignoring a seed import while the node runs: only seed setup asks for one");
             None
@@ -769,6 +775,7 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
         let answer = match request {
             Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(Unsent::Closed)),
             Request::Address => Answer::Address(Err(NoAddress::Unsent(Unsent::Closed))),
+            Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(Unsent::Closed))),
             Request::Import(_) => Answer::Import(NoStore::Unsent(Unsent::Closed)),
             Request::Join(_) => Answer::Join(NoJoin::Unsent(Unsent::Closed)),
             Request::Scan => Answer::Scan(Err(NoScan::Unsent(Unsent::Closed))),

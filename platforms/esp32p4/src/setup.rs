@@ -3,7 +3,7 @@
 use core::ffi::CStr;
 
 use emlit_esp32p4::ui::{Backer, Stopped};
-use emlit_ui::{Answer, NoAddress, NoJoin, NoScan, NoStore, Request, Unsent};
+use emlit_ui::{Answer, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request, Unsent};
 use emlit_wifi::{AccessPoint, Auth, Credentials, Proof, SCAN_MAX, Scan, Setup, Stored};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
@@ -119,6 +119,7 @@ pub fn wait(
             Request::Address => Answer::Address(Err(NoAddress::Node {
                 reason: "the node has not started: the boot waits on setup".to_owned(),
             })),
+            Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(Unsent::Closed))),
             Request::Import(_) => Answer::Import(NoStore::Unsent(Unsent::Closed)),
             Request::Join(credentials) => join(nvs, credentials, proven, &zero),
             Request::Scan => Answer::Scan(scan(wifi)),
