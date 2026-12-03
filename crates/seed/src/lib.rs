@@ -1,5 +1,7 @@
 //! Spec 03, The stored seed: a seed's entropy and the one value NVS keeps it in.
 
+pub mod words;
+
 use core::fmt;
 
 pub const VERSION: u8 = 1;

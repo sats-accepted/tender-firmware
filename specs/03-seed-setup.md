@@ -302,8 +302,9 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   BIP 39's `english.txt`, each unique by its first 4 letters. No word
   begins with `x`. The most words sharing one first letter is 250, two
   letters 48, three 13. On average 3.12 letters, at most 4, leave 4 or
-  fewer matches. Six words are the start of more than four others:
-  `act` (5 words), `can` (8), `car` (7), `cat` (5), `man` (6), `win` (7).
+  fewer matches. Six words leave more than four matches when typed in
+  full, themselves included: `act` (5 words), `can` (8), `car` (7), `cat`
+  (5), `man` (6), `win` (7).
   Checked 2026-12-03: bip39 3.0.0 and 2.2.2 `src/language/english.rs`,
   `src/language/mod.rs:240`; counted over the list.
 - bip39 3.0.0's `Mnemonic` prints only its language through `Debug` and

@@ -9,4 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+bip39 = { version = "3.0.0", default-features = false }
+bitcoin_hashes = { version = "0.14", default-features = false }
 thiserror = "2"

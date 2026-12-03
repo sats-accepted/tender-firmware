@@ -841,6 +841,8 @@ dependencies = [
 name = "emlit-seed"
 version = "0.0.1"
 dependencies = [
+ "bip39 3.0.0",
+ "bitcoin_hashes",
  "thiserror 2.0.21",
 ]
 

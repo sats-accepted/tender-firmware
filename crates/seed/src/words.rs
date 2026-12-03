@@ -1,0 +1,526 @@
+//! Spec 03, Importing: matching typed letters against BIP 39's English list, the letters that
+//! continue a word, the last word's checksum-valid candidates, and a phrase's entropy.
+
+use core::fmt;
+
+use bip39::Language;
+use bitcoin_hashes::{Hash, sha256};
+
+use crate::{Entropy, TWELVE, TWENTY_FOUR};
+
+/// Words in BIP 39's list (spec 03, Evidence).
+pub const LIST: usize = 2048;
+/// Letters in the list's longest word (spec 03, Evidence).
+pub const LONGEST: usize = 8;
+/// The most words a word screen offers (spec 03, Importing).
+pub const OFFERED: usize = 4;
+/// Bits of the list's position each word carries.
+const WORD_BITS: usize = 11;
+
+fn list() -> &'static [&'static str; LIST] {
+    Language::English.word_list()
+}
+
+/// A word of BIP 39's English list, by its position there. `Debug` hides which.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Word(u16);
+
+impl Word {
+    pub fn text(self) -> &'static str {
+        list()[usize::from(self.0)]
+    }
+
+    fn all() -> impl Iterator<Item = Self> {
+        (0..LIST).filter_map(|index| u16::try_from(index).ok().map(Self))
+    }
+}
+
+impl fmt::Debug for Word {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Word(..)")
+    }
+}
+
+/// A phrase's length in words.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Count {
+    Twelve,
+    TwentyFour,
+}
+
+impl Count {
+    pub const fn words(self) -> usize {
+        match self {
+            Self::Twelve => 12,
+            Self::TwentyFour => 24,
+        }
+    }
+
+    const fn entropy_bytes(self) -> usize {
+        match self {
+            Self::Twelve => TWELVE,
+            Self::TwentyFour => TWENTY_FOUR,
+        }
+    }
+
+    /// BIP 39's CS = ENT / 32.
+    const fn checksum_bits(self) -> usize {
+        self.entropy_bytes() * 8 / 32
+    }
+}
+
+/// A lowercase letter a to z. `Debug` hides which.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Letter(u8);
+
+impl Letter {
+    pub fn all() -> impl Iterator<Item = Self> {
+        (b'a'..=b'z').map(Self)
+    }
+
+    pub fn char(self) -> char {
+        char::from(self.0)
+    }
+
+    const fn bit(self) -> u32 {
+        1 << (self.0 - b'a')
+    }
+}
+
+impl fmt::Debug for Letter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Letter(..)")
+    }
+}
+
+/// The letters typed for one word: at most [`LONGEST`], each a to z. `Debug` shows their count
+/// only.
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct Letters {
+    bytes: [u8; LONGEST],
+    len: usize,
+}
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("a word holds at most {LONGEST} letters")]
+pub struct Full;
+
+impl Letters {
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn push(&mut self, letter: Letter) -> Result<(), Full> {
+        let slot = self.bytes.get_mut(self.len).ok_or(Full)?;
+        *slot = letter.0;
+        self.len += 1;
+        Ok(())
+    }
+
+    pub fn pop(&mut self) {
+        if let Some(len) = self.len.checked_sub(1) {
+            self.bytes[len] = 0;
+            self.len = len;
+        }
+    }
+}
+
+impl fmt::Debug for Letters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Letters({})", self.len)
+    }
+}
+
+/// The letters that continue some word of a pool after the letters typed.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Live(u32);
+
+impl Live {
+    pub const fn contains(self, letter: Letter) -> bool {
+        self.0 & letter.bit() != 0
+    }
+}
+
+impl fmt::Debug for Live {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Live({} letters)", self.0.count_ones())
+    }
+}
+
+/// The words a word screen offers: at most [`OFFERED`], in list order, the rest `None`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Offered([Option<Word>; OFFERED]);
+
+impl Offered {
+    pub fn iter(&self) -> impl Iterator<Item = Word> + '_ {
+        self.0.iter().flatten().copied()
+    }
+}
+
+impl fmt::Debug for Offered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Offered({} words)", self.iter().count())
+    }
+}
+
+/// What a word screen shows for the letters typed (spec 03, Importing).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Offer {
+    /// More words match than it offers, and the letters are not a word of their own.
+    Count(usize),
+    Words(Offered),
+}
+
+/// The words a word screen matches against. `Debug` shows how many only.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Pool(Kind);
+
+#[derive(Clone, Eq, PartialEq)]
+enum Kind {
+    All,
+    /// The last word's checksum-valid candidates, in list order: 128 for 12 words, 8 for 24.
+    Last(Vec<Word>),
+}
+
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{earlier} words come before the last, not 11 or 23")]
+pub struct Earlier {
+    pub earlier: usize,
+}
+
+impl Pool {
+    pub const ALL: Self = Self(Kind::All);
+
+    /// The candidates for the word after `earlier`, the phrase's 11 or 23 others.
+    pub fn last(earlier: &[Word]) -> Result<Self, Earlier> {
+        let count = match earlier.len() {
+            11 => Count::Twelve,
+            23 => Count::TwentyFour,
+            n => return Err(Earlier { earlier: n }),
+        };
+        let taken = WORD_BITS * earlier.len();
+        let free = count.entropy_bytes() * 8 - taken;
+        let mut base = [0; TWENTY_FOUR];
+        pack(0, bits(earlier), &mut base);
+        let candidates = (0..1_u16 << free)
+            .map(|tail| {
+                let mut bytes = base;
+                pack(taken, word_bits(tail, free), &mut bytes);
+                let checksum = checksum(&bytes[..count.entropy_bytes()], count);
+                Word((tail << count.checksum_bits()) | checksum)
+            })
+            .collect();
+        Ok(Self(Kind::Last(candidates)))
+    }
+
+    fn words(&self) -> impl Iterator<Item = Word> + '_ {
+        Word::all().filter(move |word| match &self.0 {
+            Kind::All => true,
+            Kind::Last(words) => words.binary_search(word).is_ok(),
+        })
+    }
+
+    pub fn matching<'a>(&'a self, letters: &'a Letters) -> impl Iterator<Item = Word> + 'a {
+        self.words()
+            .filter(move |word| word.text().starts_with(letters.as_str()))
+    }
+
+    pub fn live(&self, letters: &Letters) -> Live {
+        Live(
+            self.matching(letters)
+                .filter_map(|word| word.text().as_bytes().get(letters.len).copied())
+                .fold(0, |live, byte| live | Letter(byte).bit()),
+        )
+    }
+
+    pub fn offer(&self, letters: &Letters) -> Offer {
+        let mut offered = [None; OFFERED];
+        let count = self.matching(letters).fold(0, |count, word| {
+            if let Some(slot) = offered.get_mut(count) {
+                *slot = Some(word);
+            }
+            count + 1
+        });
+        if count <= OFFERED {
+            return Offer::Words(Offered(offered));
+        }
+        match self
+            .matching(letters)
+            .find(|word| word.text() == letters.as_str())
+        {
+            Some(word) => Offer::Words(Offered(core::array::from_fn(|at| {
+                (at == 0).then_some(word)
+            }))),
+            None => Offer::Count(count),
+        }
+    }
+}
+
+impl fmt::Debug for Pool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Kind::All => f.write_str("Pool(all)"),
+            Kind::Last(words) => write!(f, "Pool({} words)", words.len()),
+        }
+    }
+}
+
+/// A phrase whose checksum does not hold, or whose length is neither 12 nor 24.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Phrase {
+    #[error("the phrase's checksum does not hold: a word is wrong")]
+    Checksum,
+    #[error("the phrase is {words} words, not 12 or 24")]
+    Length { words: usize },
+}
+
+impl TryFrom<&[Word]> for Entropy {
+    type Error = Phrase;
+
+    fn try_from(words: &[Word]) -> Result<Self, Self::Error> {
+        match words.len() {
+            12 => {
+                let mut bytes = [0; TWELVE + 1];
+                pack(0, bits(words), &mut bytes);
+                let [entropy @ .., written] = bytes;
+                verify(&entropy, written, Count::Twelve).map(|()| Self::Twelve(entropy))
+            }
+            24 => {
+                let mut bytes = [0; TWENTY_FOUR + 1];
+                pack(0, bits(words), &mut bytes);
+                let [entropy @ .., written] = bytes;
+                verify(&entropy, written, Count::TwentyFour).map(|()| Self::TwentyFour(entropy))
+            }
+            n => Err(Phrase::Length { words: n }),
+        }
+    }
+}
+
+/// Whether `written`, the byte after the entropy, starts with the entropy's checksum.
+fn verify(entropy: &[u8], written: u8, count: Count) -> Result<(), Phrase> {
+    (u16::from(written >> (8 - count.checksum_bits())) == checksum(entropy, count))
+        .then_some(())
+        .ok_or(Phrase::Checksum)
+}
+
+/// Each word's 11 bits of list position, most significant first.
+fn bits(words: &[Word]) -> impl Iterator<Item = bool> + '_ {
+    words.iter().flat_map(|word| word_bits(word.0, WORD_BITS))
+}
+
+/// The low `bits` bits of `value`, most significant first.
+fn word_bits(value: u16, bits: usize) -> impl Iterator<Item = bool> {
+    (0..bits).rev().map(move |bit| value >> bit & 1 == 1)
+}
+
+/// Sets the bits that are set, most significant first, from bit `start` of `bytes`.
+fn pack(start: usize, bits: impl Iterator<Item = bool>, bytes: &mut [u8]) {
+    bits.enumerate()
+        .filter(|&(_, set)| set)
+        .for_each(|(at, _)| {
+            let at = start + at;
+            if let Some(byte) = bytes.get_mut(at / 8) {
+                *byte |= 0x80 >> (at % 8);
+            }
+        });
+}
+
+/// BIP 39's checksum: the first ENT / 32 bits of the entropy's SHA-256.
+fn checksum(entropy: &[u8], count: Count) -> u16 {
+    let first = sha256::Hash::hash(entropy).to_byte_array()[0];
+    u16::from(first >> (8 - count.checksum_bits()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(text: &str) -> Option<Word> {
+        Word::all().find(|word| word.text() == text)
+    }
+
+    /// Empty if any word is not in the list, so a typo fails the test that uses it.
+    fn phrase(text: &str) -> Vec<Word> {
+        text.split(' ')
+            .map(word)
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
+
+    fn letters(text: &str) -> Letters {
+        let mut letters = Letters::default();
+        text.bytes()
+            .for_each(|byte| letters.push(Letter(byte)).unwrap_or_default());
+        letters
+    }
+
+    fn texts(offer: &Offer) -> Vec<&'static str> {
+        match offer {
+            Offer::Count(_) => Vec::new(),
+            Offer::Words(offered) => offered.iter().map(Word::text).collect(),
+        }
+    }
+
+    fn candidates(pool: &Result<Pool, Earlier>) -> &[Word] {
+        match pool {
+            Ok(Pool(Kind::Last(words))) => words,
+            Ok(Pool(Kind::All)) | Err(_) => &[],
+        }
+    }
+
+    /// BIP 39's published English test vectors, never a real seed (spec 03, Secrets).
+    const ZEROS_12: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                            abandon abandon abandon about";
+    const SEVENS_12: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+    const ZEROS_24: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                            abandon abandon abandon abandon abandon abandon abandon abandon \
+                            abandon abandon abandon abandon abandon abandon abandon art";
+
+    #[test]
+    fn a_phrase_whose_checksum_holds_gives_its_entropy() {
+        assert_eq!(
+            Entropy::try_from(phrase(ZEROS_12).as_slice()),
+            Ok(Entropy::Twelve([0; TWELVE]))
+        );
+        assert_eq!(
+            Entropy::try_from(phrase(SEVENS_12).as_slice()),
+            Ok(Entropy::Twelve([0x7f; TWELVE]))
+        );
+        assert_eq!(
+            Entropy::try_from(phrase(ZEROS_24).as_slice()),
+            Ok(Entropy::TwentyFour([0; TWENTY_FOUR]))
+        );
+    }
+
+    #[test]
+    fn a_phrase_with_a_wrong_word_or_count_is_refused() {
+        let wrong = phrase(&ZEROS_12.replacen("abandon", "ability", 1));
+        assert_eq!(wrong.len(), 12);
+        assert_eq!(Entropy::try_from(wrong.as_slice()), Err(Phrase::Checksum));
+        assert_eq!(
+            Entropy::try_from(&phrase(ZEROS_12)[..11]),
+            Err(Phrase::Length { words: 11 })
+        );
+    }
+
+    #[test]
+    fn the_last_word_has_128_candidates_of_12_and_8_of_24_the_written_one_among_them() {
+        for (text, count) in [(ZEROS_12, 128), (SEVENS_12, 128), (ZEROS_24, 8)] {
+            let words = phrase(text);
+            let (earlier, last) = words.split_at(words.len() - 1);
+            let pool = Pool::last(earlier);
+            let candidates = candidates(&pool);
+            assert_eq!(candidates.len(), count);
+            assert!(last.iter().all(|last| candidates.contains(last)));
+            assert!(candidates.is_sorted());
+            assert!(candidates.iter().all(|candidate| {
+                let full = [earlier, &[*candidate]].concat();
+                Entropy::try_from(full.as_slice()).is_ok()
+            }));
+        }
+    }
+
+    #[test]
+    fn the_last_words_pool_needs_11_or_23_earlier_words() {
+        assert_eq!(Pool::last(&phrase(ZEROS_12)), Err(Earlier { earlier: 12 }));
+    }
+
+    #[test]
+    fn four_or_fewer_matches_are_offered_in_list_order() {
+        assert_eq!(texts(&Pool::ALL.offer(&letters("zo"))), ["zone", "zoo"]);
+        assert_eq!(
+            texts(&Pool::ALL.offer(&letters("abs"))),
+            ["absent", "absorb", "abstract", "absurd"]
+        );
+    }
+
+    #[test]
+    fn more_matches_show_their_count_unless_the_letters_are_a_word() {
+        assert_eq!(Pool::ALL.offer(&Letters::default()), Offer::Count(LIST));
+        assert_eq!(Pool::ALL.offer(&letters("ab")), Offer::Count(10));
+        assert_eq!(texts(&Pool::ALL.offer(&letters("can"))), ["can"]);
+        assert_eq!(texts(&Pool::ALL.offer(&letters("act"))), ["act"]);
+    }
+
+    #[test]
+    fn only_letters_that_continue_a_word_are_live() {
+        let live = |text: &str| -> String {
+            let live = Pool::ALL.live(&letters(text));
+            Letter::all()
+                .filter(|&letter| live.contains(letter))
+                .map(Letter::char)
+                .collect()
+        };
+        assert_eq!(live(""), "abcdefghijklmnopqrstuvwyz");
+        assert_eq!(live("zo"), "no");
+        assert_eq!(live("zoo"), "");
+    }
+
+    #[test]
+    fn the_last_words_live_letters_come_from_its_candidates_only() {
+        let words = phrase(ZEROS_24);
+        let pool = Pool::last(&words[..23]);
+        let live = pool
+            .as_ref()
+            .map_or(Live(0), |pool| pool.live(&Letters::default()));
+        let starts: String = Letter::all()
+            .filter(|&letter| live.contains(letter))
+            .map(Letter::char)
+            .collect();
+        let mut firsts: Vec<char> = candidates(&pool)
+            .iter()
+            .filter_map(|word| word.text().chars().next())
+            .collect();
+        firsts.dedup();
+        assert_eq!(starts, firsts.into_iter().collect::<String>());
+    }
+
+    #[test]
+    fn four_letters_identify_every_word() {
+        assert!(Word::all().all(|word| {
+            let text = word.text();
+            let prefix = letters(text.get(..4).unwrap_or(text));
+            Pool::ALL.matching(&prefix).count() == 1 || text.len() < 4
+        }));
+    }
+
+    #[test]
+    fn letters_hold_at_most_the_longest_word() {
+        let mut letters = letters("abcdefgh");
+        assert_eq!(letters.push(Letter(b'a')), Err(Full));
+        letters.pop();
+        assert_eq!(letters.as_str(), "abcdefg");
+    }
+
+    #[test]
+    fn letters_and_offers_equal_by_what_they_hold() {
+        let mut typed = letters("ab");
+        typed.pop();
+        assert_eq!(typed, letters("a"));
+        let alone = Pool::ALL.offer(&letters("can"));
+        let only = Offer::Words(Offered(core::array::from_fn(|at| {
+            (at == 0).then(|| word("can")).flatten()
+        })));
+        assert_eq!(alone, only);
+    }
+
+    #[test]
+    fn debug_shows_no_word_and_no_letter() {
+        let shown = format!(
+            "{:?} {:?} {:?} {:?}",
+            word("zoo"),
+            letters("zo"),
+            Pool::ALL.offer(&letters("zo")),
+            Pool::ALL.live(&letters("zo"))
+        );
+        assert_eq!(
+            shown,
+            "Some(Word(..)) Letters(2) Words(Offered(2 words)) Live(2 letters)"
+        );
+    }
+}
