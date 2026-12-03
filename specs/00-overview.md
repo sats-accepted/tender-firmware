@@ -95,6 +95,12 @@ nothing and would make desktop and device measurements incomparable.
   written before it, and is durable once the server acknowledges it; until
   then LDK keeps the channel frozen and sends nothing that depends on the
   update.
+- The node sets every channel peer a `to_self_delay` of 2016 blocks, about
+  two weeks, where LDK's default is 144, about a day: after a revoked
+  commitment confirms, the node has that long to come online and take the
+  peer's output (Boundaries). An offline board is the normal case, and
+  nothing else watches for the node. 2016 is the most an LDK peer accepts by
+  default, a limit LDK says lnd shares (Evidence).
 - The device reaches the network through the C6, on 2.4 GHz Wi-Fi only, with
   credentials entered on its screen and kept in NVS (spec 02).
 - The firmware runs on chip revision v1.x; an image for v3.x is a separate
@@ -162,11 +168,11 @@ everything, so the server, or anyone on that network, can hide or delay a
 transaction, its confirmation or a block, and can drop what the node
 broadcasts. A revoked commitment the peer broadcasts is such a transaction: the
 node can take the peer's output of it at once, but once that output's delay
-runs out, the `to_self_delay` the node set for its peer counted from the
-commitment's confirmation, the peer can spend it first. A hidden block or
-confirmation also costs HTLCs: one the node was offered and holds the preimage
-for must be claimed on-chain before the peer can time it out at its
-`cltv_expiry`, and one the node offered must be timed out on-chain before it
+runs out, the `to_self_delay` the node set for its peer (Behavior) counted
+from the commitment's confirmation, the peer can spend it first. A hidden
+block or confirmation also costs HTLCs: one the node was offered and holds
+the preimage for must be claimed on-chain before the peer can time it out at
+its `cltv_expiry`, and one the node offered must be timed out on-chain before it
 can fail back the incoming HTLC it forwarded, which must happen before that one
 expires (Evidence; the last deadline inferred). The server also learns, tied to
 the node's network address, every script the node watches (each address the
@@ -800,6 +806,16 @@ Once the node runs, a dropped link is rejoined without a restart.
   `components/lwip/lwip/src/include/lwip/sockets.h`; ldk-node `Cargo.toml`
   (fork 6c0cd1a); bdk_electrum 0.24.1 `Cargo.toml`; rust-lightning
   `lightning-transaction-sync/Cargo.toml` (fork 3ec4cc1).
+- LDK sets a peer's `to_self_delay` to `our_to_self_delay` on channels it
+  opens and accepts, by default
+  `BREAKDOWN_TIMEOUT` = `6 * 24` blocks, and by default refuses a channel
+  whose peer asks it for more than `MAX_LOCAL_BREAKDOWN_TIMEOUT` =
+  `2 * 6 * 24 * 7` blocks, which "matches the maximum required amount in lnd
+  as of March 2021". ldk-node changes neither and offers no setting for them.
+  Checked 2026-12-03: rust-lightning `lightning/src/ln/channel.rs:4157`,
+  `:4633`, `lightning/src/ln/channelmanager.rs:3209`, `:3212`,
+  `lightning/src/util/config.rs:265`, `:409` (fork 3ec4cc1); ldk-node
+  `src/config.rs:564` to `:585` (fork 6c0cd1a).
 - BOLT 2, The `open_channel` Message: "`to_self_delay` is the number of blocks
   that the other node's to-self outputs must be delayed, using
   `OP_CHECKSEQUENCEVERIFY` delays; this is how long it will have to wait in
