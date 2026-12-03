@@ -123,14 +123,15 @@ adds to the typed path and cannot replace it.
 
 ### Generating
 
-- Create first reads back the RNG's SAR ADC entropy source and refuses to
-  generate unless it is on (Constraints). It then takes 16 bytes from
-  `esp_fill_random` and nothing else, never falling back to another
-  source. A refusal shows why on the seed screen, and Restore stays
-  offered.
+- Create asks first for the word count, 12 or 24, as Restore does. It
+  then reads back the RNG's SAR ADC entropy source and refuses to generate
+  unless it is on (Constraints). It then takes the count's entropy, 16
+  bytes or 32, from `esp_fill_random` and nothing else, never falling back
+  to another source. A refusal shows why on the seed screen, and Restore
+  stays offered.
 - The seed is stored, its backup shown, before any of its words is drawn.
-- The backup screen shows the 12 words, then "I wrote them down". Its tap
-  stores the backup as acknowledged and restarts. No screen shows the words
+- The backup screen shows the words, then "Written down". Its tap stores
+  the backup as acknowledged and restarts. No screen shows the words
   after that.
 - A reset before the tap leaves the backup shown, so the next boot shows
   the same words again. The node never starts on a seed whose backup is
@@ -187,10 +188,12 @@ adds to the typed path and cannot replace it.
   (spec 01, Screens).
 - **Seed.** That the node has no seed, and Create and Restore. A refused
   Create's reason shows under them.
-- **Backup.** The 12 words in two columns of six, numbered 1 to 6 and 7 to
-  12, a line saying they are shown only this once, and "I wrote them down"
-  across the bottom.
-- **Word count.** 12 words and 24 words, and Back to the seed screen.
+- **Backup.** The words numbered, twelve to a page in two columns of six;
+  24 words page with a More button, as on the review screen. A line saying
+  they are shown only this once, and "Written down" across the bottom,
+  beside More with 24 words.
+- **Word count.** 12 words and 24 words, and Back to the seed screen,
+  after Create as after Restore.
 - **Word.** "Word n of N" as the title, the letters typed, the offered words
   as up to four buttons in two rows of two, the keyboard under them, and
   Back across the bottom.
