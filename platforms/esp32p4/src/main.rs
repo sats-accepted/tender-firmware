@@ -2,6 +2,8 @@
 
 mod entropy;
 mod node;
+mod nvs;
+mod seed;
 mod setup;
 
 use core::convert::Infallible;
@@ -50,7 +52,6 @@ const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const NAMESPACE: &str = "emlit";
 const RESTARTS_KEY: &str = "boot_restarts";
-const SEED_KEY: &str = "seed0";
 const WIFI_KEY: &str = match setup::KEY.to_str() {
     Ok(key) => key,
     Err(_) => panic!("setup::KEY is not UTF-8"),
@@ -106,15 +107,16 @@ enum Error {
         #[source]
         cause: EspError,
     },
-    #[error("reading the seed from NVS key {NAMESPACE:?}/{SEED_KEY:?}")]
-    SeedRead(#[source] EspError),
+    #[error("reading the seed")]
+    Seed(#[source] seed::Unread),
     #[error(
-        "the seed in NVS key {NAMESPACE:?}/{SEED_KEY:?} has its backup shown but not acknowledged, \
-         and this image has no backup screen"
+        "the stored seed's backup is shown but not acknowledged, and this image has no backup screen"
     )]
     SeedUnacknowledged,
-    #[error("the seed in NVS key {NAMESPACE:?}/{SEED_KEY:?} does not parse")]
-    SeedUnreadable(#[source] emlit_seed::Unreadable),
+    #[error("the screen stopped while seed setup waited for a seed")]
+    SeedStopped(#[source] ui::Stopped),
+    #[error("no screen or touch controller to set up a seed on")]
+    SeedUntappable,
     #[error("the screen stopped while setup waited for Wi-Fi credentials")]
     SetupStopped(#[source] ui::Stopped),
     #[error("no screen or touch controller to enter Wi-Fi credentials on")]
@@ -195,24 +197,11 @@ fn station(credentials: &Credentials) -> Result<ClientConfiguration, Error> {
     })
 }
 
-/// The value NVS holds under `key`, or its length if `buffer` is too short for it.
-fn blob<'b>(
-    nvs: &EspNvs<NvsDefault>,
-    key: &str,
-    buffer: &'b mut [u8],
-) -> Result<Option<Result<&'b [u8], usize>>, EspError> {
-    match nvs.blob_len(key)? {
-        Some(len) if len > buffer.len() => Ok(Some(Err(len))),
-        Some(_) => nvs.get_blob(key, buffer).map(|bytes| bytes.map(Ok)),
-        None => Ok(None),
-    }
-}
-
 /// None if NVS holds none, or none that reads, the console saying why for the latter; an error
 /// if NVS cannot be read (spec 02).
 fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     let mut buffer = [0; emlit_wifi::STORED_MAX];
-    let read = blob(nvs, WIFI_KEY, &mut buffer)
+    let read = nvs::blob(nvs, WIFI_KEY, &mut buffer)
         .map_err(Error::WifiRead)?
         .map(|bytes| {
             bytes
@@ -231,38 +220,47 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     }))
 }
 
-/// None if NVS holds no seed; an error if it holds one that does not parse or cannot be read
-/// (spec 03).
-fn seed(nvs: &EspNvs<NvsDefault>) -> Result<Option<emlit_seed::Stored>, Error> {
-    let mut buffer = [0; emlit_seed::STORED_MAX];
-    blob(nvs, SEED_KEY, &mut buffer)
-        .map_err(Error::SeedRead)?
-        .map(|bytes| {
-            bytes
-                .map_err(|len| emlit_seed::Unreadable::Long { len })
-                .and_then(emlit_seed::Stored::try_from)
-        })
-        .transpose()
-        .map_err(Error::SeedUnreadable)
+/// The node's provisioning from the seed NVS holds, its backup acknowledged (spec 03).
+fn provision(seed: &emlit_seed::Stored) -> Result<node::Provision, Error> {
+    log::info!(
+        "seed: {} words, backup {:?}",
+        seed.entropy.words(),
+        seed.backup
+    );
+    match seed.backup {
+        emlit_seed::Backup::Acknowledged => {
+            node::Provision::new(&seed.entropy).map_err(Error::Provision)
+        }
+        emlit_seed::Backup::Shown => Err(Error::SeedUnacknowledged),
+    }
 }
 
-/// The node's provisioning from the seed in NVS, or with none the build's phrase (spec 03).
-fn provision(nvs: &EspNvs<NvsDefault>) -> Result<node::Provision, Error> {
-    let entropy = if let Some(seed) = seed(nvs)? {
-        log::info!(
-            "seed: {} words, backup {:?}",
-            seed.entropy.words(),
-            seed.backup
-        );
-        match seed.backup {
-            emlit_seed::Backup::Acknowledged => Some(seed.entropy),
-            emlit_seed::Backup::Shown => return Err(Error::SeedUnacknowledged),
+/// Marks `kept` as joined in NVS, and in memory once stored, if it was not (spec 02).
+fn prove(namespace: &EspNvs<NvsDefault>, kept: &mut Option<Stored>) {
+    if let Some(kept) = kept.as_mut().filter(|kept| kept.proof == Proof::Unproven) {
+        let proven = Stored {
+            proof: Proof::Proven,
+            ..kept.clone()
+        };
+        match setup::put(namespace, &proven) {
+            Ok(()) => *kept = proven,
+            Err(error) => log::warn!("marking the credentials as joined in NVS: {error}"),
         }
-    } else {
-        log::info!("seed: none in NVS, the build's phrase stands in");
-        None
-    };
-    node::Provision::new(entropy.as_ref()).map_err(Error::Provision)
+    }
+}
+
+/// Shows seed setup; an import restarts the board, so it returns only why setup could not show
+/// or went on no longer (spec 03).
+fn set_up_seed(boot: &Boot, backer: &Backer, namespace: &EspNvs<NvsDefault>, taps: Taps) -> Error {
+    log::info!("seed: none in NVS, opening seed setup");
+    if taps == Taps::Unread {
+        return Error::SeedUntappable;
+    }
+    if let Err(error) = boot.wait() {
+        return error;
+    }
+    boot.reporter.report(Report::Seed);
+    Error::SeedStopped(seed::wait(backer, namespace, || boot.zero()))
 }
 
 fn main() -> Result<Infallible, Error> {
@@ -549,8 +547,8 @@ fn join(
     Ok(())
 }
 
-/// The namespace and the value read from it, then marked proven when that was stored, kept
-/// past a halt for the halted screen's Wi-Fi button.
+/// The namespace and the credentials read from it, then marked proven when that was stored, kept
+/// past a halt for the halted screen's Wi-Fi button; unset on a halt before they were read.
 struct Held {
     namespace: EspNvs<NvsDefault>,
     stored: Option<Stored>,
@@ -564,11 +562,22 @@ fn bring_up(
     held: &mut Option<Held>,
     taps: Taps,
 ) -> Result<Infallible, Error> {
-    boot.step(Step::Wifi)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
-    let provision = provision(&namespace)?;
-    let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
+    let seed = seed::read(&namespace).map_err(Error::Seed)?;
+    let provision = seed.as_ref().map(provision).transpose()?;
+    match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
+        Ok(count) => boot.count.set(count).ok(),
+        Err(error) => {
+            log::warn!("booting without restarts: {}", chain(&error));
+            None
+        }
+    };
+    let Some(provision) = provision else {
+        return Err(set_up_seed(boot, backer, &namespace, taps));
+    };
+
+    boot.step(Step::Wifi)?;
     let stored = stored(&namespace)?;
     let Held {
         namespace,
@@ -577,14 +586,8 @@ fn bring_up(
         namespace,
         stored: stored.clone(),
     });
-    match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
-        Ok(count) => boot.count.set(count).ok(),
-        Err(error) => {
-            log::warn!("booting without restarts: {}", chain(&error));
-            None
-        }
-    };
 
+    let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let wifi = EspWifi::new(modem, sys_loop.clone(), None).map_err(Error::WifiDriver)?;
     let reason = Arc::new(Mutex::new(None));
     let heard = Arc::clone(&reason);
@@ -608,16 +611,7 @@ fn bring_up(
     };
 
     join(wifi, &setup, stored, &reason)?;
-    if let Some(kept) = kept.as_mut().filter(|kept| kept.proof == Proof::Unproven) {
-        let proven = Stored {
-            proof: Proof::Proven,
-            ..kept.clone()
-        };
-        match setup::put(namespace, &proven) {
-            Ok(()) => *kept = proven,
-            Err(error) => log::warn!("marking the credentials as joined in NVS: {error}"),
-        }
-    }
+    prove(namespace, kept);
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
     match wifi.get_ap_info() {

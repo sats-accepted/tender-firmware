@@ -1,52 +1,32 @@
 //! Spec 02: the boot's side of setup, the scans it answers and the credentials it stores.
 
 use core::ffi::CStr;
-use core::time::Duration;
 
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_ui::{Answer, NoAddress, NoJoin, NoScan, NoStore, Request, Unsent};
 use emlit_wifi::{AccessPoint, Auth, Credentials, Proof, SCAN_MAX, Scan, Setup, Stored};
 use esp_idf_svc::hal::reset;
-use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::{
     EspError, esp, esp_wifi_clear_ap_list, esp_wifi_scan_get_ap_num, esp_wifi_scan_get_ap_records,
-    nvs_commit, nvs_set_blob, wifi_ap_record_t, wifi_auth_mode_t,
-    wifi_auth_mode_t_WIFI_AUTH_ENTERPRISE, wifi_auth_mode_t_WIFI_AUTH_OPEN,
-    wifi_auth_mode_t_WIFI_AUTH_WAPI_PSK, wifi_auth_mode_t_WIFI_AUTH_WEP,
-    wifi_auth_mode_t_WIFI_AUTH_WPA_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA_WPA2_PSK,
-    wifi_auth_mode_t_WIFI_AUTH_WPA2_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA2_WPA3_PSK,
-    wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE,
-    wifi_auth_mode_t_WIFI_AUTH_WPA3_PSK,
+    wifi_ap_record_t, wifi_auth_mode_t, wifi_auth_mode_t_WIFI_AUTH_ENTERPRISE,
+    wifi_auth_mode_t_WIFI_AUTH_OPEN, wifi_auth_mode_t_WIFI_AUTH_WAPI_PSK,
+    wifi_auth_mode_t_WIFI_AUTH_WEP, wifi_auth_mode_t_WIFI_AUTH_WPA_PSK,
+    wifi_auth_mode_t_WIFI_AUTH_WPA_WPA2_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA2_PSK,
+    wifi_auth_mode_t_WIFI_AUTH_WPA2_WPA3_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK,
+    wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE, wifi_auth_mode_t_WIFI_AUTH_WPA3_PSK,
 };
 use esp_idf_svc::wifi::EspWifi;
 use esp_idf_svc::wifi::config::ScanConfig;
 
+use crate::nvs;
+
 /// The NVS key, in namespace `emlit`, the credentials are stored under.
 pub const KEY: &CStr = c"wifi";
 
-const POLL: Duration = Duration::from_millis(100);
-
-/// Writes `stored` over the value under [`KEY`] in one write, so a reset during it leaves the
-/// old value or the new one (spec 02, Evidence).
+/// Writes `stored` over the credentials in one write (spec 02, Evidence).
 pub fn put(nvs: &EspNvs<NvsDefault>, stored: &Stored) -> Result<(), EspError> {
-    let value = Vec::from(stored);
-    #[allow(unsafe_code)]
-    // SAFETY: `nvs` holds its handle open while it lives, `KEY` ends in NUL, and `value` is valid
-    // for `value.len()` bytes through the call.
-    let set = unsafe {
-        nvs_set_blob(
-            nvs.handle(),
-            KEY.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-        )
-    };
-    esp!(set)?;
-    #[allow(unsafe_code)]
-    // SAFETY: `nvs` holds its handle open while it lives.
-    let commit = unsafe { nvs_commit(nvs.handle()) };
-    esp!(commit)
+    nvs::put(nvs, KEY, &Vec::from(stored))
 }
 
 /// The access points in range, from at most [`SCAN_MAX`] of the driver's records, read onto the
@@ -129,7 +109,7 @@ pub fn wait(
     zero: impl Fn() -> Result<(), EspError>,
 ) -> Stopped {
     loop {
-        let request = match backer.request(POLL) {
+        let request = match backer.request(crate::POLL) {
             Err(stopped) => return stopped,
             Ok(None) => continue,
             Ok(Some(request)) => request,

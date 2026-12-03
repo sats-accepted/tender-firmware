@@ -1,0 +1,41 @@
+//! Specs 02 and 03: one value in NVS, read within a bound and written whole.
+
+use core::ffi::CStr;
+
+use esp_idf_svc::handle::RawHandle;
+use esp_idf_svc::nvs::{EspNvs, NvsDefault};
+use esp_idf_svc::sys::{EspError, esp, nvs_commit, nvs_set_blob};
+
+/// The value NVS holds under `key`, or its length if `buffer` is too short for it.
+pub fn blob<'b>(
+    nvs: &EspNvs<NvsDefault>,
+    key: &str,
+    buffer: &'b mut [u8],
+) -> Result<Option<Result<&'b [u8], usize>>, EspError> {
+    match nvs.blob_len(key)? {
+        Some(len) if len > buffer.len() => Ok(Some(Err(len))),
+        Some(_) => nvs.get_blob(key, buffer).map(|bytes| bytes.map(Ok)),
+        None => Ok(None),
+    }
+}
+
+/// Writes `value` over the value under `key` in one write, so a reset during it leaves the old
+/// value or the new one (spec 02, Evidence).
+pub fn put(nvs: &EspNvs<NvsDefault>, key: &CStr, value: &[u8]) -> Result<(), EspError> {
+    #[allow(unsafe_code)]
+    // SAFETY: `nvs` holds its handle open while it lives, `key` ends in NUL, and `value` is valid
+    // for `value.len()` bytes through the call.
+    let set = unsafe {
+        nvs_set_blob(
+            nvs.handle(),
+            key.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+        )
+    };
+    esp!(set)?;
+    #[allow(unsafe_code)]
+    // SAFETY: `nvs` holds its handle open while it lives.
+    let commit = unsafe { nvs_commit(nvs.handle()) };
+    esp!(commit)
+}

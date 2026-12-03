@@ -87,6 +87,16 @@ pub enum Unreadable {
     Version { found: u8, len: usize },
 }
 
+impl From<&Stored> for Vec<u8> {
+    fn from(stored: &Stored) -> Self {
+        let backup = match stored.backup {
+            Backup::Acknowledged => ACKNOWLEDGED,
+            Backup::Shown => SHOWN,
+        };
+        [&[VERSION, backup][..], stored.entropy.reveal()].concat()
+    }
+}
+
 impl TryFrom<&[u8]> for Stored {
     type Error = Unreadable;
 
@@ -178,6 +188,23 @@ mod tests {
             Stored::try_from(stored(2, &[0; 20]).as_slice()),
             Err(Unreadable::Length { len: 22 })
         );
+    }
+
+    #[test]
+    fn a_stored_seed_reads_back_as_written() {
+        let written = [
+            Stored {
+                backup: Backup::Acknowledged,
+                entropy: Entropy::Twelve(ZEROS),
+            },
+            Stored {
+                backup: Backup::Shown,
+                entropy: Entropy::TwentyFour(SEVENS),
+            },
+        ];
+        assert!(written.iter().all(|stored| {
+            Stored::try_from(Vec::from(stored).as_slice()).as_ref() == Ok(stored)
+        }));
     }
 
     #[test]

@@ -20,7 +20,6 @@ use ldk_node::{BuildError, Builder, Node, NodeError};
 use emlit_esp32p4::ui::{Answerer, Reporter};
 use emlit_esp32p4::{heap, psram};
 
-const SEED_PHRASE: Option<&str> = non_empty(option_env!("EMLIT_SEED_PHRASE"));
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
 const ELECTRUM_URL: Option<&str> = non_empty(option_env!("EMLIT_ELECTRUM_URL"));
 /// ldk-node appends `/<timestamp>` (ldk-node 6c0cd1a `src/gossip.rs:93`).
@@ -81,12 +80,8 @@ pub enum ProvisionError {
     NoElectrumUrl,
     #[error("no EMLIT_RGS_URL in the build environment")]
     NoRgsUrl,
-    #[error("no seed in NVS, and no EMLIT_SEED_PHRASE in the build environment to stand in")]
-    NoSeedPhrase,
     #[error("no EMLIT_VSS_URL in the build environment")]
     NoVssUrl,
-    #[error("parsing EMLIT_SEED_PHRASE as a BIP 39 mnemonic, counting words from 0")]
-    SeedPhrase(#[source] bip39::Error),
 }
 
 pub struct Provision {
@@ -97,21 +92,13 @@ pub struct Provision {
 }
 
 impl Provision {
-    /// From the given seed, or with none the build's phrase. bip39's errors name a word's
-    /// position, never the word (bip39 3.0.0 `src/lib.rs:115`).
-    pub fn new(seed: Option<&Entropy>) -> Result<Self, ProvisionError> {
-        let mnemonic = match seed {
-            Some(entropy) => {
-                Mnemonic::from_entropy(entropy.reveal()).map_err(|source| ProvisionError::Entropy {
-                    words: entropy.words(),
-                    source,
-                })
-            }
-            None => SEED_PHRASE
-                .ok_or(ProvisionError::NoSeedPhrase)?
-                .parse::<Mnemonic>()
-                .map_err(ProvisionError::SeedPhrase),
-        }?;
+    /// From the seed's entropy and the build's URLs.
+    pub fn new(entropy: &Entropy) -> Result<Self, ProvisionError> {
+        let mnemonic =
+            Mnemonic::from_entropy(entropy.reveal()).map_err(|source| ProvisionError::Entropy {
+                words: entropy.words(),
+                source,
+            })?;
         Ok(Self {
             electrum_url: ELECTRUM_URL.ok_or(ProvisionError::NoElectrumUrl)?,
             keys: NodeEntropy::from_bip39_mnemonic(mnemonic, None),

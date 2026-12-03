@@ -1,6 +1,6 @@
-# EMLIT_SEED_PHRASE, EMLIT_VSS_URL, EMLIT_ELECTRUM_URL and EMLIT_RGS_URL,
-# compiled into the firmware; gitignored. Wi-Fi credentials are entered on the
-# board (spec 02).
+# EMLIT_VSS_URL, EMLIT_ELECTRUM_URL and EMLIT_RGS_URL, compiled into the
+# firmware; gitignored. The seed is set up and Wi-Fi credentials entered on the
+# board (specs 02 and 03).
 # Single-quote the values: unquoted and double-quoted ones expand `$`.
 set dotenv-filename := ".env.local"
 
