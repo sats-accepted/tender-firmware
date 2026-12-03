@@ -289,6 +289,10 @@ fn main() -> Result<Infallible, Error> {
     entropy::enable();
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
+    match entropy::check() {
+        Ok(()) => log::info!("the RNG's SAR ADC entropy source is on"),
+        Err(off) => log::warn!("{off}"),
+    }
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let (ui, backer) = ui::boundary();
     let boot = Arc::new(Boot::new(backer.reporter()));

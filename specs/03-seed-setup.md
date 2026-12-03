@@ -275,10 +275,19 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   starts (spec 00, Behavior), from `esp_fill_random`, which paces its reads
   (spec 00, Evidence). The source's output looks the same whether it is on
   or off (spec 00, Evidence), so the check reads the bits that turn it on,
-  never the output: the ADC's APB and function clock gates, SAR1's power
-  forced on, SAR1 under the digital controller, and that controller's
-  trigger timer, each as `bootloader_random_enable` leaves it (Evidence). It
-  leaves out the analog `ENT` bit, which only an analog I2C read reaches.
+  never the output: the ADC's APB, function and `LP_ADC` clock gates, the
+  digital controller's clock, SAR1's power forced on, SAR1 under that
+  controller, and the controller's trigger timer and its selection, each
+  as `bootloader_random_enable` leaves it or, for the `LP_ADC` gate, as it
+  is at reset (Evidence). It leaves out the analog `ENT` bit, which only an
+  analog I2C read reaches.
+- The check loads those fields from six memory-mapped registers with
+  volatile reads, as esp-idf-sys binds no accessor for them (Evidence).
+  This `unsafe` is not an ESP-IDF call, where `CLAUDE.md` (Style) allows
+  firmware `unsafe`; this spec makes the exception, and the reads have no
+  side effect. It reads the ADC's and `LP_ADC`'s registers only once
+  their APB and `LP_ADC` clock gates read on, as what a read of a
+  peripheral with its clock gated returns was not checked.
 - Nothing else drives the ADC (spec 00, Behavior): an ESP-IDF ADC driver
   resets it as it claims it and gates its clock as it releases it,
   turning the source off (Evidence).
@@ -365,6 +374,31 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   `components/esp_adc/adc_oneshot.c:283`, the build's `sdkconfig.h`
   (`CONFIG_ESP_REV_MIN_FULL` 1). The TRM's register descriptions were not
   checked.
+- The fields' registers on a v1.x P4, from ESP-IDF v5.5.2's `hw_ver1`
+  register headers: `HP_SYS_CLKRST` at `DR_REG_HPPERIPH1_BASE + 0x26000`,
+  `reg_adc_apb_clk_en` bit 5 of `SOC_CLK_CTRL2` (+0x1c) and
+  `reg_adc_clk_en` bit 0 of `PERI_CLK_CTRL23` (+0xa0); `ADC` at
+  `DR_REG_HPPERIPH1_BASE + 0x1e000`, `sar_clk_gated` bit 5 and
+  `xpd_sar1_force` bits 26 and 27 of `CTRL_REG` (+0x0), `timer_sel` bit 11
+  and `timer_en` bit 24 of `CTRL2` (+0x4); `LP_ADC` at
+  `DR_REG_LPPERIPH_BASE + 0x7000`, `sar1_dig_force` bit 31 of `MEAS1_MUX`
+  (+0x10); `LPPERI` at `DR_REG_LPPERIPH_BASE`, `ck_en_lp_adc` bit 23 of
+  `CLK_EN` (+0x0), 1 at reset, which `adc_ll_set_power_manage` clears as
+  it powers SAR1 off. The `hw_ver3` headers give the same base addresses,
+  offsets and bits for all six registers. The accessors in `adc_ll.h` are
+  `static inline`; esp-idf-sys 0.38.1's bindings carry the two base
+  addresses and none of the fields. Checked
+  2026-12-03:
+  `components/soc/esp32p4/register/hw_ver1/soc/hp_sys_clkrst_reg.h:605`,
+  `:647`, `:2548`, `:2555`; `adc_reg.h:17`, `:52`, `:109`, `:128`, `:163`,
+  `:177`; `lp_adc_reg.h:97`, `:104`; `lpperi_reg.h:17`, `:73`;
+  `reg_base.h:10`, `:12`, `:110`, `:120`, `:147`, `:154`, `:200`;
+  `adc_ll.h:610` to `:625`; the build's `bindings.rs`.
+- On the board, 2026-12-03, the check reads every field on after
+  `bootloader_random_enable`. An image that skipped the call reads
+  `sar1_dig_force` and `timer_en` off and the rest on, as
+  `bootloader_random_disable` hands SAR1 back to the ULP and stops the
+  trigger but leaves the clocks and SAR1's power as enable set them.
 - Coinkite's advisory: "A firmware bug in affected releases caused
   weakened seed generation", on Mk2 and Mk3 from 4.0.1 (March 2021) and on
   later models before their fixed releases; "If you entered at least 50
