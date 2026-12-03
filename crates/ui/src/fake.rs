@@ -6,7 +6,7 @@
 use core::time::Duration;
 
 use crate::amount::Sats;
-use crate::boundary::{Answer, NoAddress, Readings, Report, Request};
+use crate::boundary::{Answer, Halt, NoAddress, Readings, Report, Request};
 use crate::model::{Step, Time};
 use crate::sample;
 
@@ -286,6 +286,7 @@ impl Fake {
             } else {
                 Report::Halted {
                     error: BUILD_FAILED.to_owned(),
+                    on: Halt::Other,
                 }
             }
         } else {
@@ -488,7 +489,8 @@ mod tests {
         assert_eq!(
             report(Scenario::Halted, building + VSS_DOWN),
             Report::Halted {
-                error: BUILD_FAILED.to_owned()
+                error: BUILD_FAILED.to_owned(),
+                on: Halt::Other,
             }
         );
     }

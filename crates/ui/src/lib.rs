@@ -29,7 +29,8 @@ mod update;
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
 pub use boundary::{
-    Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, ROOM, Readings, Report, Request, Unsent,
+    Answer, Filled, Halt, NoAddress, NoJoin, NoScan, NoStore, ROOM, Readings, Report, Request,
+    Unsent,
 };
 pub use button::{Bar, Button};
 pub use causes::chain;
@@ -43,7 +44,7 @@ pub use spinner::Spinner;
 pub use touch::Touch;
 pub use update::{Frames, Update};
 
-use model::ANSWER_WITHIN;
+use model::{ANSWER_WITHIN, Restart};
 use setup::Joining;
 
 /// Draws the model's screen, and its button, over the whole frame.
@@ -51,17 +52,19 @@ pub fn draw(model: &Model, frame: &mut Frame) {
     let body = layout::screen(model.network, Bar::on(model), frame);
     match &model.phase {
         Phase::Halted {
-            restart: Some(restart @ Joining::Asking { .. }),
+            restart: Restart::Asked(restart @ Joining::Asking { .. }),
             ..
         } => setup::draw_joining(restart, body, frame),
         Phase::Halted { error, restart } => {
             let why = match restart {
-                Some(Joining::Failed { error }) => Some(chain(error)),
-                Some(Joining::Unanswered) => Some(format!(
+                Restart::Asked(Joining::Failed { error }) => Some(chain(error)),
+                Restart::Asked(Joining::Unanswered) => Some(format!(
                     "no answer from the board in {} s",
                     ANSWER_WITHIN.as_secs()
                 )),
-                Some(Joining::Asking { .. }) | None => None,
+                Restart::Asked(Joining::Asking { .. }) | Restart::Offered | Restart::Withheld => {
+                    None
+                }
             };
             let shown = why.map_or_else(
                 || error.clone(),

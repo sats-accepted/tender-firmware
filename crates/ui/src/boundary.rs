@@ -13,6 +13,7 @@ pub enum Report {
     /// The node returned this error and stopped.
     Halted {
         error: String,
+        on: Halt,
     },
     Running(Readings),
     /// The boot waits on seed setup, as NVS holds no seed (spec 03).
@@ -24,6 +25,14 @@ pub enum Report {
         scan: Result<Scan, NoScan>,
     },
     Starting(Step),
+}
+
+/// What the boot halted on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Halt {
+    Other,
+    /// Reading or setting up the seed, before Wi-Fi (spec 03).
+    Seed,
 }
 
 /// Stored credentials setup opens on: those a person asked to change, or those that never

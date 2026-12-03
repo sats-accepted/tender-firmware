@@ -6,7 +6,7 @@ use core::time::Duration;
 use bech32::{Hrp, hrp};
 
 use crate::address::Address;
-use crate::boundary::{Answer, NoAddress, Readings, Report, Request};
+use crate::boundary::{Answer, Halt, NoAddress, Readings, Report, Request};
 use crate::button::Button;
 use crate::seed::Seed;
 use crate::setup::{Joining, Setup};
@@ -45,10 +45,11 @@ impl Model {
                 Target::Button(Button::Wifi),
                 Phase::Halted {
                     error,
-                    restart: None | Some(Joining::Failed { .. } | Joining::Unanswered),
+                    restart:
+                        Restart::Asked(Joining::Failed { .. } | Joining::Unanswered) | Restart::Offered,
                 },
             ) => {
-                let restart = Some(Joining::Asking {
+                let restart = Restart::Asked(Joining::Asking {
                     since: now,
                     spinner: Spinner::at(now),
                 });
@@ -93,11 +94,11 @@ impl Model {
                 Answer::Setup(error),
                 Phase::Halted {
                     error: halt,
-                    restart: Some(Joining::Asking { .. }),
+                    restart: Restart::Asked(Joining::Asking { .. }),
                 },
             ) => Phase::Halted {
                 error: halt,
-                restart: Some(Joining::Failed { error }),
+                restart: Restart::Asked(Joining::Failed { error }),
             },
             (
                 answer,
@@ -124,9 +125,10 @@ impl Model {
     #[must_use]
     pub fn reported(self, report: Report, now: Time) -> Self {
         let phase = match (self.phase, report) {
-            (Phase::Halted { restart, .. }, Report::Halted { error }) => {
-                Phase::Halted { error, restart }
-            }
+            (Phase::Halted { restart, .. }, Report::Halted { error, on }) => Phase::Halted {
+                error,
+                restart: restart.after(on),
+            },
             (Phase::Running { screen, .. }, report) => Phase::after(report, now, Some(screen)),
             (Phase::Seed(seed), Report::Seed) => Phase::Seed(seed),
             (Phase::Setup(setup), Report::Setup { .. }) => Phase::Setup(setup),
@@ -145,10 +147,10 @@ impl Model {
         let phase = match self.phase {
             Phase::Halted {
                 error,
-                restart: Some(Joining::Asking { since, .. }),
+                restart: Restart::Asked(Joining::Asking { since, .. }),
             } => Phase::Halted {
                 error,
-                restart: Some(if waiting(since, now) {
+                restart: Restart::Asked(if waiting(since, now) {
                     Joining::Asking {
                         since,
                         spinner: Spinner::at(now),
@@ -205,12 +207,9 @@ impl fmt::Display for Network {
 /// Where the node is in its life.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Phase {
-    /// The node returned this error and stopped, and the request for setup at the next boot a
-    /// person made, if any.
-    Halted {
-        error: String,
-        restart: Option<Joining>,
-    },
+    /// The node returned this error and stopped, and what the halted screen offers for setup at
+    /// the next boot.
+    Halted { error: String, restart: Restart },
     Running {
         /// How long ago the wallet synced, at the last tick or report.
         age: Synced,
@@ -225,13 +224,42 @@ pub enum Phase {
     Starting { spinner: Spinner, step: Step },
 }
 
+/// What the halted screen offers for setup at the next boot, and how a person's request went.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Restart {
+    Asked(Joining),
+    /// Wi-Fi is shown, untapped.
+    Offered,
+    /// No Wi-Fi button, so no request for setup (spec 03).
+    Withheld,
+}
+
+impl Restart {
+    /// After another halt report: a request kept, unless the halt is on the seed.
+    fn after(self, on: Halt) -> Self {
+        match (self, on) {
+            (asked @ Self::Asked(_), Halt::Other) => asked,
+            (_, on) => Self::from(on),
+        }
+    }
+}
+
+impl From<Halt> for Restart {
+    fn from(on: Halt) -> Self {
+        match on {
+            Halt::Other => Self::Offered,
+            Halt::Seed => Self::Withheld,
+        }
+    }
+}
+
 impl Phase {
     /// The phase `report` at `now` gives, a running one on `screen` if one was showing.
     fn after(report: Report, now: Time, screen: Option<Screen>) -> Self {
         match report {
-            Report::Halted { error } => Self::Halted {
+            Report::Halted { error, on } => Self::Halted {
                 error,
-                restart: None,
+                restart: Restart::from(on),
             },
             Report::Running(readings) => Self::Running {
                 age: Synced::at(readings.synced, now),
@@ -715,10 +743,48 @@ mod tests {
         assert!(matches!(
             refused.phase,
             Phase::Halted {
-                restart: Some(Joining::Failed { error: shown }),
+                restart: Restart::Asked(Joining::Failed { error: shown }),
                 ..
             } if shown == error
         ));
+    }
+
+    #[test]
+    fn a_halt_on_the_seed_withholds_wi_fi() {
+        let report = Report::Halted {
+            error: "reading the seed".to_owned(),
+            on: Halt::Seed,
+        };
+        let halted = Model::new(Network::Mutinynet, report, NOW);
+        assert_eq!(Bar::on(&halted), Bar::Empty);
+        assert_eq!(halted.clone().tapped(Button::Wifi, NOW), (halted, None));
+    }
+
+    #[test]
+    fn a_repeated_halt_report_keeps_a_request_for_setup_unless_on_the_seed() {
+        let [_, _, _, _, halted, ..] = samples().map(|sample| sample.model);
+        let (asking, _) = halted.tapped(Button::Wifi, NOW);
+        let restart = |on| match asking
+            .clone()
+            .reported(
+                Report::Halted {
+                    error: String::new(),
+                    on,
+                },
+                NOW,
+            )
+            .phase
+        {
+            Phase::Halted { restart, .. } => Some(restart),
+            Phase::Running { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => {
+                None
+            }
+        };
+        assert!(matches!(
+            restart(Halt::Other),
+            Some(Restart::Asked(Joining::Asking { .. }))
+        ));
+        assert_eq!(restart(Halt::Seed), Some(Restart::Withheld));
     }
 
     fn sample(name: &str) -> Option<Model> {
@@ -776,7 +842,13 @@ mod tests {
             }
         };
         assert_eq!(
-            error.map(|error| receive.reported(Report::Halted { error }, NOW)),
+            error.map(|error| receive.reported(
+                Report::Halted {
+                    error,
+                    on: Halt::Other
+                },
+                NOW
+            )),
             Some(halted)
         );
     }
@@ -814,7 +886,9 @@ mod tests {
             )
         };
         let waiting = |model: &Model| match &model.phase {
-            Phase::Halted { restart, .. } => matches!(restart, Some(Joining::Asking { .. })),
+            Phase::Halted { restart, .. } => {
+                matches!(restart, Restart::Asked(Joining::Asking { .. }))
+            }
             Phase::Running {
                 screen: Screen::Receive(receive),
                 ..

@@ -14,7 +14,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::{Deadline, Next, Phase, Reset};
 use emlit_ui::{
-    Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, ROOM, Report, Request, Step, Unsent, chain,
+    Answer, Filled, Halt, NoAddress, NoJoin, NoScan, NoStore, ROOM, Report, Request, Step, Unsent,
+    chain,
 };
 use emlit_wifi::{Credentials, Proof, Setup, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -365,10 +366,11 @@ impl Boot {
     }
 
     fn halt_in(&self, phase: &mut Phase, error: &Error) {
+        let on = halted_on(error);
         let error = chain(error);
         if phase.goes_on() {
             log::error!("halted: {error}");
-            self.reporter.report(Report::Halted { error });
+            self.reporter.report(Report::Halted { error, on });
         } else {
             log::error!("after the halt: {error}");
         }
@@ -447,6 +449,17 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) -> Taps 
             log::warn!("no screen: starting the UI's thread: {error}");
             Taps::Unread
         }
+    }
+}
+
+const fn halted_on(error: &Error) -> Halt {
+    match error {
+        Error::Provision(_)
+        | Error::Seed(_)
+        | Error::SeedStopped(_)
+        | Error::SeedUnacknowledged
+        | Error::SeedUntappable => Halt::Seed,
+        _ => Halt::Other,
     }
 }
 

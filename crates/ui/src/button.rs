@@ -2,7 +2,7 @@
 
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
-use crate::model::{Model, Phase, Screen};
+use crate::model::{Model, Phase, Restart, Screen};
 use crate::setup::Joining;
 use crate::style::{ACCENT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
@@ -96,7 +96,7 @@ impl Bar {
     pub(crate) fn on(model: &Model) -> Self {
         match &model.phase {
             Phase::Halted {
-                restart: Some(Joining::Asking { .. }),
+                restart: Restart::Asked(Joining::Asking { .. }) | Restart::Withheld,
                 ..
             }
             | Phase::Starting { .. } => Self::Empty,
@@ -265,6 +265,7 @@ mod tests {
                 ("seed-review-more", Bar::two(Button::More, Button::Import)),
                 ("seed-restarting", Bar::Empty),
                 ("seed-not-stored", back),
+                ("seed-halted", Bar::Empty),
             ]
         );
     }

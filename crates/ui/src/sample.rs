@@ -11,7 +11,7 @@ use emlit_seed::words::Letter;
 use crate::boundary::{Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, Readings};
 use crate::button::Button;
 use crate::keyboard::Key;
-use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+use crate::model::{Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time};
 use crate::seed::Seed;
 use crate::setup::{Found, Networks, Opened, Setup, View};
 use crate::spinner::Spinner;
@@ -30,7 +30,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 36] {
+pub fn samples() -> [Sample; 37] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -197,6 +197,15 @@ pub fn samples() -> [Sample; 36] {
                 }),
             ),
         ),
+        named(
+            "seed-halted",
+            model(Phase::Halted {
+                error: "reading the seed: the seed in NVS key \"emlit\"/\"seed0\" does not \
+                        parse: the stored seed is format version 2, 18 bytes, not version 1"
+                    .to_owned(),
+                restart: Restart::Withheld,
+            }),
+        ),
     ]
 }
 
@@ -253,7 +262,7 @@ fn halted() -> Model {
             error: "building the node with its state in VSS at http://192.0.2.1:8080: \
                     KVStoreSetupFailed"
                 .to_owned(),
-            restart: None,
+            restart: Restart::Offered,
         },
     }
 }
