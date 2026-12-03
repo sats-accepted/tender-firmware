@@ -81,11 +81,10 @@ nothing and would make desktop and device measurements incomparable.
 
 - No log, panic message, `Debug` impl or console output carries the node's
   keys.
-- On mutinynet the node's keys come from a BIP 39 seed phrase compiled into
-  the image, so every boot of an image is the same node, and the keys also sit
-  wherever the image is built. An image built without the phrase, a VSS URL,
-  an Electrum URL or an RGS URL, or with a phrase that does not parse, does
-  not start the node, and the error names no word of the phrase.
+- The node's keys come from a BIP 39 seed set up on the device's screen,
+  generated there or typed in, and kept in NVS (spec 03), so every boot of a
+  board is the same node. An image built without a VSS URL, an Electrum URL
+  or an RGS URL does not start the node.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - On mutinynet the node keeps all its state, graph and scorer included, in a
@@ -224,9 +223,9 @@ for DHCP measured on a boot that joined. A boot with no stored credentials,
 with a stored request for setup, or whose credentials have never joined and
 fail to associate opens the setup screen instead (spec 02).
 
-A boot never hangs, except while it waits for a person on the setup screen,
+A boot never hangs, except while it waits for a person on a setup screen,
 where the deadline does not run and which ends in a restart, or in a halt if
-the screen stops (spec 02).
+the screen stops (specs 02 and 03).
 One whose node is not running 480 s after the firmware started, before the
 screen comes up, restarts the board the same way, whatever step it is stuck in,
 or halts if it is stuck before it has read its count.
@@ -253,13 +252,14 @@ as above, saying so, and leave the count as stored. The count carries only
 across software restarts, the board's own and those ESP-Hosted's host takes
 when the C6 stops answering over SDIO (Evidence): any other reset, by hand, by
 power or by a panic, starts it over, and a boot whose node runs clears it, as
-does Join on the setup screen (spec 02). If the count's NVS namespace cannot be
-opened, the boot halts with why, as its Wi-Fi credentials are kept there too
-(spec 02). If the count cannot be read, the boot logs why and boots without
-restarts, halting where it would have restarted; if a restart cannot be
-recorded, the boot halts, with that error and the failure's. A restart comes
-before the node runs, so a passing Wi-Fi fault never restarts a running node.
-Once the node runs, a dropped link is rejoined without a restart.
+do Join on the setup screen (spec 02) and Acknowledge and Import (spec 03). If
+the count's NVS namespace cannot be opened, the boot halts with why, as its
+Wi-Fi credentials are kept there too (spec 02). If the count cannot be read,
+the boot logs why and boots without restarts, halting where it would have
+restarted; if a restart cannot be recorded, the boot halts, with that error
+and the failure's. A restart comes before the node runs, so a passing Wi-Fi
+fault never restarts a running node. Once the node runs, a dropped link is
+rejoined without a restart.
 
 ## Constraints
 
@@ -1016,11 +1016,11 @@ Once the node runs, a dropped link is rejoined without a restart.
   block headers).
 - **Backups and recovery:** on mainnet, VSS behind the copy on the device
   (Storage on mainnet), or a watchtower.
-- **Provisioning:** how the seed phrase, the VSS URL, the Electrum URL and
-  the RGS URL reach the device; Wi-Fi credentials are entered on its screen
-  (spec 02). Compiled into the image, the seed phrase sits in plain text while
-  flash encryption is off, as the Wi-Fi password does in NVS, and anyone who
-  reads the flash holds the node's keys and its VSS store.
+- **Provisioning:** how the VSS URL, the Electrum URL and the RGS URL reach
+  the device; the seed is set up and the Wi-Fi credentials entered on its
+  screen (specs 02 and 03). In NVS the seed sits in plain text while flash
+  encryption is off, as the Wi-Fi password does, and anyone who reads the
+  flash holds the node's keys and its VSS store.
 - **Partition table and updates:** ldk-node's image is about 12 MB, so
   ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
   slot being under 8 MiB. Either the image shrinks without slowing payments,

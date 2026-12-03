@@ -115,10 +115,10 @@ well.
   node runs. Setup opened this way has Back on the networks screen, which
   returns to the status screen with nothing stored. Its Join restarts the
   board, which stops the node as any reset does (spec 00, Failure Modes).
-- The halted screen has a Wi-Fi button that marks the stored value as asking
-  for setup and restarts the board, as a halt has no station to scan with
-  (spec 00, Failure Modes). A request unanswered for 15 s fails, as a scan
-  does, and the halted screen says so.
+- The halted screen, but on a halt on the seed (spec 03), has a Wi-Fi button
+  that marks the stored value as asking for setup and restarts the board, as a
+  halt has no station to scan with (spec 00, Failure Modes). A request
+  unanswered for 15 s fails, as a scan does, and the halted screen says so.
 - The starting screen has no Wi-Fi button: the boot is joining.
 - Setup opened by the boot has no Back, as the boot has no network to
   return to.
@@ -128,9 +128,11 @@ well.
 
 ### The boot while setup shows
 
-- While the boot waits on the setup screen it is in a phase of its own. The
-  480 s deadline does not run in it and the restart count does not change.
-  The phase ends in Join's restart, or in a halt if the UI stops (below).
+- While the boot waits on the setup screen, or on spec 03's seed screens,
+  it is in a phase of its own. The 480 s deadline does not run in it and
+  the restart count does not change but by Join, or by spec 03's
+  Acknowledge and Import. The phase ends in their restart, or in a halt if
+  the UI stops (below).
   A scan that fails in it shows its error, and Scan tries again.
 - Setup at boot needs the screen and the touch controller. If either did
   not come up, or the UI stops, the boot halts with that reason instead of
@@ -207,11 +209,10 @@ who opens setup can read and type the password.
 
 Exposure: with flash encryption off, the NVS entry is plain text in the
 board's flash. Anyone holding the board reads it over USB with espflash,
-without opening the case (inferred), as they can read the seed phrase
-compiled into the image (spec 00, Open Questions). Setup at boot fills in
-the stored password, which Show draws. The C6's own flash
-may also hold the password from boots whose Wi-Fi driver stored its
-configuration (Evidence, inferred; Open Questions).
+without opening the case (inferred), as they can read the seed (spec 03,
+Boundaries). Setup at boot fills in the stored password, which Show draws.
+The C6's own flash may also hold the password from boots whose Wi-Fi driver
+stored its configuration (Evidence, inferred; Open Questions).
 
 ## Failure Modes
 
