@@ -8,7 +8,7 @@ use bech32::{Hrp, hrp};
 use crate::address::Address;
 use crate::boundary::{Answer, Halt, NoAddress, Readings, Report, Request};
 use crate::button::Button;
-use crate::seed::Seed;
+use crate::seed::{Backup, Seed};
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
 use crate::target::Target;
@@ -130,7 +130,7 @@ impl Model {
                 restart: restart.after(on),
             },
             (Phase::Running { screen, .. }, report) => Phase::after(report, now, Some(screen)),
-            (Phase::Seed(seed), Report::Seed) => Phase::Seed(seed),
+            (Phase::Seed(seed), Report::Seed { .. }) => Phase::Seed(seed),
             (Phase::Setup(setup), Report::Setup { .. }) => Phase::Setup(setup),
             (
                 Phase::Halted { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. },
@@ -266,7 +266,9 @@ impl Phase {
                 readings,
                 screen: screen.unwrap_or(Screen::Status(Kept::Nothing)),
             },
-            Report::Seed => Self::Seed(Seed::Start),
+            Report::Seed { backup } => {
+                Self::Seed(backup.map_or(Seed::Start, |entropy| Seed::Backup(Backup::new(entropy))))
+            }
             Report::Setup { filled, scan } => Self::Setup(Setup::opened(scan, filled)),
             Report::Starting(step) => Self::Starting {
                 spinner: Spinner::at(now),
@@ -814,7 +816,7 @@ mod tests {
         assert_eq!(
             review
                 .clone()
-                .map(|model| model.reported(Report::Seed, NOW)),
+                .map(|model| model.reported(Report::Seed { backup: None }, NOW)),
             review
         );
     }

@@ -34,6 +34,8 @@ pub enum Button {
     TwentyFourWords,
     /// Opens setup.
     Wifi,
+    /// Acknowledges the shown seed's backup and restarts (spec 03).
+    Written,
 }
 
 /// A button as a screen shows it: live, or muted and taking no taps.
@@ -201,6 +203,7 @@ impl Button {
             Self::TwelveWords => "12 words",
             Self::TwentyFourWords => "24 words",
             Self::Wifi => "Wi-Fi",
+            Self::Written => "Written down",
         }
     }
 }
@@ -265,6 +268,8 @@ mod tests {
                 ("seed-review-more", Bar::two(Button::More, Button::Import)),
                 ("seed-restarting", Bar::Empty),
                 ("seed-not-stored", back),
+                ("seed-backup", Bar::one(Button::Written)),
+                ("seed-backup-more", Bar::two(Button::More, Button::Written)),
                 ("seed-halted", Bar::Empty),
             ]
         );

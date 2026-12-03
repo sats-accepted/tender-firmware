@@ -158,6 +158,7 @@ pub fn now() -> Time {
 
 const fn unanswerable(request: &Request, error: Unsent) -> Answer {
     match request {
+        Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(error)),
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
         Request::Import(_) => Answer::Import(NoStore::Unsent(error)),
         Request::Join(_) => Answer::Join(NoJoin::Unsent(error)),

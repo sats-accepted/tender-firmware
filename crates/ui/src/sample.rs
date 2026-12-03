@@ -2,13 +2,14 @@
 
 use core::time::Duration;
 
+use emlit_seed::Entropy;
 use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
 
 use crate::address::Address;
 use crate::amount::Sats;
 use emlit_seed::words::Letter;
 
-use crate::boundary::{Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, Readings};
+use crate::boundary::{Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, Readings, Report};
 use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time};
@@ -30,7 +31,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 37] {
+pub fn samples() -> [Sample; 39] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -197,6 +198,13 @@ pub fn samples() -> [Sample; 37] {
                 }),
             ),
         ),
+        named("seed-backup", backup(Entropy::Twelve([0; 16]))),
+        named(
+            "seed-backup-more",
+            backup(Entropy::TwentyFour([0; 32]))
+                .tapped(Button::More, NOW)
+                .0,
+        ),
         named(
             "seed-halted",
             model(Phase::Halted {
@@ -220,6 +228,17 @@ const ZEROS_24: [&str; 24] = [
     "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "art",
 ];
 const TWELVE: [Button; 2] = [Button::Restore, Button::TwelveWords];
+
+/// The backup screen of a published BIP 39 test vector's entropy (spec 03, Secrets).
+fn backup(entropy: Entropy) -> Model {
+    Model::new(
+        NETWORK,
+        Report::Seed {
+            backup: Some(entropy),
+        },
+        NOW,
+    )
+}
 
 /// The seed screens as the boot opens them, after taps on `buttons` and then `then`.
 fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {

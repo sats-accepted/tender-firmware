@@ -115,6 +115,7 @@ pub fn wait(
             Ok(Some(request)) => request,
         };
         let answer = match request {
+            Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(Unsent::Closed)),
             Request::Address => Answer::Address(Err(NoAddress::Node {
                 reason: "the node has not started: the boot waits on setup".to_owned(),
             })),

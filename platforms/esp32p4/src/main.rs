@@ -13,6 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::{Deadline, Next, Phase, Reset};
+use emlit_seed::Entropy;
 use emlit_ui::{
     Answer, Filled, Halt, NoAddress, NoJoin, NoScan, NoStore, ROOM, Report, Request, Step, Unsent,
     chain,
@@ -110,10 +111,6 @@ enum Error {
     },
     #[error("reading the seed")]
     Seed(#[source] seed::Unread),
-    #[error(
-        "the stored seed's backup is shown but not acknowledged, and this image has no backup screen"
-    )]
-    SeedUnacknowledged,
     #[error("the screen stopped while seed setup waited for a seed")]
     SeedStopped(#[source] ui::Stopped),
     #[error("no screen or touch controller to set up a seed on")]
@@ -221,18 +218,27 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     }))
 }
 
-/// The node's provisioning from the seed NVS holds, its backup acknowledged (spec 03).
-fn provision(seed: &emlit_seed::Stored) -> Result<node::Provision, Error> {
+/// What the boot found in the seed's slot, as spec 03's Where setup sits in the boot chooses.
+enum Found {
+    Absent,
+    Acknowledged(node::Provision),
+    Shown(Entropy),
+}
+
+fn found(seed: Option<emlit_seed::Stored>) -> Result<Found, Error> {
+    let Some(seed) = seed else {
+        return Ok(Found::Absent);
+    };
     log::info!(
         "seed: {} words, backup {:?}",
         seed.entropy.words(),
         seed.backup
     );
     match seed.backup {
-        emlit_seed::Backup::Acknowledged => {
-            node::Provision::new(&seed.entropy).map_err(Error::Provision)
-        }
-        emlit_seed::Backup::Shown => Err(Error::SeedUnacknowledged),
+        emlit_seed::Backup::Acknowledged => node::Provision::new(&seed.entropy)
+            .map(Found::Acknowledged)
+            .map_err(Error::Provision),
+        emlit_seed::Backup::Shown => Ok(Found::Shown(seed.entropy)),
     }
 }
 
@@ -250,17 +256,28 @@ fn prove(namespace: &EspNvs<NvsDefault>, kept: &mut Option<Stored>) {
     }
 }
 
-/// Shows seed setup; an import restarts the board, so it returns only why setup could not show
-/// or went on no longer (spec 03).
-fn set_up_seed(boot: &Boot, backer: &Backer, namespace: &EspNvs<NvsDefault>, taps: Taps) -> Error {
-    log::info!("seed: none in NVS, opening seed setup");
+/// Shows seed setup, on the backup screen of `backup` if any; an import or an acknowledgement
+/// restarts the board, so it returns only why setup could not show or went on no longer
+/// (spec 03).
+fn set_up_seed(
+    boot: &Boot,
+    backer: &Backer,
+    namespace: &EspNvs<NvsDefault>,
+    taps: Taps,
+    backup: Option<Entropy>,
+) -> Error {
+    if backup.is_some() {
+        log::info!("seed: backup shown, opening the backup screen");
+    } else {
+        log::info!("seed: none in NVS, opening seed setup");
+    }
     if taps == Taps::Unread {
         return Error::SeedUntappable;
     }
     if let Err(error) = boot.wait() {
         return error;
     }
-    boot.reporter.report(Report::Seed);
+    boot.reporter.report(Report::Seed { backup });
     Error::SeedStopped(seed::wait(backer, namespace, || boot.zero()))
 }
 
@@ -454,11 +471,9 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) -> Taps 
 
 const fn halted_on(error: &Error) -> Halt {
     match error {
-        Error::Provision(_)
-        | Error::Seed(_)
-        | Error::SeedStopped(_)
-        | Error::SeedUnacknowledged
-        | Error::SeedUntappable => Halt::Seed,
+        Error::Provision(_) | Error::Seed(_) | Error::SeedStopped(_) | Error::SeedUntappable => {
+            Halt::Seed
+        }
         _ => Halt::Other,
     }
 }
@@ -578,7 +593,7 @@ fn bring_up(
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
     let seed = seed::read(&namespace).map_err(Error::Seed)?;
-    let provision = seed.as_ref().map(provision).transpose()?;
+    let found = found(seed)?;
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
         Err(error) => {
@@ -586,8 +601,12 @@ fn bring_up(
             None
         }
     };
-    let Some(provision) = provision else {
-        return Err(set_up_seed(boot, backer, &namespace, taps));
+    let provision = match found {
+        Found::Absent => return Err(set_up_seed(boot, backer, &namespace, taps, None)),
+        Found::Acknowledged(provision) => provision,
+        Found::Shown(entropy) => {
+            return Err(set_up_seed(boot, backer, &namespace, taps, Some(entropy)));
+        }
     };
 
     boot.step(Step::Wifi)?;
@@ -698,6 +717,12 @@ fn serve(
         .filter(|stored| stored.proof == Proof::Proven)
         .map(|stored| &stored.credentials);
     let answer = match request {
+        Request::Acknowledge(_) => {
+            log::warn!(
+                "ignoring a backup's acknowledgement while the node runs: only seed setup asks for one"
+            );
+            None
+        }
         Request::Address => forward
             .try_send(())
             .err()
@@ -738,6 +763,7 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
             },
         };
         let answer = match request {
+            Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(Unsent::Closed)),
             Request::Address => Answer::Address(Err(NoAddress::Unsent(Unsent::Closed))),
             Request::Import(_) => Answer::Import(NoStore::Unsent(Unsent::Closed)),
             Request::Join(_) => Answer::Join(NoJoin::Unsent(Unsent::Closed)),

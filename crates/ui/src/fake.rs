@@ -159,16 +159,16 @@ impl Fake {
         let report = self.report(elapsed);
         let setup = matches!(report, Report::Running(_) | Report::Setup { .. });
         let halted = matches!(report, Report::Halted { .. });
-        let seed = matches!(report, Report::Seed);
+        let seed = matches!(report, Report::Seed { .. });
         match request {
+            Request::Acknowledge(_) | Request::Import(_) => Self {
+                restart: self.restart.or(seed.then_some((elapsed, Scenario::Boot))),
+                ..self
+            },
             Request::Address => Self {
                 pending: self
                     .pending
                     .or(matches!(report, Report::Running(_)).then_some(elapsed)),
-                ..self
-            },
-            Request::Import(_) => Self {
-                restart: self.restart.or(seed.then_some((elapsed, Scenario::Boot))),
                 ..self
             },
             Request::Join(_) => Self {
@@ -262,7 +262,7 @@ impl Fake {
     fn report(&self, elapsed: Duration) -> Report {
         let node = WIFI + CLOCK;
         if self.scenario == Scenario::Seed {
-            Report::Seed
+            Report::Seed { backup: None }
         } else if self.scenario == Scenario::Setup {
             if elapsed < SCANNED {
                 Report::Starting(Step::Wifi)
@@ -357,9 +357,10 @@ mod tests {
     fn running(fake: &Fake, elapsed: Duration) -> Option<Readings> {
         match fake.clone().at(elapsed).1 {
             Report::Running(readings) => Some(readings),
-            Report::Halted { .. } | Report::Seed | Report::Setup { .. } | Report::Starting(_) => {
-                None
-            }
+            Report::Halted { .. }
+            | Report::Seed { .. }
+            | Report::Setup { .. }
+            | Report::Starting(_) => None,
         }
     }
 
@@ -642,7 +643,7 @@ mod tests {
         assert!(matches!(
             reports,
             [
-                Report::Seed,
+                Report::Seed { .. },
                 Report::Starting(Step::Wifi),
                 Report::Running(_)
             ]

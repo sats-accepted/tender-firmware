@@ -27,13 +27,35 @@ use crate::target::Target;
 /// The seed screen showing, and what it holds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Seed {
+    Backup(Backup),
     Count,
     Review(Review),
     /// That the node has no seed, and Restore.
     Start,
-    /// After Import, until the board restarts.
+    /// After Written down or Import, until the board restarts.
     Storing(Storing),
     Word(Typing),
+}
+
+/// A seed's words to back up; NVS holds it with its backup shown (spec 03).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Backup {
+    entropy: Entropy,
+    page: usize,
+}
+
+impl Backup {
+    pub(crate) const fn new(entropy: Entropy) -> Self {
+        Self { entropy, page: 0 }
+    }
+
+    fn pages(&self) -> usize {
+        pages(self.entropy.words())
+    }
+
+    fn shown(&self) -> Vec<(usize, Word)> {
+        on_page(&Vec::from(&self.entropy), self.page).collect()
+    }
 }
 
 /// The words typed so far of a phrase of `count` words, at most that many.
@@ -177,26 +199,56 @@ const COLUMN: usize = PER_PAGE / 2;
 
 impl Review {
     fn pages(&self) -> usize {
-        self.phrase.count.words() / PER_PAGE
+        pages(self.phrase.count.words())
     }
 
     fn shown(&self) -> impl Iterator<Item = (usize, Word)> + '_ {
-        self.phrase
-            .words
-            .iter()
-            .copied()
-            .enumerate()
-            .skip(self.page * PER_PAGE)
-            .take(PER_PAGE)
+        on_page(&self.phrase.words, self.page)
     }
 }
 
-/// The wait for the board to restart after Import, or why it did not, with the review to
-/// return to.
+fn pages(words: usize) -> usize {
+    words / PER_PAGE
+}
+
+/// The words on `page`, each with its place in the phrase.
+fn on_page(words: &[Word], page: usize) -> impl Iterator<Item = (usize, Word)> + '_ {
+    words
+        .iter()
+        .copied()
+        .enumerate()
+        .skip(page * PER_PAGE)
+        .take(PER_PAGE)
+}
+
+/// The wait for the board to restart after Written down or Import, or why it did not, with
+/// the screen to return to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Storing {
-    review: Review,
+    before: Before,
     pub(crate) state: Stored,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Before {
+    Backup(Backup),
+    Review(Review),
+}
+
+impl From<Before> for Seed {
+    fn from(before: Before) -> Self {
+        match before {
+            Before::Backup(backup) => Self::Backup(backup),
+            Before::Review(review) => Self::Review(review),
+        }
+    }
+}
+
+fn asking(now: Time) -> Stored {
+    Stored::Asking {
+        since: now,
+        spinner: Spinner::at(now),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -215,6 +267,13 @@ pub enum Stored {
 impl Seed {
     pub(crate) fn bar(&self) -> Bar {
         match self {
+            Self::Backup(backup) => {
+                if backup.pages() > 1 {
+                    Bar::two(Button::More, Button::Written)
+                } else {
+                    Bar::one(Button::Written)
+                }
+            }
             Self::Count => Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back),
             Self::Review(review) => {
                 let import = live_if(review.phrase.entropy().is_some(), Button::Import);
@@ -244,7 +303,7 @@ impl Seed {
             Self::Word(typing) => offered_at(&typing.offer(), point)
                 .map(Target::Offered)
                 .or_else(|| key_at(typing.live(), point)),
-            Self::Count | Self::Start | Self::Storing(_) => None,
+            Self::Backup(_) | Self::Count | Self::Start | Self::Storing(_) => None,
         }
     }
 
@@ -252,25 +311,29 @@ impl Seed {
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
         let seed = match (target, self) {
             (Target::Button(Button::Back), Self::Count) => Self::Start,
-            (Target::Button(Button::Back), Self::Storing(Storing { review, state }))
+            (Target::Button(Button::Back), Self::Storing(Storing { before, state }))
                 if !matches!(state, Stored::Asking { .. }) =>
             {
-                Self::Review(review)
+                before.into()
             }
             (Target::Button(Button::Back), Self::Word(typing)) => typing.back(),
             (Target::Button(Button::Import), Self::Review(review)) => {
                 return match review.phrase.entropy() {
                     Some(entropy) => {
-                        let state = Stored::Asking {
-                            since: now,
-                            spinner: Spinner::at(now),
+                        let before = Before::Review(review);
+                        let storing = Storing {
+                            before,
+                            state: asking(now),
                         };
-                        let storing = Storing { review, state };
                         (Self::Storing(storing), Some(Request::Import(entropy)))
                     }
                     None => (Self::Review(review), None),
                 };
             }
+            (Target::Button(Button::More), Self::Backup(backup)) => Self::Backup(Backup {
+                page: (backup.page + 1) % backup.pages(),
+                ..backup
+            }),
             (Target::Button(Button::More), Self::Review(review)) => Self::Review(Review {
                 page: (review.page + 1) % review.pages(),
                 ..review
@@ -281,6 +344,14 @@ impl Seed {
             }
             (Target::Button(Button::TwentyFourWords), Self::Count) => {
                 Self::Word(Typing::new(Place::Next(Phrase::new(Count::TwentyFour))))
+            }
+            (Target::Button(Button::Written), Self::Backup(backup)) => {
+                let request = Request::Acknowledge(backup.entropy.clone());
+                let storing = Storing {
+                    before: Before::Backup(backup),
+                    state: asking(now),
+                };
+                return (Self::Storing(storing), Some(request));
             }
             (Target::Key(Key::Backspace), Self::Word(mut typing)) => {
                 typing.letters.pop();
@@ -301,17 +372,25 @@ impl Seed {
         (seed, None)
     }
 
-    /// The seed screens once `answer` comes: an import's refusal, shown if Import waits.
+    /// The seed screens once `answer` comes: a refusal to store, shown if the tap that asked
+    /// for it waits.
     pub(crate) fn took(self, answer: Answer) -> Self {
         match (answer, self) {
             (
+                Answer::Acknowledge(error),
+                Self::Storing(Storing {
+                    before: before @ Before::Backup(_),
+                    state: Stored::Asking { .. },
+                }),
+            )
+            | (
                 Answer::Import(error),
                 Self::Storing(Storing {
-                    review,
+                    before: before @ Before::Review(_),
                     state: Stored::Asking { .. },
                 }),
             ) => Self::Storing(Storing {
-                review,
+                before,
                 state: Stored::Failed { error },
             }),
             (_, seed) => seed,
@@ -322,10 +401,10 @@ impl Seed {
     pub(crate) fn ticked(self, now: Time) -> Self {
         match self {
             Self::Storing(Storing {
-                review,
+                before,
                 state: Stored::Asking { since, .. },
             }) => Self::Storing(Storing {
-                review,
+                before,
                 state: if waiting(since, now) {
                     Stored::Asking {
                         since,
@@ -342,6 +421,7 @@ impl Seed {
 
 pub fn draw(seed: &Seed, body: Body, frame: &mut Frame) {
     match seed {
+        Seed::Backup(backup) => draw_backup(backup, frame),
         Seed::Count => {
             title("Restore", ACCENT, frame);
             body.paragraph("How many words has the phrase?", TEXT, SUBTITLE, frame);
@@ -547,18 +627,43 @@ fn word_area(place: usize) -> Rectangle {
 /// The page's words, numbered, in two columns, and whether the checksum holds.
 fn draw_review(review: &Review, frame: &mut Frame) {
     title("Review", ACCENT, frame);
-    let first = review.page * PER_PAGE + 1;
-    let words = review.phrase.count.words();
-    let line = if review.pages() > 1 {
-        format!(
-            "Tap a word to change it. {first} to {} of {words}",
-            first + PER_PAGE - 1
-        )
-    } else {
-        "Tap a word to change it.".to_owned()
-    };
+    let line = paged(
+        "Tap a word to change it.",
+        review.page,
+        review.phrase.count.words(),
+    );
     text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
-    review.shown().for_each(|(at, word)| {
+    draw_words(review.shown(), frame);
+    if review.phrase.entropy().is_none() {
+        let below = WORDS_TOP + WORD_ROW * i32::try_from(COLUMN).unwrap_or(0) + 8;
+        text(
+            "A word is wrong: the checksum fails",
+            BODY_FONT,
+            BAD,
+            below,
+            frame,
+        );
+    }
+}
+
+fn draw_backup(backup: &Backup, frame: &mut Frame) {
+    title("Backup", ACCENT, frame);
+    let line = paged("Shown only this once.", backup.page, backup.entropy.words());
+    text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
+    draw_words(backup.shown().into_iter(), frame);
+}
+
+fn paged(lead: &str, page: usize, words: usize) -> String {
+    if pages(words) > 1 {
+        let first = page * PER_PAGE + 1;
+        format!("{lead} {first} to {} of {words}", first + PER_PAGE - 1)
+    } else {
+        lead.to_owned()
+    }
+}
+
+fn draw_words(shown: impl Iterator<Item = (usize, Word)>, frame: &mut Frame) {
+    shown.for_each(|(at, word)| {
         let area = word_area(at % PER_PAGE);
         let middle = area.center().y;
         let style = |color| MonoTextStyle::new(KEY_FONT, color);
@@ -582,16 +687,6 @@ fn draw_review(review: &Review, frame: &mut Frame) {
         )
         .draw(frame);
     });
-    if review.phrase.entropy().is_none() {
-        let below = WORDS_TOP + WORD_ROW * i32::try_from(COLUMN).unwrap_or(0) + 8;
-        text(
-            "A word is wrong: the checksum fails",
-            BODY_FONT,
-            BAD,
-            below,
-            frame,
-        );
-    }
 }
 
 fn outline(area: Rectangle, color: Rgb565, width: u32, frame: &mut Frame) {
@@ -662,7 +757,9 @@ mod tests {
     fn typing(seed: &Seed) -> Option<&Typing> {
         match seed {
             Seed::Word(typing) => Some(typing),
-            Seed::Count | Seed::Review(_) | Seed::Start | Seed::Storing(_) => None,
+            Seed::Backup(_) | Seed::Count | Seed::Review(_) | Seed::Start | Seed::Storing(_) => {
+                None
+            }
         }
     }
 
@@ -783,6 +880,53 @@ mod tests {
             texts(&tap(failed, Button::Back.into())),
             ZEROS_12.split(' ').collect::<Vec<_>>()
         );
+    }
+
+    fn shown(seed: &Seed) -> Vec<&'static str> {
+        match seed {
+            Seed::Backup(backup) => backup
+                .shown()
+                .into_iter()
+                .map(|(_, word)| word.text())
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_backup_shows_its_words_and_written_down_asks_to_acknowledge_its_seed() {
+        let backup = Seed::Backup(Backup::new(Entropy::Twelve([0; 16])));
+        assert_eq!(shown(&backup), ZEROS_12.split(' ').collect::<Vec<_>>());
+        assert_eq!(backup.bar(), Bar::one(Button::Written));
+        let (storing, request) = backup.tapped(Button::Written.into(), NOW);
+        assert_eq!(
+            request,
+            Some(Request::Acknowledge(Entropy::Twelve([0; 16])))
+        );
+        assert_eq!(storing.bar(), Bar::Empty);
+    }
+
+    #[test]
+    fn a_backup_of_24_words_pages_them_with_more() {
+        let first = Seed::Backup(Backup::new(Entropy::TwentyFour([0; 32])));
+        assert_eq!(first.bar(), Bar::two(Button::More, Button::Written));
+        let second = tap(first.clone(), Button::More.into());
+        assert_eq!(shown(&first).len(), 12);
+        assert_eq!(shown(&second).last(), Some(&"art"));
+        assert_eq!(tap(second, Button::More.into()), first);
+    }
+
+    #[test]
+    fn a_refused_acknowledgement_says_why_and_back_returns_to_the_backup() {
+        let backup = Seed::Backup(Backup::new(Entropy::Twelve([0; 16])));
+        let (storing, _) = backup.clone().tapped(Button::Written.into(), NOW);
+        assert_eq!(
+            storing.clone().took(Answer::Import(NoStore::Differs)),
+            storing
+        );
+        let failed = storing.took(Answer::Acknowledge(NoStore::Absent));
+        assert_eq!(failed.bar(), Bar::one(Button::Back));
+        assert_eq!(tap(failed, Button::Back.into()), backup);
     }
 
     #[test]

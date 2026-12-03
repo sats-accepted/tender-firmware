@@ -16,8 +16,12 @@ pub enum Report {
         on: Halt,
     },
     Running(Readings),
-    /// The boot waits on seed setup, as NVS holds no seed (spec 03).
-    Seed,
+    /// The boot waits on seed setup, as NVS holds no seed, or holds one whose backup is shown
+    /// (spec 03).
+    Seed {
+        /// Some only for a seed stored with its backup shown.
+        backup: Option<Entropy>,
+    },
     /// The boot waits on setup (spec 02), with the scan it made first, and the stored
     /// credentials it opens on, if any.
     Setup {
@@ -56,6 +60,9 @@ pub struct Readings {
 /// What the UI asks the backer for.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Request {
+    /// Store this seed's backup as acknowledged and restart the board (spec 03); answered only
+    /// if it cannot.
+    Acknowledge(Entropy),
     /// A new address to receive to.
     Address,
     /// Store this seed, its backup acknowledged, and restart the board (spec 03); answered only
@@ -73,6 +80,7 @@ pub enum Request {
 /// The backer's answer to a [`Request`], or why it has none.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
+    Acknowledge(NoStore),
     Address(Result<Address, NoAddress>),
     Import(NoStore),
     Join(NoJoin),
@@ -104,9 +112,12 @@ pub enum NoJoin {
     Unsent(#[source] Unsent),
 }
 
-/// Why an imported seed was not stored, so the board did not restart.
+/// Why an imported seed, or a backup's acknowledgement, was not stored, so the board did not
+/// restart.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoStore {
+    #[error("no seed is stored whose backup to acknowledge")]
+    Absent,
     #[error("another seed is already stored, and a seed is never replaced")]
     Differs,
     /// ESP-IDF's error, as its text (spec 02, Boundaries).

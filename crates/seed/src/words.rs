@@ -302,6 +302,31 @@ impl TryFrom<&[Word]> for Entropy {
     }
 }
 
+impl From<&Entropy> for Count {
+    fn from(entropy: &Entropy) -> Self {
+        match entropy {
+            Entropy::Twelve(_) => Self::Twelve,
+            Entropy::TwentyFour(_) => Self::TwentyFour,
+        }
+    }
+}
+
+impl From<&Entropy> for Vec<Word> {
+    /// BIP 39's words for `entropy`: its bits, then its checksum's, 11 to a word.
+    fn from(entropy: &Entropy) -> Self {
+        let count = Count::from(entropy);
+        let bytes = entropy.reveal();
+        let written = checksum(bytes, count) << (8 - count.checksum_bits());
+        let byte = |at: usize| bytes.get(at).map_or(written, |&byte| u16::from(byte));
+        let bit = |at: usize| byte(at / 8) >> (7 - at % 8) & 1;
+        (0..count.words())
+            .map(|word| {
+                Word((0..WORD_BITS).fold(0, |value, at| value << 1 | bit(word * WORD_BITS + at)))
+            })
+            .collect()
+    }
+}
+
 /// Whether `written`, the byte after the entropy, starts with the entropy's checksum.
 fn verify(entropy: &[u8], written: u8, count: Count) -> Result<(), Phrase> {
     (u16::from(written >> (8 - count.checksum_bits())) == checksum(entropy, count))
@@ -397,6 +422,18 @@ mod tests {
             Entropy::try_from(phrase(ZEROS_24).as_slice()),
             Ok(Entropy::TwentyFour([0; TWENTY_FOUR]))
         );
+    }
+
+    #[test]
+    fn an_entropy_gives_the_phrase_that_gives_it() {
+        let cases = [
+            (Entropy::Twelve([0; TWELVE]), ZEROS_12),
+            (Entropy::Twelve([0x7f; TWELVE]), SEVENS_12),
+            (Entropy::TwentyFour([0; TWENTY_FOUR]), ZEROS_24),
+        ];
+        for (entropy, text) in cases {
+            assert_eq!(Vec::from(&entropy), phrase(text), "{entropy:?}");
+        }
     }
 
     #[test]

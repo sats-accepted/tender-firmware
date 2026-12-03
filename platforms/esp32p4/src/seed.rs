@@ -1,4 +1,5 @@
-//! Spec 03: the seed NVS keeps, and the boot's side of seed setup, the imports it stores.
+//! Spec 03: the seed NVS keeps, and the boot's side of seed setup, the imports and
+//! acknowledgements it stores.
 
 use core::ffi::CStr;
 
@@ -42,8 +43,8 @@ pub fn read(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Unread> {
         .map_err(Unread::Unreadable)
 }
 
-/// Answers the seed screens; an import restarts the board, so it returns only why the UI
-/// stopped.
+/// Answers the seed screens; an import or an acknowledgement restarts the board, so it returns
+/// only why the UI stopped.
 pub fn wait(
     backer: &Backer,
     namespace: &EspNvs<NvsDefault>,
@@ -56,10 +57,15 @@ pub fn wait(
             Ok(Some(request)) => request,
         };
         let answer = match request {
+            Request::Acknowledge(entropy) => {
+                Answer::Acknowledge(store(namespace, entropy, Over::Shown, &zero))
+            }
             Request::Address => Answer::Address(Err(NoAddress::Node {
                 reason: "the node has not started: the boot waits on seed setup".to_owned(),
             })),
-            Request::Import(entropy) => import(namespace, &entropy, &zero),
+            Request::Import(entropy) => {
+                Answer::Import(store(namespace, entropy, Over::Empty, &zero))
+            }
             Request::Join(_) => Answer::Join(NoJoin::Unsent(Unsent::Closed)),
             Request::Scan => Answer::Scan(Err(NoScan::Unsent(Unsent::Closed))),
             Request::Setup => Answer::Setup(NoJoin::Unsent(Unsent::Closed)),
@@ -70,46 +76,68 @@ pub fn wait(
     }
 }
 
-/// Zeroes the restart count, stores `entropy` with its backup acknowledged unless the slot
-/// already holds it, and restarts; the answer is why it could not. A slot holding another seed
-/// refuses.
-fn import(
+/// What the slot must hold for a store to write: nothing for an import, the same entropy with
+/// its backup shown for an acknowledgement.
+#[derive(Clone, Copy)]
+enum Over {
+    Empty,
+    Shown,
+}
+
+/// Zeroes the restart count, stores `entropy` with its backup acknowledged, and restarts;
+/// returns only why it could not. A slot already holding the acknowledged seed is not written
+/// again; one holding anything but what `over` names refuses.
+fn store(
     namespace: &EspNvs<NvsDefault>,
-    entropy: &Entropy,
+    entropy: Entropy,
+    over: Over,
     zero: impl Fn() -> Result<(), EspError>,
-) -> Answer {
+) -> NoStore {
     let stored = Stored {
         backup: Backup::Acknowledged,
-        entropy: entropy.clone(),
+        entropy,
     };
     let held = match read(namespace) {
-        Ok(Some(held)) if held != stored => {
-            log::warn!("refusing to store a seed over another");
-            return Answer::Import(NoStore::Differs);
-        }
         Ok(held) => held,
         Err(error) => {
-            return Answer::Import(NoStore::Store {
+            return NoStore::Store {
                 reason: chain(&error),
-            });
+            };
+        }
+    };
+    let write = match (held, over) {
+        (Some(held), _) if held == stored => false,
+        (None, Over::Empty) => true,
+        (Some(held), Over::Shown)
+            if held.backup == Backup::Shown && held.entropy == stored.entropy =>
+        {
+            true
+        }
+        (None, Over::Shown) => {
+            log::warn!("refusing to acknowledge a backup: no seed is stored");
+            return NoStore::Absent;
+        }
+        (Some(_), Over::Empty | Over::Shown) => {
+            log::warn!("refusing to store a seed over another");
+            return NoStore::Differs;
         }
     };
     let written = zero()
         .map_err(|error| format!("clearing the count of boot restarts: {error}"))
         .and_then(|()| {
-            if held.is_some() {
-                log::info!("the seed is already stored; restarting");
+            if !write {
+                log::info!("the seed is already stored acknowledged; restarting");
                 return Ok(());
             }
             log::info!(
-                "storing a seed of {} words, then restarting",
-                entropy.words()
+                "storing a seed of {} words, backup acknowledged, then restarting",
+                stored.entropy.words()
             );
             nvs::put(namespace, KEY, &Vec::from(&stored))
                 .map_err(|error| format!("writing the seed to NVS: {error}"))
         });
     match written {
         Ok(()) => reset::restart(),
-        Err(reason) => Answer::Import(NoStore::Store { reason }),
+        Err(reason) => NoStore::Store { reason },
     }
 }
