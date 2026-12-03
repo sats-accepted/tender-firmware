@@ -38,6 +38,7 @@ remote_component = { name = "espressif/esp_wifi_remote", version = "0.14.*" }
 
 [dependencies]
 emlit-boot = { path = "../../crates/boot" }
+emlit-seed = { path = "../../crates/seed" }
 emlit-ui = { path = "../../crates/ui" }
 emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"

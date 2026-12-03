@@ -1,4 +1,4 @@
-//! Specs 00, 01 and 02: the node's image, which owns the board's peripherals.
+//! Specs 00, 01, 02 and 03: the node's image, which owns the board's peripherals.
 
 mod entropy;
 mod node;
@@ -50,6 +50,7 @@ const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const NAMESPACE: &str = "emlit";
 const RESTARTS_KEY: &str = "boot_restarts";
+const SEED_KEY: &str = "seed0";
 const WIFI_KEY: &str = match setup::KEY.to_str() {
     Ok(key) => key,
     Err(_) => panic!("setup::KEY is not UTF-8"),
@@ -76,8 +77,8 @@ enum Error {
     #[error("reading the station's IP address")]
     IpInfo(#[source] EspError),
     #[error(
-        "opening NVS namespace {NAMESPACE:?}, which holds the count of boot restarts and the Wi-Fi \
-         credentials"
+        "opening NVS namespace {NAMESPACE:?}, which holds the seed, the count of boot restarts and \
+         the Wi-Fi credentials"
     )]
     NamespaceOpen(#[source] EspError),
     #[error("running the node")]
@@ -88,7 +89,7 @@ enum Error {
     PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
-    #[error("reading the node's provisioning from the build")]
+    #[error("provisioning the node from its seed and the build")]
     Provision(#[source] node::ProvisionError),
     #[error("reading the count of boot restarts from NVS key {RESTARTS_KEY:?}")]
     RestartsRead(#[source] EspError),
@@ -105,6 +106,15 @@ enum Error {
         #[source]
         cause: EspError,
     },
+    #[error("reading the seed from NVS key {NAMESPACE:?}/{SEED_KEY:?}")]
+    SeedRead(#[source] EspError),
+    #[error(
+        "the seed in NVS key {NAMESPACE:?}/{SEED_KEY:?} has its backup shown but not acknowledged, \
+         and this image has no backup screen"
+    )]
+    SeedUnacknowledged,
+    #[error("the seed in NVS key {NAMESPACE:?}/{SEED_KEY:?} does not parse")]
+    SeedUnreadable(#[source] emlit_seed::Unreadable),
     #[error("the screen stopped while setup waited for Wi-Fi credentials")]
     SetupStopped(#[source] ui::Stopped),
     #[error("no screen or touch controller to enter Wi-Fi credentials on")]
@@ -185,20 +195,30 @@ fn station(credentials: &Credentials) -> Result<ClientConfiguration, Error> {
     })
 }
 
+/// The value NVS holds under `key`, or its length if `buffer` is too short for it.
+fn blob<'b>(
+    nvs: &EspNvs<NvsDefault>,
+    key: &str,
+    buffer: &'b mut [u8],
+) -> Result<Option<Result<&'b [u8], usize>>, EspError> {
+    match nvs.blob_len(key)? {
+        Some(len) if len > buffer.len() => Ok(Some(Err(len))),
+        Some(_) => nvs.get_blob(key, buffer).map(|bytes| bytes.map(Ok)),
+        None => Ok(None),
+    }
+}
+
 /// None if NVS holds none, or none that reads, the console saying why for the latter; an error
 /// if NVS cannot be read (spec 02).
 fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     let mut buffer = [0; emlit_wifi::STORED_MAX];
-    let read = nvs
-        .blob_len(WIFI_KEY)
-        .and_then(|len| match len {
-            Some(len) if len > emlit_wifi::STORED_MAX => Ok(Some(Err(Unreadable::Long { len }))),
-            Some(_) => nvs
-                .get_blob(WIFI_KEY, &mut buffer)
-                .map(|bytes| bytes.map(Stored::try_from)),
-            None => Ok(None),
-        })
-        .map_err(Error::WifiRead)?;
+    let read = blob(nvs, WIFI_KEY, &mut buffer)
+        .map_err(Error::WifiRead)?
+        .map(|bytes| {
+            bytes
+                .map_err(|len| Unreadable::Long { len })
+                .and_then(Stored::try_from)
+        });
     Ok(read.and_then(|stored| {
         stored
             .inspect_err(|unreadable| {
@@ -209,6 +229,40 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
             })
             .ok()
     }))
+}
+
+/// None if NVS holds no seed; an error if it holds one that does not parse or cannot be read
+/// (spec 03).
+fn seed(nvs: &EspNvs<NvsDefault>) -> Result<Option<emlit_seed::Stored>, Error> {
+    let mut buffer = [0; emlit_seed::STORED_MAX];
+    blob(nvs, SEED_KEY, &mut buffer)
+        .map_err(Error::SeedRead)?
+        .map(|bytes| {
+            bytes
+                .map_err(|len| emlit_seed::Unreadable::Long { len })
+                .and_then(emlit_seed::Stored::try_from)
+        })
+        .transpose()
+        .map_err(Error::SeedUnreadable)
+}
+
+/// The node's provisioning from the seed in NVS, or with none the build's phrase (spec 03).
+fn provision(nvs: &EspNvs<NvsDefault>) -> Result<node::Provision, Error> {
+    let entropy = if let Some(seed) = seed(nvs)? {
+        log::info!(
+            "seed: {} words, backup {:?}",
+            seed.entropy.words(),
+            seed.backup
+        );
+        match seed.backup {
+            emlit_seed::Backup::Acknowledged => Some(seed.entropy),
+            emlit_seed::Backup::Shown => return Err(Error::SeedUnacknowledged),
+        }
+    } else {
+        log::info!("seed: none in NVS, the build's phrase stands in");
+        None
+    };
+    node::Provision::new(entropy.as_ref()).map_err(Error::Provision)
 }
 
 fn main() -> Result<Infallible, Error> {
@@ -511,10 +565,10 @@ fn bring_up(
     taps: Taps,
 ) -> Result<Infallible, Error> {
     boot.step(Step::Wifi)?;
-    let provision = node::Provision::from_build().map_err(Error::Provision)?;
-    let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
+    let provision = provision(&namespace)?;
+    let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let stored = stored(&namespace)?;
     let Held {
         namespace,

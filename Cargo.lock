@@ -815,6 +815,7 @@ version = "0.0.1"
 dependencies = [
  "embuild",
  "emlit-boot",
+ "emlit-seed",
  "emlit-ui",
  "emlit-wifi",
  "esp-idf-svc",
@@ -834,6 +835,13 @@ dependencies = [
  "lightning",
  "lightning-rapid-gossip-sync",
  "log",
+]
+
+[[package]]
+name = "emlit-seed"
+version = "0.0.1"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
