@@ -376,7 +376,7 @@ impl Setup {
         match answer {
             Answer::Join(error) => self.refused(error),
             Answer::Scan(scan) => self.answered(scan),
-            Answer::Address(_) | Answer::Setup(_) => self,
+            Answer::Address(_) | Answer::Import(_) | Answer::Setup(_) => self,
         }
     }
 
@@ -426,7 +426,7 @@ impl Setup {
     }
 }
 
-const fn live_if(live: bool, button: Button) -> Shown {
+pub(crate) const fn live_if(live: bool, button: Button) -> Shown {
     if live {
         Shown::Live(button)
     } else {
@@ -525,10 +525,10 @@ pub(crate) fn draw_joining(joining: &Joining, body: Body, frame: &mut Frame) {
 }
 
 /// The field's top, under the title.
-const FIELD_TOP: i32 = SUBTITLE;
-const FIELD_HEIGHT: i32 = 30;
+pub(crate) const FIELD_TOP: i32 = SUBTITLE;
+pub(crate) const FIELD_HEIGHT: i32 = 30;
 /// Inside the field's outline, each side.
-const FIELD_PAD: i32 = 6;
+pub(crate) const FIELD_PAD: i32 = 6;
 
 /// The SSID, the password's field, its bounds, and the keyboard with Show.
 fn draw_password(entry: &Entry, frame: &mut Frame) {
@@ -565,7 +565,7 @@ fn draw_name(name: &Name, frame: &mut Frame) {
 }
 
 /// A field's outline and `drawn` with a cursor after it, only its end when longer than the line.
-fn draw_field(drawn: &str, frame: &mut Frame) {
+pub(crate) fn draw_field(drawn: &str, frame: &mut Frame) {
     let outline = PrimitiveStyleBuilder::new()
         .stroke_color(MUTED)
         .stroke_width(1)

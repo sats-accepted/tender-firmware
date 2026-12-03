@@ -111,7 +111,7 @@ flash port="/dev/ttyACM0" *flags: build
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
 
 # Build only the UI-only image, without relinking the node's, behind a fake node following
-# scenario (boot, halted, address-fails, setup), or showing each sample once (samples)
+# scenario (boot, halted, address-fails, seed, setup), or showing each sample once (samples)
 build-ui scenario="boot":
     EMLIT_UI_SCENARIO={{quote(scenario)}} cargo build {{firmware}} --bin emlit-esp32p4-ui
 

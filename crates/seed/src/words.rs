@@ -194,6 +194,8 @@ pub struct Earlier {
 
 impl Pool {
     pub const ALL: Self = Self(Kind::All);
+    /// No words, so nothing can be typed or offered.
+    pub const NONE: Self = Self(Kind::Last(Vec::new()));
 
     /// The candidates for the word after `earlier`, the phrase's 11 or 23 others.
     pub fn last(earlier: &[Word]) -> Result<Self, Earlier> {
@@ -486,6 +488,15 @@ mod tests {
             let text = word.text();
             let prefix = letters(text.get(..4).unwrap_or(text));
             Pool::ALL.matching(&prefix).count() == 1 || text.len() < 4
+        }));
+    }
+
+    #[test]
+    fn no_letter_continues_a_whole_word_so_letters_never_overfill() {
+        assert!(Word::all().all(|word| {
+            let typed = letters(word.text());
+            typed.as_str() == word.text() && Pool::ALL.live(&typed) == Live(0)
+                || word.text().len() < LONGEST
         }));
     }
 

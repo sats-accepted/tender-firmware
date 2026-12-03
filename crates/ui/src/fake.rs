@@ -55,12 +55,21 @@ pub enum Scenario {
     Boot,
     /// VSS is down, so building the node fails.
     Halted,
+    /// A board with no seed: the boot waits on seed setup, and boots once one is imported
+    /// (spec 03).
+    Seed,
     /// A board with no credentials: the boot scans and waits on setup (spec 02).
     Setup,
 }
 
 impl Scenario {
-    pub const ALL: [Self; 4] = [Self::AddressFails, Self::Boot, Self::Halted, Self::Setup];
+    pub const ALL: [Self; 5] = [
+        Self::AddressFails,
+        Self::Boot,
+        Self::Halted,
+        Self::Seed,
+        Self::Setup,
+    ];
 
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -68,6 +77,7 @@ impl Scenario {
             Self::AddressFails => "address-fails",
             Self::Boot => "boot",
             Self::Halted => "halted",
+            Self::Seed => "seed",
             Self::Setup => "setup",
         }
     }
@@ -149,11 +159,16 @@ impl Fake {
         let report = self.report(elapsed);
         let setup = matches!(report, Report::Running(_) | Report::Setup { .. });
         let halted = matches!(report, Report::Halted { .. });
+        let seed = matches!(report, Report::Seed);
         match request {
             Request::Address => Self {
                 pending: self
                     .pending
                     .or(matches!(report, Report::Running(_)).then_some(elapsed)),
+                ..self
+            },
+            Request::Import(_) => Self {
+                restart: self.restart.or(seed.then_some((elapsed, Scenario::Boot))),
                 ..self
             },
             Request::Join(_) => Self {
@@ -229,7 +244,7 @@ impl Fake {
     const fn answering(&self) -> Duration {
         match self.scenario {
             Scenario::AddressFails => VSS_DOWN,
-            Scenario::Boot | Scenario::Halted | Scenario::Setup => NEW_ADDRESS,
+            Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => NEW_ADDRESS,
         }
     }
 
@@ -238,13 +253,17 @@ impl Fake {
             Scenario::AddressFails => Err(NoAddress::Node {
                 reason: PERSIST_FAILED.to_owned(),
             }),
-            Scenario::Boot | Scenario::Halted | Scenario::Setup => sample::address(),
+            Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => {
+                sample::address()
+            }
         }
     }
 
     fn report(&self, elapsed: Duration) -> Report {
         let node = WIFI + CLOCK;
-        if self.scenario == Scenario::Setup {
+        if self.scenario == Scenario::Seed {
+            Report::Seed
+        } else if self.scenario == Scenario::Setup {
             if elapsed < SCANNED {
                 Report::Starting(Step::Wifi)
             } else {
@@ -337,7 +356,9 @@ mod tests {
     fn running(fake: &Fake, elapsed: Duration) -> Option<Readings> {
         match fake.clone().at(elapsed).1 {
             Report::Running(readings) => Some(readings),
-            Report::Halted { .. } | Report::Setup { .. } | Report::Starting(_) => None,
+            Report::Halted { .. } | Report::Seed | Report::Setup { .. } | Report::Starting(_) => {
+                None
+            }
         }
     }
 
@@ -603,6 +624,26 @@ mod tests {
                 Report::Starting(Step::Wifi),
                 Report::Running(_)
             ])
+        ));
+    }
+
+    #[test]
+    fn an_import_restarts_into_the_boot_of_a_board_that_stored_it() {
+        let imported = ms(60_000);
+        let fake = Fake::new(Scenario::Seed, BOOT).asked(
+            &Request::Import(emlit_seed::Entropy::Twelve([0; 16])),
+            imported,
+        );
+        let restart = imported + RESTARTED;
+        let reports =
+            [just_before(restart), restart, restart + STARTED].map(|at| fake.clone().at(at).1);
+        assert!(matches!(
+            reports,
+            [
+                Report::Seed,
+                Report::Starting(Step::Wifi),
+                Report::Running(_)
+            ]
         ));
     }
 

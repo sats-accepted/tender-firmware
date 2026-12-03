@@ -854,6 +854,7 @@ dependencies = [
  "bech32",
  "crc32fast",
  "embedded-graphics",
+ "emlit-seed",
  "emlit-wifi",
  "png",
  "profont",

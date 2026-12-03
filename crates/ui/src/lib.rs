@@ -1,4 +1,4 @@
-//! Specs 01 and 02: the user interface's pure core. A view model and the screens drawn from it into a
+//! Specs 01, 02 and 03: the user interface's pure core. A view model and the screens drawn from it into a
 //! 320x480 RGB565 frame, the same on the host and on the device; and, for the host, the frame
 //! as a PNG.
 
@@ -16,6 +16,7 @@ mod layout;
 mod model;
 mod receive;
 mod sample;
+mod seed;
 mod setup;
 mod spinner;
 mod status;
@@ -28,7 +29,7 @@ mod update;
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
 pub use boundary::{
-    Answer, Filled, NoAddress, NoJoin, NoScan, ROOM, Readings, Report, Request, Unsent,
+    Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, ROOM, Readings, Report, Request, Unsent,
 };
 pub use button::{Bar, Button};
 pub use causes::chain;
@@ -77,6 +78,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             ..
         }
         | Phase::Setup(setup) => setup::draw(setup, body, frame),
+        Phase::Seed(seed) => seed::draw(seed, body, frame),
         Phase::Running {
             age,
             readings,

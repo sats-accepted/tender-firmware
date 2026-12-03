@@ -6,10 +6,13 @@ use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
 
 use crate::address::Address;
 use crate::amount::Sats;
-use crate::boundary::{Answer, Filled, NoAddress, NoJoin, NoScan, Readings};
+use emlit_seed::words::Letter;
+
+use crate::boundary::{Answer, Filled, NoAddress, NoJoin, NoScan, NoStore, Readings};
 use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+use crate::seed::Seed;
 use crate::setup::{Found, Networks, Opened, Setup, View};
 use crate::spinner::Spinner;
 use crate::target::Target;
@@ -27,7 +30,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 25] {
+pub fn samples() -> [Sample; 36] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -158,7 +161,88 @@ pub fn samples() -> [Sample; 25] {
             "status-halted-restarting",
             halted().tapped(Button::Wifi, NOW).0,
         ),
+        named("seed-start", restoring(&[], &[])),
+        named("seed-count", restoring(&[Button::Restore], &[])),
+        named("seed-word", restoring(&TWELVE, &[letters("ab")])),
+        named("seed-word-offered", restoring(&TWELVE, &[letters("abs")])),
+        named("seed-word-one", restoring(&TWELVE, &[letters("zoo")])),
+        named(
+            "seed-word-last",
+            restoring(&TWELVE, &[words(&ZEROS_12[..11]), letters("a")]),
+        ),
+        named("seed-review", restoring(&TWELVE, &[words(&ZEROS_12)])),
+        named(
+            "seed-review-wrong",
+            restoring(
+                &TWELVE,
+                &[words(&ZEROS_12), vec![Target::Word(3)], words(&["ability"])],
+            ),
+        ),
+        named(
+            "seed-review-more",
+            restoring(
+                &[Button::Restore, Button::TwentyFourWords],
+                &[words(&ZEROS_24), vec![Button::More.into()]],
+            ),
+        ),
+        named(
+            "seed-restarting",
+            restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]),
+        ),
+        named(
+            "seed-not-stored",
+            restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]).answered(
+                Answer::Import(NoStore::Store {
+                    reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+                }),
+            ),
+        ),
     ]
+}
+
+/// BIP 39's published English test vectors, never a real seed (spec 03, Secrets).
+const ZEROS_12: [&str; 12] = [
+    "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon",
+    "abandon", "abandon", "abandon", "about",
+];
+const ZEROS_24: [&str; 24] = [
+    "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon",
+    "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon",
+    "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "abandon", "art",
+];
+const TWELVE: [Button; 2] = [Button::Restore, Button::TwelveWords];
+
+/// The seed screens as the boot opens them, after taps on `buttons` and then `then`.
+fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
+    let start = Model {
+        network: NETWORK,
+        phase: Phase::Seed(Seed::Start),
+    };
+    buttons
+        .iter()
+        .map(|&button| Target::from(button))
+        .chain(then.iter().flatten().copied())
+        .fold(start, |model, target| model.tapped(target, NOW).0)
+}
+
+/// Taps on the letter keys of `text`.
+fn letters(text: &str) -> Vec<Target> {
+    text.chars()
+        .filter_map(|char| Letter::all().find(|letter| letter.char() == char))
+        .map(Target::Letter)
+        .collect()
+}
+
+/// Taps typing each word's first four letters, which leave it the first word offered.
+fn words(words: &[&str]) -> Vec<Target> {
+    words
+        .iter()
+        .flat_map(|word| {
+            letters(word.get(..4).unwrap_or(word))
+                .into_iter()
+                .chain([Target::Offered(0)])
+        })
+        .collect()
 }
 
 /// The halted screen, after a build with VSS at an address from RFC 5737's documentation range.

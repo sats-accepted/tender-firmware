@@ -1,0 +1,821 @@
+//! Spec 03, Screens: restoring a seed from its words, typed on the touchscreen.
+
+use embedded_graphics::Drawable;
+use embedded_graphics::mono_font::MonoTextStyle;
+use embedded_graphics::pixelcolor::Rgb565;
+use embedded_graphics::prelude::{Point, Primitive, Size};
+use embedded_graphics::primitives::{
+    PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
+};
+use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use emlit_seed::Entropy;
+use emlit_seed::words::{Count, Letter, Letters, Live, OFFERED, Offer, Offered, Pool, Word};
+
+use crate::boundary::{Answer, NoStore, Request};
+use crate::button::{Bar, Button, Shown};
+use crate::causes::chain;
+use crate::frame::{Frame, WIDTH};
+use crate::keyboard::{self, GAP, Key};
+use crate::layout::{Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, title};
+use crate::model::{ANSWER_WITHIN, Time, waiting};
+use crate::setup::{FIELD_HEIGHT, FIELD_PAD, FIELD_TOP, draw_field, live_if};
+use crate::spinner::Spinner;
+use crate::status::SPINNER;
+use crate::style::{ACCENT, BACKGROUND, BAD, BODY_FONT, FAINT, KEY_FONT, MUTED, TEXT, WAIT};
+use crate::target::Target;
+
+/// The seed screen showing, and what it holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Seed {
+    Count,
+    Review(Review),
+    /// That the node has no seed, and Restore.
+    Start,
+    /// After Import, until the board restarts.
+    Storing(Storing),
+    Word(Typing),
+}
+
+/// The words typed so far of a phrase of `count` words, at most that many.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Phrase {
+    count: Count,
+    words: Vec<Word>,
+}
+
+impl Phrase {
+    const fn new(count: Count) -> Self {
+        Self {
+            count,
+            words: Vec::new(),
+        }
+    }
+
+    fn full(&self) -> bool {
+        self.words.len() == self.count.words()
+    }
+
+    /// The pool word `at` matches against: all, or for the last word its checksum-valid
+    /// candidates, none while a word before it is missing.
+    fn pool(&self, at: usize) -> Pool {
+        let last = self.count.words() - 1;
+        if at == last {
+            self.words
+                .get(..last)
+                .and_then(|earlier| Pool::last(earlier).ok())
+                .unwrap_or(Pool::NONE)
+        } else {
+            Pool::ALL
+        }
+    }
+
+    fn entropy(&self) -> Option<Entropy> {
+        self.full()
+            .then(|| Entropy::try_from(self.words.as_slice()).ok())
+            .flatten()
+    }
+}
+
+/// Which word is typed: the next of a phrase not yet full, or word `at` of a full one, changed
+/// from review.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Place {
+    Changing { at: usize, review: Review },
+    Next(Phrase),
+}
+
+impl Place {
+    fn at(&self) -> usize {
+        match self {
+            Self::Changing { at, .. } => *at,
+            Self::Next(phrase) => phrase.words.len(),
+        }
+    }
+
+    const fn phrase(&self) -> &Phrase {
+        match self {
+            Self::Changing { review, .. } => &review.phrase,
+            Self::Next(phrase) => phrase,
+        }
+    }
+}
+
+/// A word being typed: its place, its letters, and the pool they match.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Typing {
+    letters: Letters,
+    place: Place,
+    pool: Pool,
+}
+
+impl Typing {
+    fn new(place: Place) -> Self {
+        Self {
+            letters: Letters::default(),
+            pool: place.phrase().pool(place.at()),
+            place,
+        }
+    }
+
+    fn offer(&self) -> Offer {
+        self.pool.offer(&self.letters)
+    }
+
+    fn live(&self) -> Live {
+        self.pool.live(&self.letters)
+    }
+
+    /// After the offered word at `place` is tapped: the next word, or review once the phrase
+    /// is full or the word was changed from it.
+    fn chose(self, place: usize) -> Seed {
+        let Offer::Words(offered) = self.offer() else {
+            return Seed::Word(self);
+        };
+        let Some(word) = offered.iter().nth(place) else {
+            return Seed::Word(self);
+        };
+        match self.place {
+            Place::Changing { at, mut review } => {
+                if let Some(slot) = review.phrase.words.get_mut(at) {
+                    *slot = word;
+                }
+                Seed::Review(review)
+            }
+            Place::Next(mut phrase) => {
+                phrase.words.push(word);
+                if phrase.full() {
+                    Seed::Review(Review { page: 0, phrase })
+                } else {
+                    Seed::Word(Self::new(Place::Next(phrase)))
+                }
+            }
+        }
+    }
+
+    /// After Back: review unchanged, the previous word with its letters empty, or the count.
+    fn back(self) -> Seed {
+        match self.place {
+            Place::Changing { review, .. } => Seed::Review(review),
+            Place::Next(mut phrase) => match phrase.words.pop() {
+                Some(_) => Seed::Word(Self::new(Place::Next(phrase))),
+                None => Seed::Count,
+            },
+        }
+    }
+}
+
+/// The full phrase and the page of it shown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Review {
+    page: usize,
+    phrase: Phrase,
+}
+
+/// Words on a review page, in two columns of [`COLUMN`].
+const PER_PAGE: usize = 12;
+const COLUMN: usize = PER_PAGE / 2;
+
+impl Review {
+    fn pages(&self) -> usize {
+        self.phrase.count.words() / PER_PAGE
+    }
+
+    fn shown(&self) -> impl Iterator<Item = (usize, Word)> + '_ {
+        self.phrase
+            .words
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(self.page * PER_PAGE)
+            .take(PER_PAGE)
+    }
+}
+
+/// The wait for the board to restart after Import, or why it did not, with the review to
+/// return to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Storing {
+    review: Review,
+    pub(crate) state: Stored,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Stored {
+    Asking {
+        since: Time,
+        spinner: Spinner,
+    },
+    Failed {
+        error: NoStore,
+    },
+    /// No restart within [`ANSWER_WITHIN`].
+    Unanswered,
+}
+
+impl Seed {
+    pub(crate) fn bar(&self) -> Bar {
+        match self {
+            Self::Count => Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back),
+            Self::Review(review) => {
+                let import = live_if(review.phrase.entropy().is_some(), Button::Import);
+                if review.pages() > 1 {
+                    Bar::Two(Shown::Live(Button::More), import)
+                } else {
+                    Bar::One(import)
+                }
+            }
+            Self::Start => Bar::one(Button::Restore),
+            Self::Storing(Storing {
+                state: Stored::Asking { .. },
+                ..
+            }) => Bar::Empty,
+            Self::Storing(_) | Self::Word(_) => Bar::one(Button::Back),
+        }
+    }
+
+    /// What a tap at `point` lands on besides the buttons: on the word screen an offered word,
+    /// a live letter or backspace, on the review screen a word.
+    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+        match self {
+            Self::Review(review) => review
+                .shown()
+                .find(|&(at, _)| word_area(at % PER_PAGE).contains(point))
+                .map(|(at, _)| Target::Word(at)),
+            Self::Word(typing) => offered_at(&typing.offer(), point)
+                .map(Target::Offered)
+                .or_else(|| key_at(typing.live(), point)),
+            Self::Count | Self::Start | Self::Storing(_) => None,
+        }
+    }
+
+    /// Import asks to store the phrase's seed only once its checksum holds.
+    pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
+        let seed = match (target, self) {
+            (Target::Button(Button::Back), Self::Count) => Self::Start,
+            (Target::Button(Button::Back), Self::Storing(Storing { review, state }))
+                if !matches!(state, Stored::Asking { .. }) =>
+            {
+                Self::Review(review)
+            }
+            (Target::Button(Button::Back), Self::Word(typing)) => typing.back(),
+            (Target::Button(Button::Import), Self::Review(review)) => {
+                return match review.phrase.entropy() {
+                    Some(entropy) => {
+                        let state = Stored::Asking {
+                            since: now,
+                            spinner: Spinner::at(now),
+                        };
+                        let storing = Storing { review, state };
+                        (Self::Storing(storing), Some(Request::Import(entropy)))
+                    }
+                    None => (Self::Review(review), None),
+                };
+            }
+            (Target::Button(Button::More), Self::Review(review)) => Self::Review(Review {
+                page: (review.page + 1) % review.pages(),
+                ..review
+            }),
+            (Target::Button(Button::Restore), Self::Start) => Self::Count,
+            (Target::Button(Button::TwelveWords), Self::Count) => {
+                Self::Word(Typing::new(Place::Next(Phrase::new(Count::Twelve))))
+            }
+            (Target::Button(Button::TwentyFourWords), Self::Count) => {
+                Self::Word(Typing::new(Place::Next(Phrase::new(Count::TwentyFour))))
+            }
+            (Target::Key(Key::Backspace), Self::Word(mut typing)) => {
+                typing.letters.pop();
+                Self::Word(typing)
+            }
+            (Target::Letter(letter), Self::Word(mut typing)) => {
+                if typing.live().contains(letter) {
+                    typing.letters.push(letter).unwrap_or_default();
+                }
+                Self::Word(typing)
+            }
+            (Target::Offered(place), Self::Word(typing)) => typing.chose(place),
+            (Target::Word(at), Self::Review(review)) if at < review.phrase.words.len() => {
+                Self::Word(Typing::new(Place::Changing { at, review }))
+            }
+            (_, seed) => seed,
+        };
+        (seed, None)
+    }
+
+    /// The seed screens once `answer` comes: an import's refusal, shown if Import waits.
+    pub(crate) fn took(self, answer: Answer) -> Self {
+        match (answer, self) {
+            (
+                Answer::Import(error),
+                Self::Storing(Storing {
+                    review,
+                    state: Stored::Asking { .. },
+                }),
+            ) => Self::Storing(Storing {
+                review,
+                state: Stored::Failed { error },
+            }),
+            (_, seed) => seed,
+        }
+    }
+
+    /// The seed screens at `now`: the wait for the restart on its spinner's step, or given up.
+    pub(crate) fn ticked(self, now: Time) -> Self {
+        match self {
+            Self::Storing(Storing {
+                review,
+                state: Stored::Asking { since, .. },
+            }) => Self::Storing(Storing {
+                review,
+                state: if waiting(since, now) {
+                    Stored::Asking {
+                        since,
+                        spinner: Spinner::at(now),
+                    }
+                } else {
+                    Stored::Unanswered
+                },
+            }),
+            seed => seed,
+        }
+    }
+}
+
+pub fn draw(seed: &Seed, body: Body, frame: &mut Frame) {
+    match seed {
+        Seed::Count => {
+            title("Restore", ACCENT, frame);
+            body.paragraph("How many words has the phrase?", TEXT, SUBTITLE, frame);
+        }
+        Seed::Review(review) => draw_review(review, frame),
+        Seed::Start => {
+            title("No seed", ACCENT, frame);
+            body.paragraph(
+                "This node has no seed yet. Restore one from the 12 or 24 words of its BIP 39 \
+                 phrase.",
+                TEXT,
+                SUBTITLE,
+                frame,
+            );
+        }
+        Seed::Storing(storing) => draw_storing(&storing.state, body, frame),
+        Seed::Word(typing) => draw_word(typing, frame),
+    }
+}
+
+fn draw_storing(state: &Stored, body: Body, frame: &mut Frame) {
+    match state {
+        Stored::Asking { spinner, .. } => {
+            title("Restarting", WAIT, frame);
+            text(
+                "storing the seed, then restarting",
+                BODY_FONT,
+                MUTED,
+                SUBTITLE,
+                frame,
+            );
+            spinner.draw(SPINNER, frame);
+        }
+        Stored::Failed { error } => body.failure("Not stored", &chain(error), frame),
+        Stored::Unanswered => body.failure(
+            "No restart",
+            &format!("no answer from the board in {} s", ANSWER_WITHIN.as_secs()),
+            frame,
+        ),
+    }
+}
+
+/// The row under the field: the last word's note.
+const NOTE: i32 = FIELD_TOP + FIELD_HEIGHT + 8;
+/// The offered words' buttons: two rows of two under the note.
+const OFFERED_TOP: i32 = NOTE + LINE_HEIGHT + 4;
+const OFFERED_HEIGHT: i32 = 36;
+const OFFERED_WIDTH: i32 = (LINE.cast_signed() - GAP) / 2;
+
+/// Where the offered word at `place` is drawn and a tap on it lands.
+fn offered_area(place: usize) -> Rectangle {
+    let (row, column) = (place / 2, place % 2);
+    let (row, column) = (
+        i32::try_from(row).unwrap_or(0),
+        i32::try_from(column).unwrap_or(0),
+    );
+    Rectangle::new(
+        Point::new(
+            MARGIN + column * (OFFERED_WIDTH + GAP),
+            OFFERED_TOP + row * (OFFERED_HEIGHT + GAP + 2),
+        ),
+        Size::new(OFFERED_WIDTH.unsigned_abs(), OFFERED_HEIGHT.unsigned_abs()),
+    )
+}
+
+fn offered_at(offer: &Offer, point: Point) -> Option<usize> {
+    match offer {
+        Offer::Count(_) => None,
+        Offer::Words(offered) => {
+            (0..offered.iter().count()).find(|&place| offered_area(place).contains(point))
+        }
+    }
+}
+
+/// The letter keyboard's columns, and its keys' size and spacing.
+const COLUMNS: i32 = 7;
+const KEY_STEP: i32 = (LINE.cast_signed() + GAP) / COLUMNS;
+/// Centres the columns on the line.
+const KEYS_LEFT: i32 = MARGIN + (LINE.cast_signed() - (COLUMNS * KEY_STEP - GAP)) / 2;
+
+/// A key `wide` columns across at the keyboard's `slot`, counted along its rows.
+fn key_area(slot: i32, wide: i32) -> Rectangle {
+    Rectangle::new(
+        Point::new(
+            KEYS_LEFT + slot % COLUMNS * KEY_STEP,
+            keyboard::TOP + slot / COLUMNS * keyboard::ROW_STEP,
+        ),
+        Size::new(
+            (wide * KEY_STEP - GAP).unsigned_abs(),
+            keyboard::KEY_HEIGHT.unsigned_abs(),
+        ),
+    )
+}
+
+/// The letter keys a to z, then backspace two columns wide, and where each is.
+fn keys() -> impl Iterator<Item = (Target, Rectangle)> {
+    Letter::all()
+        .zip(0..)
+        .map(|(letter, slot)| (Target::Letter(letter), key_area(slot, 1)))
+        .chain([(Target::Key(Key::Backspace), key_area(26, 2))])
+}
+
+/// The live letter or backspace at `point`, if any.
+fn key_at(live: Live, point: Point) -> Option<Target> {
+    keys()
+        .find(|(_, area)| area.contains(point))
+        .map(|(target, _)| target)
+        .filter(|target| match target {
+            Target::Letter(letter) => live.contains(*letter),
+            _ => true,
+        })
+}
+
+/// "Word n of N", the letters typed with the match count, the last word's note, the offered
+/// words with a lone one highlighted, and the keyboard with its dead letters faint.
+fn draw_word(typing: &Typing, frame: &mut Frame) {
+    let count = typing.place.phrase().count.words();
+    let at = typing.place.at();
+    title(&format!("Word {} of {count}", at + 1), ACCENT, frame);
+    draw_field(typing.letters.as_str(), frame);
+    let offer = typing.offer();
+    if let Offer::Count(matching) = offer {
+        let right = TextStyleBuilder::new()
+            .alignment(Alignment::Right)
+            .baseline(Baseline::Middle)
+            .build();
+        let Ok(_) = Text::with_text_style(
+            &format!("{matching} match"),
+            Point::new(
+                WIDTH.cast_signed() - MARGIN - FIELD_PAD,
+                FIELD_TOP + FIELD_HEIGHT / 2,
+            ),
+            MonoTextStyle::new(BODY_FONT, MUTED),
+            right,
+        )
+        .draw(frame);
+    }
+    if at == count - 1 {
+        text(
+            "Missing? An earlier word is wrong",
+            BODY_FONT,
+            MUTED,
+            NOTE,
+            frame,
+        );
+    }
+    if let Offer::Words(offered) = &offer {
+        draw_offered(offered, frame);
+    }
+    let live = typing.live();
+    keys().for_each(|(target, area)| {
+        let (label, lit) = match target {
+            Target::Letter(letter) => (letter.char().to_string(), live.contains(letter)),
+            _ => ("del".to_owned(), true),
+        };
+        let color = if lit { TEXT } else { FAINT };
+        outline(area, if lit { MUTED } else { FAINT }, 1, frame);
+        let font = if label.len() == 1 {
+            KEY_FONT
+        } else {
+            BODY_FONT
+        };
+        centred(&label, area, font, color, frame);
+    });
+}
+
+/// The offered words as buttons, a lone one filled.
+fn draw_offered(offered: &Offered, frame: &mut Frame) {
+    let lone = offered.iter().count() == 1;
+    offered.iter().zip(0..OFFERED).for_each(|(word, place)| {
+        let area = offered_area(place);
+        if lone {
+            let fill = PrimitiveStyleBuilder::new().fill_color(ACCENT).build();
+            let Ok(()) = RoundedRectangle::with_equal_corners(area, Size::new_equal(6))
+                .into_styled(fill)
+                .draw(frame);
+            centred(word.text(), area, KEY_FONT, BACKGROUND, frame);
+        } else {
+            outline(area, ACCENT, 2, frame);
+            centred(word.text(), area, KEY_FONT, TEXT, frame);
+        }
+    });
+}
+
+/// The review page's first row, under a line saying how to change a word.
+const WORDS_TOP: i32 = SUBTITLE + 24;
+const WORD_ROW: i32 = 40;
+const WORD_WIDTH: i32 = LINE.cast_signed() / 2;
+
+/// Where the word at `place` on its page is drawn and a tap on it lands.
+fn word_area(place: usize) -> Rectangle {
+    let (column, row) = (place / COLUMN, place % COLUMN);
+    let (column, row) = (
+        i32::try_from(column).unwrap_or(0),
+        i32::try_from(row).unwrap_or(0),
+    );
+    Rectangle::new(
+        Point::new(MARGIN + column * WORD_WIDTH, WORDS_TOP + row * WORD_ROW),
+        Size::new(WORD_WIDTH.unsigned_abs(), WORD_ROW.unsigned_abs()),
+    )
+}
+
+/// The page's words, numbered, in two columns, and whether the checksum holds.
+fn draw_review(review: &Review, frame: &mut Frame) {
+    title("Review", ACCENT, frame);
+    let first = review.page * PER_PAGE + 1;
+    let words = review.phrase.count.words();
+    let line = if review.pages() > 1 {
+        format!(
+            "Tap a word to change it. {first} to {} of {words}",
+            first + PER_PAGE - 1
+        )
+    } else {
+        "Tap a word to change it.".to_owned()
+    };
+    text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
+    review.shown().for_each(|(at, word)| {
+        let area = word_area(at % PER_PAGE);
+        let middle = area.center().y;
+        let style = |color| MonoTextStyle::new(KEY_FONT, color);
+        let right = TextStyleBuilder::new()
+            .alignment(Alignment::Right)
+            .baseline(Baseline::Middle)
+            .build();
+        let number = area.top_left.x + KEY_FONT.character_size.width.cast_signed() * 2;
+        let Ok(_) = Text::with_text_style(
+            &(at + 1).to_string(),
+            Point::new(number, middle),
+            style(MUTED),
+            right,
+        )
+        .draw(frame);
+        let Ok(_) = Text::with_baseline(
+            word.text(),
+            Point::new(number + 8, middle),
+            style(TEXT),
+            Baseline::Middle,
+        )
+        .draw(frame);
+    });
+    if review.phrase.entropy().is_none() {
+        let below = WORDS_TOP + WORD_ROW * i32::try_from(COLUMN).unwrap_or(0) + 8;
+        text(
+            "A word is wrong: the checksum fails",
+            BODY_FONT,
+            BAD,
+            below,
+            frame,
+        );
+    }
+}
+
+fn outline(area: Rectangle, color: Rgb565, width: u32, frame: &mut Frame) {
+    let style = PrimitiveStyleBuilder::new()
+        .stroke_color(color)
+        .stroke_width(width)
+        .stroke_alignment(StrokeAlignment::Inside)
+        .build();
+    let Ok(()) = RoundedRectangle::with_equal_corners(area, Size::new_equal(4))
+        .into_styled(style)
+        .draw(frame);
+}
+
+fn centred(
+    label: &str,
+    area: Rectangle,
+    font: &embedded_graphics::mono_font::MonoFont<'_>,
+    color: Rgb565,
+    frame: &mut Frame,
+) {
+    let style = TextStyleBuilder::new()
+        .alignment(Alignment::Center)
+        .baseline(Baseline::Middle)
+        .build();
+    let Ok(_) = Text::with_text_style(label, area.center(), MonoTextStyle::new(font, color), style)
+        .draw(frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: Time = Time(core::time::Duration::from_secs(1_000));
+
+    fn tap(seed: Seed, target: Target) -> Seed {
+        seed.tapped(target, NOW).0
+    }
+
+    fn letter(char: char) -> Option<Letter> {
+        Letter::all().find(|letter| letter.char() == char)
+    }
+
+    /// Types `word`'s letters, then taps the offered word that is `word`.
+    fn typed(seed: Seed, word: &str) -> Seed {
+        let typing = word
+            .chars()
+            .filter_map(letter)
+            .fold(seed, |seed, letter| tap(seed, Target::Letter(letter)));
+        let place = match &typing {
+            Seed::Word(typing) => match typing.offer() {
+                Offer::Words(offered) => offered.iter().position(|offered| offered.text() == word),
+                Offer::Count(_) => None,
+            },
+            _ => None,
+        };
+        place.map_or(typing.clone(), |place| tap(typing, Target::Offered(place)))
+    }
+
+    fn restored(words: &str, count: Button) -> Seed {
+        let start = tap(tap(Seed::Start, Button::Restore.into()), count.into());
+        words.split(' ').fold(start, typed)
+    }
+
+    /// BIP 39's published English test vector, never a real seed (spec 03, Secrets).
+    const ZEROS_12: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                            abandon abandon abandon about";
+
+    fn typing(seed: &Seed) -> Option<&Typing> {
+        match seed {
+            Seed::Word(typing) => Some(typing),
+            Seed::Count | Seed::Review(_) | Seed::Start | Seed::Storing(_) => None,
+        }
+    }
+
+    fn texts(seed: &Seed) -> Vec<&'static str> {
+        match seed {
+            Seed::Review(review) => review.phrase.words.iter().map(|word| word.text()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn restore_asks_for_the_count_then_word_1_of_it() {
+        let count = tap(Seed::Start, Button::Restore.into());
+        assert_eq!(count, Seed::Count);
+        assert_eq!(tap(count.clone(), Button::Back.into()), Seed::Start);
+        let word = tap(count, Button::TwentyFourWords.into());
+        assert_eq!(
+            typing(&word).map(|typing| (typing.place.at(), typing.place.phrase().count)),
+            Some((0, Count::TwentyFour))
+        );
+    }
+
+    #[test]
+    fn twelve_words_typed_open_review_and_import_asks_to_store_their_seed() {
+        let review = restored(ZEROS_12, Button::TwelveWords);
+        assert_eq!(texts(&review), ZEROS_12.split(' ').collect::<Vec<_>>());
+        assert_eq!(review.bar(), Bar::one(Button::Import));
+        let (storing, request) = review.tapped(Button::Import.into(), NOW);
+        assert_eq!(request, Some(Request::Import(Entropy::Twelve([0; 16]))));
+        assert_eq!(storing.bar(), Bar::Empty);
+    }
+
+    #[test]
+    fn a_word_is_never_taken_until_its_offered_button_is_tapped() {
+        let word = tap(
+            tap(Seed::Start, Button::Restore.into()),
+            Button::TwelveWords.into(),
+        );
+        let typed = "zoo"
+            .chars()
+            .filter_map(letter)
+            .fold(word, |seed, letter| tap(seed, Target::Letter(letter)));
+        assert_eq!(
+            typing(&typed).map(|typing| (typing.place.at(), typing.place.phrase().words.len())),
+            Some((0, 0))
+        );
+        assert!(typing(&typed).is_some_and(
+            |typing| matches!(typing.offer(), Offer::Words(offered) if offered.iter().count() == 1)
+        ));
+    }
+
+    #[test]
+    fn a_dead_letter_types_nothing() {
+        let word = tap(
+            tap(Seed::Start, Button::Restore.into()),
+            Button::TwelveWords.into(),
+        );
+        let after = letter('x').map_or(word.clone(), |x| tap(word.clone(), Target::Letter(x)));
+        assert_eq!(after, word);
+    }
+
+    #[test]
+    fn back_retypes_the_previous_word_and_from_word_1_returns_to_the_count() {
+        let two = typed(
+            tap(
+                tap(Seed::Start, Button::Restore.into()),
+                Button::TwelveWords.into(),
+            ),
+            "abandon",
+        );
+        let back = tap(two, Button::Back.into());
+        assert_eq!(
+            typing(&back).map(|typing| (
+                typing.place.at(),
+                typing.place.phrase().words.len(),
+                typing.letters.is_empty()
+            )),
+            Some((0, 0, true))
+        );
+        assert_eq!(tap(back, Button::Back.into()), Seed::Count);
+    }
+
+    #[test]
+    fn a_wrong_word_mutes_import_and_changing_it_from_review_changes_only_it() {
+        let review = restored(ZEROS_12, Button::TwelveWords);
+        let changing = tap(review.clone(), Target::Word(3));
+        let wrong = typed(changing, "ability");
+        let mut expected: Vec<&str> = ZEROS_12.split(' ').collect();
+        expected[3] = "ability";
+        assert_eq!(texts(&wrong), expected);
+        assert_eq!(wrong.bar(), Bar::One(Shown::Muted(Button::Import)));
+        assert_eq!(wrong.clone().tapped(Button::Import.into(), NOW).1, None);
+        let back = tap(tap(wrong, Target::Word(3)), Button::Back.into());
+        assert_eq!(texts(&back), expected);
+    }
+
+    #[test]
+    fn the_last_word_offers_only_checksum_valid_words() {
+        let words: Vec<&str> = ZEROS_12.split(' ').collect();
+        let last = words[..11].iter().fold(
+            tap(
+                tap(Seed::Start, Button::Restore.into()),
+                Button::TwelveWords.into(),
+            ),
+            |seed, word| typed(seed, word),
+        );
+        assert_eq!(typing(&last).map(Typing::offer), Some(Offer::Count(128)));
+        assert_eq!(texts(&typed(last, "about")), words);
+    }
+
+    #[test]
+    fn a_refused_import_says_why_and_back_returns_to_review() {
+        let (storing, _) =
+            restored(ZEROS_12, Button::TwelveWords).tapped(Button::Import.into(), NOW);
+        let failed = storing.took(Answer::Import(NoStore::Differs));
+        assert_eq!(failed.bar(), Bar::one(Button::Back));
+        assert_eq!(
+            texts(&tap(failed, Button::Back.into())),
+            ZEROS_12.split(' ').collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_import_unanswered_for_15_s_is_given_up_on() {
+        let (storing, _) =
+            restored(ZEROS_12, Button::TwelveWords).tapped(Button::Import.into(), NOW);
+        let late = Time(NOW.0 + ANSWER_WITHIN);
+        assert!(matches!(
+            storing.ticked(late),
+            Seed::Storing(Storing {
+                state: Stored::Unanswered,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn every_key_and_offered_word_is_inside_the_screen_above_the_button_and_apart() {
+        let areas: Vec<Rectangle> = keys()
+            .map(|(_, area)| area)
+            .chain((0..OFFERED).map(offered_area))
+            .collect();
+        let inside = |area: &Rectangle| {
+            area.top_left.x >= MARGIN
+                && area.top_left.x + area.size.width.cast_signed() <= WIDTH.cast_signed() - MARGIN
+                && area.top_left.y >= NOTE + LINE_HEIGHT
+                && area.top_left.y + area.size.height.cast_signed() <= crate::button::ABOVE
+        };
+        assert!(areas.iter().all(inside));
+        assert!(areas.iter().enumerate().all(|(at, area)| {
+            areas[at + 1..]
+                .iter()
+                .all(|other| area.intersection(other).is_zero_sized())
+        }));
+    }
+}

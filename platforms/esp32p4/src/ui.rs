@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use emlit_ui::{
-    Answer, Frames, Model, Network, NoAddress, NoJoin, NoScan, ROOM, Report, Request, Time, Touch,
-    Unsent, chain, draw,
+    Answer, Frames, Model, Network, NoAddress, NoJoin, NoScan, NoStore, ROOM, Report, Request,
+    Time, Touch, Unsent, chain, draw,
 };
 use esp_idf_svc::hal::gpio::Pins;
 use esp_idf_svc::hal::i2c::I2C0;
@@ -159,6 +159,7 @@ pub fn now() -> Time {
 const fn unanswerable(request: &Request, error: Unsent) -> Answer {
     match request {
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
+        Request::Import(_) => Answer::Import(NoStore::Unsent(error)),
         Request::Join(_) => Answer::Join(NoJoin::Unsent(error)),
         Request::Scan => Answer::Scan(Err(NoScan::Unsent(error))),
         Request::Setup => Answer::Setup(NoJoin::Unsent(error)),

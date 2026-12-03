@@ -8,6 +8,7 @@ use bech32::{Hrp, hrp};
 use crate::address::Address;
 use crate::boundary::{Answer, NoAddress, Readings, Report, Request};
 use crate::button::Button;
+use crate::seed::Seed;
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
 use crate::target::Target;
@@ -69,6 +70,10 @@ impl Model {
                 };
                 (phase, request)
             }
+            (target, Phase::Seed(seed)) => {
+                let (seed, request) = seed.tapped(target, now);
+                (Phase::Seed(seed), request)
+            }
             (target, Phase::Setup(setup)) => {
                 let (setup, request) = setup.tapped(target, now);
                 (Phase::Setup(setup), request)
@@ -78,8 +83,9 @@ impl Model {
         (Self { network, phase }, request)
     }
 
-    /// The model once the backer answers: shown if the receive screen is waiting for it, else
-    /// kept for its next visit. An answer nothing asked for changes nothing.
+    /// The model once the backer answers: an address shown if the receive screen is waiting
+    /// for it, else kept for its next visit; setup's and seed setup's answers shown where they
+    /// wait. An answer nothing asked for changes nothing.
     #[must_use]
     pub fn answered(self, answer: Answer) -> Self {
         let phase = match (answer, self.phase) {
@@ -105,6 +111,7 @@ impl Model {
                 readings,
                 screen: screen.answered(answer),
             },
+            (answer, Phase::Seed(seed)) => Phase::Seed(seed.took(answer)),
             (answer, Phase::Setup(setup)) => Phase::Setup(setup.took(answer)),
             (_, phase) => phase,
         };
@@ -112,7 +119,8 @@ impl Model {
     }
 
     /// The model after `report` at `now`. A running report keeps the running screen, a setup
-    /// report the setup screen, and a halted report a request for setup; any other leaves them.
+    /// report the setup screen, a seed report the seed screens, and a halted report a request
+    /// for setup; any other leaves them.
     #[must_use]
     pub fn reported(self, report: Report, now: Time) -> Self {
         let phase = match (self.phase, report) {
@@ -120,10 +128,12 @@ impl Model {
                 Phase::Halted { error, restart }
             }
             (Phase::Running { screen, .. }, report) => Phase::after(report, now, Some(screen)),
+            (Phase::Seed(seed), Report::Seed) => Phase::Seed(seed),
             (Phase::Setup(setup), Report::Setup { .. }) => Phase::Setup(setup),
-            (Phase::Halted { .. } | Phase::Setup(_) | Phase::Starting { .. }, report) => {
-                Phase::after(report, now, None)
-            }
+            (
+                Phase::Halted { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. },
+                report,
+            ) => Phase::after(report, now, None),
         };
         Self { phase, ..self }
     }
@@ -155,6 +165,7 @@ impl Model {
                 readings,
                 screen: screen.ticked(now),
             },
+            Phase::Seed(seed) => Phase::Seed(seed.ticked(now)),
             Phase::Setup(setup) => Phase::Setup(setup.ticked(now)),
             Phase::Starting { step, .. } => Phase::Starting {
                 spinner: Spinner::at(now),
@@ -206,6 +217,8 @@ pub enum Phase {
         readings: Readings,
         screen: Screen,
     },
+    /// The boot waits on seed setup (spec 03).
+    Seed(Seed),
     /// The boot waits on setup (spec 02).
     Setup(Setup),
     /// The boot step under way, and the spinner while it is.
@@ -225,6 +238,7 @@ impl Phase {
                 readings,
                 screen: screen.unwrap_or(Screen::Status(Kept::Nothing)),
             },
+            Report::Seed => Self::Seed(Seed::Start),
             Report::Setup { filled, scan } => Self::Setup(Setup::opened(scan, filled)),
             Report::Starting(step) => Self::Starting {
                 spinner: Spinner::at(now),
@@ -459,6 +473,7 @@ mod tests {
     use crate::boundary::NoJoin;
     use crate::button::Bar;
     use crate::sample::{NOW, address, samples};
+    use crate::seed::{Stored, Storing};
     use crate::setup::{Joining, Networks, View};
     use crate::spinner::STEP;
     use emlit_wifi::Scan;
@@ -706,14 +721,36 @@ mod tests {
         ));
     }
 
+    fn sample(name: &str) -> Option<Model> {
+        samples()
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .map(|sample| sample.model)
+    }
+
     #[test]
     fn a_setup_report_keeps_the_setup_screen() {
-        let [.., more, _, _, _, _] = samples().map(|sample| sample.model);
+        let failed = sample("setup-join-failed");
         let report = Report::Setup {
             filled: None,
             scan: Ok(Scan::default()),
         };
-        assert_eq!(more.clone().reported(report, NOW), more);
+        assert_eq!(
+            failed.clone().map(|model| model.reported(report, NOW)),
+            failed
+        );
+    }
+
+    #[test]
+    fn a_seed_report_keeps_the_seed_screen() {
+        let review = sample("seed-review");
+        assert!(review.is_some());
+        assert_eq!(
+            review
+                .clone()
+                .map(|model| model.reported(Report::Seed, NOW)),
+            review
+        );
     }
 
     #[test]
@@ -734,7 +771,9 @@ mod tests {
         let [_, _, _, _, halted, receive, ..] = samples().map(|sample| sample.model);
         let error = match &halted.phase {
             Phase::Halted { error, .. } => Some(error.clone()),
-            Phase::Running { .. } | Phase::Setup(_) | Phase::Starting { .. } => None,
+            Phase::Running { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => {
+                None
+            }
         };
         assert_eq!(
             error.map(|error| receive.reported(Report::Halted { error }, NOW)),
@@ -789,6 +828,13 @@ mod tests {
                 screen: Screen::Status(_),
                 ..
             } => false,
+            Phase::Seed(seed) => matches!(
+                seed,
+                Seed::Storing(Storing {
+                    state: Stored::Asking { .. },
+                    ..
+                })
+            ),
             Phase::Starting { .. } => true,
         };
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);

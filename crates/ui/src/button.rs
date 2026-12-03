@@ -1,4 +1,4 @@
-//! Specs 01 and 02, Screens: the buttons a tap acts on, across a screen's bottom.
+//! Specs 01, 02 and 03, Screens: the buttons a tap acts on, across a screen's bottom.
 
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
@@ -18,6 +18,8 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
     Back,
+    /// Stores the restored seed and restarts (spec 03).
+    Import,
     Join,
     More,
     /// Back to the networks screen.
@@ -25,7 +27,11 @@ pub enum Button {
     /// On to the password screen.
     Next,
     Receive,
+    /// Restores a seed from its words (spec 03).
+    Restore,
     Scan,
+    TwelveWords,
+    TwentyFourWords,
     /// Opens setup.
     Wifi,
 }
@@ -104,6 +110,7 @@ impl Bar {
                 ..
             }
             | Phase::Setup(setup) => setup.bar(),
+            Phase::Seed(seed) => seed.bar(),
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
@@ -183,12 +190,16 @@ impl Button {
     const fn label(self) -> &'static str {
         match self {
             Self::Back => "Back",
+            Self::Import => "Import",
             Self::Join => "Join",
             Self::More => "More",
             Self::Networks => "Networks",
             Self::Next => "Next",
             Self::Receive => "Receive",
+            Self::Restore => "Restore",
             Self::Scan => "Scan",
+            Self::TwelveWords => "12 words",
+            Self::TwentyFourWords => "24 words",
             Self::Wifi => "Wi-Fi",
         }
     }
@@ -240,6 +251,20 @@ mod tests {
                     Bar::three(Button::Back, Button::More, Button::Scan)
                 ),
                 ("status-halted-restarting", Bar::Empty),
+                ("seed-start", Bar::one(Button::Restore)),
+                (
+                    "seed-count",
+                    Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back)
+                ),
+                ("seed-word", back),
+                ("seed-word-offered", back),
+                ("seed-word-one", back),
+                ("seed-word-last", back),
+                ("seed-review", Bar::one(Button::Import)),
+                ("seed-review-wrong", Bar::One(Shown::Muted(Button::Import))),
+                ("seed-review-more", Bar::two(Button::More, Button::Import)),
+                ("seed-restarting", Bar::Empty),
+                ("seed-not-stored", back),
             ]
         );
     }

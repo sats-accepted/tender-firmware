@@ -1,6 +1,7 @@
-//! Specs 01 and 02, Screens: what a tap lands on, a button, a key or a row.
+//! Specs 01, 02 and 03, Screens: what a tap lands on, a button, a key, a row or a word.
 
 use embedded_graphics::prelude::Point;
+use emlit_seed::words::Letter;
 
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
@@ -11,10 +12,16 @@ use crate::model::{Model, Phase, Screen};
 pub enum Target {
     Button(Button),
     Key(Key),
+    /// A letter key of the word screen's keyboard (spec 03).
+    Letter(Letter),
+    /// A word the word screen offers, by its place among them (spec 03).
+    Offered(usize),
     /// The networks screen's row for a hidden network.
     Other,
     /// A network on the networks screen, by its index among all the scan's rows.
     Row(usize),
+    /// A word on the review screen, by its place in the phrase (spec 03).
+    Word(usize),
 }
 
 impl From<Button> for Target {
@@ -35,6 +42,7 @@ impl Target {
                     ..
                 }
                 | Phase::Setup(setup) => setup.at(point),
+                Phase::Seed(seed) => seed.at(point),
                 Phase::Halted { .. } | Phase::Running { .. } | Phase::Starting { .. } => None,
             })
     }

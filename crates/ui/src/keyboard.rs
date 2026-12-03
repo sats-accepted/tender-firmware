@@ -139,9 +139,9 @@ impl Typing {
 
 /// In half key widths: 20 span the line.
 const HALF: i32 = 15;
-const GAP: i32 = 4;
-const KEY_HEIGHT: i32 = 40;
-const ROW_STEP: i32 = KEY_HEIGHT + 6;
+pub(crate) const GAP: i32 = 4;
+pub(crate) const KEY_HEIGHT: i32 = 40;
+pub(crate) const ROW_STEP: i32 = KEY_HEIGHT + 6;
 /// The top of the keyboard's first row, its last ending above the buttons.
 pub const TOP: i32 = button::ABOVE - (4 * ROW_STEP - (ROW_STEP - KEY_HEIGHT));
 

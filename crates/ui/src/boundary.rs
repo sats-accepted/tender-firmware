@@ -1,5 +1,6 @@
 //! Spec 01, Rendering: what passes between the UI and whatever backs it, the node or a fake.
 
+use emlit_seed::Entropy;
 use emlit_wifi::{Credentials, Scan};
 
 use crate::address::{Address, ParseAddressError};
@@ -14,6 +15,8 @@ pub enum Report {
         error: String,
     },
     Running(Readings),
+    /// The boot waits on seed setup, as NVS holds no seed (spec 03).
+    Seed,
     /// The boot waits on setup (spec 02), with the scan it made first, and the stored
     /// credentials it opens on, if any.
     Setup {
@@ -46,6 +49,9 @@ pub struct Readings {
 pub enum Request {
     /// A new address to receive to.
     Address,
+    /// Store this seed, its backup acknowledged, and restart the board (spec 03); answered only
+    /// if it cannot.
+    Import(Entropy),
     /// Store these credentials and restart the board (spec 02); answered only if it cannot.
     Join(Credentials),
     /// The access points in range (spec 02).
@@ -59,6 +65,7 @@ pub enum Request {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
     Address(Result<Address, NoAddress>),
+    Import(NoStore),
     Join(NoJoin),
     Scan(Result<Scan, NoScan>),
     Setup(NoJoin),
@@ -85,6 +92,18 @@ pub enum NoJoin {
     #[error("setup already shows")]
     Showing,
     #[error("asking to join")]
+    Unsent(#[source] Unsent),
+}
+
+/// Why an imported seed was not stored, so the board did not restart.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoStore {
+    #[error("another seed is already stored, and a seed is never replaced")]
+    Differs,
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("storing the seed: {reason}")]
+    Store { reason: String },
+    #[error("asking to store the seed")]
     Unsent(#[source] Unsent),
 }
 
