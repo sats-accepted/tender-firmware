@@ -90,13 +90,19 @@ adds to the typed path and cannot replace it.
   ESP-IDF finds with no free page, or of a newer format, halts the boot as
   a halt on the seed, naming ESP-IDF's code, where esp-idf-svc's default
   would erase the whole partition and the seed with it (Evidence).
-- A value that does not parse, of a format version the firmware does not
-  know, a length other than 18 or 34 bytes, or a backup byte other than the
-  two defined, halts the boot with why, naming the version and the length,
-  never the contents. It is never treated as absent: a new seed over it
-  could destroy the only copy of the old one.
+- A value NVS returns that does not parse, of a format version the
+  firmware does not know, a length other than 18 or 34 bytes, or a backup
+  byte other than the two defined, halts the boot with why, naming the
+  version and the length, never the contents. It is never treated as
+  absent: a new seed over it could destroy the only copy of the old one.
 - A boot that cannot read the value for any reason but its absence halts
   with why, as for spec 02's credentials.
+- NVS itself can turn a damaged value into an absent one. ESP-IDF erases
+  an entry whose header fails its CRC, as it loads the page or looks the
+  key up, and a blob whose data fails its CRC as it reads it, then reports
+  the key not found (Evidence). The boot then opens the seed screen as on a
+  board that never had a seed, and the firmware cannot tell the two apart.
+  The phrase on paper is the defence: restoring it brings back the node.
 - The node is built only from a seed this boot read from NVS, never from
   one setup holds in memory.
 
@@ -266,6 +272,9 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   and length. The funds stay with whoever holds the phrase. Recovering is
   the maintainer's, by hand: read the value out over USB, or erase the
   NVS partition and restore the phrase.
+- **NVS erases a damaged seed:** the boot finds no seed and opens the
+  seed screen. Restore brings back the node from the phrase on paper;
+  Create makes another node, and the old one's funds stay with the phrase.
 - **NVS will not initialise:** the boot halts naming ESP-IDF's code,
   without the Wi-Fi button, and nothing is erased: the seed is still on
   flash. Recovering is the maintainer's, by hand, never a recipe's. For a
@@ -425,6 +434,14 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   and prints its blobs. Checked 2026-12-04: esp-idf-svc 0.53.0
   `src/nvs.rs:88` to `:103`, `:268`; ESP-IDF v5.5.2
   `components/nvs_flash/nvs_partition_tool/README.rst`.
+- ESP-IDF's NVS erases an entry whose header fails its CRC or type
+  check when it loads an active page and when it loads a full one, and
+  when `findItem` passes over it, and then goes on as if it were not there;
+  reading a variable-length item, as a blob's data is, erases it and
+  returns `ESP_ERR_NVS_NOT_FOUND` when its data fails its CRC. Checked
+  2026-12-04: ESP-IDF v5.5.2 `components/nvs_flash/src/nvs_page.cpp:687`
+  to `:694`, `:767` to `:774`, `:954` to `:960`, `:278` to `:285`;
+  `nvs_types.cpp:46`.
 - Coinkite's advisory: "A firmware bug in affected releases caused
   weakened seed generation", on Mk2 and Mk3 from 4.0.1 (March 2021) and on
   later models before their fixed releases; "If you entered at least 50
