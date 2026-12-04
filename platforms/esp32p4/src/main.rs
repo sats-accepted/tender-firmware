@@ -15,8 +15,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use emlit_boot::{Deadline, Next, Phase, Reset};
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report, Request,
-    Step, Unsent, chain,
+    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report,
+    Request, Step, chain,
 };
 use emlit_wifi::{Credentials, Proof, Setup, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -777,12 +777,12 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
             },
         };
         let answer = match request {
-            Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(Unsent::Closed)),
-            Request::Address => Answer::Address(Err(NoAddress::Unsent(Unsent::Closed))),
-            Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(Unsent::Closed))),
-            Request::Import(_) => Answer::Import(NoStore::Unsent(Unsent::Closed)),
-            Request::Join(_) => Answer::Join(NoJoin::Unsent(Unsent::Closed)),
-            Request::Scan => Answer::Scan(Err(NoScan::Unsent(Unsent::Closed))),
+            Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
+            Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
+            Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
+            Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::Halted)),
+            Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
+            Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
             Request::Setup => held.map_or_else(
                 || {
                     Answer::Setup(NoJoin::Store {

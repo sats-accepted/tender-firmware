@@ -6,7 +6,7 @@ use core::ffi::CStr;
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
-use emlit_ui::{Answer, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request, Unsent, chain};
+use emlit_ui::{Answer, Elsewhere, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request, chain};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
@@ -61,16 +61,14 @@ pub fn wait(
             Request::Acknowledge(entropy) => {
                 Answer::Acknowledge(store(namespace, entropy, Over::Shown, &zero))
             }
-            Request::Address => Answer::Address(Err(NoAddress::Node {
-                reason: "the node has not started: the boot waits on seed setup".to_owned(),
-            })),
+            Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::SeedSetup))),
             Request::Create(count) => Answer::Create(create(namespace, count)),
             Request::Import(entropy) => {
                 Answer::Import(store(namespace, entropy, Over::Empty, &zero))
             }
-            Request::Join(_) => Answer::Join(NoJoin::Unsent(Unsent::Closed)),
-            Request::Scan => Answer::Scan(Err(NoScan::Unsent(Unsent::Closed))),
-            Request::Setup => Answer::Setup(NoJoin::Unsent(Unsent::Closed)),
+            Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
+            Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
+            Request::Setup => Answer::Setup(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
         };
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");

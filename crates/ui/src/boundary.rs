@@ -93,9 +93,22 @@ pub enum Answer {
     Setup(NoJoin),
 }
 
+/// Where the boot is when a request comes that it answers only in another phase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Elsewhere {
+    #[error("the boot halted")]
+    Halted,
+    #[error("the boot waits on seed setup")]
+    SeedSetup,
+    #[error("the boot waits on Wi-Fi setup")]
+    WifiSetup,
+}
+
 /// Why an address request got no address.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoAddress {
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
     #[error("an address the screen will not show")]
     Invalid(#[source] ParseAddressError),
     #[error("asking the node for an address: {reason}")]
@@ -107,6 +120,8 @@ pub enum NoAddress {
 /// Why Create drew or stored no seed.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoCreate {
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
     /// The firmware's reading of the RNG's entropy source, as its text (spec 03, Constraints).
     #[error("refusing to draw a seed: {reason}")]
     Off { reason: String },
@@ -126,11 +141,13 @@ pub enum NoCreate {
 /// restart.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoJoin {
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    #[error("setup already shows")]
+    Showing,
     /// ESP-IDF's error, as its text (spec 02, Boundaries).
     #[error("storing the credentials: {reason}")]
     Store { reason: String },
-    #[error("setup already shows")]
-    Showing,
     #[error("asking to join")]
     Unsent(#[source] Unsent),
 }
@@ -146,6 +163,8 @@ pub enum NoStore {
     Count { reason: String },
     #[error("another seed is already stored, and a seed is never replaced")]
     Differs,
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
     /// The firmware's reason, as its text.
     #[error("reading the seed's slot: {reason}")]
     Read { reason: String },
@@ -162,6 +181,8 @@ pub enum NoScan {
     /// ESP-IDF's error, as its text (spec 02, Boundaries).
     #[error("scanning: {reason}")]
     Driver { reason: String },
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
     #[error("asking for a scan")]
     Unsent(#[source] Unsent),
 }

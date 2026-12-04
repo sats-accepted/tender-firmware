@@ -3,7 +3,7 @@
 use core::ffi::CStr;
 
 use emlit_esp32p4::ui::{Backer, Stopped};
-use emlit_ui::{Answer, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request, Unsent};
+use emlit_ui::{Answer, Elsewhere, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request};
 use emlit_wifi::{AccessPoint, Auth, Credentials, Proof, SCAN_MAX, Scan, Setup, Stored};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
@@ -115,12 +115,12 @@ pub fn wait(
             Ok(Some(request)) => request,
         };
         let answer = match request {
-            Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(Unsent::Closed)),
-            Request::Address => Answer::Address(Err(NoAddress::Node {
-                reason: "the node has not started: the boot waits on setup".to_owned(),
-            })),
-            Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(Unsent::Closed))),
-            Request::Import(_) => Answer::Import(NoStore::Unsent(Unsent::Closed)),
+            Request::Acknowledge(_) => {
+                Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::WifiSetup))
+            }
+            Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
+            Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup))),
+            Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::WifiSetup)),
             Request::Join(credentials) => join(nvs, credentials, proven, &zero),
             Request::Scan => Answer::Scan(scan(wifi)),
             Request::Setup => Answer::Setup(NoJoin::Showing),
