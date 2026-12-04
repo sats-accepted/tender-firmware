@@ -57,6 +57,81 @@ check-nix:
 build:
     cargo build {{firmware}}
 
+# An ELF's loaded code and data by crate, or its change from base; approximate, as LTO inlines
+size elf=(out + "/emlit-esp32p4") base="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    # One "crate<TAB>code<TAB>data" line per crate, and the loaded bytes no symbol covers
+    by_crate() {
+        riscv32-esp-elf-readelf -SW "$1" | sed -nE 's/^ *\[ *[0-9]+\] //p' \
+            | awk '$2 != "NOBITS" && $7 ~ /A/ { print $3, $5, ($7 ~ /X/) }' > "$tmp/sections"
+        riscv32-esp-elf-nm -SC --size-sort --defined-only "$1" | LC_ALL=C sort -k1,1 -k2,2r > "$tmp/symbols"
+        sed 's/ .*//; s/^/0x/' "$tmp/symbols" | riscv32-esp-elf-addr2line -e "$1" | sed "s/ .*//" \
+            | paste -d ' ' - "$tmp/symbols" | gawk '
+            function crate(n) {
+                sub(/^(<|&|mut |\*const |\*mut |dyn |\[|\()+/, "", n)
+                if (match(n, /^[A-Za-z_][A-Za-z0-9_]*::/)) return substr(n, 1, RLENGTH - 2)
+                if (match(n, / as [A-Za-z_][A-Za-z0-9_]*::/)) return substr(n, RSTART + 4, RLENGTH - 6)
+                return ""
+            }
+            function source(p,   m) {
+                if (match(p, /\/rust\/library\/[^/]+\//)) return substr(p, RSTART + 14, RLENGTH - 15)
+                if (match(p, /\/registry\/src\/[^/]+\/[^/]+-[0-9]+\.[0-9]+[^/]*\//)) {
+                    m = substr(p, RSTART, RLENGTH)
+                    sub(/^\/registry\/src\/[^/]+\//, "", m)
+                    sub(/-[0-9]+\.[0-9]+[^/]*\/$/, "", m)
+                    gsub(/-/, "_", m)
+                    return m
+                }
+                if (match(p, /\/managed_components\/[^/]+\//)) {
+                    m = substr(p, RSTART + 20, RLENGTH - 21)
+                    sub(/__/, "/", m)
+                    return m
+                }
+                if (match(p, /\/components\/[^/]+\//)) return "esp-idf/" substr(p, RSTART + 12, RLENGTH - 13)
+                if (p ~ /\/crosstool-NG\//) return "[toolchain]"
+                return "[no source]"
+            }
+            NR == FNR {
+                lo[++s] = strtonum("0x" $1); hi[s] = lo[s] + strtonum("0x" $2)
+                code[s] = $3; left[s] = hi[s] - lo[s]
+                next
+            }
+            {
+                a = strtonum("0x" $2); e = a + strtonum("0x" $3)
+                for (i = 1; i <= s && !(a >= lo[i] && a < hi[i]); i++) ;
+                # Symbols are sorted by address: an alias or overlap counts once
+                if (i > s || e <= end) next
+                if (a < end) a = end
+                if (e > hi[i]) e = hi[i]
+                end = e
+                n = $0
+                sub(/^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /, "", n)
+                c = crate(n)
+                if (c == "") c = source($1)
+                bytes[c, code[i]] += e - a; seen[c]; left[i] -= e - a
+            }
+            END {
+                for (c in seen) print c "\t" bytes[c, 1] + 0 "\t" bytes[c, 0] + 0
+                for (i = 1; i <= s; i++) unsymbolled[code[i]] += left[i]
+                print "[no symbol]\t" unsymbolled[1] + 0 "\t" unsymbolled[0] + 0
+            }
+        ' "$tmp/sections" -
+    }
+    by_crate {{quote(elf)}} > "$tmp/elf"
+    if [ -n {{quote(base)}} ]; then by_crate {{quote(base)}}; fi > "$tmp/base"
+    gawk -F '\t' '
+        FILENAME ~ /base$/ { code[$1] -= $2; data[$1] -= $3; seen[$1]; next }
+        { code[$1] += $2; data[$1] += $3; seen[$1] }
+        END { for (c in seen) if (code[c] || data[c]) print code[c] + data[c] "\t" code[c] "\t" data[c] "\t" c }
+    ' "$tmp/base" "$tmp/elf" | sort -t "$(printf '\t')" -k1,1nr | gawk -F '\t' -v total={{quote(if base == "" { "loaded sections" } else { "change in loaded sections" })}} '
+        BEGIN { printf "%10s %10s %10s  %s\n", "bytes", "code", "data", "crate" }
+        { printf "%10d %10d %10d  %s\n", $1, $2, $3, $4; t += $1; c += $2; d += $3 }
+        END { printf "%10d %10d %10d  %s\n", t, c, d, total }
+    '
+
 # Lint the firmware and the host crates with clippy
 lint:
     cargo clippy {{firmware}} -- --deny warnings
