@@ -129,8 +129,11 @@ adds to the typed path and cannot replace it.
   shown draws nothing and answers with that seed, whatever count it asked
   for, as the next boot would show its words anyway. Any other request that finds a different value
   is refused and stores nothing, as a seed is never replaced.
-- A halt on the seed, before Wi-Fi, shows the halted screen without its
-  Wi-Fi button (spec 02): setup restarts into the same halt.
+- A halt on the seed shows the halted screen without its Wi-Fi button
+  (spec 02): setup restarts into the same halt. It is a halt on
+  initialising NVS, reading the seed, setting one up, or provisioning the
+  node from it and the build's URLs, a missing URL included, as all of
+  them come before Wi-Fi.
 - A board with neither a seed nor Wi-Fi credentials sets up the seed,
   restarts, opens Wi-Fi setup, and restarts again into the join.
 
