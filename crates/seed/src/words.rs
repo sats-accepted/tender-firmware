@@ -106,10 +106,6 @@ impl Letters {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// The first `len` letters of `word`, or all of them.
     fn start(word: Word, len: usize) -> Self {
         let text = word.text().as_bytes();
@@ -249,7 +245,7 @@ impl Pool {
         })
     }
 
-    pub fn matching<'a>(&'a self, letters: &'a Letters) -> impl Iterator<Item = Word> + 'a {
+    fn matching<'a>(&'a self, letters: &'a Letters) -> impl Iterator<Item = Word> + 'a {
         self.words()
             .filter(move |word| word.text().starts_with(letters.as_str()))
     }

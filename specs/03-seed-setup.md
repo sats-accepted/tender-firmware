@@ -94,8 +94,9 @@ adds to the typed path and cannot replace it.
   firmware does not know, a length other than 18 or 34 bytes, or a backup
   byte other than the two defined, halts the boot with why, naming the
   length and any version it read, never the contents. An empty value has
-  no version, and one longer than any version's is not read. It is never treated as
-  absent: a new seed over it could destroy the only copy of the old one.
+  no version, and one longer than any version's is not read. It is never
+  treated as absent: a new seed over it could destroy the only copy of the
+  old one.
 - A boot that cannot read the value for any reason but its absence halts
   with why, as for spec 02's credentials.
 - NVS itself can turn a damaged value into an absent one. ESP-IDF erases
@@ -123,12 +124,13 @@ adds to the typed path and cannot replace it.
   seed, then restart the board, as Join does (spec 02). A reset between
   the two writes leaves the old value with a count of zero.
 - A request to store finds the slot as setup left it, or as an earlier
-  request it gave up on left it. Acknowledge of the shown seed, or Import
-  of entropy the slot already holds acknowledged, stores nothing more and
+  request it gave up on left it. Acknowledge of the shown seed, or Import of
+  entropy the slot already holds acknowledged, stores nothing more and
   restarts as if it had stored. Create that finds a seed with its backup
   shown draws nothing and answers with that seed, whatever count it asked
-  for, as the next boot would show its words anyway. Any other request that finds a different value
-  is refused and stores nothing, as a seed is never replaced.
+  for, as the next boot would show its words anyway. Any other request that
+  finds a different value is refused and stores nothing, as a seed is never
+  replaced.
 - A halt on the seed shows the halted screen without its Wi-Fi button
   (spec 02): setup restarts into the same halt. It is a halt on
   initialising NVS, reading the seed, setting one up, or provisioning the
@@ -273,9 +275,9 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   backup or review screen. The seed's value is as it was; the restart count
   may already be zero.
 - **A stored value that will not parse:** the boot halts with its length
-  and any version it read. The funds stay with whoever holds the phrase. Recovering is
-  the maintainer's, by hand: read the value out over USB, or erase the
-  NVS partition and restore the phrase.
+  and any version it read. The funds stay with whoever holds the phrase.
+  Recovering is the maintainer's, by hand: read the value out over USB, or
+  erase the NVS partition and restore the phrase.
 - **NVS erases a damaged seed:** the boot finds no seed and opens the
   seed screen. Restore brings back the node from the phrase on paper;
   Create makes another node, and the old one's funds stay with the phrase.

@@ -1,4 +1,5 @@
-//! Spec 03, Screens: restoring a seed from its words, typed on the touchscreen.
+//! Spec 03, Screens: creating a seed and showing its words, and restoring one from its words
+//! typed on the touchscreen.
 
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -59,7 +60,7 @@ pub enum Uncreated {
     Unanswered,
 }
 
-/// A seed's words to back up; NVS holds it with its backup shown (spec 03).
+/// The seed whose words are being backed up, and the page of them shown.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Backup {
     entropy: Entropy,
@@ -309,6 +310,11 @@ impl Seed {
     /// a live letter or backspace, on the review screen a word.
     pub(crate) fn at(&self, point: Point) -> Option<Target> {
         match self {
+            Self::Backup(_)
+            | Self::Count(_)
+            | Self::Creating { .. }
+            | Self::Start(_)
+            | Self::Storing(_) => None,
             Self::Review(review) => review
                 .shown()
                 .find(|&(at, _)| word_area(at % PER_PAGE).contains(point))
@@ -316,11 +322,6 @@ impl Seed {
             Self::Word(typing) => offered_at(&typing.offer(), point)
                 .map(Target::Offered)
                 .or_else(|| key_at(typing.live(), point)),
-            Self::Backup(_)
-            | Self::Count(_)
-            | Self::Creating { .. }
-            | Self::Start(_)
-            | Self::Storing(_) => None,
         }
     }
 
@@ -391,24 +392,9 @@ impl Seed {
         (seed, None)
     }
 
-    /// The seed screens once `answer` comes: a created seed's backup from any screen but a backup
-    /// or its acknowledgement's, as it is stored; Create's refusal while it waits or after its
-    /// wait was given up; a refusal to store, shown if the tap that asked for it waits.
+    /// The seed screens once `answer` comes (spec 03, Generating and Importing).
     pub(crate) fn took(self, answer: Answer) -> Self {
         match (answer, self) {
-            (
-                Answer::Create(Ok(_)),
-                seed @ (Self::Backup(_)
-                | Self::Storing(Storing {
-                    before: Before::Backup(_),
-                    ..
-                })),
-            ) => seed,
-            (Answer::Create(Ok(entropy)), _) => Self::Backup(Backup::new(entropy)),
-            (
-                Answer::Create(Err(error)),
-                Self::Creating { .. } | Self::Start(Some(Uncreated::Unanswered)),
-            ) => Self::Start(Some(Uncreated::Refused(error))),
             (
                 Answer::Acknowledge(error),
                 Self::Storing(Storing {
@@ -426,6 +412,19 @@ impl Seed {
                 before,
                 state: Stored::Failed { error },
             }),
+            (
+                Answer::Create(Err(error)),
+                Self::Creating { .. } | Self::Start(Some(Uncreated::Unanswered)),
+            ) => Self::Start(Some(Uncreated::Refused(error))),
+            (
+                Answer::Create(Ok(_)),
+                seed @ (Self::Backup(_)
+                | Self::Storing(Storing {
+                    before: Before::Backup(_),
+                    ..
+                })),
+            ) => seed,
+            (Answer::Create(Ok(entropy)), _) => Self::Backup(Backup::new(entropy)),
             (_, seed) => seed,
         }
     }
@@ -569,7 +568,6 @@ fn offered_at(offer: &Offer, point: Point) -> Option<usize> {
 /// The letter keyboard's columns, and its keys' size and spacing.
 const COLUMNS: i32 = 7;
 const KEY_STEP: i32 = (LINE.cast_signed() + GAP) / COLUMNS;
-/// Centres the columns on the line.
 const KEYS_LEFT: i32 = MARGIN + (LINE.cast_signed() - (COLUMNS * KEY_STEP - GAP)) / 2;
 
 /// A key `wide` columns across at the keyboard's `slot`, counted along its rows.
@@ -605,8 +603,6 @@ fn key_at(live: Live, point: Point) -> Option<Target> {
         })
 }
 
-/// "Word n of N", the letters typed with the match count, the last word's note, the offered
-/// words with a lone one highlighted, and the keyboard with its dead letters faint.
 fn draw_word(typing: &Typing, frame: &mut Frame) {
     let count = typing.place.count().words();
     let at = typing.place.at();
