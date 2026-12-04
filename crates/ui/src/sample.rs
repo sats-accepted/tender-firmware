@@ -210,7 +210,7 @@ pub fn samples() -> [Sample; 42] {
         named(
             "seed-not-stored",
             restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]).answered(
-                Answer::Import(NoStore::Store {
+                Answer::Import(NoStore::Write {
                     reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
                 }),
             ),

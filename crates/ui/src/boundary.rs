@@ -113,13 +113,13 @@ pub enum NoCreate {
     /// The firmware's reason, as its text.
     #[error("reading the seed's slot: {reason}")]
     Read { reason: String },
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
-    #[error("storing the seed: {reason}")]
-    Store { reason: String },
     #[error("a seed is already stored, and a seed is never replaced")]
     Stored,
     #[error("asking to create a seed")]
     Unsent(#[source] Unsent),
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("writing the seed to NVS: {reason}")]
+    Write { reason: String },
 }
 
 /// Why a join's credentials, or a request for setup, were not stored, so the board did not
@@ -141,13 +141,19 @@ pub enum NoJoin {
 pub enum NoStore {
     #[error("no seed is stored whose backup to acknowledge")]
     Absent,
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("clearing the count of boot restarts: {reason}")]
+    Count { reason: String },
     #[error("another seed is already stored, and a seed is never replaced")]
     Differs,
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
-    #[error("storing the seed: {reason}")]
-    Store { reason: String },
+    /// The firmware's reason, as its text.
+    #[error("reading the seed's slot: {reason}")]
+    Read { reason: String },
     #[error("asking to store the seed")]
     Unsent(#[source] Unsent),
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("writing the seed to NVS: {reason}")]
+    Write { reason: String },
 }
 
 /// Why a scan has no result.

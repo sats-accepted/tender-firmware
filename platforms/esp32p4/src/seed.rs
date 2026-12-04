@@ -116,8 +116,8 @@ fn create(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCre
         backup: Backup::Shown,
         entropy,
     };
-    nvs::put(namespace, KEY, &Vec::from(&stored)).map_err(|error| NoCreate::Store {
-        reason: format!("writing the seed to NVS: {error}"),
+    nvs::put(namespace, KEY, &Vec::from(&stored)).map_err(|error| NoCreate::Write {
+        reason: error.to_string(),
     })?;
     Ok(stored.entropy)
 }
@@ -158,7 +158,7 @@ fn store(
     let held = match read(namespace) {
         Ok(held) => held,
         Err(error) => {
-            return NoStore::Store {
+            return NoStore::Read {
                 reason: chain(&error),
             };
         }
@@ -181,7 +181,9 @@ fn store(
         }
     };
     let written = zero()
-        .map_err(|error| format!("clearing the count of boot restarts: {error}"))
+        .map_err(|error| NoStore::Count {
+            reason: error.to_string(),
+        })
         .and_then(|()| {
             if !write {
                 log::info!("the seed is already stored acknowledged; restarting");
@@ -191,11 +193,12 @@ fn store(
                 "storing a seed of {} words, backup acknowledged, then restarting",
                 stored.entropy.words()
             );
-            nvs::put(namespace, KEY, &Vec::from(&stored))
-                .map_err(|error| format!("writing the seed to NVS: {error}"))
+            nvs::put(namespace, KEY, &Vec::from(&stored)).map_err(|error| NoStore::Write {
+                reason: error.to_string(),
+            })
         });
     match written {
         Ok(()) => reset::restart(),
-        Err(reason) => NoStore::Store { reason },
+        Err(refused) => refused,
     }
 }
