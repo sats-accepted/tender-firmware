@@ -93,7 +93,8 @@ adds to the typed path and cannot replace it.
 - A value NVS returns that does not parse, of a format version the
   firmware does not know, a length other than 18 or 34 bytes, or a backup
   byte other than the two defined, halts the boot with why, naming the
-  version and the length, never the contents. It is never treated as
+  length and any version it read, never the contents. An empty value has
+  no version, and one longer than any version's is not read. It is never treated as
   absent: a new seed over it could destroy the only copy of the old one.
 - A boot that cannot read the value for any reason but its absence halts
   with why, as for spec 02's credentials.
@@ -268,8 +269,8 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
 - **Storing fails:** the restarting screen says why and returns to the
   backup or review screen. The seed's value is as it was; the restart count
   may already be zero.
-- **A stored value that will not parse:** the boot halts with its version
-  and length. The funds stay with whoever holds the phrase. Recovering is
+- **A stored value that will not parse:** the boot halts with its length
+  and any version it read. The funds stay with whoever holds the phrase. Recovering is
   the maintainer's, by hand: read the value out over USB, or erase the
   NVS partition and restore the phrase.
 - **NVS erases a damaged seed:** the boot finds no seed and opens the

@@ -73,16 +73,17 @@ pub enum Unreadable {
          neither shown nor acknowledged"
     )]
     Backup { found: u8, len: usize },
-    #[error("the stored seed is empty")]
+    #[error("the stored seed is empty, 0 bytes, with no format version")]
     Empty,
-    #[error("the stored seed is {len} bytes, longer than any of version {VERSION}")]
-    Long { len: usize },
     #[error(
         "the stored seed is format version {VERSION}, {len} bytes, not {} or {}",
         2 + TWELVE,
         2 + TWENTY_FOUR
     )]
     Length { len: usize },
+    /// Its version is not named, as a value this long is not read.
+    #[error("the stored seed is {len} bytes, longer than any of version {VERSION}")]
+    Long { len: usize },
     #[error("the stored seed is format version {found}, {len} bytes, not version {VERSION}")]
     Version { found: u8, len: usize },
 }
@@ -225,16 +226,18 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_names_the_version_and_the_length() {
+    fn unreadable_names_the_length_and_any_version_read() {
         let texts = [
-            (
-                Unreadable::Version { found: 7, len: 34 },
-                "version 7, 34 bytes",
-            ),
-            (Unreadable::Length { len: 20 }, "version 1, 20 bytes"),
             (
                 Unreadable::Backup { found: 9, len: 18 },
                 "version 1, 18 bytes",
+            ),
+            (Unreadable::Empty, "0 bytes"),
+            (Unreadable::Length { len: 20 }, "version 1, 20 bytes"),
+            (Unreadable::Long { len: 35 }, "35 bytes"),
+            (
+                Unreadable::Version { found: 7, len: 34 },
+                "version 7, 34 bytes",
             ),
         ];
         for (unreadable, named) in texts {
