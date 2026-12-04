@@ -93,17 +93,13 @@ impl fmt::Debug for Letter {
     }
 }
 
-/// The letters typed for one word: at most [`LONGEST`], each a to z. `Debug` shows their count
-/// only.
+/// The letters typed for one word, always the start of a word of the list, so at most
+/// [`LONGEST`]. `Debug` shows their count only.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct Letters {
     bytes: [u8; LONGEST],
     len: usize,
 }
-
-#[derive(Debug, Eq, PartialEq, thiserror::Error)]
-#[error("a word holds at most {LONGEST} letters")]
-pub struct Full;
 
 impl Letters {
     pub fn as_str(&self) -> &str {
@@ -114,11 +110,19 @@ impl Letters {
         self.len == 0
     }
 
-    pub fn push(&mut self, letter: Letter) -> Result<(), Full> {
-        let slot = self.bytes.get_mut(self.len).ok_or(Full)?;
-        *slot = letter.0;
-        self.len += 1;
-        Ok(())
+    /// The first `len` letters of `word`, or all of them.
+    fn start(word: Word, len: usize) -> Self {
+        let text = word.text().as_bytes();
+        let mut bytes = [0; LONGEST];
+        bytes
+            .iter_mut()
+            .zip(text)
+            .take(len)
+            .for_each(|(slot, &byte)| *slot = byte);
+        Self {
+            bytes,
+            len: len.min(text.len()).min(LONGEST),
+        }
     }
 
     pub fn pop(&mut self) {
@@ -248,6 +252,13 @@ impl Pool {
     pub fn matching<'a>(&'a self, letters: &'a Letters) -> impl Iterator<Item = Word> + 'a {
         self.words()
             .filter(move |word| word.text().starts_with(letters.as_str()))
+    }
+
+    /// `letters` and then `letter`, if a word of the pool begins with them.
+    pub fn typed(&self, letters: &Letters, letter: Letter) -> Option<Letters> {
+        self.matching(letters)
+            .find(|word| word.text().as_bytes().get(letters.len) == Some(&letter.0))
+            .map(|word| Letters::start(word, letters.len + 1))
     }
 
     pub fn live(&self, letters: &Letters) -> Live {
@@ -548,10 +559,11 @@ mod tests {
     }
 
     fn letters(text: &str) -> Letters {
-        let mut letters = Letters::default();
         text.bytes()
-            .for_each(|byte| letters.push(Letter(byte)).unwrap_or_default());
-        letters
+            .try_fold(Letters::default(), |letters, byte| {
+                Pool::ALL.typed(&letters, Letter(byte))
+            })
+            .unwrap_or_default()
     }
 
     fn texts(offer: &Offer) -> Vec<&'static str> {
@@ -769,11 +781,17 @@ mod tests {
     }
 
     #[test]
-    fn letters_hold_at_most_the_longest_word() {
-        let mut letters = letters("abcdefgh");
-        assert_eq!(letters.push(Letter(b'a')), Err(Full));
-        letters.pop();
-        assert_eq!(letters.as_str(), "abcdefg");
+    fn a_letter_types_only_where_a_word_continues_with_it() {
+        let o = Letter(b'o');
+        assert_eq!(Pool::ALL.typed(&letters("zo"), o), Some(letters("zoo")));
+        assert_eq!(letters("zoo").as_str(), "zoo");
+        assert_eq!(Pool::ALL.typed(&letters("zoo"), o), None);
+        assert_eq!(Pool::ALL.typed(&Letters::default(), Letter(b'x')), None);
+        let mut typed = letters("abcdefg");
+        assert_eq!(typed.as_str(), "");
+        typed = letters("abstract");
+        typed.pop();
+        assert_eq!(typed.as_str(), "abstrac");
     }
 
     #[test]

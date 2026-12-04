@@ -376,8 +376,8 @@ impl Seed {
                 Self::Word(typing)
             }
             (Target::Letter(letter), Self::Word(mut typing)) => {
-                if typing.live().contains(letter) {
-                    typing.letters.push(letter).unwrap_or_default();
+                if let Some(letters) = typing.pool.typed(&typing.letters, letter) {
+                    typing.letters = letters;
                 }
                 Self::Word(typing)
             }
