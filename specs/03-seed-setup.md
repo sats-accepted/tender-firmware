@@ -314,7 +314,10 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   firmware `unsafe`; this spec makes the exception, and the reads have no
   side effect. It reads the ADC's and `LP_ADC`'s registers only once
   their APB and `LP_ADC` clock gates read on, as what a read of a
-  peripheral with its clock gated returns was not checked.
+  peripheral with its clock gated returns was not checked. The gates
+  themselves sit in `HP_SYS_CLKRST` and `LPPERI`, which ESP-IDF reads and
+  writes with no gate of their own set first (Evidence); the TRM was not
+  checked for one.
 - Nothing else drives the ADC (spec 00, Behavior): an ESP-IDF ADC driver
   resets it as it claims it and gates its clock as it releases it,
   turning the source off (Evidence).
@@ -421,6 +424,17 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   `:177`; `lp_adc_reg.h:97`, `:104`; `lpperi_reg.h:17`, `:73`;
   `reg_base.h:10`, `:12`, `:110`, `:120`, `:147`, `:154`, `:200`;
   `adc_ll.h:610` to `:625`; the build's `bindings.rs`.
+- ESP-IDF sets no clock gate before it touches `HP_SYS_CLKRST` or
+  `LPPERI`: `bootloader_random_enable` begins by writing the ADC's reset
+  and bus clock bits in `HP_SYS_CLKRST`, in the bootloader as in the
+  application, and `adc_ll_set_power_manage` writes `LPPERI`'s
+  `ck_en_lp_adc` directly. `HP_SYS_CLKRST`'s first register holds a
+  `reg_clk_en` bit, 1 at reset, described only as "Reserved"; nothing in
+  ESP-IDF writes it (inferred from a search of its sources). Checked
+  2026-12-04: ESP-IDF v5.5.2
+  `components/bootloader_support/src/bootloader_random_esp32p4.c:27`,
+  `:28`; `components/hal/esp32p4/include/hal/adc_ll.h:546`, `:558`,
+  `:617` to `:637`; `hw_ver1/soc/hp_sys_clkrst_reg.h:14` to `:21`.
 - On the board, 2026-12-03, the check reads every field on after
   `bootloader_random_enable`. An image that skipped the call reads
   `sar1_dig_force` and `timer_en` off and the rest on, as

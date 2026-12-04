@@ -63,9 +63,8 @@ impl Place {
 
     /// The field's value if it is not on. Precondition: the register's block is clocked.
     fn off(&self) -> Option<u32> {
-        // SAFETY: `register` is one of the six aligned, mapped registers spec 03's Evidence
-        // lists, in a block whose clock gate the caller read on (spec 03, Constraints); the read
-        // has no side effect.
+        // SAFETY: `register` is one of spec 03's six aligned, mapped registers (Evidence), its
+        // block clocked as the precondition says (Constraints); reading it changes nothing.
         #[allow(unsafe_code)]
         let word = unsafe { core::ptr::read_volatile(self.register as usize as *const u32) };
         let value = (word >> self.shift) & self.mask;
@@ -76,7 +75,8 @@ impl Place {
 impl Clock {
     const ALL: [Self; 3] = [Self::Adc, Self::AdcApb, Self::LpAdc];
 
-    /// Its value if it is not on; its register's block is always clocked.
+    /// Its value if it is not on; ESP-IDF reads and writes its register with no gate of its own
+    /// set first (spec 03, Evidence).
     fn off(self) -> Option<u32> {
         match self {
             Self::Adc => Place::bit(HP_SYS_CLKRST + 0xa0, 0),
