@@ -9,7 +9,10 @@ use embedded_graphics::primitives::{
 };
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 use emlit_seed::Entropy;
-use emlit_seed::words::{Count, Letter, Letters, Live, OFFERED, Offer, Pool, Word};
+use emlit_seed::words::{
+    At, Count, Leading, Letter, Letters, Live, OFFERED, Offer, Partial, Phrase, Pool, Progress,
+    Word,
+};
 
 use crate::boundary::{Answer, NoCreate, NoStore, Request};
 use crate::button::{Bar, Button, Shown};
@@ -73,70 +76,41 @@ impl Backup {
     }
 
     fn shown(&self) -> Vec<(usize, Word)> {
-        on_page(&Vec::from(&self.entropy), self.page).collect()
+        on_page(Phrase::from(&self.entropy).words(), self.page).collect()
     }
 }
 
-/// The words typed so far of a phrase of `count` words, at most that many.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Phrase {
-    count: Count,
-    words: Vec<Word>,
-}
-
-impl Phrase {
-    const fn new(count: Count) -> Self {
-        Self {
-            count,
-            words: Vec::new(),
-        }
-    }
-
-    fn full(&self) -> bool {
-        self.words.len() == self.count.words()
-    }
-
-    /// The pool word `at` matches against: all, or for the last word its checksum-valid
-    /// candidates, none while a word before it is missing.
-    fn pool(&self, at: usize) -> Pool {
-        let last = self.count.words() - 1;
-        if at == last {
-            self.words
-                .get(..last)
-                .and_then(|earlier| Pool::last(earlier).ok())
-                .unwrap_or(Pool::NONE)
-        } else {
-            Pool::ALL
-        }
-    }
-
-    fn entropy(&self) -> Option<Entropy> {
-        self.full()
-            .then(|| Entropy::try_from(self.words.as_slice()).ok())
-            .flatten()
-    }
-}
-
-/// Which word is typed: the next of a phrase not yet full, or word `at` of a full one, changed
-/// from review.
+/// Which word is typed: the next of a phrase not yet full, its last, or word `at` of a full
+/// one, changed from review.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Place {
-    Changing { at: usize, review: Review },
-    Next(Phrase),
+    Changing { at: At, review: Review },
+    Last(Leading),
+    Next(Partial),
 }
 
 impl Place {
-    fn at(&self) -> usize {
+    const fn at(&self) -> usize {
         match self {
-            Self::Changing { at, .. } => *at,
-            Self::Next(phrase) => phrase.words.len(),
+            Self::Changing { at, .. } => at.index(),
+            Self::Last(leading) => leading.words().len(),
+            Self::Next(partial) => partial.typed(),
         }
     }
 
-    const fn phrase(&self) -> &Phrase {
+    const fn count(&self) -> Count {
         match self {
-            Self::Changing { review, .. } => &review.phrase,
-            Self::Next(phrase) => phrase,
+            Self::Changing { review, .. } => review.phrase.count(),
+            Self::Last(leading) => leading.count(),
+            Self::Next(partial) => partial.count(),
+        }
+    }
+
+    fn pool(&self) -> Pool {
+        match self {
+            Self::Changing { at, review } => review.phrase.pool(*at),
+            Self::Last(leading) => Pool::from(leading),
+            Self::Next(_) => Pool::ALL,
         }
     }
 }
@@ -153,7 +127,7 @@ impl Typing {
     fn new(place: Place) -> Self {
         Self {
             letters: Letters::default(),
-            pool: place.phrase().pool(place.at()),
+            pool: place.pool(),
             place,
         }
     }
@@ -174,19 +148,17 @@ impl Typing {
         };
         match self.place {
             Place::Changing { at, mut review } => {
-                if let Some(slot) = review.phrase.words.get_mut(at) {
-                    *slot = word;
-                }
+                review.phrase.replace(at, word);
                 Seed::Review(review)
             }
-            Place::Next(mut phrase) => {
-                phrase.words.push(word);
-                if phrase.full() {
-                    Seed::Review(Review { page: 0, phrase })
-                } else {
-                    Seed::Word(Self::new(Place::Next(phrase)))
-                }
-            }
+            Place::Last(leading) => Seed::Review(Review {
+                page: 0,
+                phrase: leading.with(word),
+            }),
+            Place::Next(partial) => Seed::Word(Self::new(match partial.push(word) {
+                Progress::Leading(leading) => Place::Last(leading),
+                Progress::Partial(partial) => Place::Next(partial),
+            })),
         }
     }
 
@@ -194,10 +166,10 @@ impl Typing {
     fn back(self) -> Seed {
         match self.place {
             Place::Changing { review, .. } => Seed::Review(review),
-            Place::Next(mut phrase) => match phrase.words.pop() {
-                Some(_) => Seed::Word(Self::new(Place::Next(phrase))),
-                None => Seed::Count(Goal::Restore),
-            },
+            Place::Last(leading) => Seed::Word(Self::new(Place::Next(leading.back()))),
+            Place::Next(partial) => partial.pop().map_or(Seed::Count(Goal::Restore), |partial| {
+                Seed::Word(Self::new(Place::Next(partial)))
+            }),
         }
     }
 }
@@ -215,11 +187,16 @@ const COLUMN: usize = PER_PAGE / 2;
 
 impl Review {
     fn pages(&self) -> usize {
-        pages(self.phrase.count.words())
+        pages(self.phrase.count().words())
     }
 
     fn shown(&self) -> impl Iterator<Item = (usize, Word)> + '_ {
-        on_page(&self.phrase.words, self.page)
+        on_page(self.phrase.words(), self.page)
+    }
+
+    /// The phrase's seed, if its checksum holds.
+    fn entropy(&self) -> Option<Entropy> {
+        Entropy::try_from(&self.phrase).ok()
     }
 }
 
@@ -291,7 +268,7 @@ fn counted(goal: Goal, count: Count, now: Time) -> (Seed, Option<Request>) {
             (creating, Some(Request::Create(count)))
         }
         Goal::Restore => (
-            Seed::Word(Typing::new(Place::Next(Phrase::new(count)))),
+            Seed::Word(Typing::new(Place::Next(Partial::new(count)))),
             None,
         ),
     }
@@ -316,7 +293,7 @@ impl Seed {
                 ..
             }) => Bar::Empty,
             Self::Review(review) => {
-                let import = live_if(review.phrase.entropy().is_some(), Button::Import);
+                let import = live_if(review.entropy().is_some(), Button::Import);
                 if review.pages() > 1 {
                     Bar::Two(Shown::Live(Button::More), import)
                 } else {
@@ -359,7 +336,7 @@ impl Seed {
             (Target::Button(Button::Back), Self::Word(typing)) => typing.back(),
             (Target::Button(Button::Create), Self::Start(_)) => Self::Count(Goal::Create),
             (Target::Button(Button::Import), Self::Review(review)) => {
-                return match review.phrase.entropy() {
+                return match review.entropy() {
                     Some(entropy) => {
                         let before = Before::Review(review);
                         let storing = Storing {
@@ -405,9 +382,10 @@ impl Seed {
                 Self::Word(typing)
             }
             (Target::Offered(place), Self::Word(typing)) => typing.chose(place),
-            (Target::Word(at), Self::Review(review)) if at < review.phrase.words.len() => {
-                Self::Word(Typing::new(Place::Changing { at, review }))
-            }
+            (Target::Word(index), Self::Review(review)) => match review.phrase.at(index) {
+                Some(at) => Self::Word(Typing::new(Place::Changing { at, review })),
+                None => Self::Review(review),
+            },
             (_, seed) => seed,
         };
         (seed, None)
@@ -630,7 +608,7 @@ fn key_at(live: Live, point: Point) -> Option<Target> {
 /// "Word n of N", the letters typed with the match count, the last word's note, the offered
 /// words with a lone one highlighted, and the keyboard with its dead letters faint.
 fn draw_word(typing: &Typing, frame: &mut Frame) {
-    let count = typing.place.phrase().count.words();
+    let count = typing.place.count().words();
     let at = typing.place.at();
     title(&format!("Word {} of {count}", at + 1), ACCENT, frame);
     draw_field(typing.letters.as_str(), frame);
@@ -720,11 +698,11 @@ fn draw_review(review: &Review, frame: &mut Frame) {
     let line = paged(
         "Tap a word to change it.",
         review.page,
-        review.phrase.count.words(),
+        review.phrase.count().words(),
     );
     text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
     draw_words(review.shown(), frame);
-    if review.phrase.entropy().is_none() {
+    if review.entropy().is_none() {
         let below = WORDS_TOP + WORD_ROW * i32::try_from(COLUMN).unwrap_or(0) + 8;
         text(
             "A word is wrong: the checksum fails",
@@ -858,7 +836,12 @@ mod tests {
 
     fn texts(seed: &Seed) -> Vec<&'static str> {
         match seed {
-            Seed::Review(review) => review.phrase.words.iter().map(|word| word.text()).collect(),
+            Seed::Review(review) => review
+                .phrase
+                .words()
+                .iter()
+                .map(|word| word.text())
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -870,7 +853,7 @@ mod tests {
         assert_eq!(tap(count.clone(), Button::Back.into()), Seed::Start(None));
         let word = tap(count, Button::TwentyFourWords.into());
         assert_eq!(
-            typing(&word).map(|typing| (typing.place.at(), typing.place.phrase().count)),
+            typing(&word).map(|typing| (typing.place.at(), typing.place.count())),
             Some((0, Count::TwentyFour))
         );
     }
@@ -895,10 +878,7 @@ mod tests {
             .chars()
             .filter_map(letter)
             .fold(word, |seed, letter| tap(seed, Target::Letter(letter)));
-        assert_eq!(
-            typing(&typed).map(|typing| (typing.place.at(), typing.place.phrase().words.len())),
-            Some((0, 0))
-        );
+        assert_eq!(typing(&typed).map(|typing| typing.place.at()), Some(0));
         assert!(typing(&typed).is_some_and(
             |typing| matches!(typing.offer(), Offer::Words(offered) if offered.iter().count() == 1)
         ));
@@ -925,12 +905,8 @@ mod tests {
         );
         let back = tap(two, Button::Back.into());
         assert_eq!(
-            typing(&back).map(|typing| (
-                typing.place.at(),
-                typing.place.phrase().words.len(),
-                typing.letters.is_empty()
-            )),
-            Some((0, 0, true))
+            typing(&back).map(|typing| (typing.place.at(), typing.letters.as_str())),
+            Some((0, ""))
         );
         assert_eq!(tap(back, Button::Back.into()), Seed::Count(Goal::Restore));
     }

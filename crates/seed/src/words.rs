@@ -203,24 +203,11 @@ enum Kind {
     Last(Vec<Word>),
 }
 
-#[derive(Debug, Eq, PartialEq, thiserror::Error)]
-#[error("{earlier} words come before the last, not 11 or 23")]
-pub struct Earlier {
-    pub earlier: usize,
-}
-
-impl Pool {
-    pub const ALL: Self = Self(Kind::All);
-    /// No words, so nothing can be typed or offered.
-    pub const NONE: Self = Self(Kind::Last(Vec::new()));
-
-    /// The candidates for the word after `earlier`, the phrase's 11 or 23 others.
-    pub fn last(earlier: &[Word]) -> Result<Self, Earlier> {
-        let count = match earlier.len() {
-            11 => Count::Twelve,
-            23 => Count::TwentyFour,
-            n => return Err(Earlier { earlier: n }),
-        };
+impl From<&Leading> for Pool {
+    /// The candidates for the word after `leading`.
+    fn from(leading: &Leading) -> Self {
+        let count = leading.count();
+        let earlier = leading.words();
         let taken = WORD_BITS * earlier.len();
         let free = count.entropy_bytes() * 8 - taken;
         let mut base = [0; TWENTY_FOUR];
@@ -233,8 +220,12 @@ impl Pool {
                 Word((tail << count.checksum_bits()) | checksum)
             })
             .collect();
-        Ok(Self(Kind::Last(candidates)))
+        Self(Kind::Last(candidates))
     }
+}
+
+impl Pool {
+    pub const ALL: Self = Self(Kind::All);
 
     fn words(&self) -> impl Iterator<Item = Word> + '_ {
         Word::all().filter(move |word| match &self.0 {
@@ -286,33 +277,183 @@ impl fmt::Debug for Pool {
     }
 }
 
-/// A phrase whose checksum does not hold, or whose length is neither 12 nor 24.
-#[derive(Debug, Eq, PartialEq, thiserror::Error)]
-pub enum Phrase {
-    #[error("the phrase's checksum does not hold: a word is wrong")]
-    Checksum,
-    #[error("the phrase is {words} words, not 12 or 24")]
-    Length { words: usize },
+/// The words of a phrase typed so far, fewer than all but its last.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Partial {
+    count: Count,
+    words: Vec<Word>,
 }
 
-impl TryFrom<&[Word]> for Entropy {
-    type Error = Phrase;
+/// A [`Partial`] after one more word: still partial, or every word but the last.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Progress {
+    Leading(Leading),
+    Partial(Partial),
+}
 
-    fn try_from(words: &[Word]) -> Result<Self, Self::Error> {
-        match words.len() {
-            12 => {
+impl Partial {
+    pub const fn new(count: Count) -> Self {
+        Self {
+            count,
+            words: Vec::new(),
+        }
+    }
+
+    pub const fn count(&self) -> Count {
+        self.count
+    }
+
+    /// How many words it holds.
+    pub const fn typed(&self) -> usize {
+        self.words.len()
+    }
+
+    pub fn push(mut self, word: Word) -> Progress {
+        let count = self.count;
+        self.words.push(word);
+        match count {
+            Count::Twelve => <[Word; 11]>::try_from(self.words).map(Leading::Twelve),
+            Count::TwentyFour => <[Word; 23]>::try_from(self.words).map(Leading::TwentyFour),
+        }
+        .map_or_else(
+            |words| Progress::Partial(Self { count, words }),
+            Progress::Leading,
+        )
+    }
+
+    /// Without its last word; none if it holds none.
+    pub fn pop(mut self) -> Option<Self> {
+        self.words.pop().map(|_| self)
+    }
+}
+
+/// Every word of a phrase but its last.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Leading {
+    Twelve([Word; 11]),
+    TwentyFour([Word; 23]),
+}
+
+impl Leading {
+    pub const fn count(&self) -> Count {
+        match self {
+            Self::Twelve(_) => Count::Twelve,
+            Self::TwentyFour(_) => Count::TwentyFour,
+        }
+    }
+
+    pub const fn words(&self) -> &[Word] {
+        match self {
+            Self::Twelve(words) => words,
+            Self::TwentyFour(words) => words,
+        }
+    }
+
+    /// The phrase of these words and then `last`.
+    pub fn with(self, last: Word) -> Phrase {
+        let word = |words: &[Word], at: usize| words.get(at).copied().unwrap_or(last);
+        match self {
+            Self::Twelve(words) => Phrase::Twelve(core::array::from_fn(|at| word(&words, at))),
+            Self::TwentyFour(words) => {
+                Phrase::TwentyFour(core::array::from_fn(|at| word(&words, at)))
+            }
+        }
+    }
+
+    /// Without its last word.
+    pub fn back(self) -> Partial {
+        let count = self.count();
+        let mut words = self.words().to_vec();
+        words.pop();
+        Partial { count, words }
+    }
+}
+
+/// Every word of a phrase, whether or not its checksum holds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Phrase {
+    Twelve([Word; 12]),
+    TwentyFour([Word; 24]),
+}
+
+/// A word's place in the [`Phrase`] that gave it, so within that phrase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct At(usize);
+
+impl At {
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+impl Phrase {
+    pub const fn count(&self) -> Count {
+        match self {
+            Self::Twelve(_) => Count::Twelve,
+            Self::TwentyFour(_) => Count::TwentyFour,
+        }
+    }
+
+    pub const fn words(&self) -> &[Word] {
+        match self {
+            Self::Twelve(words) => words,
+            Self::TwentyFour(words) => words,
+        }
+    }
+
+    /// The place `index`, if the phrase has a word there.
+    pub const fn at(&self, index: usize) -> Option<At> {
+        if index < self.words().len() {
+            Some(At(index))
+        } else {
+            None
+        }
+    }
+
+    /// Puts `word` at `at`, a place this phrase gave.
+    pub fn replace(&mut self, at: At, word: Word) {
+        match self {
+            Self::Twelve(words) => words[at.0] = word,
+            Self::TwentyFour(words) => words[at.0] = word,
+        }
+    }
+
+    /// The pool the word at `at` matches against: all, or for the last word its candidates
+    /// after the others.
+    pub fn pool(&self, at: At) -> Pool {
+        if at.0 + 1 < self.words().len() {
+            return Pool::ALL;
+        }
+        let leading = match *self {
+            Self::Twelve([leading @ .., _]) => Leading::Twelve(leading),
+            Self::TwentyFour([leading @ .., _]) => Leading::TwentyFour(leading),
+        };
+        Pool::from(&leading)
+    }
+}
+
+/// A phrase whose checksum does not hold.
+#[derive(Debug, Eq, PartialEq, thiserror::Error)]
+#[error("the phrase's checksum does not hold: a word is wrong")]
+pub struct Checksum;
+
+impl TryFrom<&Phrase> for Entropy {
+    type Error = Checksum;
+
+    fn try_from(phrase: &Phrase) -> Result<Self, Self::Error> {
+        match phrase {
+            Phrase::Twelve(words) => {
                 let mut bytes = [0; TWELVE + 1];
                 pack(0, bits(words), &mut bytes);
                 let [entropy @ .., written] = bytes;
                 verify(&entropy, written, Count::Twelve).map(|()| Self::Twelve(entropy))
             }
-            24 => {
+            Phrase::TwentyFour(words) => {
                 let mut bytes = [0; TWENTY_FOUR + 1];
                 pack(0, bits(words), &mut bytes);
                 let [entropy @ .., written] = bytes;
                 verify(&entropy, written, Count::TwentyFour).map(|()| Self::TwentyFour(entropy))
             }
-            n => Err(Phrase::Length { words: n }),
         }
     }
 }
@@ -326,7 +467,7 @@ impl From<&Entropy> for Count {
     }
 }
 
-impl From<&Entropy> for Vec<Word> {
+impl From<&Entropy> for Phrase {
     /// BIP 39's words for `entropy`: its bits, then its checksum's, 11 to a word.
     fn from(entropy: &Entropy) -> Self {
         let count = Count::from(entropy);
@@ -334,19 +475,21 @@ impl From<&Entropy> for Vec<Word> {
         let written = checksum(bytes, count) << (8 - count.checksum_bits());
         let byte = |at: usize| bytes.get(at).map_or(written, |&byte| u16::from(byte));
         let bit = |at: usize| byte(at / 8) >> (7 - at % 8) & 1;
-        (0..count.words())
-            .map(|word| {
-                Word((0..WORD_BITS).fold(0, |value, at| value << 1 | bit(word * WORD_BITS + at)))
-            })
-            .collect()
+        let word = |word: usize| {
+            Word((0..WORD_BITS).fold(0, |value, at| value << 1 | bit(word * WORD_BITS + at)))
+        };
+        match count {
+            Count::Twelve => Self::Twelve(core::array::from_fn(word)),
+            Count::TwentyFour => Self::TwentyFour(core::array::from_fn(word)),
+        }
     }
 }
 
 /// Whether `written`, the byte after the entropy, starts with the entropy's checksum.
-fn verify(entropy: &[u8], written: u8, count: Count) -> Result<(), Phrase> {
+fn verify(entropy: &[u8], written: u8, count: Count) -> Result<(), Checksum> {
     (u16::from(written >> (8 - count.checksum_bits())) == checksum(entropy, count))
         .then_some(())
-        .ok_or(Phrase::Checksum)
+        .ok_or(Checksum)
 }
 
 /// Each word's 11 bits of list position, most significant first.
@@ -404,10 +547,25 @@ mod tests {
         offer.words().map(Word::text).collect()
     }
 
-    fn candidates(pool: &Result<Pool, Earlier>) -> &[Word] {
+    /// None unless every word is in the list and there are 12 or 24.
+    fn full(text: &str) -> Option<Phrase> {
+        let words = phrase(text);
+        <[Word; 12]>::try_from(words.as_slice())
+            .map(Phrase::Twelve)
+            .or_else(|_| <[Word; 24]>::try_from(words.as_slice()).map(Phrase::TwentyFour))
+            .ok()
+    }
+
+    fn last(phrase: &Phrase) -> Pool {
+        phrase
+            .at(phrase.words().len() - 1)
+            .map_or(Pool::ALL, |at| phrase.pool(at))
+    }
+
+    fn candidates(pool: &Pool) -> &[Word] {
         match pool {
-            Ok(Pool(Kind::Last(words))) => words,
-            Ok(Pool(Kind::All)) | Err(_) => &[],
+            Pool(Kind::Last(words)) => words,
+            Pool(Kind::All) => &[],
         }
     }
 
@@ -422,17 +580,15 @@ mod tests {
 
     #[test]
     fn a_phrase_whose_checksum_holds_gives_its_entropy() {
+        let entropy = |text| full(text).map(|phrase| Entropy::try_from(&phrase));
+        assert_eq!(entropy(ZEROS_12), Some(Ok(Entropy::Twelve([0; TWELVE]))));
         assert_eq!(
-            Entropy::try_from(phrase(ZEROS_12).as_slice()),
-            Ok(Entropy::Twelve([0; TWELVE]))
+            entropy(SEVENS_12),
+            Some(Ok(Entropy::Twelve([0x7f; TWELVE])))
         );
         assert_eq!(
-            Entropy::try_from(phrase(SEVENS_12).as_slice()),
-            Ok(Entropy::Twelve([0x7f; TWELVE]))
-        );
-        assert_eq!(
-            Entropy::try_from(phrase(ZEROS_24).as_slice()),
-            Ok(Entropy::TwentyFour([0; TWENTY_FOUR]))
+            entropy(ZEROS_24),
+            Some(Ok(Entropy::TwentyFour([0; TWENTY_FOUR])))
         );
     }
 
@@ -444,41 +600,86 @@ mod tests {
             (Entropy::TwentyFour([0; TWENTY_FOUR]), ZEROS_24),
         ];
         for (entropy, text) in cases {
-            assert_eq!(Vec::from(&entropy), phrase(text), "{entropy:?}");
+            assert_eq!(Some(Phrase::from(&entropy)), full(text), "{entropy:?}");
         }
     }
 
     #[test]
-    fn a_phrase_with_a_wrong_word_or_count_is_refused() {
-        let wrong = phrase(&ZEROS_12.replacen("abandon", "ability", 1));
-        assert_eq!(wrong.len(), 12);
-        assert_eq!(Entropy::try_from(wrong.as_slice()), Err(Phrase::Checksum));
+    fn a_phrase_with_a_wrong_word_is_refused() {
+        let wrong = full(&ZEROS_12.replacen("abandon", "ability", 1));
         assert_eq!(
-            Entropy::try_from(&phrase(ZEROS_12)[..11]),
-            Err(Phrase::Length { words: 11 })
+            wrong.map(|wrong| Entropy::try_from(&wrong)),
+            Some(Err(Checksum))
         );
     }
 
     #[test]
     fn the_last_word_has_128_candidates_of_12_and_8_of_24_the_written_one_among_them() {
         for (text, count) in [(ZEROS_12, 128), (SEVENS_12, 128), (ZEROS_24, 8)] {
-            let words = phrase(text);
-            let (earlier, last) = words.split_at(words.len() - 1);
-            let pool = Pool::last(earlier);
+            let phrase = full(text);
+            let pool = phrase.as_ref().map_or(Pool::ALL, last);
             let candidates = candidates(&pool);
             assert_eq!(candidates.len(), count);
-            assert!(last.iter().all(|last| candidates.contains(last)));
+            let written = phrase.as_ref().and_then(|phrase| phrase.words().last());
+            assert!(written.is_some_and(|last| candidates.contains(last)));
             assert!(candidates.is_sorted());
-            assert!(candidates.iter().all(|candidate| {
-                let full = [earlier, &[*candidate]].concat();
-                Entropy::try_from(full.as_slice()).is_ok()
+            let at = phrase
+                .as_ref()
+                .and_then(|phrase| phrase.at(phrase.words().len() - 1));
+            assert!(candidates.iter().all(|&candidate| {
+                phrase.clone().zip(at).is_some_and(|(mut tried, at)| {
+                    tried.replace(at, candidate);
+                    Entropy::try_from(&tried).is_ok()
+                })
             }));
         }
     }
 
     #[test]
-    fn the_last_words_pool_needs_11_or_23_earlier_words() {
-        assert_eq!(Pool::last(&phrase(ZEROS_12)), Err(Earlier { earlier: 12 }));
+    fn a_partial_phrase_leads_once_all_but_its_last_word_are_typed() {
+        let words = phrase(ZEROS_24);
+        let typed = |taken: usize| {
+            words.iter().take(taken).fold(
+                Progress::Partial(Partial::new(Count::TwentyFour)),
+                |progress, &word| match progress {
+                    Progress::Partial(partial) => partial.push(word),
+                    Progress::Leading(_) => progress,
+                },
+            )
+        };
+        assert!(matches!(typed(22), Progress::Partial(partial) if partial.typed() == 22));
+        let leading = match typed(23) {
+            Progress::Leading(leading) => Some(leading),
+            Progress::Partial(_) => None,
+        };
+        assert_eq!(leading.as_ref().map(Leading::words), words.get(..23));
+        assert_eq!(
+            leading.clone().map(|leading| leading.back().typed()),
+            Some(22)
+        );
+        assert_eq!(
+            leading
+                .zip(words.last())
+                .map(|(leading, &last)| leading.with(last)),
+            full(ZEROS_24)
+        );
+    }
+
+    #[test]
+    fn only_the_last_place_matches_against_the_candidates() {
+        let phrase = full(ZEROS_12);
+        let pool = |index| {
+            phrase
+                .as_ref()
+                .and_then(|phrase| phrase.at(index).map(|at| phrase.pool(at)))
+        };
+        assert_eq!(pool(0), Some(Pool::ALL));
+        assert_eq!(pool(10), Some(Pool::ALL));
+        assert_eq!(
+            pool(11).as_ref().map(candidates).map(<[Word]>::len),
+            Some(128)
+        );
+        assert_eq!(pool(12), None);
     }
 
     #[test]
@@ -524,11 +725,8 @@ mod tests {
 
     #[test]
     fn the_last_words_live_letters_come_from_its_candidates_only() {
-        let words = phrase(ZEROS_24);
-        let pool = Pool::last(&words[..23]);
-        let live = pool
-            .as_ref()
-            .map_or(Live(0), |pool| pool.live(&Letters::default()));
+        let pool = full(ZEROS_24).map_or(Pool::ALL, |phrase| last(&phrase));
+        let live = pool.live(&Letters::default());
         let starts: String = Letter::all()
             .filter(|&letter| live.contains(letter))
             .map(Letter::char)
