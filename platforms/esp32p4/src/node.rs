@@ -22,7 +22,7 @@ use emlit_esp32p4::{heap, psram};
 
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
 const ELECTRUM_URL: Option<&str> = non_empty(option_env!("EMLIT_ELECTRUM_URL"));
-/// ldk-node appends `/<timestamp>` (ldk-node 6c0cd1a `src/gossip.rs:93`).
+/// ldk-node appends `/<timestamp>` (ldk-node 36a5ed4 `src/gossip.rs:93`).
 const RGS_URL: Option<&str> = non_empty(option_env!("EMLIT_RGS_URL"));
 const STORE_ID: &str = "emlit";
 
@@ -136,7 +136,7 @@ fn log_status(node: &Node) {
     heap::log();
 }
 
-/// Stops the node again, by dropping it (ldk-node 6c0cd1a `src/lib.rs:2819`), if `started` returns
+/// Stops the node again, by dropping it (ldk-node 36a5ed4 `src/lib.rs:3005`), if `started` returns
 /// false once it has started.
 pub fn run(
     Provision {

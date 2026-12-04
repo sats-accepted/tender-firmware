@@ -1,7 +1,11 @@
 [target.riscv32imafc-esp-espidf]
 linker = "ldproxy"
-# ESP-IDF 5 has a 64-bit time_t
-rustflags = ["--cfg", "espidf_time64"]
+rustflags = [
+  # ESP-IDF 5 has a 64-bit time_t
+  "--cfg", "espidf_time64",
+  # ldk-node's chain-electrum needs LDK's ElectrumSyncClient, gated on this (spec 00, Evidence)
+  "--cfg", "buggy_electrum_sync",
+]
 
 [env]
 MCU = "esp32p4"

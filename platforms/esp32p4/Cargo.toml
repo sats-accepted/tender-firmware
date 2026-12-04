@@ -43,7 +43,7 @@ emlit-ui = { path = "../../crates/ui" }
 emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
 ft6x36 = { version = "0.6", default-features = false }
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "6c0cd1a18a99e9d3eb61aed62ca1ec40744e3fec", default-features = false, features = ["chain-electrum", "storage-vss"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "36a5ed42e5d5fde540ba3b6bbdb76b41c89a08be", default-features = false, features = ["chain-electrum", "storage-vss"] }
 log = "0.4"
 mipidsi = "0.10"
 # ldk-node's TLS needs ring's RNG, which ring trusts on ESP-IDF only behind this feature.

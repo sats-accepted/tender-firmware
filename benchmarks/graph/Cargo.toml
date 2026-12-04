@@ -10,5 +10,5 @@ workspace = true
 
 [dependencies]
 emlit-routing = { path = "../../crates/routing" }
-lightning = "=0.3.0-rc3"
+lightning = "=0.3.0-rc4"
 thiserror = "2"

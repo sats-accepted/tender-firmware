@@ -10,6 +10,6 @@ workspace = true
 
 [dependencies]
 # The fork's layout for size over x86-64 cache lines.
-lightning = { version = "=0.3.0-rc3", features = ["compact-graph"] }
-lightning-rapid-gossip-sync = "=0.3.0-rc3"
+lightning = { version = "=0.3.0-rc4", features = ["compact-graph"] }
+lightning-rapid-gossip-sync = "=0.3.0-rc4"
 log = "0.4"

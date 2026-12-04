@@ -29,10 +29,13 @@ uses, and it joins a network from Rust.
 every channel entry holds its announcement and both updates inline, which RGS
 never fills: with 0.2.8 an empty graph took 162 MB on the desktop, and the
 board aborted allocating 151 MB of it. Emlit builds LDK from a fork
-(branch `emlit-0.3` of https://github.com/amackillop/rust-lightning, on
-v0.3-rc3, the release candidate ldk-node builds on) that lets the caller size
-the graph, boxes those messages and the node announcement, and drops the x86-64
-cache-line alignment of the graph's entries under a `compact-graph` feature.
+(branch `emlit-0.3-rc4` of https://github.com/amackillop/rust-lightning, on
+LDK's 0.3 branch past v0.3-rc4 with LSPS2 and splicing patches not yet
+upstream, the base that branch `wallet-0.3` of
+https://github.com/amackillop/ldk-server builds on (Evidence)) that lets the
+caller size the graph, boxes those messages and the node announcement, and
+drops the x86-64 cache-line alignment of the graph's entries under a
+`compact-graph` feature.
 The graph is then 8 MB empty on the board. The fork also counts
 lightning-net-tokio's connections with a mutex on targets without 64-bit
 atomics, such as the board's.
@@ -47,9 +50,10 @@ rebase, as the rust-lightning fork does. Plain LDK would give one TLS stack
 instead of two, no tokio and a smaller image. How much smaller is not
 measured: LDK's `lightning` crate is 4.8 MB of ldk-node's image, and a
 plain-LDK node would link most of it too, as the routing-only firmware uses
-little of it (inferred). Emlit builds ldk-node from a fork (branch `emlit` of
-https://github.com/amackillop/ldk-node) that lets the caller size the graph
-and set the RGS download timeout.
+little of it (inferred). Emlit builds ldk-node from a fork (branch
+`emlit-0.3-rc4` of https://github.com/amackillop/ldk-node, on that LDK) that
+lets the caller size the graph and set the RGS download timeout, and numbers
+VssStore's writes with a mutex on targets without 64-bit atomics.
 Its Electrum client, electrum-client, comes from a fork too (branch `emlit` of
 https://github.com/amackillop/rust-electrum-client, on 0.25.2): upstream's
 ring-only TLS feature also turns on rustls's aws-lc-rs provider, whose C does
@@ -183,6 +187,16 @@ on its length, so the server, or anyone on that network, can send a line that
 grows until an allocation fails, which aborts the firmware and reboots the board
 (Evidence).
 
+LDK's Electrum sync watches by script, as the protocol looks transactions up
+by script hash: it finds a registered output's spend among the transactions in
+that output's script history, and a registered transaction's confirmation in
+the history of one of its outputs' scripts, an OP_RETURN one, which a server
+may not index, only if it has no other. LDK's 0.3 branch calls that sync "known to be buggy
+when used with Lightning" and builds it only behind the `buggy_electrum_sync`
+cfg, which the firmware sets, as ldk-node's `chain-electrum` uses it
+(Evidence). A spend or confirmation it misses costs the node what one the
+server hides does (inferred).
+
 ## Failure Modes
 
 To be written as each mechanism gets its own spec. The rule every one of them
@@ -267,7 +281,7 @@ rejoined without a restart.
   v6.0 needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`.
 - 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
   600 KiB of internal heap.
-- 16 MiB of flash. With ldk-node the image is about 12 MB, more than two app
+- 16 MiB of flash. With ldk-node the image is about 12.7 MB, more than two app
   slots in 16 MiB can hold.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
@@ -426,9 +440,7 @@ rejoined without a restart.
 - LDK 0.2.8's `NetworkGraph::new` reserves for 60,000 channels and 20,000
   nodes (`CHAN_COUNT_ESTIMATE`, `NODE_COUNT_ESTIMATE`); v0.3-rc3 reserves for
   63,000 channels and 20,000 nodes on mainnet, and nothing on other networks.
-  ldk-node's main branch pins rust-lightning at d7a9806, the v0.3-rc3 tag.
-  Checked 2026-11-14 and 2026-11-17: `routing/gossip.rs`; ldk-node c9ead4e
-  `Cargo.toml`.
+  Checked 2026-11-14 and 2026-11-17: `routing/gossip.rs`.
 - With upstream LDK 0.2.8, `ChannelInfo` is 1,024 B on x86-64 and an empty
   graph is 162,260,496 B; the board logs "memory allocation of 151126020 bytes
   failed" and reboots in a loop. Checked 2026-11-14: `just bench-graph` at
@@ -855,6 +867,47 @@ rejoined without a restart.
   ldk-node `src/wallet/mod.rs` (`get_full_scan_request`), `src/builder.rs`,
   `src/chain/electrum.rs`, `src/config.rs` (fork 6c0cd1a); rust-lightning
   `lightning-transaction-sync/src/electrum.rs` (fork 3ec4cc1).
+- LDK's Electrum sync asks for the history of each registered output's script
+  (`batch_script_get_history`), fetches each confirmed transaction in it, and
+  takes one as the output's spend if an input spends that output; for a
+  registered transaction it asks for the history of one of its outputs'
+  scripts, preferring a registered one, never an OP_RETURN one if another
+  exists. The crate's docs say the protocol "is not well-suited to LDK's
+  syncing needs, and this client is known to be buggy when used with
+  Lightning", so `ElectrumSyncClient` compiles only with
+  `--cfg buggy_electrum_sync`; ldk-node imports it for `chain-electrum` and
+  does not build without it. Cargo does not merge `build.rustflags` into
+  `target.<triple>.rustflags`, so the cfg sits in the device target's list.
+  Checked 2026-12-04: rust-lightning `lightning-transaction-sync/src/lib.rs`,
+  `src/electrum.rs` (`get_confirmed_transactions`) (fork 4298881); e5af5480c,
+  merged to the 0.3 branch after v0.3-rc4 by rust-lightning #5700, for #5693;
+  ldk-node `src/chain/electrum.rs` (fork 36a5ed4); `cargo check` of that
+  ldk-node without the cfg: "unresolved import
+  `lightning_transaction_sync::ElectrumSyncClient`"; the Cargo Book,
+  Configuration, `build.rustflags` ("four mutually exclusive sources of extra
+  flags").
+- Branch `emlit-0.3-rc4` of the rust-lightning fork is six commits on
+  1040fee89, and of the ldk-node fork four commits and a pin on ed9f725.
+  1040fee89 is v0.3-rc4-86; 39 of its commits are not on LDK's 0.3 branch,
+  all LSPS2 and splicing changes by their subjects. The six carry the older
+  branch's patches: 9404f68, db387a2, 53ab073, 1a42e0b, 3c64e4b and 3ec4cc1
+  of `emlit-0.3` are 0aa38f7, 52c7358, cbb5c59, 7d45946, 3c463db and
+  4298881; 4a7459f, a0e4867, c622b2c and bd9ed91 of the ldk-node fork's
+  `emlit` are ff56886, 12f0852, 4ffb27f and 36a5ed4. Branch `wallet-0.3` of
+  the ldk-server fork pins ldk-node ed9f725, which pins rust-lightning
+  1040fee89, and patches rust-lightning to that rev too. Checked 2026-12-04:
+  ldk-server 86a22ab `ldk-server/Cargo.toml`, `Cargo.toml` (`[patch]`);
+  ldk-node ed9f725 `Cargo.toml`; `git describe` and `git rev-list` of both
+  forks, against LDK's 0.3 branch at 576c9eed5.
+- On the rc4 forks, with the seed set up on the screen (spec 03), the image is
+  12,738,928 B of the 13,631,488 B factory slot. Without the seed setup its
+  ELF's loaded sections are 492,820 B larger than with the forks on v0.3-rc3
+  (rust-lightning 3ec4cc1, ldk-node 6c0cd1a), 474,948 B of it code; which
+  crates grew is not broken down. With the seed from NVS the node starts on
+  the VSS store it used before, with the same node id and on-chain balance,
+  and its wallet syncs again within two minutes. Checked 2026-12-04:
+  `just run` of 13288cd on forks 4298881 and 36a5ed4, one boot; `readelf -S`
+  of b144b55 built on each pair of forks.
 - ldk-node builds the node without contacting the Electrum server. Starting it
   connects through electrum-client's `Client::from_config`, which tries once,
   so a refused connection fails the start at once and an unanswered one after
@@ -1003,9 +1056,10 @@ rejoined without a restart.
 - **Chain source on mainnet:** a public Electrum endpoint over TLS, in place of
   the developer's server on plain TCP; whether to trust that one server, which
   can hide a revoked commitment or let an HTLC deadline pass (Boundaries), or
-  check what it says against others; and what Electrum's polling costs the
-  device in bandwidth, against Esplora's, neither of them measured. Settled
-  once the services are public.
+  check what it says against others; whether LDK's Electrum sync, which LDK
+  calls buggy for Lightning (Boundaries), is good enough to hold funds; and
+  what Electrum's polling costs the device in bandwidth, against Esplora's,
+  neither of them measured. Settled once the services are public.
 - **Storage on mainnet:** channel state on the microSD card (for flash wear),
   in wear-levelled flash, or in VSS behind a copy on the device, as LDK
   anticipates for remote backups. VSS alone, as in development, is unsafe for
@@ -1021,7 +1075,7 @@ rejoined without a restart.
   screen (specs 02 and 03). In NVS the seed sits in plain text while flash
   encryption is off, as the Wi-Fi password does, and anyone who reads the
   flash holds the node's keys and its VSS store.
-- **Partition table and updates:** ldk-node's image is about 12 MB, so
+- **Partition table and updates:** ldk-node's image is about 12.7 MB, so
   ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
   slot being under 8 MiB. Either the image shrinks without slowing payments,
   or a small updater app rewrites one large slot, from the SD card or a
