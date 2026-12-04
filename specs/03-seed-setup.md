@@ -86,6 +86,10 @@ adds to the typed path and cannot replace it.
 - A stored seed is never replaced or erased by the firmware. The one
   change it takes is its backup going from shown to acknowledged, with the
   same entropy.
+- The firmware initialises NVS without ever erasing it. A partition that
+  ESP-IDF finds with no free page, or of a newer format, halts the boot as
+  a halt on the seed, naming ESP-IDF's code, where esp-idf-svc's default
+  would erase the whole partition and the seed with it (Evidence).
 - A value that does not parse, of a format version the firmware does not
   know, a length other than 18 or 34 bytes, or a backup byte other than the
   two defined, halts the boot with why, naming the version and the length,
@@ -262,6 +266,13 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   and length. The funds stay with whoever holds the phrase. Recovering is
   the maintainer's, by hand: read the value out over USB, or erase the
   NVS partition and restore the phrase.
+- **NVS will not initialise:** the boot halts naming ESP-IDF's code,
+  without the Wi-Fi button, and nothing is erased: the seed is still on
+  flash. Recovering is the maintainer's, by hand, never a recipe's. For a
+  newer format, flash the image that wrote it. Otherwise read the
+  partition out over USB (`espflash read-flash 0x9000 0x6000`, the `nvs`
+  row of `partitions.csv`) and read `seed0` from it with ESP-IDF's
+  `nvs_tool.py`, or erase the partition and restore the phrase from paper.
 - **A mistyped import whose checksum passes:** one wrong word among the
   first 11 of 12 still leaves the written last word offered one time in 16
   (Evidence). The node is then another node: it opens a VSS store of its
@@ -406,6 +417,14 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   `sar1_dig_force` and `timer_en` off and the rest on, as
   `bootloader_random_disable` hands SAR1 back to the ULP and stops the
   trigger but leaves the clocks and SAR1's power as enable set them.
+- esp-idf-svc 0.53.0's `EspDefaultNvsPartition::take` is
+  `take_with(true)`, which on `ESP_ERR_NVS_NO_FREE_PAGES` or
+  `ESP_ERR_NVS_NEW_VERSION_FOUND` from `nvs_flash_init` logs a warning,
+  calls `nvs_flash_erase` and initialises again; `take_with(false)` returns
+  the error. ESP-IDF's `nvs_tool.py` parses a partition read out of flash
+  and prints its blobs. Checked 2026-12-04: esp-idf-svc 0.53.0
+  `src/nvs.rs:88` to `:103`, `:268`; ESP-IDF v5.5.2
+  `components/nvs_flash/nvs_partition_tool/README.rst`.
 - Coinkite's advisory: "A firmware bug in affected releases caused
   weakened seed generation", on Mk2 and Mk3 from 4.0.1 (March 2021) and on
   later models before their fixed releases; "If you entered at least 50

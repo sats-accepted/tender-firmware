@@ -86,7 +86,7 @@ enum Error {
     NamespaceOpen(#[source] EspError),
     #[error("running the node")]
     Node(#[source] node::Error),
-    #[error("taking the default NVS partition")]
+    #[error("initialising the default NVS partition, which holds the seed, without erasing it")]
     Nvs(#[source] EspError),
     #[error("the Wi-Fi password is longer than ESP-IDF's 64 bytes")]
     PasswordTooLong,
@@ -475,9 +475,11 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) -> Taps 
 
 const fn halted_on(error: &Error) -> Halt {
     match error {
-        Error::Provision(_) | Error::Seed(_) | Error::SeedStopped(_) | Error::SeedUntappable => {
-            Halt::Seed
-        }
+        Error::Nvs(_)
+        | Error::Provision(_)
+        | Error::Seed(_)
+        | Error::SeedStopped(_)
+        | Error::SeedUntappable => Halt::Seed,
         _ => Halt::Other,
     }
 }
@@ -594,7 +596,9 @@ fn bring_up(
     held: &mut Option<Held>,
     taps: Taps,
 ) -> Result<Infallible, Error> {
-    let nvs = EspDefaultNvsPartition::take().map_err(Error::Nvs)?;
+    // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
+    // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
+    let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
     let seed = seed::read(&namespace).map_err(Error::Seed)?;
     let found = found(seed)?;
