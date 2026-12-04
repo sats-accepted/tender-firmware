@@ -637,7 +637,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "electrum-client"
 version = "0.25.2"
-source = "git+https://github.com/amackillop/rust-electrum-client?rev=3715872487cfe7c2e702b2fed1fa7803755c0c22#3715872487cfe7c2e702b2fed1fa7803755c0c22"
+source = "git+https://github.com/amackillop/rust-electrum-client?rev=7d38b810f7f66cf4f2c7d11e4aae87985bc4537f#7d38b810f7f66cf4f2c7d11e4aae87985bc4537f"
 dependencies = [
  "bitcoin",
  "byteorder",
@@ -1427,7 +1427,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/amackillop/ldk-node?rev=36a5ed42e5d5fde540ba3b6bbdb76b41c89a08be#36a5ed42e5d5fde540ba3b6bbdb76b41c89a08be"
+source = "git+https://github.com/amackillop/ldk-node?rev=734a590ec299778aab664c086106ae9f5b2bed6b#734a590ec299778aab664c086106ae9f5b2bed6b"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
