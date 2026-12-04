@@ -167,8 +167,9 @@ impl fmt::Debug for Offered {
     }
 }
 
-/// What a word screen shows for the letters typed (spec 03, Importing).
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// What a word screen shows for the letters typed (spec 03, Importing). `Debug` hides the count,
+/// which narrows down the letters typed.
+#[derive(Clone, Eq, PartialEq)]
 pub enum Offer {
     /// More words match than it offers, and the letters are not a word of their own.
     Count(usize),
@@ -189,6 +190,16 @@ impl Offer {
         typed
             .into_iter()
             .chain(offered.into_iter().flat_map(Offered::iter))
+    }
+}
+
+impl fmt::Debug for Offer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Count(_) => f.write_str("Count(..)"),
+            Self::Typed(word) => write!(f, "Typed({word:?})"),
+            Self::Words(offered) => write!(f, "Words({offered:?})"),
+        }
     }
 }
 
@@ -777,15 +788,18 @@ mod tests {
     #[test]
     fn debug_shows_no_word_and_no_letter() {
         let shown = format!(
-            "{:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?}",
             word("zoo"),
             letters("zo"),
             Pool::ALL.offer(&letters("zo")),
+            Pool::ALL.offer(&letters("ab")),
+            Pool::ALL.offer(&letters("can")),
             Pool::ALL.live(&letters("zo"))
         );
         assert_eq!(
             shown,
-            "Some(Word(..)) Letters(2) Words(Offered(2 words)) Live(2 letters)"
+            "Some(Word(..)) Letters(2) Words(Offered(2 words)) Count(..) Typed(Word(..)) \
+             Live(2 letters)"
         );
     }
 }
