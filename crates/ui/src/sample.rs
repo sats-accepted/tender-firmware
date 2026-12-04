@@ -33,7 +33,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 42] {
+pub fn samples() -> [Sample; 43] {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -184,6 +184,7 @@ pub fn samples() -> [Sample; 42] {
         named("seed-word", restoring(&TWELVE, &[letters("ab")])),
         named("seed-word-offered", restoring(&TWELVE, &[letters("abs")])),
         named("seed-word-one", restoring(&TWELVE, &[letters("zoo")])),
+        named("seed-word-typed", restoring(&TWELVE, &[letters("can")])),
         named(
             "seed-word-last",
             restoring(&TWELVE, &[words(&ZEROS_12[..11]), letters("a")]),

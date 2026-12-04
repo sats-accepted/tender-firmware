@@ -9,7 +9,7 @@ use embedded_graphics::primitives::{
 };
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 use emlit_seed::Entropy;
-use emlit_seed::words::{Count, Letter, Letters, Live, OFFERED, Offer, Offered, Pool, Word};
+use emlit_seed::words::{Count, Letter, Letters, Live, OFFERED, Offer, Pool, Word};
 
 use crate::boundary::{Answer, NoCreate, NoStore, Request};
 use crate::button::{Bar, Button, Shown};
@@ -169,10 +169,7 @@ impl Typing {
     /// After the offered word at `place` is tapped: the next word, or review once the phrase
     /// is full or the word was changed from it.
     fn chose(self, place: usize) -> Seed {
-        let Offer::Words(offered) = self.offer() else {
-            return Seed::Word(self);
-        };
-        let Some(word) = offered.iter().nth(place) else {
+        let Some(word) = self.offer().words().nth(place) else {
             return Seed::Word(self);
         };
         match self.place {
@@ -588,12 +585,7 @@ fn offered_area(place: usize) -> Rectangle {
 }
 
 fn offered_at(offer: &Offer, point: Point) -> Option<usize> {
-    match offer {
-        Offer::Count(_) => None,
-        Offer::Words(offered) => {
-            (0..offered.iter().count()).find(|&place| offered_area(place).contains(point))
-        }
-    }
+    (0..offer.words().count()).find(|&place| offered_area(place).contains(point))
 }
 
 /// The letter keyboard's columns, and its keys' size and spacing.
@@ -668,9 +660,7 @@ fn draw_word(typing: &Typing, frame: &mut Frame) {
             frame,
         );
     }
-    if let Offer::Words(offered) = &offer {
-        draw_offered(offered, frame);
-    }
+    draw_offered(&offer, frame);
     let live = typing.live();
     keys().for_each(|(target, area)| {
         let (label, lit) = match target {
@@ -688,10 +678,10 @@ fn draw_word(typing: &Typing, frame: &mut Frame) {
     });
 }
 
-/// The offered words as buttons, a lone one filled.
-fn draw_offered(offered: &Offered, frame: &mut Frame) {
-    let lone = offered.iter().count() == 1;
-    offered.iter().zip(0..OFFERED).for_each(|(word, place)| {
+/// The offered words as buttons, a single match filled.
+fn draw_offered(offer: &Offer, frame: &mut Frame) {
+    let lone = matches!(offer, Offer::Words(offered) if offered.iter().count() == 1);
+    offer.words().zip(0..OFFERED).for_each(|(word, place)| {
         let area = offered_area(place);
         if lone {
             let fill = PrimitiveStyleBuilder::new().fill_color(ACCENT).build();
@@ -836,10 +826,10 @@ mod tests {
             .filter_map(letter)
             .fold(seed, |seed, letter| tap(seed, Target::Letter(letter)));
         let place = match &typing {
-            Seed::Word(typing) => match typing.offer() {
-                Offer::Words(offered) => offered.iter().position(|offered| offered.text() == word),
-                Offer::Count(_) => None,
-            },
+            Seed::Word(typing) => typing
+                .offer()
+                .words()
+                .position(|offered| offered.text() == word),
             _ => None,
         };
         place.map_or(typing.clone(), |place| tap(typing, Target::Offered(place)))

@@ -274,6 +274,7 @@ mod tests {
                 ("seed-word", back),
                 ("seed-word-offered", back),
                 ("seed-word-one", back),
+                ("seed-word-typed", back),
                 ("seed-word-last", back),
                 ("seed-review", Bar::one(Button::Import)),
                 ("seed-review-wrong", Bar::One(Shown::Muted(Button::Import))),

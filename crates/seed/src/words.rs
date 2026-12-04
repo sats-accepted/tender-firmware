@@ -172,7 +172,24 @@ impl fmt::Debug for Offered {
 pub enum Offer {
     /// More words match than it offers, and the letters are not a word of their own.
     Count(usize),
+    /// More words match than it offers, and the letters are this word of their own.
+    Typed(Word),
+    /// Every word that matches.
     Words(Offered),
+}
+
+impl Offer {
+    /// The words offered, in order.
+    pub fn words(&self) -> impl Iterator<Item = Word> + '_ {
+        let (typed, offered) = match self {
+            Self::Count(_) => (None, None),
+            Self::Typed(word) => (Some(*word), None),
+            Self::Words(offered) => (None, Some(offered)),
+        };
+        typed
+            .into_iter()
+            .chain(offered.into_iter().flat_map(Offered::iter))
+    }
 }
 
 /// The words a word screen matches against. `Debug` shows how many only.
@@ -254,9 +271,7 @@ impl Pool {
             .matching(letters)
             .find(|word| word.text() == letters.as_str())
         {
-            Some(word) => Offer::Words(Offered(core::array::from_fn(|at| {
-                (at == 0).then_some(word)
-            }))),
+            Some(word) => Offer::Typed(word),
             None => Offer::Count(count),
         }
     }
@@ -386,10 +401,7 @@ mod tests {
     }
 
     fn texts(offer: &Offer) -> Vec<&'static str> {
-        match offer {
-            Offer::Count(_) => Vec::new(),
-            Offer::Words(offered) => offered.iter().map(Word::text).collect(),
-        }
+        offer.words().map(Word::text).collect()
     }
 
     fn candidates(pool: &Result<Pool, Earlier>) -> &[Word] {
@@ -482,8 +494,18 @@ mod tests {
     fn more_matches_show_their_count_unless_the_letters_are_a_word() {
         assert_eq!(Pool::ALL.offer(&Letters::default()), Offer::Count(LIST));
         assert_eq!(Pool::ALL.offer(&letters("ab")), Offer::Count(10));
+        assert!(matches!(Pool::ALL.offer(&letters("can")), Offer::Typed(_)));
         assert_eq!(texts(&Pool::ALL.offer(&letters("can"))), ["can"]);
         assert_eq!(texts(&Pool::ALL.offer(&letters("act"))), ["act"]);
+    }
+
+    #[test]
+    fn a_word_typed_among_more_matches_is_not_a_single_match() {
+        assert!(matches!(Pool::ALL.offer(&letters("can")), Offer::Typed(_)));
+        assert!(matches!(
+            Pool::ALL.offer(&letters("canc")),
+            Offer::Words(offered) if offered.iter().count() == 1
+        ));
     }
 
     #[test]
@@ -551,10 +573,7 @@ mod tests {
         typed.pop();
         assert_eq!(typed, letters("a"));
         let alone = Pool::ALL.offer(&letters("can"));
-        let only = Offer::Words(Offered(core::array::from_fn(|at| {
-            (at == 0).then(|| word("can")).flatten()
-        })));
-        assert_eq!(alone, only);
+        assert_eq!(alone, word("can").map_or(Offer::Count(0), Offer::Typed));
     }
 
     #[test]
