@@ -411,6 +411,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_sample_shows_a_word_or_the_letters_typed_through_debug() {
+        let drawn = ["abandon", "about", "ability", "zoo", "abs"];
+        let shown = samples()
+            .into_iter()
+            .find(|sample| {
+                let debug = format!("{:?}", sample.model);
+                drawn.iter().any(|drawn| debug.contains(drawn))
+            })
+            .map(|sample| sample.name);
+        assert_eq!(shown, None);
+    }
+
+    #[test]
     fn the_receive_sample_holds_an_address() {
         assert!(samples().iter().any(|sample| matches!(
             sample.model.phase,

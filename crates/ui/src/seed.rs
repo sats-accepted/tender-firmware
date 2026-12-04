@@ -785,6 +785,8 @@ fn centred(
 
 #[cfg(test)]
 mod tests {
+    use emlit_seed::words::LONGEST;
+
     use super::*;
 
     const NOW: Time = Time(core::time::Duration::from_secs(1_000));
@@ -1032,6 +1034,86 @@ mod tests {
         assert_eq!(shown(&first).len(), 12);
         assert_eq!(shown(&second).last(), Some(&"art"));
         assert_eq!(tap(second, Button::More.into()), first);
+    }
+
+    #[test]
+    fn a_create_answer_while_the_backup_is_stored_keeps_its_screen() {
+        let backup = Seed::Backup(Backup::new(Entropy::Twelve([0; 16])));
+        let (storing, _) = backup.tapped(Button::Written.into(), NOW);
+        assert_eq!(
+            storing
+                .clone()
+                .took(Answer::Create(Ok(Entropy::TwentyFour([0; 32])))),
+            storing
+        );
+    }
+
+    #[test]
+    fn backspace_takes_off_the_last_letter_and_with_none_does_nothing() {
+        let word = tap(
+            tap(Seed::Start(None), Button::Restore.into()),
+            Button::TwelveWords.into(),
+        );
+        let zo = "zo"
+            .chars()
+            .filter_map(letter)
+            .fold(word.clone(), |seed, letter| {
+                tap(seed, Target::Letter(letter))
+            });
+        let backspace = Target::Key(Key::Backspace);
+        let z = tap(zo, backspace);
+        assert_eq!(typing(&z).map(|typing| typing.letters.as_str()), Some("z"));
+        let empty = tap(z, backspace);
+        assert_eq!(empty, word);
+        assert_eq!(tap(empty, backspace), word);
+    }
+
+    /// Types the first live letter until words are offered, then takes the first of them.
+    fn first_offered(seed: Seed) -> Seed {
+        let typed = (0..LONGEST).fold(seed, |seed, _| {
+            let next = match &seed {
+                Seed::Word(typing) if matches!(typing.offer(), Offer::Count(_)) => {
+                    let live = typing.live();
+                    Letter::all().find(|&letter| live.contains(letter))
+                }
+                _ => None,
+            };
+            next.map_or(seed.clone(), |letter| tap(seed, Target::Letter(letter)))
+        });
+        tap(typed, Target::Offered(0))
+    }
+
+    #[test]
+    fn the_last_words_candidates_follow_an_earlier_word_changed_on_review() {
+        let review = restored(ZEROS_12, Button::TwelveWords);
+        let changed = typed(tap(review.clone(), Target::Word(3)), "ability");
+        assert_eq!(changed.bar(), Bar::One(Shown::Muted(Button::Import)));
+        let pool = |seed: &Seed| typing(seed).map(|typing| typing.pool.clone());
+        let before = tap(review, Target::Word(11));
+        let after = tap(changed, Target::Word(11));
+        assert_ne!(pool(&after), pool(&before));
+        assert_eq!(first_offered(after).bar(), Bar::one(Button::Import));
+    }
+
+    #[test]
+    fn a_muted_letter_takes_no_tap() {
+        let zo = "zo".chars().filter_map(letter).fold(
+            tap(
+                tap(Seed::Start(None), Button::Restore.into()),
+                Button::TwelveWords.into(),
+            ),
+            |seed, letter| tap(seed, Target::Letter(letter)),
+        );
+        let centre = |char| {
+            keys()
+                .find(|(target, _)| letter(char).is_some_and(|l| *target == Target::Letter(l)))
+                .map(|(_, area)| area.center())
+        };
+        assert_eq!(centre('a').and_then(|point| zo.at(point)), None);
+        assert_eq!(
+            centre('o').and_then(|point| zo.at(point)),
+            letter('o').map(Target::Letter)
+        );
     }
 
     #[test]
