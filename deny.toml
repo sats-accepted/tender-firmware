@@ -16,7 +16,12 @@ ignore = [
 
 [bans]
 multiple-versions = "allow"
-deny = [{ crate = "lightning", deny-multiple-versions = true }]
+deny = [
+    { crate = "lightning", deny-multiple-versions = true },
+    # A second one would leave the one ldk-node links without the firmware's `lowmemory`
+    { crate = "secp256k1", deny-multiple-versions = true },
+    { crate = "secp256k1-sys", deny-multiple-versions = true },
+]
 
 [licenses]
 allow = [

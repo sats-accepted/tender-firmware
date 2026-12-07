@@ -824,6 +824,7 @@ dependencies = [
  "log",
  "mipidsi",
  "ring",
+ "secp256k1",
  "thiserror 2.0.21",
  "tokio",
 ]

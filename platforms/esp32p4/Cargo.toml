@@ -48,6 +48,8 @@ log = "0.4"
 mipidsi = "0.10"
 # ldk-node's TLS needs ring's RNG, which ring trusts on ESP-IDF only behind this feature.
 ring = { version = "0.17", features = ["less-safe-getrandom-espidf"] }
+# Unused in code: its feature builds secp256k1-sys's small tables (spec 00, Evidence).
+secp256k1 = { version = "0.29", default-features = false, features = ["lowmemory"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
 

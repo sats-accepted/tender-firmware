@@ -297,8 +297,11 @@ rejoined without a restart.
   v6.0 needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`.
 - 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
   600 KiB of internal heap.
-- 16 MiB of flash. With ldk-node the image is about 12.7 MB, more than two app
-  slots in 16 MiB can hold.
+- 16 MiB of flash. With ldk-node the image is about 11.7 MB, more than two app
+  slots in 16 MiB can hold. secp256k1's precomputed tables are built small,
+  1 MB less flash for signing about 1.6 to 1.7 times and verifying about 1.25
+  to 1.3 times slower when they are in cache; when they are not, signing is
+  about 12% faster and verifying 1.15 times slower.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
   the graph and routing over it take under 9.5 MB.
@@ -1104,6 +1107,41 @@ rejoined without a restart.
   `src/runtime/scheduler/multi_thread/worker.rs` (`block_in_place`),
   `src/runtime/blocking/pool.rs` (`spawn_task`), `src/task/blocking.rs` ("tasks
   spawned using `spawn_blocking` cannot be aborted").
+- secp256k1-sys's `lowmemory` feature takes ECMULT_WINDOW_SIZE from 15 to 4 and
+  ECMULT_GEN_PREC_BITS from 4 to 2, and the image links one secp256k1, 0.29.100,
+  which forwards it. Its tables `pre_g`, `pre_g_128` and `ecmult_gen_prec_table`
+  go from 524,288, 524,288 and 65,536 B to 256, 256 and 32,768 B, and the ELF's
+  loaded sections fall by 1,083,486 B, from 12,756,170 to 11,672,684 B,
+  1,080,832 B of it those tables and 2,654 B of Rust code across crates, as LTO
+  inlined differently; secp256k1-sys's code is unchanged. On the board, at 360
+  MHz with the 128 KiB L2 cache, in µs per call, default then `lowmemory`, warm
+  (256 calls back to back) and cold (each call alone after reading 512 KiB of
+  PSRAM, so tables and code come from flash again): ECDSA sign 3,299 to 5,379
+  warm, 14,343 to 12,561 cold; ECDSA verify 4,839 to 6,029 and 7,337 to 8,408;
+  Schnorr sign 2,924 to 5,022 and 13,936 to 12,134; Schnorr verify 4,728 to
+  6,135 and 9,080 to 10,331; public key from secret key 2,843 to 4,943 and
+  11,296 to 9,590; BIP 32 normal child of an xpriv 6,515 to 10,232 and 22,469 to
+  22,200, of an xpub 3,756 to 4,929 and 13,402 to 14,363; ECDH 5,443 both ways
+  and 9,496 to 9,468. Cold, signing is faster, as it reads the whole generator
+  table and the table halves. Each figure is the median of 4 boots, whose spread
+  is under 0.3%; the calls ran on a thread with its stack in PSRAM before the
+  node started, on BOLT 8's test vector keys and BIP 32's test vector 1, timed
+  by std's `Instant`, each primitive after one untimed call, its inputs and
+  outputs behind `black_box`. espflash's sizes of the two images with the
+  harness were 12,773,792 and 11,690,400 B. ldk-node's "Starting up" to "Startup
+  complete" took 440 to 460 ms default and 400 to 470 ms with `lowmemory`, and
+  the first Lightning wallet sync 31 to 51 and 33 to 63 ms, 4 boots each, with
+  no peer connected. Inferred, not traced: for one HTLC sent and fulfilled, the
+  node signs 3 commitment and HTLC signatures, about 6 signing operations as LDK
+  grinds for low r (secp256k1 0.29.100 `src/ecdsa/mod.rs:352`, "In average, this
+  function will perform two signing operations"), verifies 3 (BOLT 2,
+  "Committing Updates So Far: `commitment_signed`", receiving node) and derives
+  at least 16 public keys from secret keys (`revoke_and_ack`'s points and LDK
+  4298881 `ln/channel_keys.rs:181`), which costs a payment about 50 ms more warm
+  and saves about 35 ms cold, more of either if LDK derives more keys. Checked
+  2026-12-07: `just size`, `riscv32-esp-elf-nm`, `cargo tree -e features -i
+  secp256k1-sys`; secp256k1-sys 0.10.1 `build.rs:34`; `just run` and `just
+  monitor` of a harness, not committed, built as above.
 
 ## Open Questions
 
@@ -1149,9 +1187,11 @@ rejoined without a restart.
   screen (specs 02 and 03). In NVS the seed sits in plain text while flash
   encryption is off, as the Wi-Fi password does, and anyone who reads the
   flash holds the node's keys and its VSS store.
-- **Partition table and updates:** ldk-node's image is about 12.7 MB, so
+- **Partition table and updates:** ldk-node's image is about 11.7 MB, so
   ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
-  slot being under 8 MiB. Either the image shrinks without slowing payments,
+  slot being under 8 MiB. secp256k1's small tables took 1 MB off it for up to
+  about 50 ms a payment, inferred to be small against a payment's round trips
+  to its peer (Evidence). Either the image shrinks without slowing payments,
   or a small updater app rewrites one large slot, from the SD card or a
   download, with recovery but no rollback. Settled with the storage question,
   by how small the image gets.
