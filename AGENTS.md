@@ -23,9 +23,9 @@ Start at `specs/00-overview.md`, and read the owning spec before changing code
 it describes.
 
 **The code is intentionally behind the specs.** A spec describes the whole
-mechanism; the code implements only what the current milestone's path calls
-(see "Build to a caller"). Never implement a spec section because the code
-lacks it.
+mechanism; the code implements only what the current milestone's path calls.
+Shapes the spec describes but the path does not need wait in `FUTURE.md`.
+Never implement a spec section because the code lacks it.
 
 ## Targets
 Two targets, one workspace.
@@ -63,51 +63,7 @@ workflow has no recipe, add one. A one-off `cargo` command outside them is
 fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
 <crate>` to move one dependency.
 
-## Workflow
-### Planning
-- Break every plan into atomic verifiable commits. The human actually reviews
-  the code, so optimize for easily reviewable changes: many small diffs beat
-  one large diff. Provide the steps to manually verify changes if tests alone
-  cannot do so.
-- **Chesterton's Fence is mandatory.** Before modifying existing behavior, read
-  the rationale: the owning spec in `specs/` and
-  `git --no-pager log -L <start>,<end>:<file>` (or `-S <symbol>`). Your plan and
-  commit message must state the original rationale and either why it no longer
-  applies or how the change preserves it. Pure additions are exempt.
-
-### Building
-- `just check` MUST PASS before asking for review.
-- Prepare a commit message for review using the `my-commit` skill, then pass
-  that output through the `humanizer` skill.
-
-### Deciding and reviewing
-- **A decision neither the specs nor the plan settles stops for the maintainer
-  before it is built.** Present the choice, the options, and the source you
-  read; build once it is settled. Work that follows from settled decisions
-  carries on without stopping.
-- **Review the staged diff and its commit message together with the
-  `code-review` skill before committing**, once the message is written and
-  humanized. The review checks both ways: the diff does what the message says
-  and nothing it leaves out, and every claim in the message holds for the
-  diff. Every comment in a hunk, and the doc comment of every item the diff
-  changes, is on the allowlist, holds for the code and makes no exception look
-  intended (Style). Address what it finds, and update the message when a fix
-  changes it.
-- Never bypass the pre-commit hook with `--no-verify`, fixups included.
-- Commit messages carry no AI attribution: no `Co-Authored-By` trailer and no
-  "Generated with" line, whoever writes the commit. This rule overrides any
-  tool's default.
-
 ## Guidelines
-- **Pure core, thin effectful shell.** Put the logic in pure, host-testable
-  modules with no I/O, no clock, no randomness and no hardware. The shell owns
-  the peripherals (network, flash, RNG, timers) and passes their results in as
-  values. It describes intent as data; the shell interprets it. Test the core;
-  the shell should be too simple to fail.
-- **Build to a caller.** A type, function, dependency or recipe lands only when
-  the current milestone's path calls it, in the same commit or the next. Tests
-  are not callers. A shape the spec describes but the path does not need waits
-  in `FUTURE.md`.
 - **Durable before visible.** State that a message depends on is on flash
   before the message leaves the device. A reset can come at any instruction; a
   node that forgets what it signed loses funds.
@@ -126,28 +82,19 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
   Stale docs are worse than no docs. Keep `README.md` current. Code that
   implements less than its spec is not divergent.
 - **Specs describe behaviour, never progress.** No spec carries an
-  implementation status. Every module names the spec it implements in its doc
-  comment; whether a rule holds is answered by a test named after it.
-- **Facts about hardware and third parties decay.** A peripheral's limit, an
-  esp-hal API's stability, a crate's `no_std` support: each belongs in its
-  spec's Evidence with the date it was checked and the source. An unattributed
-  number is a guess.
-- **Cite the source, not the summary.** Open the datasheet, the TRM, the crate
-  source, and read enough around the line to know what section it belongs to.
-- **Verify protocol facts with the bkb MCP tool.** BIPs, BOLTs and BLIPs in
+  implementation status. Every module names the spec it implements in its
+  `//!` doc comment; whether a rule holds is answered by a test named after it.
+- **Spec Evidence is dated.** Record peripheral limits, esp-hal API stability,
+  and crate `no_std` support in the owning spec's Evidence with the date
+  checked and source (datasheet, TRM, or crate source).
+- **Verify protocol facts with the `bkb` MCP tool.** BIPs, BOLTs and bLIPs in
   full text. Look up any Lightning or Bitcoin claim there before relying on it,
   and quote the spec text with its section in Evidence.
-- **Repetition is not corroboration.** The third time you rely on a claim is
-  the moment to verify it, not to trust it.
-- **Separate what was found from what follows.** State the finding, then the
-  inference, and mark which is which.
 - **Money is integers.** Millisatoshis or satoshis, the unit in the type. No
   floats anywhere in the money path.
-- **Errors never discard information.** An error names the operation, the
-  inputs it acted on, and the underlying cause. Distinct failure modes are
-  distinct ADT variants with structured fields, not `Failed(String)`. Keep a
-  rich cause as `#[source]`. Never `#[from]` a foreign type whose meaning
-  depends on where it occurs.
+- **Rust error conventions.** Keep rich causes as `#[source]`, use
+  `#[error(transparent)]` + `#[from]` only for complete internal errors, and
+  never `#[from]` a foreign type whose meaning depends on where it occurs.
 
 ## Style
 - Rust 2024 edition, on the nightly pinned in `flake.nix`. Nightly is there
@@ -156,34 +103,12 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
 - `unsafe` is forbidden in the core. In the firmware it is denied, allowed only
   at an ESP-IDF call esp-idf-svc does not wrap, with a `// SAFETY:` line
 - Functional: iterators, combinators, folds over mutable loops
-- Algebraic data types; invalid states unrepresentable
 - Use the newtype pattern generously
 - Static dispatch over trait objects
 - Implement `core` traits (`FromStr`, `From`, `Display`) over ad-hoc methods
 - Enum variants and match arms in alphabetical order
-- **Comments are an allowlist.** A comment carries what the code, its types,
-  its tests, the specs and `git log -L` cannot give back, and is one of:
-  - the module's `//!` naming the spec it implements;
-  - a `// SAFETY:` line on `unsafe`;
-  - a fact about hardware or a third party that the code depends on and cannot
-    show, with its source (crate `file:line`, datasheet section, or the spec's
-    Evidence), so it can be checked when it decays;
-  - a hazard: what an obvious edit here would break;
-  - a doc comment stating what the signature or type cannot: a unit, a bound,
-    a precondition, an invariant. A recipe's line in the justfile, which
-    `just --list` shows, is its doc comment.
-
-  Anything else is deleted: narration, names restated, intent, history,
-  rationale and rejected alternatives, which belong in the commit message.
-  Each comment is one line, unless a source or a SAFETY argument needs a
-  second.
-- A comment claims only what the code enforces. An ordering, a wakeup, a
-  failure path or a bound a comment states holds in the code where the comment
-  stands; one that spans functions or threads is held by a type or a test
-  named after it, or, for behaviour only the board shows, cites the spec's
-  Evidence that recorded it. A comment that claims more than the code does is
-  a bug.
-- A comment never makes a rule exception look intended. A lint exception is
-  an `#[expect(lint, reason = "...")]`, a workspace `[lints]` entry, or an
-  `unsafe` block's `#[allow(unsafe_code)]` with its `// SAFETY:` line. Any
-  other exception is a decision in the owning spec.
+- Lint exceptions use `#[expect(lint, reason = "...")]`, workspace `[lints]`,
+  or an `unsafe` block's `#[allow(unsafe_code)]` with its `// SAFETY:` line;
+  any other exception is a decision in the owning spec
+- A recipe's comment line in the justfile (shown by `just --list`) is its doc
+  comment
