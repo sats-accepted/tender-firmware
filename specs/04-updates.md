@@ -145,7 +145,15 @@ only USB. It changes only by `just flash-updater`.
   half is committed as DER and compiled into the updater.
   `just sign-update` signs, with a key file the maintainer names, an
   image: the app image file it is given, or the node it builds with cargo.
-  Tests and samples use a key generated for them.
+  A node it builds with cargo is for tests, samples and board checks,
+  signed with a key generated for them and installed by an updater built
+  with that key's `EMLIT_UPDATE_KEY`.
+- The release key signs only images the project's Nix build, with crane,
+  makes, and only those are published as updates, so that anyone can
+  rebuild the commit the release is tagged at, with the build inputs the
+  release publishes, and compare the image's SHA-256 with the one on the
+  confirm screen, if that build makes the same bytes on every machine
+  (Open Questions, Reproducible builds).
 - An updater built with `EMLIT_UPDATE_KEY` naming another public key's file
   takes that key instead, so someone building their own images signs them
   with a key of their own, after one `just flash-updater`. The build fails
@@ -259,10 +267,13 @@ only USB. It changes only by `just flash-updater`.
   value. It is the hash the signature covers and the one step 8
   checks the slot against, so the image installed is the image whose hash
   was shown. `just sign-update` prints it in the screen's groups. Someone
-  who built the image gets the same value from `sha256sum` of the image
-  `espflash save-image` writes from the ELF, given the bootloader and flash
-  flags it was saved with, as those go into the image's header (Evidence);
-  for a node `just sign-update` builds, the ones it passes.
+  who rebuilds a published image gets the same value from `sha256sum` of
+  the image the Nix build makes, if that build makes the same bytes on
+  every machine (Open Questions, Reproducible builds). An image
+  `espflash save-image` writes from an ELF carries values from the
+  bootloader and from save-image's flags in its header, so a rebuild
+  matches only with the bootloader and flags the release was built with
+  (Evidence).
 - The hash is only as useful as a person's ability to rebuild the image.
   Matching it shows that the image is the one built from a source only to
   someone who built that source into the same bytes (Open Questions,
@@ -641,6 +652,16 @@ point a reset can come at:
   stateless hash-based signature", 2026-12-06; the draft's `SHRINCS.md`
   (https://github.com/SHRINCS/shrincs-bip), "Relation to SLH-DSA" and
   "Overview".
+- Build inputs outside `Cargo.lock`: `components_esp32p4.lock` names
+  `espressif/esp_hosted` 1.4.7, `esp_wifi_remote` 0.14.5, `eppp_link`
+  1.1.6 and `esp_serial_slave_link` 1.1.2, each with a `component_hash`,
+  and the lock's `manifest_hash`; the dev shell's nightly builds std
+  under `-Zbuild-std` from rust-src's `library/Cargo.lock`, whose
+  dependencies are crates.io crates, each with a `checksum`; the node
+  reads `EMLIT_VSS_URL`, `EMLIT_ELECTRUM_URL` and `EMLIT_RGS_URL` with
+  `option_env!` (`platforms/esp32p4/src/node.rs:24-27`), which the
+  justfile loads from `.env.local`. Checked 2026-12-12: those files; the
+  nightly of 2026-10-19 that `flake.nix` pins.
 
 ## Open Questions
 
@@ -653,13 +674,24 @@ point a reset can come at:
 - **A panic after the mark:** a node that panics on every boot never halts,
   so it shows no Update button, and only USB recovers it. An Update button
   on the starting screen, or panics counted as restarts, would.
-- **Reproducible builds:** whether two machines build one source into the
-  same image is not checked. The description's build time, date and ELF
-  hash are zero (`platforms/esp32p4/board/src/description.rs`), but the
-  toolchain, ESP-IDF's build and the paths compiled into panic messages
-  may still differ between them (inferred). Until they don't, the hash on
-  the confirm screen can be checked against a source only by whoever built
-  the signed image.
+- **Reproducible builds:** published images come from the project's Nix
+  build (Images), and whether it makes the same bytes on every machine is
+  open. The node compiles in the VSS, Electrum and RGS URLs, which a
+  `just` build takes from `.env.local`, outside the repo, so the Nix
+  build has to take them as inputs and a release has to publish them. Two
+  sets of inputs are downloaded during a
+  build, outside the workspace's `Cargo.lock`, and a Nix build has to
+  fetch them as inputs of its own: the ESP-IDF components in
+  `components_esp32p4.lock`, `esp_hosted`, `esp_wifi_remote` and the two
+  they pull in, which the component manager downloads; and std's
+  dependencies under `-Zbuild-std` (Evidence). The lock pins the
+  components' versions and hashes only while its `manifest_hash` matches
+  the manifest esp-idf-sys generates; otherwise the manager solves the
+  ranges again, `1.4.*` and `0.14.*` for the two named and looser ones,
+  such as `>=0.1`, for those they pull in (inferred). ESP-IDF's build and the
+  paths compiled into panic messages may still differ between machines
+  (inferred). The description's build time, date and ELF hash are zero
+  (`platforms/esp32p4/board/src/description.rs`).
 - **m-of-n release keys:** one key signs updates, and a signed image runs
   with the seed (spec 03), so whoever holds that key can take the funds on
   every board that installs what it signs. Requiring m signatures of n
