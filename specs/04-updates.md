@@ -219,10 +219,12 @@ only USB. It changes only by `just flash-updater`.
      its image verifies, whatever it holds, and was not given up on
      (Rollback), and restarts, else keeps showing why and waits (Recovery);
   4. otherwise shows the installed node's version, the file's, and the
-     SHA-256 of its image, and waits for a tap, however long: Install goes
-     on, and Cancel goes back to the node as in step 3. Without a touch
-     controller it goes back as if cancelled. A person who built the image
-     themselves can compare the hash with their own;
+     SHA-256 of its image, and waits for a tap: Install goes on, and Cancel
+     goes back to the node as in step 3. When the node's slot holds an
+     `emlit-node` image that verifies and was not given up on, no tap
+     within 300 s of the screen coming up counts as Cancel, and the screen
+     shows the time left. With no such node it waits however long. Without
+     a touch controller it goes back as if cancelled;
   5. erases `otadata`, unless it reads erased;
   6. erases the node's slot as far as the image reaches;
   7. reads the image from the card again, keeps its first 4 KiB sector,
@@ -235,6 +237,33 @@ only USB. It changes only by `just flash-updater`.
   9. writes the kept sector;
   10. selects ota_0, which runs ESP-IDF's image verification first, and
       restarts.
+- The wait in step 4 has a limit because the node's Update erases
+  `otadata`, so every boot after it starts in the updater until something
+  selects the node's slot. Without one, any reset after Update, a power
+  cut included, would leave an unattended board on the confirm screen for
+  good, its node offline and not watching its channels: once the
+  2016-block delay on a revoked commitment's output runs out, the peer can
+  spend it first (spec 00). With it, such a boot reaches its node at most
+  300 s later than it would have. 300 s is to read and compare 64 hex
+  digits, which the screen shows as 16 groups of four, against a person's
+  own copy kept at hand. A person who runs out of time taps Update on the
+  node again. A touch does not restart the limit, so a panel that reports
+  touches by itself cannot hold the board there. With no node to go back
+  to there is nothing the limit would save.
+- The screen labels the hash as the image's: it is of the bytes after the
+  file's 7,872-byte header, so `sha256sum UPDATE.BIN` gives another
+  value. It is the hash the signature covers and the one step 8
+  checks the slot against, so the image installed is the image whose hash
+  was shown. `just sign-update` prints it in the screen's groups. Someone
+  who built the image gets the same value from `sha256sum` of the image
+  `espflash save-image` writes from the ELF, given the bootloader and flash
+  flags `just sign-update` passes it, as those go into the image's header
+  (Evidence).
+- The hash is only as useful as a person's ability to rebuild the image.
+  Matching it shows that the image is the one built from a source only to
+  someone who built that source into the same bytes (Open Questions,
+  Reproducible builds); to anyone else it shows that this is the image
+  that was signed.
 - The screen shows the step under way, how far the write has gone, and why
   the update stopped if it did.
 - No step writes an NVS value, the card, or the updater's slot.
@@ -468,6 +497,12 @@ For each point a reset can come at:
   `:650-672`, `target/mod.rs:332`, `cli/mod.rs:172-181`, `:271-284`,
   `:764-773`; esp-idf-part 0.6.0 `src/lib.rs:262-345`; ESP-IDF v5.5.2
   `components/partition_table/gen_esp32part.py:118-131`.
+- espflash writes the flash mode when one is given, and the flash size and
+  frequency always, its defaults when none is given, into the bootloader's
+  header before the app's header is made from it, so the flags
+  `save-image` gets change the image's bytes and its SHA-256. Checked
+  2026-12-11: espflash v4.4.0 `espflash/src/image_format/idf.rs:361-373`,
+  `:401-408`.
 - The updater's size, loaded sections by `just size`, one build each of a
   throwaway package, not committed, under the firmware's profile and sdkconfig
   defaults, without esp_hosted or esp_wifi_remote: with the card mounted
@@ -579,6 +614,18 @@ For each point a reset can come at:
 - **A panic after the mark:** a node that panics on every boot never halts,
   so it shows no Update button, and only USB recovers it. An Update button
   on the starting screen, or panics counted as restarts, would.
+- **Reproducible builds:** whether two machines build one source into the
+  same image is not checked. The description's build time, date and ELF
+  hash are zero (`platforms/esp32p4/board/src/description.rs`), but the
+  toolchain, ESP-IDF's build and the paths compiled into panic messages
+  may still differ between them (inferred). Until they don't, the hash on
+  the confirm screen can be checked against a source only by whoever built
+  the signed image.
+- **m-of-n release keys:** one key signs updates, and a signed image runs
+  with the seed (spec 03), so whoever holds that key can take the funds on
+  every board that installs what it signs. Requiring m signatures of n
+  keys would take m holders; each signature adds 7,856 bytes to the header
+  and the format byte would change.
 - **Storage:** if channel state moves to the card ("Storage on mainnet",
   spec 00), the card holds both state and updates, the node and the updater
   share one SD setup, and the updater must still never write the card; the
