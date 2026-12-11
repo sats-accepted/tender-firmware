@@ -1,4 +1,4 @@
-//! Spec 01, the iteration loop: the UI-only image, with nothing secret compiled in.
+//! Specs 01 and 04, the iteration loop: the UI-only image, with nothing secret compiled in.
 
 use core::time::Duration;
 use std::io::Write;
@@ -12,6 +12,8 @@ use emlit_ui::{
 };
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
+
+emlit_esp32p4::describe!("emlit-ui");
 
 #[derive(Clone, Copy)]
 enum Image {

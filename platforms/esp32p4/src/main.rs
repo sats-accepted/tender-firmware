@@ -1,4 +1,4 @@
-//! Specs 00, 01, 02 and 03: the node's image, which owns the board's peripherals.
+//! Specs 00, 01, 02, 03 and 04: the node's image, which owns the board's peripherals.
 
 mod entropy;
 mod node;
@@ -34,6 +34,8 @@ use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, psram};
+
+emlit_esp32p4::describe!("emlit-node");
 
 /// ldk-node needs about 100 KB of it (spec 00, Constraints).
 const NODE_STACK: usize = 160 * 1024;

@@ -426,8 +426,9 @@ For each point a reset can come at:
   `components/esp_app_format/include/esp_app_desc.h:21-45`,
   `components/esp_app_format/esp_app_desc.c`; esp-idf-sys 0.38.1
   `src/app_desc.rs` (`esp_app_desc!`).
-- Today's node image's description reads version `dca92c4-dirty` and project
-  `libespidf`: ESP-IDF's defaults, naming neither emlit nor its version.
+- An image that defines no description of its own reads version
+  `dca92c4-dirty` and project `libespidf`: ESP-IDF's defaults, naming neither
+  emlit nor its version.
   Checked 2026-12-07: `.flash.appdesc` of the ELF `just build` makes at
   bfa6d37.
 - `esp_ota_ops`: `esp_ota_begin` takes only an ota_N target and refuses the
