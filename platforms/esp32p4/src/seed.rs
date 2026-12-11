@@ -12,7 +12,9 @@ use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 
-use crate::{entropy, nvs};
+use emlit_board::nvs::{self, NAMESPACE};
+
+use crate::entropy;
 
 /// The NVS key of the seed in slot 0.
 pub const KEY: &CStr = c"seed0";
@@ -25,9 +27,9 @@ const NAME: &str = match KEY.to_str() {
 /// Why the stored seed could not be read; never its absence.
 #[derive(Debug, thiserror::Error)]
 pub enum Unread {
-    #[error("reading the seed from NVS key {:?}/{NAME:?}", crate::NAMESPACE)]
+    #[error("reading the seed from NVS key {NAMESPACE:?}/{NAME:?}")]
     Read(#[source] EspError),
-    #[error("the seed in NVS key {:?}/{NAME:?} does not parse", crate::NAMESPACE)]
+    #[error("the seed in NVS key {NAMESPACE:?}/{NAME:?} does not parse")]
     Unreadable(#[source] Unreadable),
 }
 

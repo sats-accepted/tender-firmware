@@ -3,7 +3,6 @@
 mod entropy;
 mod floor;
 mod node;
-mod nvs;
 mod seed;
 mod setup;
 
@@ -33,6 +32,7 @@ use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
+use emlit_board::nvs::{self, NAMESPACE};
 use emlit_board::psram;
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, trial};
@@ -57,7 +57,6 @@ const LINK_CHECK: Duration = Duration::from_secs(10);
 /// lwIP keeps sending discovers after this wait gives up (spec 00, Evidence).
 const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
-const NAMESPACE: &str = "emlit";
 const RESTARTS_KEY: &str = "boot_restarts";
 const WIFI_KEY: &str = match setup::KEY.to_str() {
     Ok(key) => key,

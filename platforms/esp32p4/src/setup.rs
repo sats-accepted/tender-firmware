@@ -19,7 +19,7 @@ use esp_idf_svc::sys::{
 use esp_idf_svc::wifi::EspWifi;
 use esp_idf_svc::wifi::config::ScanConfig;
 
-use crate::nvs;
+use emlit_board::nvs;
 
 /// The NVS key, in namespace `emlit`, the credentials are stored under.
 pub const KEY: &CStr = c"wifi";

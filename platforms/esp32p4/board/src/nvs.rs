@@ -1,10 +1,13 @@
-//! Specs 02 and 03: one value in NVS, read within a bound and written whole.
+//! Specs 02, 03 and 04: one value in NVS, read within a bound and written whole.
 
 use core::ffi::CStr;
 
 use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::{EspError, esp, nvs_commit, nvs_set_blob};
+
+/// Where every value emlit keeps in NVS is.
+pub const NAMESPACE: &str = "emlit";
 
 /// The value NVS holds under `key`, or its length if `buffer` is too short for it.
 pub fn blob<'b>(

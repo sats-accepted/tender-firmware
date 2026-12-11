@@ -824,6 +824,7 @@ name = "emlit-board"
 version = "0.0.1"
 dependencies = [
  "emlit-ui",
+ "emlit-update",
  "esp-idf-svc",
  "ft6x36",
  "log",

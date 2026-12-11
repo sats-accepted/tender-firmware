@@ -3,6 +3,8 @@
 
 pub mod description;
 pub mod display;
+pub mod floor;
+pub mod nvs;
 pub mod psram;
 pub mod touch;
 
