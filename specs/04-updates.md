@@ -1,0 +1,578 @@
+# Spec 04: Updates
+
+## Motivation
+
+A new node image reaches the board only over USB, with `just flash` and a
+computer. A board that holds funds must take a fix without one, and come
+through a reset at any instruction of it: on a node whose image verified,
+or on none, never on a half-written one.
+
+ESP-IDF's answer is two app slots, ota_0 and ota_1, with rollback: the
+running image writes the other slot and the bootloader switches to it. The
+node's image does not fit twice. In 16 MiB of flash each slot is about
+8.32 MB, 3.4 MB under the node's 11.67 MB image, and the size levers left
+sum to about 2.4 MB at their upper bound (Evidence).
+
+The mechanism is a small updater app in the factory slot and the node in one
+large ota_0 slot. The node hands over by erasing the bootloader's selection
+and restarting. The updater checks a signed image on the microSD card,
+rewrites the node's slot only once the image has passed every check, and
+selects the node again only once the slot holds exactly the bytes that were
+signed. The bootloader falls back from an ota slot that does not verify to
+the factory slot, so whatever a reset leaves in the node's slot, the board
+comes up in a verified node or in the updater.
+
+**Rejected: two ota slots and rollback.** It does not fit (above). Shrinking
+the image until it does is not ruled out, and this layout does not stand in
+its way: two node slots would replace the one and the updater.
+
+**Rejected: the updater downloading the image.** It would carry Wi-Fi
+through ESP-Hosted, lwIP, DNS, TLS and the stored credentials, each grown
+into its size, and a second network path to keep right. The node already
+has them all. A download, when it comes, is the node's: it writes the image
+to the card, and the updater reads it from there (Behavior, Where an image
+comes from).
+
+**Rejected: the image in the spare flash.** Under 1 MB of flash is left
+unallocated, against an 11.7 MB image. The card is the only other place
+that holds one.
+
+**Rejected: the node rewriting its own slot.** ESP-IDF refuses to write the
+running partition, and a reset mid-write would leave no image that boots:
+the updater is what runs while the node's slot is incomplete (Evidence).
+
+**Rejected: the updater in C.** Without a screen it measured 363,120 B
+with the card, a SHA-256 and mbedTLS's ECDSA, against 564,584 B in Rust
+with SLH-DSA and a screen; both fit the updater's slot (Evidence). In Rust
+the updater shares one host-tested core with the node: the image's parser,
+the version order and the signature check. In C that core would be
+written and tested twice.
+
+**Rejected: the updater as another image of the node's package.** That
+package's components pull ESP-Hosted into every image, where its constructor
+brings up the link to the C6 and shares the SD card's SDMMC host with it
+(Evidence). The updater is the board's recovery, so it must come up with a
+C6 that never answers.
+
+**Rejected: Ed25519, or any other elliptic curve, for the signature.** On a
+large enough quantum computer Shor's algorithm breaks every curve, so
+another one buys nothing. Papers of late 2026, unverified, also claim
+classical subexponential algorithms for the discrete logarithm on curves
+over prime fields generally; one puts its gain far beyond the size of any
+deployed curve, so they're a reason for caution and not yet an attack
+(Evidence). An updater's key is the one thing an update can't replace.
+
+**Rejected: LMS or XMSS.** They're hash-based with smaller signatures, but
+stateful: a signer that loses count and signs twice with one leaf lets
+others forge. SLH-DSA's signer keeps no state, and an update has room for its
+signature.
+
+**Rejected: SHRINCS.** The hash-based scheme proposed for Bitcoin
+(https://github.com/bitcoin/bips/pull/2407) is SLH-DSA with a parameter set
+of its own, plus a stateful path whose signatures are small. An update has
+no use for a small signature, and that path brings back the signer's state.
+Its authors have yet to publish an optimized implementation (Evidence).
+
+**Rejected: secure boot and flash encryption.** Both burn eFuses, which only
+the maintainer does (spec 00). The signature check is the app's own, and
+secure boot can be added beneath it later without changing it.
+
+**Rejected: the anti-rollback eFuse for versions.** ESP-IDF's anti-rollback
+burns `secure_version` into eFuses as it rises, at most 16 times by default,
+and wants ota_0 and ota_1 without a factory slot (Evidence). The version
+floor is kept in NVS instead (Behavior, Versions).
+
+**Rejected: the updater updating itself.** It is the recovery for every
+failed write of the node's slot; a failed write of its own slot would leave
+only USB. It changes only by `just flash-updater`.
+
+## Behavior
+
+### The partition table
+
+- Flash holds, by offset:
+
+  | Name      | Type | Subtype | Offset     | Size       |
+  |-----------|------|---------|------------|------------|
+  | bootloader|      |         | `0x2000`   | `0x6000`   |
+  | table     |      |         | `0x8000`   | `0x1000`   |
+  | `nvs`     | data | nvs     | `0x9000`   | `0x6000`   |
+  | `node`    | app  | ota_0   | `0x10000`  | `0xE00000` |
+  | spare     |      |         | `0xE10000` | `0xEE000`  |
+  | `otadata` | data | ota     | `0xEFE000` | `0x2000`   |
+  | `updater` | app  | factory | `0xF00000` | `0x100000` |
+
+  The bootloader and the table sit where ESP-IDF puts them on the P4. NVS
+  keeps the offset and size it had, so the seed (spec 03) and the Wi-Fi
+  credentials (spec 02) survive the change of table (Evidence).
+- The node's slot starts where the factory slot did, so the node image
+  already on a board stays where it is, and neither `otadata` nor the
+  updater's slot covers flash that slot held. It is 14 MiB, 14,680,064 B,
+  about 3.0 MB above the node's image (Evidence). It grows into the spare
+  by changing its size alone, to at most `0xEEE000`.
+- The updater's slot is 1 MiB at the top of flash. The updater measured
+  564,584 B with the card, the checks and a screen, before
+  touch (Evidence).
+- The bootloader boots the node when `otadata` selects ota_0 and the node's
+  image verifies; the updater when `otadata` is erased or invalid, when the
+  node's image fails a check, or when it never marked itself valid
+  (Rollback). With the updater's slot holding no image,
+  it tries the node's slot next (Evidence).
+- `just flash` writes the node into the slot named `node`, never into the
+  factory slot espflash picks by default, with the table pinned at
+  `0x8000`. `just flash-updater` writes the updater into `updater`. Neither
+  erases `nvs` or `otadata` (Evidence).
+
+### Images
+
+- An image is the ESP-IDF app image espflash builds from the ELF: a 24-byte
+  header, up to 16 segments, a checksum and a SHA-256 digest of all that
+  precedes it, with the app's 256-byte description at the start of the
+  first segment (Evidence).
+- Every image names itself in its description: the node `emlit-node`, the
+  UI-only image `emlit-ui`, the updater `emlit-updater`, each with the
+  workspace's version.
+- An update file is a 7,872-byte header followed by the image. The header
+  is the ASCII magic `EMLITUPD`, a format byte of 1, seven zero bytes, and
+  a 7,856-byte SLH-DSA-SHA2-128s signature (FIPS 205, the pure variant with
+  an empty context) over the 15 ASCII bytes `emlit update v1` followed by
+  the SHA-256 of the whole image, its appended digest included. The image
+  is the rest of the file. The signature's security rests on SHA-256 alone,
+  which the image's integrity already does.
+- A key made for releases and nothing else signs updates. Its private half
+  never enters the repo, a log, or an agent's build environment. Its public
+  half is committed as DER and compiled into the updater.
+  `just sign-update` signs an image with a key file the maintainer names.
+  Tests and samples use a key generated for them.
+- An updater built with `EMLIT_UPDATE_KEY` naming another public key's file
+  takes that key instead, so someone building their own images signs them
+  with a key of their own, after one `just flash-updater`. The build fails
+  on a file that isn't an SLH-DSA-SHA2-128s public key.
+- The updater accepts an update file only if these pass, in order, before
+  anything on flash changes:
+  1. the header's magic and format;
+  2. the image's length: at least the image header, one segment header and
+     the description, at most the node's slot;
+  3. the image's header: magic `0xE9`, chip id `0x0012` (ESP32-P4), a
+     revision range holding the board's v1.3, at most 16 segments, and a
+     digest appended, without which the bootloader checks no SHA-256;
+  4. the description: magic `0xABCD5432`, project `emlit-node`, a version
+     that parses;
+  5. the version (Versions);
+  6. the signature, over the SHA-256 of the image as read from the card.
+
+  A failed check names itself and the values it read, and changes nothing.
+- The updater makes a slot bootable only with bytes whose SHA-256 it has
+  checked against the signature: an image whose bytes changed between the
+  card's reads never becomes one (The update).
+
+### Where an image comes from
+
+- An update is the file `EMLIT/UPDATE.BIN` on the card's FAT16 or FAT32
+  volume; names are 8.3 (Evidence). The updater reads it and writes nothing
+  to the card.
+- A download, once the node has one, is written by the node to that file.
+
+### Versions
+
+- A version is `MAJOR.MINOR.PATCH`, three decimal numbers of at most five
+  digits each, ordered by the first that differs. Each image distributed as
+  an update has a version above every earlier one; images built between
+  releases share the last release's.
+- NVS namespace `emlit` holds `ver_floor`, the highest version that has run
+  on this board. The node raises it to its own version, on main, as soon
+  as NVS is initialised and before it reads the seed, so before seed setup
+  or anything else writes. With no `ver_floor` stored, the floor is
+  0.0.0. A node below the floor halts naming both versions and writes no
+  state; from that halt a person can still ask for an update, which
+  erases only `otadata`. A node that cannot read the floor, for any reason
+  but its absence, or cannot raise it, halts with why, as for the seed
+  (spec 03). This holds for an image flashed over USB as for one installed
+  from the card: no node runs older code against state a newer one wrote.
+- The updater reads the floor and writes no NVS value. One that cannot
+  read the floor installs nothing and says why. It installs an image at or
+  above the floor when the node's slot holds no `emlit-node` image that
+  verifies, or one of a lower version. An image of the installed node's
+  version is not installed again. Whatever else verifies in the slot, such
+  as the UI-only image or an image flashed over USB without a description
+  of its own, counts as no node.
+- Nothing on the board lowers the floor. Running a node below it, as when a
+  release turns out broken, takes the maintainer lowering `ver_floor` by
+  hand over USB, accepting that the older node reads what the newer one
+  wrote.
+
+### The update
+
+- On the node, a person taps Update on the running or the halted status
+  screen (spec 01). Main stops the node with ldk-node's `stop`, clears the
+  count of boot restarts as Join does (spec 00), erases `otadata` and
+  restarts. The bootloader then boots the updater.
+- The updater, on every boot:
+  1. reads the floor, and whether the node's slot holds an image that
+     verifies, which project and which version;
+  2. mounts the card and checks the update file (Images), reading the
+     image's header and description from the pass that hashes it;
+  3. with no file, a file that fails a check, or one it need not install:
+     shows why for 30 s, then goes back to the node: it selects the slot if
+     its image verifies, whatever it holds, and was not given up on
+     (Rollback), and restarts, else keeps showing why and waits (Recovery);
+  4. otherwise shows the installed node's version, the file's, and the
+     SHA-256 of its image, and waits for a tap, however long: Install goes
+     on, and Cancel goes back to the node as in step 3. Without a touch
+     controller it goes back as if cancelled. A person who built the image
+     themselves can compare the hash with their own;
+  5. erases `otadata`, unless it reads erased;
+  6. erases the node's slot as far as the image reaches;
+  7. reads the image from the card again, keeps its first 4 KiB sector,
+     which holds the image's header, in RAM, and writes every other sector;
+  8. hashes the kept sector followed by the rest of the image read back
+     from flash, up to the image's length, compares that with the signed
+     SHA-256, and runs checks 3 to 5 again on the kept sector, which holds
+     the header and the description; on any failure it stops, the slot
+     still without its first sector;
+  9. writes the kept sector;
+  10. selects ota_0, which runs ESP-IDF's image verification first, and
+      restarts.
+- The screen shows the step under way, how far the write has gone, and why
+  the update stopped if it did.
+- No step writes an NVS value, the card, or the updater's slot.
+
+### Rollback
+
+- ESP-IDF's rollback is on; it burns no eFuse. An image the updater
+  selects, newly installed or gone back to, gets one boot to mark itself
+  valid. If the board resets before it does, the bootloader gives up on it
+  and boots the updater, then and on every boot after, and the updater
+  doesn't select it again: it says the node didn't start, and waits for a
+  newer image or for USB.
+- The node marks itself valid, on main, once it has passed the floor check
+  and its UI has sent the panel its first frame, and before Wi-Fi or a
+  setup screen. Once an update is installed the old node is gone, so
+  giving up on a good new one strands the board until a newer image comes.
+  A mark that waited for Wi-Fi would do that for a network outage on the
+  first boot, as the boot's own restarts (spec 00) count as resets. One
+  made here needs nothing but the board.
+- A node that marked itself valid and then fails halts, and the halted
+  screen's Update button installs a fixed image. A panic is the exception:
+  it resets the board without counting as one of the boot's restarts (spec
+  00), so a node that panics on every boot never reaches that screen (Open
+  Questions).
+- A node whose screen doesn't come up runs without one (spec 01), unmarked,
+  so it's given up on at its next reset: rollback can't tell a broken panel
+  from an image that breaks it.
+- An image that's already valid, or that the bootloader booted without a
+  selection, has nothing to mark. One that can't mark itself logs why and
+  goes on. The UI-only image marks itself at its first frame too. One built
+  before images marked themselves would get its one boot and no more, so a
+  board moves to this table by flashing a node that does.
+
+### Recovery
+
+- An updater with no image that verifies and no file it can install shows
+  why, names the file it looks for, and waits. It reads the card again at
+  its next boot: a person inserts a card and resets or powers the board.
+- The maintainer recovers any board over USB: `just flash` writes a node at
+  or above the floor and leaves NVS as it is; `just flash-updater` writes
+  the updater. Neither clears `otadata`, so once the bootloader has given
+  up on a node, the maintainer erases that partition too. A board whose
+  updater slot is lost still boots a node that verifies.
+
+## Boundaries
+
+Owns: the partition table, the update file's format and checks, the
+version floor, the updater app, and the order of the update's writes.
+
+Does not own: the bootloader, which ESP-IDF builds and `just flash` writes;
+the restart count and the 480 s deadline (spec 00), which the updater
+neither reads nor runs; the seed and the Wi-Fi credentials (specs 02, 03),
+which it never reads; the card's other files; the SD driver's setup, which
+it shares with whatever else uses the card (Open Questions, Storage).
+
+The node asks main for the update across spec 01's boundary, as for Join.
+Every flash write, `otadata` and `ver_floor` included, runs on main, whose
+stack is in internal RAM (spec 00, Constraints).
+
+The updater is a package of its own, without ESP-Hosted, so the C6 plays no
+part in it and the card has the SDMMC host to itself.
+
+Assumes: the card's file may be anything, written by anyone with the card
+in hand. Anyone with the board's USB port flashes any image and reads NVS,
+the seed included (spec 03, Exposure).
+
+The signature protects the node's slot from any image the key did not
+sign, whoever wrote the card, and from one corrupted on the card or on its
+way there. With the floor, it protects against a signed image older than
+one that ran. It does not protect against USB, which flashes anything;
+against a signed image that is broken; or against a stolen key, which
+signs anything until the updater is reflashed with another public key.
+
+## Failure Modes
+
+The board always comes up in an image that verified, or in the updater.
+For each point a reset can come at:
+
+| Reset during | `otadata` | Node's slot | The board comes up in |
+|---|---|---|---|
+| the node's `stop` | selects ota_0 | old node | the old node |
+| the node's erase of `otadata` | erased, or one copy left | old node | the updater, or the old node |
+| the updater's checks, or its wait for a tap | erased, given up on, or selecting a slot that fails to verify | old node, or an image that fails | the updater, which checks again |
+| the updater's erase of `otadata` | erased, or one copy left | old node, or an image that fails | the updater, which checks again |
+| the slot's erase | erased | partly erased | the updater, which asks again |
+| the write, the read-back | erased | first sector erased: no image | the updater, which asks again |
+| the first sector's write | erased | no image, or the new one | the updater, which asks again or selects it |
+| `otadata`'s write | written or not | new image | the new node, or the updater, which selects it |
+| after the restart, before the bootloader starts the node | selects ota_0, or erased | new image | the new node, or the updater, which selects it |
+| the node's start, before it marks itself valid | given up on | new image, or the old node gone back to | the updater, which doesn't select it (Open Questions) |
+| the mark's write | valid, or erased | new image | the new node, or the updater, which selects it |
+| after the mark | valid | new image | the new node |
+
+- The bootloader boots an app slot only after checking its image's chip,
+  revision, segments, checksum and appended SHA-256, the whole image on
+  every boot, and falls back to the factory slot from an ota slot that
+  fails. A JTAG debugger attached skips the SHA-256 (Evidence); the board
+  has none on its USB port.
+- A card whose image changes between the two reads fails step 8, and the
+  slot is left without its first sector, as a reset in the write leaves
+  it.
+- A card removed mid-update leaves the slot as a reset would at that point;
+  the updater shows the read's error.
+- A failed read, erase or write stops the update where it is: the updater
+  shows the error and waits, and its next boot starts again at step 1.
+- Step 5 also forgets that a node was given up on. A reset between it and
+  step 6, with the card then taken out, has the updater select that node
+  once more, and the bootloader give up on it again.
+- A new node that crashes before it marks itself valid is given up on; one
+  that panics on every boot after it loops in itself (Open Questions).
+- A node whose `stop` does not finish is a node reset at that point, which
+  every node must survive (spec 00, Failure Modes). `stop` returns success
+  even when the final ChannelManager write timed out after 30 s (Evidence),
+  so nothing in the update relies on it.
+
+## Constraints
+
+- 16 MiB of flash; NVS at `0x9000`, `0x6000` long, never moved.
+- No sdkconfig enables secure boot, flash encryption, anti-rollback, the
+  bootloader's factory-reset pin (whose default list erases `nvs`), or
+  skipping image validation at boot (Evidence).
+- The updater builds from the node's sdkconfig defaults, so the bootloader
+  built with either has the same rollback and chip-revision settings, v1.x.
+- An update's image is at most the node's slot, checked before anything is
+  erased.
+- The card is on SDMMC slot 0 and ESP-Hosted on slot 1 of the one host: a
+  node that reads or writes the card frees only its own slot, never the
+  host (Evidence).
+- Card power: on-chip LDO channel 4 on for the card's IO, GPIO45 low or
+  undriven (Evidence).
+
+## Evidence
+
+- Two ota slots: 16 MiB less the bootloader, table and NVS (64 KiB) and
+  `otadata` (8 KiB), halved and 64 KiB-aligned, is about 8.32 MB each. The
+  node image loads 11,672,684 B with secp256k1's small tables (spec 00,
+  Evidence), so it is 3.4 MB over. The size levers found summed to about
+  3.5 MB at their upper bounds, 1.1 MB of it those tables. Checked
+  2026-12-04 to 2026-12-07: `just size` on ELFs `just build` makes.
+- Boot selection: with no `otadata` partition the bootloader boots factory;
+  with both copies erased or invalid and a factory slot, it boots factory;
+  else the copy with the higher valid sequence selects ota slot `(seq - 1) %
+  app_count`. Loading works back from the selected index to factory, then
+  forward through the ota slots, and resets if none loads. Checked 2026-12-07:
+  ESP-IDF v5.5.2
+  `components/bootloader_support/src/bootloader_utility.c:379-470`
+  (`bootloader_utility_get_selected_boot_partition`), `:579-630`
+  (`bootloader_utility_load_boot_image`), `bootloader_common_loader.c:71-79`.
+- Image checks at boot: `bootloader_load_image` loads with validation unless
+  `CONFIG_BOOTLOADER_SKIP_VALIDATE_ALWAYS` or `_ON_POWER_ON`, both unset in
+  the build. It checks the magic, chip id and revision range
+  (`esp_image_format.c:367-375`, `bootloader_common_loader.c:117-142`),
+  segments and checksum, and the appended SHA-256 only when the header's
+  `hash_appended` is set (`:541`), skipping it with a debugger attached
+  (`:208`). A mismatch logs "Image hash failed - image is corrupt" and returns
+  `ESP_ERR_IMAGE_INVALID` (`:1137-1153`), and the loader logs the slot as not
+  bootable and tries the next (`bootloader_utility.c:594-606`). Checked
+  2026-12-07: ESP-IDF v5.5.2 `components/bootloader_support/src/`; the build's
+  `sdkconfig`.
+- `otadata` is two 4 KiB sectors, each a 32-byte entry: sequence, label,
+  state, and a CRC-32 of the sequence alone. The bootloader rewrites an entry
+  by erasing its sector, then writing it. Checked 2026-12-07: ESP-IDF v5.5.2
+  `components/bootloader_support/include/esp_flash_partitions.h:76-83`,
+  `bootloader_utility.c:310-320`.
+- Rollback (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, off by default, no
+  eFuse): a selected entry in state NEW turns PENDING_VERIFY as it boots, and
+  one still PENDING_VERIFY at the next boot turns ABORTED, which counts as
+  invalid; with no valid entry left, the bootloader boots factory. The app
+  marks itself valid with `esp_ota_mark_app_valid_cancel_rollback`.
+  Anti-rollback (`CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK`) depends on it, burns
+  `secure_version` into an eFuse field of 16 bits by default, and its help
+  asks for ota_0 and ota_1 without factory. Checked 2026-12-07: ESP-IDF v5.5.2
+  `components/bootloader/Kconfig.app_rollback`,
+  `bootloader_utility.c:394-403`, `:443-455`, `:322-350`.
+- The factory-reset pin (`CONFIG_BOOTLOADER_FACTORY_RESET`) erases the data
+  partitions in `CONFIG_BOOTLOADER_DATA_FACTORY_RESET`, default "nvs". Checked
+  2026-12-07: ESP-IDF v5.5.2
+  `components/bootloader/Kconfig.projbuild:148-211`,
+  `components/bootloader/subproject/main/bootloader_start.c:90-111`.
+- Secure boot and flash encryption are enabled by the bootloader on first boot
+  by programming eFuses. Checked 2026-12-07: ESP-IDF v5.5.2
+  `bootloader_utility.c:633-775`.
+- Image format: the 24-byte header (magic `0xE9`, segment count, chip id,
+  revision range, `hash_appended`), 8-byte segment headers, at most 16
+  segments; the 256-byte `esp_app_desc_t` (magic `0xABCD5432`,
+  `secure_version`, a 32-byte version and project name) at the start of the
+  first segment, which ESP-IDF fills from `PROJECT_VER` and `PROJECT_NAME`
+  unless the app defines its own; chip id `0x0012` is the P4. Checked
+  2026-12-07: ESP-IDF v5.5.2
+  `components/bootloader_support/include/esp_app_format.h:19-122`,
+  `components/esp_app_format/include/esp_app_desc.h:21-45`,
+  `components/esp_app_format/esp_app_desc.c`; esp-idf-sys 0.38.1
+  `src/app_desc.rs` (`esp_app_desc!`).
+- Today's node image's description reads version `dca92c4-dirty` and project
+  `libespidf`: ESP-IDF's defaults, naming neither emlit nor its version.
+  Checked 2026-12-07: `.flash.appdesc` of the ELF `just build` makes at
+  bfa6d37.
+- `esp_ota_ops`: `esp_ota_begin` takes only an ota_N target and refuses the
+  running partition; `esp_ota_set_boot_partition` verifies the image first,
+  erases all of `otadata` for a factory target, and writes the next entry for
+  an ota target, NEW with rollback on;
+  `esp_ota_mark_app_valid_cancel_rollback` fails on a factory app;
+  `esp_partition_get_sha256` on an app slot returns the appended digest, the
+  hash of all but the image's last 32 bytes, after rehashing the slot, so not
+  the hash the signature covers. Checked 2026-12-07: ESP-IDF v5.5.2
+  `components/app_update/esp_ota_ops.c:154-171`, `:600-635`, `:904-950`;
+  `components/bootloader_support/src/bootloader_common.c:143-171`.
+- esp-idf-svc's `EspOta` writes only `esp_ota_get_next_update_partition`'s
+  slot, erasing it whole up front unless given a size, and does not wrap
+  `esp_partition_get_sha256` or `esp_image_verify`; `EspPartition` wraps raw
+  read, write and erase of any partition. Checked 2026-12-07: esp-idf-svc
+  0.53.0 `src/ota.rs:541-561`, `src/partition.rs:299-553`.
+- espflash 4.4.0 writes the bootloader at `0x2000` on the P4, the table at
+  `--partition-table-offset` or else the lowest partition's offset less
+  `0x1000`, and the app into `--target-app-partition`, else the partition
+  labelled `factory`, else the first app partition. It erases only the sectors
+  it writes, never `otadata` or NVS without `--erase-parts` or
+  `--erase-data-parts`. It refuses a table whose sizes sum past the flash, an
+  `otadata` other than `0x2000`, and an app offset not 64 KiB-aligned; ESP-IDF
+  wants app sizes 4 KiB-aligned without secure boot. Its images always have
+  `hash_appended` set; `save-image` writes the same bytes as `flash`. Checked
+  2026-12-07: espflash v4.4.0 `espflash/src/image_format/idf.rs:319-329`,
+  `:401-408`, `:591-634`, `:650-672`, `target/mod.rs:332`,
+  `cli/mod.rs:172-181`, `:271-284`, `:764-773`; esp-idf-part 0.6.0
+  `src/lib.rs:262-345`; ESP-IDF v5.5.2
+  `components/partition_table/gen_esp32part.py:118-131`.
+- The updater's size, loaded sections by `just size`, one build each of a
+  throwaway package, not committed, under the firmware's profile and sdkconfig
+  defaults, without esp_hosted or esp_wifi_remote: with the card mounted
+  through esp-idf-svc's FAT, SHA-256, raw partition writes and an NVS read,
+  514,642 B; with a line of text on the panel, 556,246 B; with that and an
+  SLH-DSA verifier, 564,584 B (fips205) or 579,568 B (slh-dsa). No symbol of it
+  names ESP-Hosted or Wi-Fi. Checked 2026-12-11. In C under `idf.py`, with
+  ESP-IDF's sdmmc, FAT and mbedTLS (SHA-256, and ECDSA), no screen and no
+  ESP-Hosted: 363,120 B. Checked 2026-12-07.
+- esp-idf-sys takes its components and sdkconfig defaults from the package
+  `ESP_IDF_SYS_ROOT_CRATE` names. It finds those files from the workspace, which
+  embuild takes to be the target directory's parent unless `CARGO_WORKSPACE_DIR`
+  is set; a defaults file it doesn't find is skipped without an error, as in a
+  build under `target/updater`. Checked 2026-12-11: esp-idf-sys 0.38.1
+  `build/config.rs:103-133`, `build/native/cargo_driver.rs:408-430`; embuild
+  0.33.7 `src/cargo.rs:432-457`; the `sdkconfig` of such a build.
+- ESP-IDF's NVS, loading a page as it initialises, erases entries a reset left
+  half-written, so a reader of NVS may still write it. Checked 2026-12-07:
+  ESP-IDF v5.5.2 `components/nvs_flash/src/nvs_page.cpp:566`
+  (`Page::mLoadEntryTable`), `:660-740`.
+- ESP-Hosted's host starts from a C constructor in every image that links it,
+  and runs on SDMMC slot 1; `sdmmc_host_init` returns success when the host is
+  already up, and `sdmmc_host_deinit` stops both slots; esp-idf-hal 0.47.0's
+  `SdMmcHostDriver` calls it on drop. Checked 2026-12-07: esp_hosted 1.4.7
+  `host/esp_hosted_host_init.c:16-20`,
+  `host/api/include/esp_hosted_config.h:151`,
+  `host/port/src/sdio_wrapper.c:287-396`; ESP-IDF v5.5.2
+  `components/esp_driver_sdmmc/src/sdmmc_host.c:496-501`, `:906-937`;
+  esp-idf-hal 0.47.0 `src/sd/mmc.rs:501-537`.
+- The board's card: 4-bit SDMMC on GPIO43 (CLK), 44 (CMD), 39 to 42 (D0 to
+  D3), slot 0's IOMUX pins; its IO rail is the P4's `VDDPST_5`, fed by LDO
+  channel 4 (`ESP_LDO_VO4`); card power through a P-MOSFET whose gate is
+  GPIO45, pulled low (on); no card-detect line. The C6's SDIO is on GPIO14 to
+  19. Waveshare's BSP and factory firmware mount the card on slot 0 at high
+  speed with LDO channel 4 while ESP-Hosted runs. Checked 2026-12-07:
+  Waveshare `ESP32-P4-WIFI6-Touch-LCD-3.5` repository at 3e2fcd48,
+  `schematic/ESP32-P4-WIFI6-Touch-LCD-3.5-schematic.pdf` ("MicroSD Card"); BSP
+  `waveshare/esp32_p4_wifi6_touch_lcd_3_5` 2.0.2
+  `esp32_p4_wifi6_touch_lcd_3_5.c:128-164`; `waveshare/waveshare_boards` 0.2.0
+  `board_devices.yaml:43-66`.
+- FAT: long names are off in the build (`CONFIG_FATFS_LFN_NONE`) and exFAT is
+  compiled out. Checked 2026-12-07: ESP-IDF v5.5.2
+  `components/fatfs/Kconfig:10-23`, `components/fatfs/src/ffconf.h:282`; the
+  build's `sdkconfig`.
+- ldk-node's `stop` signals the background tasks, waits for them, then waits
+  up to 30 s for the background processor, which writes the ChannelManager a
+  last time; on that timeout it aborts the task, logs, and `stop` still
+  returns `Ok`. Checked 2026-12-07: ldk-node fork 734a590
+  `src/lib.rs:1025-1082`, `src/runtime.rs:241-277`, `src/config.rs:193`;
+  rust-lightning fork 4298881
+  `lightning-background-processor/src/lib.rs:1389-1420`.
+- SLH-DSA-SHA2-128s signs with a 7,856-byte signature and verifies with a
+  32-byte public key, and takes every function it uses from SHA-256. Checked
+  2026-12-11: FIPS 205, §11 (Table 2) and §11.2.1.
+- OpenSSL 3.6.5 makes an SLH-DSA-SHA2-128s key (`openssl genpkey -algorithm
+  SLH-DSA-SHA2-128s`) and signs a raw message with it (`openssl pkeyutl -sign
+  -rawin`), in 0.2 s on the desktop and differently each time. The DER public
+  key is 50 bytes, the key itself the last 32. Both verifiers below accept such
+  a signature as the pure variant with an empty context, and refuse it with a
+  bit of the message or of any of every seventh byte of the signature flipped.
+  Checked 2026-12-11: a throwaway key.
+- The verifier is fips205 0.5.0. It has no `unsafe`, allocates nothing, takes
+  SHA-256 from sha2 0.10, and its repository runs NIST's ACVP sigVer vectors
+  through the pure interface the update's signature uses. slh-dsa 0.2.0 comes
+  from RustCrypto, with many more maintainers and users, but that version is of
+  2026-12-03, adds 15 KB more, and its sigVer test calls only the internal
+  interface. Neither states an independent audit, and slh-dsa's README says it
+  has had none; RustSec lists no advisory for either. Verifying takes 0.28 ms
+  (fips205) and 0.22 ms (slh-dsa) on the desktop. Checked 2026-12-11: both
+  crates' source, READMEs and changelogs; fips205's
+  `tests/nist_vectors/main.rs` and RustCrypto/signatures'
+  `slh-dsa/tests/acvp_ver.rs` on their main branches; rustsec/advisory-db.
+- Shor's algorithm computes discrete logarithms on elliptic curves: Proos and
+  Zalka, "Shor's discrete logarithm quantum algorithm for elliptic curves",
+  https://arxiv.org/abs/quant-ph/0301141. Checked 2026-12-11.
+- https://eprint.iacr.org/2026/3187 claims a classical algorithm in `2^(O(b /
+  (log b)^(1/4)))` for curves over b-bit prime fields, of any cofactor, and
+  says "Our estimated crossover with Pollard's rho lies far beyond the group
+  sizes of deployed curves such as NIST P-256, NIST P-521, and Ed25519".
+  https://eprint.iacr.org/2026/3020 claims a deterministic one for curves of
+  prime order, so not Ed25519's. Both rest on an algorithm of OpenAI's that
+  isn't peer-reviewed. Checked 2026-12-11: both abstracts, and
+  https://postquantum.com/security-pqc/subexponential-ecdlp-attacks/ for the
+  review.
+- SHRINCS was submitted as a BIP on 2026-12-10, "a hash-based semi-stateful
+  signature scheme"; its text says "An optimized implementation of SHRINCS is
+  open work". Jonas Nick, one of its authors: its "stateless path is compatible
+  with standardized SLH-DSA". That path is FIPS 205's algorithms over SHA-256
+  with parameters FIPS 205 doesn't standardize (5,777-byte signatures, 2^40 of
+  them per key), so a verifier of the standard sets doesn't verify it. On the
+  other, "The signer must maintain state so that no leaf is used to sign more
+  than once". Checked 2026-12-11: bitcoin/bips#2407; bitcoindev, "2854 byte
+  stateless hash-based signature", 2026-12-06; the draft's `SHRINCS.md`
+  (https://github.com/SHRINCS/shrincs-bip), "Relation to SLH-DSA" and
+  "Overview".
+
+## Open Questions
+
+- **A reset before the mark:** power lost, or a reset pressed, in the
+  seconds between the bootloader starting a node and the node marking
+  itself valid looks like a crash, and strands a good node until a newer
+  image or USB. That includes the old node when an update is cancelled or
+  finds nothing to install. Telling the two apart takes a person: a Try
+  again button on the updater's screen would select the slot once more.
+- **A panic after the mark:** a node that panics on every boot never halts,
+  so it shows no Update button, and only USB recovers it. An Update button
+  on the starting screen, or panics counted as restarts, would.
+- **Storage:** if channel state moves to the card ("Storage on mainnet",
+  spec 00), the card holds both state and updates, the node and the updater
+  share one SD setup, and the updater must still never write the card; the
+  floor already covers state on the card, as it is raised before any state
+  is written. If state moves to wear-levelled flash instead, its partition
+  comes out of the node's spare, under 1 MB, or the node's slot shrinks.
+- **Update time:** verifying the signature, erasing and writing about
+  11.7 MB of flash, reading it from the card twice, and hashing the slot up
+  to four times (the updater's first step, its read-back, ESP-IDF's check
+  as it selects the slot, and the bootloader's) is not measured.

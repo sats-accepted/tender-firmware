@@ -127,10 +127,8 @@ nothing and would make desktop and device measurements incomparable.
 - The node starts only once the wall clock is set. LDK keys the random stream
   behind every handshake key and signing nonce with the seed and the node's
   start time, which must differ on every start.
-- Flash holds emlit's partition table: NVS, then one 13 MiB factory app slot,
-  with about 3 MiB left unallocated for node state or an updater app,
-  whichever the storage and update questions settle on. There is no slot for
-  updates over the air.
+- Flash holds emlit's partition table: NVS, the node's slot, and an updater
+  app that rewrites it from the microSD card (spec 04).
 - Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
   own placement, which prefers internal RAM for small allocations.
 
@@ -1248,11 +1246,4 @@ rejoined without a restart.
   screen (specs 02 and 03). In NVS the seed sits in plain text while flash
   encryption is off, as the Wi-Fi password does, and anyone who reads the
   flash holds the node's keys and its VSS store.
-- **Partition table and updates:** ldk-node's image is about 11.7 MB, so
-  ESP-IDF's two-slot updates with rollback do not fit in 16 MiB of flash, each
-  slot being under 8 MiB. secp256k1's small tables took 1 MB off it for up to
-  about 50 ms a payment, inferred to be small against a payment's round trips
-  to its peer (Evidence). Either the image shrinks without slowing payments,
-  or a small updater app rewrites one large slot, from the SD card or a
-  download, with recovery but no rollback. Settled with the storage question,
-  by how small the image gets.
+- **Partition table and updates:** spec 04.
