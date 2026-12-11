@@ -143,7 +143,8 @@ only USB. It changes only by `just flash-updater`.
 - A key made for releases and nothing else signs updates. Its private half
   never enters the repo, a log, or an agent's build environment. Its public
   half is committed as DER and compiled into the updater.
-  `just sign-update` signs an image with a key file the maintainer names.
+  `just sign-update` signs, with a key file the maintainer names, an
+  image: the app image file it is given, or the node it builds with cargo.
   Tests and samples use a key generated for them.
 - An updater built with `EMLIT_UPDATE_KEY` naming another public key's file
   takes that key instead, so someone building their own images signs them
@@ -260,8 +261,8 @@ only USB. It changes only by `just flash-updater`.
   was shown. `just sign-update` prints it in the screen's groups. Someone
   who built the image gets the same value from `sha256sum` of the image
   `espflash save-image` writes from the ELF, given the bootloader and flash
-  flags `just sign-update` passes it, as those go into the image's header
-  (Evidence).
+  flags it was saved with, as those go into the image's header (Evidence);
+  for a node `just sign-update` builds, the ones it passes.
 - The hash is only as useful as a person's ability to rebuild the image.
   Matching it shows that the image is the one built from a source only to
   someone who built that source into the same bytes (Open Questions,
