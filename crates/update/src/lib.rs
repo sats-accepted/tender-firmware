@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+mod file;
+mod image;
 mod version;
 
-pub use version::{Floor, ParseVersionError, TEXT_MAX, Version};
+pub use file::{FileError, PREFIX, SIGNATURE, check_prefix, image_length};
+pub use image::{HEAD, ImageError, node};
+pub use version::{Floor, ParseVersionError, Refused, TEXT_MAX, Version, may_install};

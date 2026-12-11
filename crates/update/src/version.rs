@@ -24,6 +24,17 @@ pub struct ParseVersionError {
     text: String,
 }
 
+impl Version {
+    #[must_use]
+    pub const fn new(major: u16, minor: u16, patch: u16) -> Self {
+        Self {
+            major: major as u32,
+            minor: minor as u32,
+            patch: patch as u32,
+        }
+    }
+}
+
 impl FromStr for Version {
     type Err = ParseVersionError;
 
@@ -83,24 +94,44 @@ impl Floor {
     }
 }
 
+/// Why an update is not installed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Refused {
+    #[error("the update is version {offered}, and {floor} has run on this board")]
+    BelowFloor { floor: Version, offered: Version },
+    #[error("the update is version {offered}, and {installed} is installed already")]
+    NotNewer {
+        installed: Version,
+        offered: Version,
+    },
+}
+
+/// Whether the updater installs `offered`, over the node of version `installed` if the slot holds
+/// one that verifies.
+pub fn may_install(
+    offered: Version,
+    floor: Option<Version>,
+    installed: Option<Version>,
+) -> Result<(), Refused> {
+    if let Some(floor) = floor.filter(|&floor| offered < floor) {
+        return Err(Refused::BelowFloor { floor, offered });
+    }
+    match installed.filter(|&installed| offered <= installed) {
+        None => Ok(()),
+        Some(installed) => Err(Refused::NotNewer { installed, offered }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const fn version(major: u32, minor: u32, patch: u32) -> Version {
-        Version {
-            major,
-            minor,
-            patch,
-        }
-    }
-
     #[test]
     fn a_version_reads_back_as_written() {
         let written = [
-            ("0.0.0", version(0, 0, 0)),
-            ("1.20.3", version(1, 20, 3)),
-            ("99999.99999.99999", version(99_999, 99_999, 99_999)),
+            ("0.0.0", Version::new(0, 0, 0)),
+            ("1.20.3", Version::new(1, 20, 3)),
+            ("65535.0.65535", Version::new(65_535, 0, 65_535)),
         ];
         assert!(
             written
@@ -148,27 +179,62 @@ mod tests {
     #[test]
     fn versions_order_by_the_first_number_that_differs() {
         let rising = [
-            version(0, 0, 0),
-            version(0, 0, 1),
-            version(0, 0, 10),
-            version(0, 2, 0),
-            version(0, 10, 0),
-            version(1, 0, 0),
+            Version::new(0, 0, 0),
+            Version::new(0, 0, 1),
+            Version::new(0, 0, 10),
+            Version::new(0, 2, 0),
+            Version::new(0, 10, 0),
+            Version::new(1, 0, 0),
         ];
         assert!(rising.is_sorted_by(|lower, higher| lower < higher));
     }
 
     #[test]
     fn a_board_no_version_has_run_on_takes_any() {
-        assert_eq!(Floor::of(version(0, 0, 0), None), Floor::Rises);
+        assert_eq!(Floor::of(Version::new(0, 0, 0), None), Floor::Rises);
     }
 
     #[test]
     fn the_floor_rises_to_a_higher_version_and_stops_a_lower_one() {
-        let floor = version(1, 2, 3);
+        let floor = Version::new(1, 2, 3);
         assert_eq!(
-            [4, 3, 2].map(|patch| Floor::of(version(1, 2, patch), Some(floor))),
+            [4, 3, 2].map(|patch| Floor::of(Version::new(1, 2, patch), Some(floor))),
             [Floor::Rises, Floor::Met, Floor::Below { floor }]
         );
+    }
+
+    #[test]
+    fn a_newer_update_installs() {
+        let (old, new) = (Version::new(1, 2, 3), Version::new(1, 2, 4));
+        assert_eq!(may_install(new, Some(old), Some(old)), Ok(()));
+    }
+
+    #[test]
+    fn any_update_at_the_floor_installs_over_no_node() {
+        let offered = Version::new(1, 2, 3);
+        assert_eq!(may_install(offered, Some(offered), None), Ok(()));
+        assert_eq!(may_install(offered, None, None), Ok(()));
+    }
+
+    #[test]
+    fn an_update_below_the_floor_is_refused() {
+        let (offered, floor) = (Version::new(1, 2, 3), Version::new(1, 2, 4));
+        for installed in [None, Some(Version::new(0, 0, 1))] {
+            assert_eq!(
+                may_install(offered, Some(floor), installed),
+                Err(Refused::BelowFloor { floor, offered })
+            );
+        }
+    }
+
+    #[test]
+    fn the_installed_version_and_older_ones_are_refused() {
+        let installed = Version::new(1, 2, 3);
+        for offered in [installed, Version::new(1, 2, 2)] {
+            assert_eq!(
+                may_install(offered, None, Some(installed)),
+                Err(Refused::NotNewer { installed, offered })
+            );
+        }
     }
 }
