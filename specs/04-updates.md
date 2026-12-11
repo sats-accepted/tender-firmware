@@ -18,9 +18,9 @@ large ota_0 slot. The node hands over by erasing the bootloader's selection
 and restarting. The updater checks a signed image on the microSD card,
 rewrites the node's slot only once the image has passed every check, and
 selects the node again only once the slot holds exactly the bytes that were
-signed. The bootloader falls back from an ota slot that does not verify to
-the factory slot, so whatever a reset leaves in the node's slot, the board
-comes up in a verified node or in the updater.
+signed. A bootloader built with ESP-IDF v5.5.3 or later falls back from an
+ota slot that does not verify to the factory slot, so whatever a reset leaves
+in the node's slot, the board comes up in a verified node or in the updater.
 
 **Rejected: two ota slots and rollback.** It does not fit (above). Shrinking
 the image until it does is not ruled out, and this layout does not stand in
@@ -298,9 +298,7 @@ only USB. It changes only by `just flash-updater`.
   selection, has nothing to mark. One that can't mark itself logs why and
   goes on. The UI-only image marks itself at its first frame too. One built
   before images marked themselves would get its one boot and no more, so a
-  board moves to this table by flashing a node that does and the updater:
-  ESP-IDF v5.5.2's bootloader boots neither while `otadata` is blank and
-  the updater's slot is empty (Failure Modes).
+  board moves to this table by flashing a node that does.
 
 ### Recovery
 
@@ -345,10 +343,8 @@ signs anything until the updater is reflashed with another public key.
 ## Failure Modes
 
 The board always comes up in an image that verified, or in the updater,
-given a bootloader that falls back from a slot that fails. ESP-IDF
-v5.5.2's does not reliably (below), so where `otadata` selects a slot
-that fails, a board may boot nothing until USB. For each point a reset
-can come at:
+given a bootloader built with ESP-IDF v5.5.3 or later (below). For each
+point a reset can come at:
 
 | Reset during | `otadata` | Node's slot | The board comes up in |
 |---|---|---|---|
@@ -370,15 +366,15 @@ can come at:
   every boot, and falls back to the factory slot from an ota slot that
   fails. A JTAG debugger attached skips the SHA-256 (Evidence); the board
   has none on its USB port.
-- ESP-IDF v5.5.2's bootloader can read a slot's bytes from a cache line
-  that still holds bytes it read earlier, at the same offset of another
-  flash page, so the header of a slot tried after another can read as the
-  other's (Evidence). Its fallback between slots is therefore not to be
-  relied on. The update's own writes need none: while the node's slot is
-  incomplete `otadata` is erased, so the bootloader tries the factory slot
-  first, and the updater selects only an image that verified. The rows
-  where `otadata` selects a slot that fails, as after a `just flash` cut
-  short or a flash fault, do need one (Open Questions).
+- A bootloader built with ESP-IDF before v5.5.3 can read a slot's bytes
+  from a cache line that still holds another flash page's, so its fallback
+  from a slot that fails isn't reliable (Evidence). An update never writes
+  the bootloader: a board keeps the one its last flash over USB wrote. On
+  such a board the update's own writes still come up in the updater or
+  the new node: `otadata` is erased while the node's slot is incomplete,
+  so the bootloader tries the factory slot first, and the updater selects
+  only an image that verified. The rows where `otadata` selects a slot
+  that fails may boot nothing until USB.
 - A card whose image changes between the two reads fails step 8, and the
   slot is left without its first sector, as a reset in the write leaves
   it.
@@ -429,6 +425,8 @@ can come at:
   `components/bootloader_support/src/bootloader_utility.c:379-470`
   (`bootloader_utility_get_selected_boot_partition`), `:579-630`
   (`bootloader_utility_load_boot_image`), `bootloader_common_loader.c:71-79`.
+  The same in v5.5.6, at `bootloader_utility.c:376-467`, `:576-627` and
+  `bootloader_common_loader.c:80-88`. Checked 2026-12-11.
 - Stale fallback: with `otadata` blank and the updater's slot empty, a board
   holding a node that espflash read back intact at `0x10000` (magic `0xE9`,
   `emlit-node`, 0.0.1) logged "image at 0xf00000 has invalid magic byte",
@@ -441,7 +439,11 @@ can come at:
   `components/bootloader_support/bootloader_flash/src/bootloader_flash.c:522`;
   fixed by commit 3d2dda8e72 ("fix(bootloader_flash): invalidate
   FLASH_READ_VADDR before read", 2025-12-01), first released in v5.5.3
-  (`:522` there).
+  (`:522` there); v5.5.6, the build's (`flake.nix`), has it at `:526`.
+  With v5.5.6's bootloader the same state, `otadata` and the updater's
+  slot erased and the node at `0x10000`, logged the factory slot's invalid
+  magic byte, then loaded the node from `0x10000`. Checked 2026-12-11: the
+  board.
 - Image checks at boot: `bootloader_load_image` loads with validation unless
   `CONFIG_BOOTLOADER_SKIP_VALIDATE_ALWAYS` or `_ON_POWER_ON`, both unset in
   the build. It checks the magic, chip id and revision range
@@ -452,7 +454,12 @@ can come at:
   `ESP_ERR_IMAGE_INVALID` (`:1137-1153`), and the loader logs the slot as not
   bootable and tries the next (`bootloader_utility.c:594-606`). Checked
   2026-12-07: ESP-IDF v5.5.2 `components/bootloader_support/src/`; the build's
-  `sdkconfig`.
+  `sdkconfig`. In v5.5.6 the chip id and revision check runs only when the
+  load mode verifies, as `ESP_IMAGE_LOAD` does; the rest is the same. Checked
+  2026-12-11: ESP-IDF v5.5.6 `esp_image_format.c:178`, `:335-345` (the skip
+  options), `:397-407` (magic, chip, revision), `:573` (`hash_appended`),
+  `:238` (debugger), `:1209-1225` (mismatch),
+  `bootloader_common_loader.c:126-151`, `bootloader_utility.c:591-602`.
 - `otadata` is two 4 KiB sectors, each a 32-byte entry: sequence, label,
   state, and a CRC-32 of the sequence alone. The bootloader rewrites an entry
   by erasing its sector, then writing it. Checked 2026-12-07: ESP-IDF v5.5.2
@@ -636,10 +643,6 @@ can come at:
 
 ## Open Questions
 
-- **The bootloader's fallback:** ESP-IDF v5.5.3 fixes the stale read
-  (Evidence). Moving the build to it, or later, makes the fallback from a
-  failed node's slot to the updater hold; until then that fallback is not
-  part of what the board is relied on for.
 - **A reset before the mark:** power lost, or a reset pressed, in the
   seconds between the bootloader starting a node and the node marking
   itself valid looks like a crash, and strands a good node until a newer

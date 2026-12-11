@@ -440,7 +440,14 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   2026-12-04: ESP-IDF v5.5.2
   `components/bootloader_support/src/bootloader_random_esp32p4.c:27`,
   `:28`; `components/hal/esp32p4/include/hal/adc_ll.h:546`, `:558`,
-  `:617` to `:637`; `hw_ver1/soc/hp_sys_clkrst_reg.h:14` to `:21`.
+  `:617` to `:637`; `hw_ver1/soc/hp_sys_clkrst_reg.h:14` to `:21`. In
+  v5.5.6 the application's reset goes through `sar_periph_ctrl_adc_reset`,
+  under `ADC_BUS_CLK_ATOMIC`; the bus and controller clock writes after it
+  take none of their own, and the firmware holds the RCC lock around the
+  whole call (spec 00, Evidence). Checked 2026-12-11: ESP-IDF v5.5.6
+  `components/bootloader_support/src/bootloader_random_esp32p4.c:28` to
+  `:37`, `components/esp_hw_support/port/esp32p4/sar_periph_ctrl.c:127` to
+  `:132`.
 - On the board, 2026-12-03, the check reads every field on after
   `bootloader_random_enable`. An image that skipped the call reads
   `sar1_dig_force` and `timer_en` off and the rest on, as

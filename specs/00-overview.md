@@ -292,8 +292,10 @@ rejoined without a restart.
 
 ## Constraints
 
-- Chip revision v1.3; ESP-IDF v5.5.2 builds v1.x images by default, and from
-  v6.0 needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`.
+- Chip revision v1.3. ESP-IDF v5.5.6, like v6.0, builds v3.x images by
+  default: a v1.x image needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`, and a
+  minimum revision of v0.1 or v1.0 keeps the flash at 80 MHz, which v0.0 caps
+  at 40 MHz.
 - 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
   600 KiB of internal heap.
 - 16 MiB of flash. With ldk-node the image is about 11.7 MB, more than two app
@@ -369,6 +371,16 @@ rejoined without a restart.
   revision settings comes out with `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y` and
   revisions v0.1 to v1.99. Checked 2026-11-14: the generated sdkconfig of a
   build with no revision defaults.
+- ESP-IDF v5.5.6 defaults `CONFIG_ESP32P4_SELECTS_REV_LESS_V3` to n and the
+  minimum revision to v3.1. With only `_SELECTS_REV_LESS_V3=y` set, the v3.1
+  default is hidden and Kconfig takes v0.0, which caps the flash at 40 MHz;
+  `CONFIG_ESP32P4_REV_MIN_1=y` keeps v5.5.2's v0.1 and 80 MHz. Checked
+  2026-12-11: ESP-IDF v5.5.6
+  `components/esp_hw_support/port/esp32p4/Kconfig.hw_support:4-15`,
+  `components/spi_flash/esp32p4/Kconfig.flash_freq:3-12`; a v5.5.6 build
+  with only `_SELECTS_REV_LESS_V3=y` generated `CONFIG_ESP32P4_REV_MIN_0=y`
+  and `CONFIG_ESPTOOLPY_FLASHFREQ="40m"`, and with `_REV_MIN_1=y` added
+  `CONFIG_ESP32P4_REV_MIN_FULL=1` and `"80m"`, for the node and the updater.
 - esp-hal's SDMMC driver implements `sdio::MmcBus`, and embassy-net-esp-hosted
   0.3.0 has an SDIO transport over it that needs the C6 in packet mode, not
   ESP-Hosted-MCU's default streaming mode. Checked 2026-11-14:
@@ -668,6 +680,21 @@ rejoined without a restart.
   `components/esp_system/esp_ipc.c:104`;
   `components/esp_timer/src/esp_timer.c:565`;
   `components/freertos/FreeRTOS-Kernel/tasks.c:2395`; the build's `sdkconfig`.
+  The same in ESP-IDF v5.5.6, with two changes. In the application the call's
+  ADC reset takes the RCC lock itself, through `sar_periph_ctrl_adc_reset` and
+  `ADC_BUS_CLK_ATOMIC`, which is `PERIPH_RCC_ATOMIC` on the P4, nested on one
+  core like the analog I2C master's clock; its clock writes take no lock of
+  their own. `rtc_clk_mpll_configure` now calls `clk_ll_mpll_set_config_v1`
+  under the regi2c lock, which takes no RCC lock. The regi2c lock is still
+  taken only in `regi2c_ctrl.c`, `rtc_clk.c`, `clk_tree_ll.h` and
+  `phy_override.c`. Checked 2026-12-12: ESP-IDF v5.5.6
+  `components/bootloader_support/src/bootloader_random_esp32p4.c:28` to `:47`;
+  `components/esp_hw_support/port/esp32p4/sar_periph_ctrl.c:127` to `:132`;
+  `components/esp_hw_support/include/esp_private/adc_share_hw_ctrl.h:30` to
+  `:32`; `adc_ll.h:224` to `:228`, `:543` to `:560`; `periph_ctrl.h:25`, `:51`,
+  `:57` to `:63`; `periph_ctrl.c:19` to `:27`; `port.c:532` to `:544`;
+  `ledc_ll.h:86`, `:120`; `rtc_clk.c:657` to `:684`; `clk_tree_ll.h:422`,
+  `:475` to `:497`; `esp_timer.c:654`; the other cited lines unchanged.
 - LDK's KeysManager draws its random bytes from a ChaCha20 stream keyed with a
   hash of its start time and seed, and its start time "must absolutely,
   without a doubt, be unique to this instance"; ldk-node passes

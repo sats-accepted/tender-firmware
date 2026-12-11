@@ -3,6 +3,8 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # The board's P4 is v1.3; a v3 image does not boot on it
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
+# Without it Kconfig takes v0.0, which caps the flash at 40 MHz (spec 00, Evidence)
+CONFIG_ESP32P4_REV_MIN_1=y
 # The board's 32 MB of in-package PSRAM; P4 defaults (16-line, 200 MHz) match the factory firmware
 CONFIG_SPIRAM=y
 # The partition table is partitions.csv, which `just flash` hands to espflash; esp-idf-sys would

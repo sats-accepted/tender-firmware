@@ -59,8 +59,23 @@
           config.permittedInsecurePackages = [ "python3.13-ecdsa-0.19.1" ];
         };
 
-        # ESP-IDF v5.5.2 with the RISC-V toolchain; its setup hook exports IDF_PATH and the tools.
-        esp-idf = esp-pkgs.esp-idf-riscv;
+        # ESP-IDF with the RISC-V toolchain; its setup hook exports IDF_PATH and the tools.
+        esp-idf =
+          (esp-pkgs.esp-idf-riscv.override {
+            # Not below v5.5.3: older bootloaders read slots through a stale cache (spec 04)
+            rev = "v5.5.6";
+            sha256 = "sha256-BmwOonYVbRkqqG8LmgxG52xlyAC3NWfBC9fNtbIDcec=";
+            # esp-idf-riscv's minus gdb, whose v5.5.6 build links a Python 3.14 patchelf can't find
+            toolsToInclude = [
+              "esp-rom-elfs"
+              "openocd-esp32"
+              "riscv32-esp-elf"
+            ];
+          }).overrideAttrs
+            {
+              # Declares nothing, yet has the component manager write in the store's IDF_TOOLS_PATH
+              postPatch = "rm tools/idf_extra_components.yml";
+            };
 
         # The mutinynet faucet's client, which nixpkgs does not package.
         mutinynet-cli = pkgs.rustPlatform.buildRustPackage rec {
