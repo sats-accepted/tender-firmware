@@ -6,11 +6,13 @@ use core::fmt;
 use esp_idf_svc::sys::{DR_REG_HPPERIPH1_BASE, DR_REG_LPPERIPH_BASE};
 
 pub fn enable() {
-    // SAFETY: main calls this once, before it starts a thread, as its clock and reset writes take
-    // no lock (ESP-IDF v5.5.2 `components/bootloader_support/src/bootloader_random_esp32p4.c:27`).
+    // SAFETY: holds ESP-IDF's RCC lock, which its drivers hold to write the shared clock and reset
+    // registers `bootloader_random_enable` writes without it (spec 00, Evidence).
     #[allow(unsafe_code)]
     unsafe {
+        esp_idf_svc::sys::periph_rcc_enter();
         esp_idf_svc::sys::bootloader_random_enable();
+        esp_idf_svc::sys::periph_rcc_exit();
     }
 }
 

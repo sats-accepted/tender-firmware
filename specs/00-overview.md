@@ -628,6 +628,47 @@ rejoined without a restart.
   `components/esp_hw_support/hw_random.c`,
   `docs/en/api-reference/system/random.rst`; 2026-11-17: both log lines on the
   board's console.
+- In the application `bootloader_random_enable` writes `HP_SYS_CLKRST` without
+  ESP-IDF's RCC lock: the ADC's reset bit in `HP_RST_EN2` and its APB clock gate
+  in `SOC_CLK_CTRL2`, registers whose other bits belong to other peripherals and
+  which ESP-IDF's LL header says are "shared registers, so this function must be
+  used in an atomic way", and the ADC's clock source in `PERI_CLK_CTRL22`, which
+  it shares with LEDC and RMT, whose LL writers of it also require the lock.
+  When main runs, ESP-IDF's own tasks already run on both cores: the IPC tasks,
+  `esp_timer`, the FreeRTOS timer task and the idle tasks. Between
+  `periph_rcc_enter` and `periph_rcc_exit` the call holds the RCC lock, a
+  FreeRTOS critical section that masks interrupts on its core for the whole
+  call, analog I2C writes included, though ESP-IDF asks that what runs under it
+  be "as short as possible". The two functions sit in a private header, "not
+  intended to be used directly by the developers", and the one lock they take
+  serves both bus clocks and resets, which ESP-IDF "may want to split ... into
+  two spin locks in the future". The locks the call takes itself, the RCC lock
+  again for the analog I2C master's clock and the regi2c lock, nest on one core.
+  It takes the RCC lock before the regi2c lock. A search of ESP-IDF's sources
+  found the regi2c lock held on the P4 only in `regi2c_ctrl.c`,
+  `rtc_clk_mpll_configure` and `clk_ll_cpll_set_config`, none of which takes the
+  RCC lock under it; the PHY component's `phy_i2c_enter_critical`, which also
+  takes the regi2c lock, is not built for the P4. Checked 2026-12-12:
+  ESP-IDF v5.5.2
+  `components/bootloader_support/src/bootloader_random_esp32p4.c:27` to `:41`;
+  `components/hal/esp32p4/include/hal/adc_ll.h:225` to `:229`, `:544` to
+  `:561`; `components/soc/esp32p4/register/hw_ver1/soc/hp_sys_clkrst_struct.h`
+  `:428` to `:535`, `:1709` to `:1745`, `:2429` to `:2489`;
+  `components/esp_hw_support/include/esp_private/periph_ctrl.h:24`, `:50`,
+  `:56` to `:62`; `components/esp_hw_support/periph_ctrl.c:18` to `:26`;
+  `components/esp_hw_support/include/spinlock.h:104`;
+  `components/freertos/FreeRTOS-Kernel/portable/riscv/port.c:530` to `:542`;
+  `components/hal/esp32p4/include/hal/ledc_ll.h:84`, `:118`;
+  `components/hal/esp32p4/include/hal/rmt_ll.h:120`;
+  `components/esp_hw_support/include/esp_private/regi2c_ctrl.h:43`;
+  `components/esp_hw_support/regi2c_ctrl.c:50`, `:98`;
+  `components/esp_hw_support/port/esp32p4/rtc_clk.c:662` to `:681`;
+  `components/hal/esp32p4/include/hal/clk_tree_ll.h:422`;
+  `components/esp_phy/CMakeLists.txt:7`;
+  `components/esp_phy/src/phy_override.c:51` to `:53`;
+  `components/esp_system/esp_ipc.c:104`;
+  `components/esp_timer/src/esp_timer.c:565`;
+  `components/freertos/FreeRTOS-Kernel/tasks.c:2395`; the build's `sdkconfig`.
 - LDK's KeysManager draws its random bytes from a ChaCha20 stream keyed with a
   hash of its start time and seed, and its start time "must absolutely,
   without a doubt, be unique to this instance"; ldk-node passes
