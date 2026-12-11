@@ -206,12 +206,22 @@ run-updater port="/dev/ttyACM0": (flash-updater port "--monitor" headless_after_
 read-updater-flash port="/dev/ttyACM0":
     #!/usr/bin/env bash
     set -euo pipefail
-    mkdir -p backups
-    file="backups/updater-flash-$(date -u +%Y%m%dT%H%M%SZ).bin"
-    espflash read-flash --baud {{flash_baud}} --port {{quote(port)}} 0xEFE000 0x102000 "$file"
+    file="$(just read-flash 0xEFE000 0x102000 {{quote(port)}} | tail -n 1)"
     written() { LC_ALL=C tr -d '\377' | wc -c; }
     echo "otadata: $(head -c 8192 "$file" | written) of 8192 B not erased"
     echo "updater: $(tail -c +8193 "$file" | written) of 1048576 B not erased"
+
+# Save length bytes of flash from offset in backups/, writing none, then reset the board
+read-flash offset length port="/dev/ttyACM0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    offset={{quote(offset)}} length={{quote(length)}}
+    number='^(0x[0-9a-fA-F]+|[0-9]+)$'
+    [[ $offset =~ $number && $length =~ $number ]] || { echo "offset and length are numbers" >&2; exit 1; }
+    mkdir -p backups
+    file="backups/flash-$offset-$length-$(date -u +%Y%m%dT%H%M%SZ).bin"
+    espflash read-flash --baud {{flash_baud}} --port {{quote(port)}} "$offset" "$length" "$file"
+    echo "$file"
 
 # The maintainer's, by hand: erase otadata or updater, and no other partition (spec 04, Recovery)
 erase-partition name port="/dev/ttyACM0":

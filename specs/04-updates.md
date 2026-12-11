@@ -298,7 +298,9 @@ only USB. It changes only by `just flash-updater`.
   selection, has nothing to mark. One that can't mark itself logs why and
   goes on. The UI-only image marks itself at its first frame too. One built
   before images marked themselves would get its one boot and no more, so a
-  board moves to this table by flashing a node that does.
+  board moves to this table by flashing a node that does and the updater:
+  ESP-IDF v5.5.2's bootloader boots neither while `otadata` is blank and
+  the updater's slot is empty (Failure Modes).
 
 ### Recovery
 
@@ -342,8 +344,11 @@ signs anything until the updater is reflashed with another public key.
 
 ## Failure Modes
 
-The board always comes up in an image that verified, or in the updater.
-For each point a reset can come at:
+The board always comes up in an image that verified, or in the updater,
+given a bootloader that falls back from a slot that fails. ESP-IDF
+v5.5.2's does not reliably (below), so where `otadata` selects a slot
+that fails, a board may boot nothing until USB. For each point a reset
+can come at:
 
 | Reset during | `otadata` | Node's slot | The board comes up in |
 |---|---|---|---|
@@ -365,6 +370,15 @@ For each point a reset can come at:
   every boot, and falls back to the factory slot from an ota slot that
   fails. A JTAG debugger attached skips the SHA-256 (Evidence); the board
   has none on its USB port.
+- ESP-IDF v5.5.2's bootloader can read a slot's bytes from a cache line
+  that still holds bytes it read earlier, at the same offset of another
+  flash page, so the header of a slot tried after another can read as the
+  other's (Evidence). Its fallback between slots is therefore not to be
+  relied on. The update's own writes need none: while the node's slot is
+  incomplete `otadata` is erased, so the bootloader tries the factory slot
+  first, and the updater selects only an image that verified. The rows
+  where `otadata` selects a slot that fails, as after a `just flash` cut
+  short or a flash fault, do need one (Open Questions).
 - A card whose image changes between the two reads fails step 8, and the
   slot is left without its first sector, as a reset in the write leaves
   it.
@@ -415,6 +429,19 @@ For each point a reset can come at:
   `components/bootloader_support/src/bootloader_utility.c:379-470`
   (`bootloader_utility_get_selected_boot_partition`), `:579-630`
   (`bootloader_utility_load_boot_image`), `bootloader_common_loader.c:71-79`.
+- Stale fallback: with `otadata` blank and the updater's slot empty, a board
+  holding a node that espflash read back intact at `0x10000` (magic `0xE9`,
+  `emlit-node`, 0.0.1) logged "image at 0xf00000 has invalid magic byte",
+  then "image at 0x10000 has invalid magic byte", and reset in a loop.
+  `bootloader_flash_read_allow_decrypt` maps each page it reads at
+  `FLASH_READ_VADDR` but invalidates the cache at `FLASH_MMAP_VADDR`, so a
+  read can return bytes cached by an earlier read of another page through
+  that window, at the same offset (inferred from the code and that boot).
+  Checked 2026-12-11: the board; ESP-IDF v5.5.2
+  `components/bootloader_support/bootloader_flash/src/bootloader_flash.c:522`;
+  fixed by commit 3d2dda8e72 ("fix(bootloader_flash): invalidate
+  FLASH_READ_VADDR before read", 2025-12-01), first released in v5.5.3
+  (`:522` there).
 - Image checks at boot: `bootloader_load_image` loads with validation unless
   `CONFIG_BOOTLOADER_SKIP_VALIDATE_ALWAYS` or `_ON_POWER_ON`, both unset in
   the build. It checks the magic, chip id and revision range
@@ -609,6 +636,10 @@ For each point a reset can come at:
 
 ## Open Questions
 
+- **The bootloader's fallback:** ESP-IDF v5.5.3 fixes the stale read
+  (Evidence). Moving the build to it, or later, makes the fallback from a
+  failed node's slot to the updater hold; until then that fallback is not
+  part of what the board is relied on for.
 - **A reset before the mark:** power lost, or a reset pressed, in the
   seconds between the bootloader starting a node and the node marking
   itself valid looks like a crash, and strands a good node until a newer
