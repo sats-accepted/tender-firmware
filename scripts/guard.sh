@@ -80,4 +80,14 @@ while IFS=$'\t' read -r entry file; do
     done
 done <<< "$staged"
 
+# Clippy reads only the first clippy.toml up from a crate (Clippy book, Configuration), so a
+# crate's repeats the root one whole, after its own first line.
+root=$(git show :clippy.toml)
+configs=$(git ls-files -- '*/clippy.toml')
+while IFS= read -r config; do
+    [ -n "$config" ] || continue
+    repeated=$(git show ":$config" | sed -n "2,$(($(wc -l <<< "$root") + 1))p")
+    [ "$repeated" = "$root" ] || fail "$config does not repeat clippy.toml from its line 2"
+done <<< "$configs"
+
 exit "$status"

@@ -26,6 +26,7 @@ fn list() -> &'static [&'static str; LIST] {
 pub struct Word(u16);
 
 impl Word {
+    #[expect(clippy::indexing_slicing, reason = "a Word is below LIST")]
     pub fn text(self) -> &'static str {
         list()[usize::from(self.0)]
     }
@@ -102,6 +103,7 @@ pub struct Letters {
 }
 
 impl Letters {
+    #[expect(clippy::indexing_slicing, reason = "len is at most LONGEST")]
     pub fn as_str(&self) -> &str {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
@@ -121,6 +123,7 @@ impl Letters {
         }
     }
 
+    #[expect(clippy::indexing_slicing, reason = "len is at most LONGEST")]
     pub fn pop(&mut self) {
         if let Some(len) = self.len.checked_sub(1) {
             self.bytes[len] = 0;
@@ -216,6 +219,7 @@ enum Kind {
 
 impl From<&Leading> for Pool {
     /// The candidates for the word after `leading`.
+    #[expect(clippy::indexing_slicing, reason = "entropy_bytes <= TWENTY_FOUR")]
     fn from(leading: &Leading) -> Self {
         let count = leading.count();
         let earlier = leading.words();
@@ -429,6 +433,10 @@ impl Phrase {
     }
 
     /// Puts `word` at `at`, a place this phrase gave.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "callers pass an At this phrase gave"
+    )]
     pub fn replace(&mut self, at: At, word: Word) {
         match self {
             Self::Twelve(words) => words[at.0] = word,

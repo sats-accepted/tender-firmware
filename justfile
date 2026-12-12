@@ -35,7 +35,7 @@ check:
     @just test
     @just audit
 
-# Fail on an eFuse write, a committed home path, MAC address, private key or env file, or a module naming no spec
+# Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, or a stale clippy.toml
 guard:
     scripts/guard.sh
 

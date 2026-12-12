@@ -110,8 +110,9 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
 - Static dispatch over trait objects
 - Implement `core` traits (`FromStr`, `From`, `Display`) over ad-hoc methods
 - Enum variants and match arms in alphabetical order
-- Lint exceptions use `#[expect(lint, reason = "...")]`, workspace `[lints]`,
-  or an `unsafe` block's `#[allow(unsafe_code)]` with its `// SAFETY:` line;
-  any other exception is a decision in the owning spec
+- Lint exceptions use `#[expect(lint, reason = "...")]`, which for `unsafe`
+  code is `unsafe_code` with its `// SAFETY:` line, workspace `[lints]`, or
+  `clippy.toml`'s allowances in tests; `#[allow]` is denied, and any other
+  exception is a decision in the owning spec
 - A recipe's comment line in the justfile (shown by `just --list`) is its doc
   comment

@@ -7,6 +7,10 @@ use emlit_ui::{
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
 /// correction level as the format bits write it, and its content.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "x < w, y < h (rqrr 0.11); 3 bytes a pixel"
+)]
 fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> {
     let rgb = frame.to_rgb888();
     let (width, height) = (WIDTH as usize, HEIGHT as usize);

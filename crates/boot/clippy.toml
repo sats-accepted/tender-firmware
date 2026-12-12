@@ -1,0 +1,43 @@
+# Clippy reads only the first clippy.toml up from the crate (doc.rust-lang.org/clippy/configuration.html): keep the root one's entries here.
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+disallowed-macros = [
+    { path = "std::dbg", reason = "it writes to stderr, which on the device is the serial console" },
+]
+disallowed-methods = [
+    { path = "std::time::Instant::elapsed", reason = "the pure core reads no clock: the shell passes the time in" },
+    { path = "std::time::Instant::now", reason = "the pure core reads no clock: the shell passes the time in" },
+    { path = "std::time::SystemTime::elapsed", reason = "the pure core reads no clock: the shell passes the time in" },
+    { path = "std::time::SystemTime::now", reason = "the pure core reads no clock: the shell passes the time in" },
+    { path = "std::fs::canonicalize", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::copy", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::create_dir", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::create_dir_all", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::exists", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::hard_link", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::metadata", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::read", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::read_dir", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::read_link", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::read_to_string", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::remove_dir", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::remove_dir_all", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::remove_file", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::rename", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::set_permissions", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::set_times", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::set_times_nofollow", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::symlink_metadata", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::write", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "the pure core does no I/O: the shell does" },
+]
+disallowed-types = [
+    { path = "std::fs::DirBuilder", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::File", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::fs::OpenOptions", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::net::TcpListener", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::net::TcpStream", reason = "the pure core does no I/O: the shell does" },
+    { path = "std::net::UdpSocket", reason = "the pure core does no I/O: the shell does" },
+]

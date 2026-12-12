@@ -89,6 +89,7 @@ impl Scenario {
 
     /// The scenario named `name`, if any; const, so a build can refuse a name that is none.
     #[must_use]
+    #[expect(clippy::indexing_slicing, reason = "const: at is below ALL's length")]
     pub const fn named(name: &str) -> Option<Self> {
         let mut at = 0;
         while at < Self::ALL.len() {
@@ -112,6 +113,7 @@ const fn created(count: Count) -> Entropy {
 
 /// Whether `a` and `b` are the same text, in a const context, which `==` on `str` is not.
 #[must_use]
+#[expect(clippy::indexing_slicing, reason = "const: at is below both lengths")]
 pub const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {

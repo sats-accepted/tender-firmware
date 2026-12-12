@@ -1,0 +1,7 @@
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true
+disallowed-macros = [
+    { path = "std::dbg", reason = "it writes to stderr, which on the device is the serial console" },
+]

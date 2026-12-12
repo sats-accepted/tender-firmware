@@ -40,10 +40,10 @@ pub fn scan(wifi: &mut EspWifi<'static>) -> Result<Scan, NoScan> {
     let mut found: u16 = 0;
     let mut records = vec![wifi_ap_record_t::default(); SCAN_MAX];
     let mut kept = u16::try_from(records.len()).unwrap_or(u16::MAX);
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     // SAFETY: `found` is a u16 the call may write for its duration.
     let counted = unsafe { esp_wifi_scan_get_ap_num(&raw mut found) };
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     // SAFETY: `records` holds `kept` records for the call to write.
     let read = esp!(counted).and_then(|()| {
         esp!(unsafe { esp_wifi_scan_get_ap_records(&raw mut kept, records.as_mut_ptr()) })
@@ -51,7 +51,7 @@ pub fn scan(wifi: &mut EspWifi<'static>) -> Result<Scan, NoScan> {
     if let Err(error) = read {
         // Reading the records frees the driver's list, and a failed read may not (ESP-IDF
         // v5.5.2 `esp_wifi.h`, `esp_wifi_scan_start`).
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         // SAFETY: takes no arguments.
         let cleared = unsafe { esp_wifi_clear_ap_list() };
         if let Err(error) = esp!(cleared) {

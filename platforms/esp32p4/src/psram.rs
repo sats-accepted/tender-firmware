@@ -24,7 +24,7 @@ pub struct Psram;
 
 // SAFETY: hands out PSRAM blocks of at least the layout's size and alignment, or null, and frees
 // only what it handed out.
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "GlobalAlloc is an unsafe trait")]
 unsafe impl GlobalAlloc for Psram {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: a layout's alignment is a power of two, as the call requires.
@@ -60,7 +60,7 @@ unsafe impl GlobalAlloc for Psram {
 /// spawn (spec 00, Evidence).
 pub fn size_unsized_threads() -> Result<(), std::io::Error> {
     // SAFETY: two NUL-terminated strings; no other task reads or writes the environment yet.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     let status =
         unsafe { esp_idf_svc::sys::setenv(c"RUST_MIN_STACK".as_ptr(), UNSIZED_STACK.as_ptr(), 1) };
     match status {

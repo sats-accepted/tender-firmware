@@ -125,7 +125,7 @@ fn draw<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     // SAFETY: `bytes` is valid for writes of `N` bytes, the length passed (ESP-IDF v5.5.2
     // `components/esp_hw_support/include/esp_random.h:43`).
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     unsafe {
         esp_idf_svc::sys::esp_fill_random(bytes.as_mut_ptr().cast(), N);
     }

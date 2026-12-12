@@ -260,7 +260,7 @@ fn share_core_with_idle() {
     // Moving priority 0 into ThreadSpawnConfiguration panics, and ESP-IDF would read it as unset
     // (esp-idf-hal 0.47.0 `src/task.rs:451`, ESP-IDF v5.5.2 `components/pthread/pthread.c:336`).
     // SAFETY: a null handle names the calling task, and the minimum is a valid priority.
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     unsafe {
         vTaskPrioritySet(core::ptr::null_mut(), ESP_TASK_PRIO_MIN);
     }

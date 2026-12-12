@@ -8,7 +8,7 @@ use esp_idf_svc::sys::{DR_REG_HPPERIPH1_BASE, DR_REG_LPPERIPH_BASE};
 pub fn enable() {
     // SAFETY: holds ESP-IDF's RCC lock, which its drivers hold to write the shared clock and reset
     // registers `bootloader_random_enable` writes without it (spec 00, Evidence).
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     unsafe {
         esp_idf_svc::sys::periph_rcc_enter();
         esp_idf_svc::sys::bootloader_random_enable();
@@ -67,7 +67,7 @@ impl Place {
     fn off(&self) -> Option<u32> {
         // SAFETY: `register` is one of spec 03's six aligned, mapped registers (Evidence), its
         // block clocked as the precondition says (Constraints); reading it changes nothing.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "a register read esp-idf-svc does not wrap")]
         let word = unsafe { core::ptr::read_volatile(self.register as usize as *const u32) };
         let value = (word >> self.shift) & self.mask;
         (value != self.on).then_some(value)

@@ -81,6 +81,10 @@ pub fn scorer(graph: &Graph) -> Scorer<'_> {
 
 /// Up to `PAYMENTS` payments, the same for the same graph: payers with at least
 /// `MIN_PAYER_CHANNELS` channels, payees with any, never one to itself.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "pairs gives indices below the lengths passed"
+)]
 pub fn payments(graph: &Graph) -> Vec<Payment> {
     let view = graph.read_only();
     let mut nodes: Vec<(PublicKey, usize)> = view

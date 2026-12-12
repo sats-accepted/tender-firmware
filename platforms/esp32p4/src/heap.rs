@@ -25,7 +25,7 @@ impl Region {
 
     pub fn free(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {
             heap_caps_get_free_size(self.caps())
         }
@@ -33,7 +33,7 @@ impl Region {
 
     pub fn largest_block(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {
             heap_caps_get_largest_free_block(self.caps())
         }
@@ -42,7 +42,7 @@ impl Region {
     /// The lowest free size since boot.
     pub fn lowest_free(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {
             heap_caps_get_minimum_free_size(self.caps())
         }
@@ -50,7 +50,7 @@ impl Region {
 
     pub fn total(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {
             heap_caps_get_total_size(self.caps())
         }

@@ -22,7 +22,7 @@ pub fn blob<'b>(
 /// Writes `value` over the value under `key` in one write, so a reset during it leaves the old
 /// value or the new one (spec 02, Evidence).
 pub fn put(nvs: &EspNvs<NvsDefault>, key: &CStr, value: &[u8]) -> Result<(), EspError> {
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     // SAFETY: `nvs` holds its handle open while it lives, `key` ends in NUL, and `value` is valid
     // for `value.len()` bytes through the call.
     let set = unsafe {
@@ -34,7 +34,7 @@ pub fn put(nvs: &EspNvs<NvsDefault>, key: &CStr, value: &[u8]) -> Result<(), Esp
         )
     };
     esp!(set)?;
-    #[allow(unsafe_code)]
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     // SAFETY: `nvs` holds its handle open while it lives.
     let commit = unsafe { nvs_commit(nvs.handle()) };
     esp!(commit)
