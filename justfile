@@ -27,12 +27,17 @@ default:
 
 # Run all checks: the commit gate, also run by the pre-commit hook
 check:
+    @just guard
     nix flake check
     @just check-nix
     cargo fmt --check
     @just lint
     @just test
     @just audit
+
+# Fail on an eFuse write, a committed home path, MAC address, private key or env file, or a module naming no spec
+guard:
+    scripts/guard.sh
 
 # Supply-chain audit: RustSec advisories, yanked crates, dep sources,
 # licenses (policy in deny.toml)

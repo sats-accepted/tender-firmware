@@ -82,8 +82,11 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
   Stale docs are worse than no docs. Keep `README.md` current. Code that
   implements less than its spec is not divergent.
 - **Specs describe behaviour, never progress.** No spec carries an
-  implementation status. Every module names the spec it implements in its
-  `//!` doc comment; whether a rule holds is answered by a test named after it.
+  implementation status. Every module names the spec it implements in a
+  `//!` doc comment on its first line, `//! Spec NN` or
+  `//! Specs NN, NN and NN` followed by a comma or a colon, which
+  `just guard` checks; whether a rule holds is answered by a test named
+  after it.
 - **Spec Evidence is dated.** Record peripheral limits, esp-hal API stability,
   and crate `no_std` support in the owning spec's Evidence with the date
   checked and source (datasheet, TRM, or crate source).

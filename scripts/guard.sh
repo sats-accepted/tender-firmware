@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+status=0
+
+fail() {
+    printf '%s\n' "$@" >&2
+    status=1
+}
+
+# matches <rule> <git grep args>: fails under rule on any match, exits on a grep error.
+matches() {
+    local rule=$1 out rc
+    shift
+    out=$(git grep -nIE "$@") && rc=0 || rc=$?
+    case $rc in
+        0) fail "$rule:" "$out" ;;
+        1) ;;
+        *) printf 'git grep %s failed with %d\n' "$*" "$rc" >&2; exit "$rc" ;;
+    esac
+}
+
+# esptool 4.9.0's espefuse/efuse/{base_operations,esp32p4/operations}.py, and ESP-IDF v5.5.2's
+# idf.py eFuse commands in tools/idf_py_actions/serial_ext.py.
+commands='\b(burn[_-](bit|block[_-]data|custom[_-]mac|efuse|key|key[_-]digest)|execute[_-]scripts|read[_-]protect[_-]efuse|set[_-]flash[_-]voltage|write[_-]protect[_-]efuse)\b|\bcheck[_-]error\b.*--recovery|\befuse-(burn|read-protect|write-protect)\b'
+# ESP-IDF v5.5.2's public calls that burn eFuses: efuse's esp_efuse.h, bootloader_support's
+# esp_flash_encrypt.h and esp_secure_boot.h, app_update's esp_ota_ops.h, the P4's rom/efuse.h
+# and hal/efuse_hal.h.
+calls='\bets_efuse_(program|write_key)\b|\befuse_hal_program\b|\besp_efuse_(batch_write|destroy|disable|enable|set|update|write)[a-z0-9_]*|\besp_flash_encrypt(_check_and_update|_enable|_init)\b|\besp_flash_encryption_(enable_key_mgr|enable_secure_features|set_release_mode)\b|\besp_flash_write_protect_crypt_cnt\b|\besp_ota_revoke_secure_boot_public_key\b|\besp_secure_boot_(enable_secure_features|permanently_enable|v2_permanently_enable)\b'
+# ESP-IDF v5.5.2's options under which its bootloader or startup code calls the eFuse write API
+# (efuse/src/esp_efuse_startup.c, esp_security/src/init.c, bootloader_support, app_update,
+# nvs_sec_provider); a bool set to n, or "# ... is not set", enables nothing.
+options='\bCONFIG_(BOOT_ROM_LOG_(ALWAYS_OFF|ON_GPIO_HIGH|ON_GPIO_LOW)|BOOTLOADER_APP_ANTI_ROLLBACK|ESP32_DISABLE_BASIC_ROM_CONSOLE|ESP_CRYPTO_FORCE_ECC_CONSTANT_TIME_POINT_MUL|ESP_ECDSA_ENABLE_P192_CURVE|NVS_SEC_KEY_PROTECT_USING_HMAC|SECURE_BOOT[A-Z0-9_]*|SECURE_DISABLE_ROM_DL_MODE|SECURE_ENABLE_SECURE_ROM_DL_MODE|SECURE_FLASH_ENC[A-Z0-9_]*)=[^n]'
+efuse=(-e "$commands" -e "$calls" -e "$options")
+rule="eFuse write (only the maintainer burns eFuses)"
+flashed=(-- . ':!*.md' ':!scripts/guard.sh')
+matches "$rule" --untracked "${efuse[@]}" "${flashed[@]}"
+matches "$rule" --cached "${efuse[@]}" "${flashed[@]}"
+# grep, not git grep, which skips the symlink `just wt` makes of it; -q, as it holds secrets.
+if [ -e .env.local ]; then
+    grep -qE "${efuse[@]}" .env.local && rc=0 || rc=$?
+    case $rc in
+        0) fail "$rule: .env.local" ;;
+        1) ;;
+        *) printf 'grep .env.local failed with %d\n' "$rc" >&2; exit "$rc" ;;
+    esac
+fi
+
+# The index, so the pre-commit hook checks what it commits.
+hygiene=(--cached -- .)
+# [/] keeps the pattern from matching this line.
+matches "home path" -e '/(home|Users)/[A-Za-z0-9._-]+' -e '(^|[^A-Za-z0-9._-])[/]root/' "${hygiene[@]}"
+matches "MAC address" -e '(^|[^0-9A-Fa-f:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(\2[0-9A-Fa-f]{2}){4}([^0-9A-Fa-f:-]|$)' "${hygiene[@]}"
+# BIP 32, Serialization format: an extended private key is 111 Base58 characters from "xprv" or "tprv".
+matches "private key" -e '-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----' \
+    -e '\b[tx]prv[1-9A-HJ-NP-Za-km-z]{107}\b' "${hygiene[@]}"
+env_files=$(git ls-files -- '.env*' '**/.env*' ':!:.envrc' ':!:**/.envrc')
+if [ -n "$env_files" ]; then
+    fail "tracked env file (secrets live in the gitignored .env.local):" "$env_files"
+fi
+
+header='^//! (Spec ([0-9]{2})|Specs ([0-9]{2}(, [0-9]{2})* and [0-9]{2}))[,:]'
+# Mode, object, stage and path; a conflicted file has stages 1 to 3 and no stage 0.
+staged=$(git ls-files -s -- '*.rs' ':!:build.rs' ':!:**/build.rs')
+while IFS=$'\t' read -r entry file; do
+    [ -n "$file" ] || continue
+    read -r _ object stage <<< "$entry"
+    if [ "$stage" != 0 ]; then
+        fail "unmerged, so its spec header is unchecked: $file"
+        continue
+    fi
+    first=$(git cat-file blob "$object" | sed -n 1p)
+    if [[ ! $first =~ $header ]]; then
+        fail "no spec header (AGENTS.md, Guidelines) on line 1 of $file"
+        continue
+    fi
+    for spec in $(grep -oE '[0-9]{2}' <<< "${BASH_REMATCH[1]}"); do
+        [ -n "$(git ls-files -- "specs/$spec-*.md")" ] || fail "no spec $spec, named by $file"
+    done
+done <<< "$staged"
+
+exit "$status"
