@@ -12,13 +12,32 @@ use emlit_wifi::{
 };
 use proptest::prelude::*;
 
-/// Text of any characters, NUL among them, up to a few bytes past every bound.
+/// Lengths at and one byte outside each bound: SSID, passphrase and hex key.
+const EDGES: [usize; 9] = [
+    0,
+    1,
+    PASSPHRASE_MIN - 1,
+    PASSPHRASE_MIN,
+    SSID_MAX,
+    SSID_MAX + 1,
+    PASSPHRASE_MAX,
+    KEY_LEN,
+    KEY_LEN + 1,
+];
+
+/// Text of any characters, NUL, 0x1f and 0x7f among them, up to a few bytes past every bound.
 fn text() -> impl Strategy<Value = String> {
+    let unprintable = prop::sample::select(vec!['\x1f', '\x7f']);
     prop_oneof![
         prop::collection::vec(any::<char>(), 0..48).prop_map(String::from_iter),
         "[ -~]{0,70}",
         "[0-9A-Fa-g]{64}",
         "[a-z]{0,40}\0[a-z]{0,40}",
+        ("[ -~]{0,35}", unprintable, "[ -~]{0,35}")
+            .prop_map(|(before, byte, after)| format!("{before}{byte}{after}")),
+        prop::sample::select(&EDGES[..])
+            .prop_flat_map(|len| prop::collection::vec(prop::char::range(' ', '~'), len))
+            .prop_map(String::from_iter),
     ]
 }
 
