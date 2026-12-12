@@ -30,11 +30,10 @@ use crate::text::{columns, cut};
 pub struct Setup {
     /// The last scan, kept while a later screen shows.
     pub networks: Networks,
-    pub opened: Opened,
     pub view: View,
 }
 
-/// Who opened setup.
+/// Who opened setup: the boot's is [`crate::Phase::Setup`], a person's [`crate::Screen::Setup`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Opened {
     Boot,
@@ -236,7 +235,6 @@ impl Setup {
     pub(crate) fn opened(scan: Result<Scan, NoScan>, filled: Option<Filled>) -> Self {
         Self {
             networks: scan.into(),
-            opened: Opened::Boot,
             view: filled.map_or(View::Networks, |filled| {
                 View::Password(Entry::filled(filled))
             }),
@@ -250,16 +248,16 @@ impl Setup {
                 since: now,
                 spinner: Spinner::at(now),
             },
-            opened: Opened::Hand,
             view: View::Networks,
         }
     }
 
+    /// Whether Back leaves setup from here; only for setup a person opened, as only it shows Back.
     pub(crate) fn leaves(&self) -> bool {
-        self.opened == Opened::Hand && self.view == View::Networks
+        self.view == View::Networks
     }
 
-    pub(crate) fn bar(&self) -> Bar {
+    pub(crate) fn bar(&self, opened: Opened) -> Bar {
         match (&self.view, &self.networks) {
             (View::Joining(Joining::Asking { .. }), _) => Bar::Empty,
             (View::Joining(Joining::Failed { .. } | Joining::Unanswered), _) => {
@@ -269,7 +267,7 @@ impl Setup {
                 Shown::Live(Button::Networks),
                 live_if(name.ssid().is_some(), Button::Next),
             ),
-            (View::Networks, networks) => networks.bar(self.opened),
+            (View::Networks, networks) => networks.bar(opened),
             (View::Password(entry), _) => Bar::Two(
                 Shown::Live(Button::Networks),
                 live_if(entry.valid(), Button::Join),
@@ -295,11 +293,7 @@ impl Setup {
     /// screen, a key types, Next takes the name to the password screen, Networks goes back to
     /// the networks screen, and Join asks to join.
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
-        let Self {
-            networks,
-            opened,
-            view,
-        } = self;
+        let Self { networks, view } = self;
         let (networks, view, request) = match (target, view) {
             (Target::Button(Button::Join), View::Password(entry)) => {
                 match entry.typing.field.as_str().parse() {
@@ -363,12 +357,7 @@ impl Setup {
             }
             (_, view) => (networks, view, None),
         };
-        let setup = Self {
-            networks,
-            opened,
-            view,
-        };
-        (setup, request)
+        (Self { networks, view }, request)
     }
 
     /// Setup once `answer` comes: a join's refusal or a scan, each shown if waited for.
@@ -422,11 +411,7 @@ impl Setup {
             View::Joining(Joining::Asking { .. }) => View::Joining(Joining::Unanswered),
             view => view,
         };
-        Self {
-            networks,
-            opened: self.opened,
-            view,
-        }
+        Self { networks, view }
     }
 }
 
@@ -747,7 +732,10 @@ mod tests {
             Networks::Asking { .. } | Networks::Failed { .. } | Networks::Unanswered => None,
         };
         let setup = found(PER_PAGE + 1);
-        assert_eq!(setup.bar(), Bar::two(Button::More, Button::Scan));
+        assert_eq!(
+            setup.bar(Opened::Boot),
+            Bar::two(Button::More, Button::Scan)
+        );
         let (second, _) = setup.tapped(Button::More.into(), START);
         assert_eq!(page(&second), Some(1));
         let (first, _) = second.tapped(Button::More.into(), START);
@@ -756,20 +744,26 @@ mod tests {
 
     #[test]
     fn one_page_shows_only_scan() {
-        assert_eq!(found(PER_PAGE - 1).bar(), Bar::one(Button::Scan));
-        assert_eq!(found(0).bar(), Bar::one(Button::Scan));
+        assert_eq!(
+            found(PER_PAGE - 1).bar(Opened::Boot),
+            Bar::one(Button::Scan)
+        );
+        assert_eq!(found(0).bar(Opened::Boot), Bar::one(Button::Scan));
     }
 
     #[test]
     fn other_network_counts_toward_paging() {
-        assert_eq!(found(PER_PAGE).bar(), Bar::two(Button::More, Button::Scan));
+        assert_eq!(
+            found(PER_PAGE).bar(Opened::Boot),
+            Bar::two(Button::More, Button::Scan)
+        );
     }
 
     #[test]
     fn scan_asks_and_waits_without_buttons() {
         let (asking, request) = found(1).tapped(Button::Scan.into(), START);
         assert_eq!(request, Some(Request::Scan));
-        assert_eq!(asking.bar(), Bar::Empty);
+        assert_eq!(asking.bar(Opened::Boot), Bar::Empty);
         let (again, request) = asking.clone().tapped(Button::Scan.into(), START);
         assert_eq!((again, request), (asking, None));
     }
@@ -835,7 +829,7 @@ mod tests {
     fn join_is_muted_until_the_password_is_within_its_bounds() {
         let short = typed(password(), "seven77");
         assert_eq!(
-            short.bar(),
+            short.bar(Opened::Boot),
             Bar::Two(Shown::Live(Button::Networks), Shown::Muted(Button::Join))
         );
         assert_eq!(
@@ -843,7 +837,10 @@ mod tests {
             (short.clone(), None)
         );
         let long = typed(short, "8");
-        assert_eq!(long.bar(), Bar::two(Button::Networks, Button::Join));
+        assert_eq!(
+            long.bar(Opened::Boot),
+            Bar::two(Button::Networks, Button::Join)
+        );
     }
 
     #[test]
@@ -862,7 +859,7 @@ mod tests {
             view(&joining),
             View::Joining(Joining::Asking { .. })
         ));
-        assert_eq!(joining.bar(), Bar::Empty);
+        assert_eq!(joining.bar(Opened::Boot), Bar::Empty);
     }
 
     #[test]
@@ -873,7 +870,7 @@ mod tests {
         };
         let refused = joining.clone().refused(error.clone());
         assert_eq!(view(&refused), &View::Joining(Joining::Failed { error }));
-        assert_eq!(refused.bar(), Bar::one(Button::Networks));
+        assert_eq!(refused.bar(Opened::Boot), Bar::one(Button::Networks));
         assert!(matches!(
             view(&joining.ticked(Time(ANSWER_WITHIN))),
             View::Joining(Joining::Unanswered)
@@ -916,11 +913,14 @@ mod tests {
     fn next_is_muted_until_a_name_is_typed_then_opens_its_password_screen() {
         let name = tap(found(0), Target::Other);
         assert_eq!(
-            name.bar(),
+            name.bar(Opened::Boot),
             Bar::Two(Shown::Live(Button::Networks), Shown::Muted(Button::Next))
         );
         let named = typed(name, "Hidden");
-        assert_eq!(named.bar(), Bar::two(Button::Networks, Button::Next));
+        assert_eq!(
+            named.bar(Opened::Boot),
+            Bar::two(Button::Networks, Button::Next)
+        );
         assert!(matches!(
             view(&tap(named, Target::Button(Button::Next))),
             View::Password(entry) if entry.ssid.as_str() == "Hidden"

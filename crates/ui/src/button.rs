@@ -3,7 +3,7 @@
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::model::{Model, Phase, Restart, Screen};
-use crate::setup::Joining;
+use crate::setup::{Joining, Opened};
 use crate::style::{ACCENT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -112,8 +112,8 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Setup { setup, .. },
                 ..
-            }
-            | Phase::Setup(setup) => setup.bar(),
+            } => setup.bar(Opened::Hand),
+            Phase::Setup(setup) => setup.bar(Opened::Boot),
             Phase::Seed(seed) => seed.bar(),
             Phase::Running {
                 screen: Screen::Status(_),

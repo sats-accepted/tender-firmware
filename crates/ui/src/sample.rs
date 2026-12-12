@@ -16,7 +16,7 @@ use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time};
 use crate::seed::Seed;
-use crate::setup::{Found, Networks, Opened, Setup, View};
+use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
 use crate::target::Target;
 
@@ -50,7 +50,6 @@ pub fn samples() -> [Sample; 43] {
     let setup = |networks| {
         model(Phase::Setup(Setup {
             networks,
-            opened: Opened::Boot,
             view: View::Networks,
         }))
     };
