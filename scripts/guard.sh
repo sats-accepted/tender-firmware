@@ -97,8 +97,7 @@ while IFS=$'\t' read -r entry file; do
 done <<< "$staged"
 
 # Clippy reads only the first clippy.toml up from a crate (Clippy book, Configuration), so a
-# crate's holds the root one's lines in order after its own first line, adding lines only
-# at the end of a root list or after the root's last line.
+# crate's repeats the root's lines after a comment line, adding only list entries or a tail.
 configs=$(git ls-files -- '*/clippy.toml' | sort -u)
 if read_index clippy.toml; then
     root=$blob
@@ -106,15 +105,15 @@ if read_index clippy.toml; then
         [ -n "$config" ] || continue
         read_index "$config" || continue
         awk 'NR == FNR { root[++n] = $0; next }
-            FNR == 1 { next }
+            FNR == 1 { if ($0 !~ /^#/) misplaced = 1; next }
             held < n && $0 == root[held + 1] { held++; next }
             held < n && root[held + 1] != "]" { misplaced = 1 }
+            held < n && ($0 !~ /^([ \t]+[^ \t]|[ \t]*#)/ || $0 ~ /]|"""|'"'''"'/) { misplaced = 1 }
             END { exit misplaced || held < n }' <(printf '%s\n' "$root") <(printf '%s\n' "$blob") ||
             fail "$config does not extend clippy.toml from its line 2"
     done <<< "$configs"
 fi
 
-# The pure crates the firmware links keep one clippy.toml, setting both ban lists, four times.
 unset shared
 for config in crates/{boot,seed,ui,wifi}/clippy.toml; do
     read_index "$config" || continue
