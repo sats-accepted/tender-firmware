@@ -235,13 +235,17 @@ proptest! {
         stored in stored(),
         version in prop_oneof![Just(VERSION), any::<u8>()],
         backup in prop_oneof![0..=2_u8, any::<u8>()],
-        cut in prop_oneof![Just(STORED_MAX), 0..=STORED_MAX],
+        cut in prop_oneof![
+            2 => Just(STORED_MAX),
+            2 => 0..=STORED_MAX,
+            1 => STORED_MAX + 1..=2 * STORED_MAX,
+        ],
         filler: u8,
     ) {
         let written = Vec::from(&stored);
         let header = [version, backup];
         let mut bytes = written.clone();
-        bytes.truncate(cut.min(written.len()));
+        bytes.resize(cut, filler);
         bytes.iter_mut().zip(header).for_each(|(byte, value)| *byte = value);
         let refilled = bytes
             .iter()
@@ -254,7 +258,9 @@ proptest! {
             prop_assert_eq!(&error, &again);
             let text = error.to_string();
             prop_assert!(text.contains(&format!("{} bytes", bytes.len())), "{text}");
-            if bytes.first().is_some_and(|&found| found != VERSION) {
+            if bytes.len() > STORED_MAX {
+                prop_assert_eq!(error, Unreadable::Long { len: bytes.len() });
+            } else if bytes.first().is_some_and(|&found| found != VERSION) {
                 prop_assert!(matches!(error, Unreadable::Version { .. }), "{error:?}");
             }
         }
