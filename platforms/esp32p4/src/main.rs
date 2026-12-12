@@ -749,25 +749,14 @@ fn serve(
     };
     let answer = match request {
         Request::Acknowledge(_) => {
-            log::warn!(
-                "ignoring a backup's acknowledgement while the node runs: only seed setup asks for one"
-            );
-            None
+            Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
         }
         Request::Address => forward
             .try_send(())
             .err()
             .map(|error| Answer::Address(Err(NoAddress::Unsent(ui::unsent(&error))))),
-        Request::Create(_) => {
-            log::warn!(
-                "ignoring a seed's creation while the node runs: only seed setup asks for one"
-            );
-            None
-        }
-        Request::Import(_) => {
-            log::warn!("ignoring a seed import while the node runs: only seed setup asks for one");
-            None
-        }
+        Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running)))),
+        Request::Import(_) => Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Running))),
         Request::Join(credentials) => {
             Some(setup::join(namespace, credentials, stored, || boot.zero()))
         }

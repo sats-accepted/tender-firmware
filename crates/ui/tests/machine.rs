@@ -63,6 +63,7 @@ fn unsent() -> impl Strategy<Value = Unsent> {
 fn elsewhere() -> impl Strategy<Value = Elsewhere> {
     prop_oneof![
         Just(Elsewhere::Halted),
+        Just(Elsewhere::Running),
         Just(Elsewhere::SeedSetup),
         Just(Elsewhere::WifiSetup),
     ]

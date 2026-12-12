@@ -98,6 +98,8 @@ pub enum Answer {
 pub enum Elsewhere {
     #[error("the boot halted")]
     Halted,
+    #[error("the boot runs the node")]
+    Running,
     #[error("the boot waits on seed setup")]
     SeedSetup,
     #[error("the boot waits on Wi-Fi setup")]
