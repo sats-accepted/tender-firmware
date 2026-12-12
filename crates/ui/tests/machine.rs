@@ -6,9 +6,9 @@ use core::time::Duration;
 
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Joining, Kept, Model, Network, NoAddress,
-    NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request, Restart,
-    Sats, Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
+    Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Joining, Kept, Model, Network,
+    NoAddress, NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request,
+    Restart, Sats, Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
 };
 use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
@@ -382,6 +382,11 @@ fn reported(ui: Ui, report: Report) -> Ui {
 fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
     let model = ui.model.ticked(ui.now);
     prop_assert_eq!(&model.clone().ticked(ui.now), &model);
+    if let Phase::Setup(_) = model.phase {
+        // Spec 02, When setup opens: setup opened by the boot has no Back.
+        let back = model.clone().tapped(Button::Back, ui.now);
+        prop_assert_eq!(back, (model.clone(), None));
+    }
     Ok(Ui { model, ..ui })
 }
 
