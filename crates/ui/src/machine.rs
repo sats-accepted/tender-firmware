@@ -9,7 +9,8 @@ use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
 
 use crate::model::Restart;
-use crate::setup::Joining;
+use crate::seed::{Seed, Stored, Uncreated};
+use crate::setup::{Joining, Networks, Setup, View};
 use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Network, NoAddress,
     NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request, Sats,
@@ -268,22 +269,50 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
 fn takes(answer: &Answer, model: &Model) -> bool {
     match (answer, &model.phase) {
         (Answer::Address(_), _) => waits_for_an_address(model),
-        (Answer::Acknowledge(_) | Answer::Create(_) | Answer::Import(_), Phase::Seed(_))
-        | (
-            Answer::Join(_) | Answer::Scan(_),
-            Phase::Running {
-                screen: Screen::Setup { .. },
-                ..
-            }
-            | Phase::Setup(_),
-        )
-        | (
+        (
             Answer::Setup(_),
             Phase::Halted {
                 restart: Restart::Asked(Joining::Asking { .. }),
                 ..
             },
         ) => true,
+        (
+            answer,
+            Phase::Running {
+                screen: Screen::Setup { setup, .. },
+                ..
+            }
+            | Phase::Setup(setup),
+        ) => setup_takes(answer, setup),
+        (answer, Phase::Seed(seed)) => seed_takes(answer, seed),
+        _ => false,
+    }
+}
+
+/// A scan (spec 02, Failure Modes) or a join's refusal is taken only while setup waits for it.
+fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
+    match answer {
+        Answer::Join(_) => matches!(setup.view, View::Joining(Joining::Asking { .. })),
+        Answer::Scan(_) => matches!(setup.networks, Networks::Asking { .. }),
+        Answer::Acknowledge(_)
+        | Answer::Address(_)
+        | Answer::Create(_)
+        | Answer::Import(_)
+        | Answer::Setup(_) => false,
+    }
+}
+
+/// Spec 03, Generating. Storing hides the screen it returns to, so either store answer counts.
+fn seed_takes(answer: &Answer, seed: &Seed) -> bool {
+    match (answer, seed) {
+        (Answer::Acknowledge(_) | Answer::Import(_), Seed::Storing(storing)) => {
+            matches!(storing.state, Stored::Asking { .. })
+        }
+        (
+            Answer::Create(Err(_)),
+            Seed::Creating { .. } | Seed::Start(Some(Uncreated::Unanswered)),
+        ) => true,
+        (Answer::Create(Ok(_)), seed) => !matches!(seed, Seed::Backup(_)),
         _ => false,
     }
 }
