@@ -1,15 +1,13 @@
 [workspace]
 members = [
-    "benchmarks/graph",
     "crates/boot",
-    "crates/routing",
     "crates/seed",
     "crates/ui",
     "crates/wifi",
     "platforms/esp32p4",
 ]
 # The firmware builds only for its chip, through the recipes.
-default-members = ["benchmarks/graph", "crates/boot", "crates/routing", "crates/seed", "crates/ui", "crates/wifi"]
+default-members = ["crates/boot", "crates/seed", "crates/ui", "crates/wifi"]
 resolver = "3"
 
 [workspace.package]
@@ -64,6 +62,3 @@ debug = "line-tables-only"
 [patch.crates-io]
 # Upstream electrum-client 0.25.2 does not build for the device, nor caps a line or a call (spec 00).
 electrum-client = { git = "https://github.com/amackillop/rust-electrum-client", rev = "7d38b810f7f66cf4f2c7d11e4aae87985bc4537f" }
-# Both revs are the one ldk-node's Cargo.toml pins; another links a second LDK, which deny.toml bans.
-lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "42988817f56e3d3a92c4fae57fbd848c09196c4c" }
-lightning-rapid-gossip-sync = { git = "https://github.com/amackillop/rust-lightning", rev = "42988817f56e3d3a92c4fae57fbd848c09196c4c" }

@@ -820,15 +820,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "emlit-bench-graph"
-version = "0.0.1"
-dependencies = [
- "emlit-routing",
- "lightning",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "emlit-boot"
 version = "0.0.1"
 dependencies = [
@@ -854,15 +845,6 @@ dependencies = [
  "secp256k1",
  "thiserror 2.0.21",
  "tokio",
-]
-
-[[package]]
-name = "emlit-routing"
-version = "0.0.1"
-dependencies = [
- "lightning",
- "lightning-rapid-gossip-sync",
- "log",
 ]
 
 [[package]]

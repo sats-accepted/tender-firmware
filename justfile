@@ -165,21 +165,6 @@ golden:
     rm -f crates/ui/tests/golden/*.png
     @just screens crates/ui/tests/golden
 
-# Fetch today's full Rapid Gossip Sync snapshot into data/; the server keeps no older ones
-rgs-snapshot:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    mkdir -p data
-    file="data/rgs-$(date -u +%F).bin"
-    # A cut-off download stays .part rather than posing as the day's snapshot.
-    curl -fsSL https://rapidsync.lightningdevkit.org/snapshot/0 -o "$file.part"
-    mv "$file.part" "$file"
-    sha256sum "$file"
-
-# Load a snapshot into LDK's graph and route a fixed sample of payments, reporting time and heap
-bench-graph snapshot:
-    cargo run --release -p emlit-bench-graph -- {{quote(snapshot)}}
-
 # Auto-fix lint issues
 fix:
     cargo clippy {{firmware}} --fix --allow-dirty --allow-staged

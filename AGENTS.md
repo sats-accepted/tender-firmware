@@ -36,9 +36,8 @@ Two targets, one workspace.
   crate, the thin shell, std on ESP-IDF. It never runs on the host and holds no
   logic worth a test.
 
-`crates/` holds code that runs on any platform, `platforms/<chip>/` the
-firmware for one chip (`platforms/esp32p4/` is the only one), and
-`benchmarks/` measurements that run on the desktop.
+`crates/` holds code that runs on any platform, and `platforms/<chip>/` the
+firmware for one chip (`platforms/esp32p4/` is the only one).
 
 The board's P4 is chip revision v1.3. An image runs on v1.x or v3.x, never
 both, and from ESP-IDF v6.0 a v1.x image needs
