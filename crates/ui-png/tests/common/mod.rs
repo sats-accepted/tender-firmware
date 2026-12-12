@@ -6,7 +6,7 @@ use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
 use emlit_ui::{Frame, HEIGHT, WIDTH};
-use emlit_ui_png::write_png;
+use emlit_ui_png::{to_rgb888, write_png};
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
@@ -42,7 +42,7 @@ pub fn compared(
     let dir = golden_dir();
     let actual_path = dir.join(format!("{actual}.actual.png"));
     let failure = match read_rgb888(&dir.join(format!("{golden}.png"))) {
-        Ok(pixels) if pixels == frame.to_rgb888() => {
+        Ok(pixels) if pixels == to_rgb888(frame) => {
             return match fs::remove_file(&actual_path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
                 _ => Ok(None),

@@ -17,6 +17,7 @@ name = "emlit-screens"
 path = "src/bin/screens.rs"
 
 [dependencies]
+embedded-graphics = "0.8"
 emlit-ui = { path = "../ui" }
 png = "0.18"
 thiserror = "2"

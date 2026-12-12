@@ -879,6 +879,7 @@ dependencies = [
 name = "emlit-ui-png"
 version = "0.0.1"
 dependencies = [
+ "embedded-graphics",
  "emlit-ui",
  "png",
  "thiserror 2.0.21",

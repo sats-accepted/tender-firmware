@@ -109,11 +109,6 @@ impl Frame {
         self.pixels.as_chunks().0.iter()
     }
 
-    /// The frame as 8-bit RGB triples, each channel widened by repeating its high bits.
-    pub fn to_rgb888(&self) -> Vec<u8> {
-        self.pixels.iter().copied().flat_map(widen).collect()
-    }
-
     fn index(point: Point) -> Option<usize> {
         let x = u32::try_from(point.x).ok().filter(|x| *x < WIDTH)?;
         let y = u32::try_from(point.y).ok().filter(|y| *y < HEIGHT)?;
@@ -140,11 +135,6 @@ impl Default for Frame {
     fn default() -> Self {
         Self::new()
     }
-}
-
-fn widen(color: Rgb565) -> [u8; 3] {
-    let (r, g, b) = (color.r(), color.g(), color.b());
-    [r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2]
 }
 
 impl OriginDimensions for Frame {
@@ -182,20 +172,6 @@ impl DrawTarget for Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn widening_repeats_the_high_bits() {
-        assert_eq!(
-            [
-                Rgb565::BLACK,
-                Rgb565::WHITE,
-                Rgb565::new(16, 32, 16),
-                Rgb565::new(1, 1, 1)
-            ]
-            .map(widen),
-            [[0, 0, 0], [255, 255, 255], [132, 130, 132], [8, 4, 8]]
-        );
-    }
 
     #[test]
     fn pixels_outside_the_frame_are_clipped() {

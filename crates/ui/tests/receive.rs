@@ -1,5 +1,6 @@
 //! Spec 01, Screens: the receive screen's QR code scans back to the address's URI.
 
+use embedded_graphics::pixelcolor::RgbColor;
 use emlit_ui::{
     Address, Frame, HEIGHT, Model, Network, NoAddress, ParseAddressError, Phase, Readings, Receive,
     Sats, Screen, Synced, WIDTH, draw,
@@ -9,13 +10,13 @@ use emlit_ui::{
 /// correction level as the format bits write it, and its content.
 #[expect(
     clippy::indexing_slicing,
-    reason = "x < w, y < h (rqrr 0.11); 3 bytes a pixel"
+    reason = "x < WIDTH, y < HEIGHT (rqrr 0.11); a frame holds WIDTH * HEIGHT pixels"
 )]
 fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> {
-    let rgb = frame.to_rgb888();
+    let pixels = frame.pixels();
     let (width, height) = (WIDTH as usize, HEIGHT as usize);
     let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
-        rgb[(y * width + x) * 3 + 1]
+        pixels[y * width + x].g() << 2
     });
     image
         .detect_grids()
