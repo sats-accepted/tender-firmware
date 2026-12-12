@@ -236,6 +236,45 @@ pub struct Stored {
     pub setup: Setup,
 }
 
+impl Stored {
+    /// What Join stores over `previous`: no setup asked for, and proven only if `credentials` are
+    /// the stored proven ones unchanged.
+    #[must_use]
+    pub fn joined(previous: Option<&Self>, credentials: Credentials) -> Self {
+        let proof = match previous {
+            Some(Self {
+                credentials: stored,
+                proof: Proof::Proven,
+                ..
+            }) if *stored == credentials => Proof::Proven,
+            Some(_) | None => Proof::Unproven,
+        };
+        Self {
+            credentials,
+            proof,
+            setup: Setup::Unasked,
+        }
+    }
+
+    /// The value asking for setup at the next boot.
+    #[must_use]
+    pub fn asked(&self) -> Self {
+        Self {
+            setup: Setup::Asked,
+            ..self.clone()
+        }
+    }
+
+    /// The value marked proven, if it was not.
+    #[must_use]
+    pub fn proven(&self) -> Option<Self> {
+        (self.proof == Proof::Unproven).then(|| Self {
+            proof: Proof::Proven,
+            ..self.clone()
+        })
+    }
+}
+
 /// Why a stored value is treated as none. Its text never carries the value's SSID or password.
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 pub enum Unreadable {
@@ -564,6 +603,85 @@ mod tests {
             [
                 false, false, false, false, false, true, false, true, true, true
             ]
+        );
+    }
+
+    fn credentials(ssid: &str) -> Option<Credentials> {
+        ssid.parse()
+            .ok()
+            .zip(PASSWORD.parse().ok())
+            .map(|(ssid, password)| Credentials { ssid, password })
+    }
+
+    fn value(credentials: Credentials, proof: Proof, setup: Setup) -> Stored {
+        Stored {
+            credentials,
+            proof,
+            setup,
+        }
+    }
+
+    #[test]
+    fn join_stores_the_credentials_unproven_unless_they_are_the_stored_proven_ones_unchanged() {
+        let pair = credentials("Larkspur").zip(credentials("Foxglove"));
+        let rekeyed = credentials("Larkspur")
+            .zip("battery staple".parse().ok())
+            .map(|(home, password)| Credentials { password, ..home });
+        let proofs = pair.zip(rekeyed).map(|((home, other), rekeyed)| {
+            let proven = value(home.clone(), Proof::Proven, Setup::Asked);
+            let unproven = value(home.clone(), Proof::Unproven, Setup::Unasked);
+            [
+                Stored::joined(None, home.clone()),
+                Stored::joined(Some(&proven), home.clone()),
+                Stored::joined(Some(&proven), other),
+                Stored::joined(Some(&proven), rekeyed),
+                Stored::joined(Some(&unproven), home),
+            ]
+            .map(|joined| joined.proof)
+        });
+        assert_eq!(
+            proofs,
+            Some([
+                Proof::Unproven,
+                Proof::Proven,
+                Proof::Unproven,
+                Proof::Unproven,
+                Proof::Unproven
+            ])
+        );
+    }
+
+    #[test]
+    fn join_stores_the_credentials_entered_with_no_setup_asked_for() {
+        let joined = credentials("Larkspur").map(|home| {
+            let asked = value(home.clone(), Proof::Proven, Setup::Asked);
+            (Stored::joined(Some(&asked), home.clone()), home)
+        });
+        assert!(joined.is_some_and(|(joined, home)| {
+            joined == value(home, Proof::Proven, Setup::Unasked)
+        }));
+    }
+
+    #[test]
+    fn a_request_for_setup_marks_the_value_as_asking_and_changes_nothing_else() {
+        let marked = credentials("Larkspur").map(|home| {
+            let stored = value(home.clone(), Proof::Proven, Setup::Unasked);
+            (stored.asked(), value(home, Proof::Proven, Setup::Asked))
+        });
+        assert!(marked.is_some_and(|(asked, expected)| asked == expected));
+    }
+
+    #[test]
+    fn a_boot_marks_unproven_credentials_proven_and_leaves_proven_ones() {
+        let marked = credentials("Larkspur").map(|home| {
+            let unproven = value(home.clone(), Proof::Unproven, Setup::Asked);
+            let proven = value(home, Proof::Proven, Setup::Asked);
+            (unproven.proven(), proven.proven(), proven)
+        });
+        assert!(
+            marked.is_some_and(|(marked, again, proven)| {
+                marked == Some(proven) && again.is_none()
+            })
         );
     }
 

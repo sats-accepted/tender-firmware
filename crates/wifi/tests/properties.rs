@@ -1,5 +1,6 @@
 //! Spec 02, Credentials and Constraints: a network's name and password, the value NVS keeps them
-//! in, and a scan's bound, over arbitrary inputs.
+//! in and what Join, a request for setup and a join change in it, and a scan's bound, over
+//! arbitrary inputs.
 
 use core::error::Error;
 use core::iter::successors;
@@ -32,17 +33,66 @@ fn password() -> impl Strategy<Value = Password> {
 }
 
 fn stored() -> impl Strategy<Value = Stored> {
-    (ssid(), password(), any::<bool>(), any::<bool>()).prop_map(
-        |(ssid, password, proven, asked)| Stored {
-            credentials: Credentials { ssid, password },
-            proof: if proven {
-                Proof::Proven
-            } else {
-                Proof::Unproven
-            },
-            setup: if asked { Setup::Asked } else { Setup::Unasked },
-        },
+    stored_of((ssid(), password()).prop_map(|(ssid, password)| Credentials { ssid, password }))
+}
+
+/// Credentials from two fixed SSIDs and two fixed passwords two times in three, so that a Join
+/// and a stored value share an SSID, a password or both.
+fn near() -> impl Strategy<Value = Credentials> {
+    let fixed = (
+        prop_oneof![Just("Larkspur"), Just("Foxglove")],
+        prop_oneof![Just("correct horse"), Just("battery staple")],
     )
+        .prop_map(|(ssid, password)| {
+            ssid.parse()
+                .ok()
+                .zip(password.parse().ok())
+                .map(|(ssid, password)| Credentials { ssid, password })
+        });
+    prop_oneof![
+        2 => fixed,
+        1 => (ssid(), password()).prop_map(|(ssid, password)| Some(Credentials { ssid, password })),
+    ]
+    .prop_filter_map("fixed credentials within the bounds", |credentials| {
+        credentials
+    })
+}
+
+/// What a boot and its screens do to the stored value.
+#[derive(Clone, Debug)]
+enum Change {
+    Asked,
+    Joined(Credentials),
+    Proven,
+}
+
+fn change() -> impl Strategy<Value = Change> {
+    prop_oneof![
+        Just(Change::Asked),
+        near().prop_map(Change::Joined),
+        Just(Change::Proven),
+    ]
+}
+
+/// The value after `change`, applied to any value, a request for setup over none writing none.
+fn changed(stored: Option<Stored>, change: &Change) -> Option<Stored> {
+    match change {
+        Change::Asked => stored.map(|stored| stored.asked()),
+        Change::Joined(credentials) => Some(Stored::joined(stored.as_ref(), credentials.clone())),
+        Change::Proven => stored.map(|stored| stored.proven().unwrap_or(stored)),
+    }
+}
+
+fn stored_of(credentials: impl Strategy<Value = Credentials>) -> impl Strategy<Value = Stored> {
+    (credentials, any::<bool>(), any::<bool>()).prop_map(|(credentials, proven, asked)| Stored {
+        credentials,
+        proof: if proven {
+            Proof::Proven
+        } else {
+            Proof::Unproven
+        },
+        setup: if asked { Setup::Asked } else { Setup::Unasked },
+    })
 }
 
 /// A stored value's bytes with one byte changed, cut short, or run long.
@@ -183,5 +233,71 @@ proptest! {
         let found = points.len();
         let expected = if found > SCAN_MAX { Err(TooMany { found }) } else { Ok(points.clone()) };
         prop_assert_eq!(Scan::try_from(points).map(Vec::from), expected);
+    }
+
+    /// Spec 02: Join stores the credentials "with no setup asked for", unproven "unless they are
+    /// the stored proven ones unchanged, which stay proven".
+    #[test]
+    fn join_stores_the_credentials_proven_only_if_they_are_the_stored_proven_ones_unchanged(
+        previous in prop::option::of(stored_of(near())),
+        credentials in near(),
+    ) {
+        let joined = Stored::joined(previous.as_ref(), credentials.clone());
+        let kept = previous
+            .is_some_and(|previous| previous.proof == Proof::Proven && previous.credentials == credentials);
+        prop_assert_eq!(&joined.credentials, &credentials);
+        prop_assert_eq!(joined.setup, Setup::Unasked);
+        prop_assert_eq!(joined.proof == Proof::Proven, kept);
+    }
+
+    #[test]
+    fn a_request_for_setup_changes_only_whether_setup_is_asked_for(stored in stored()) {
+        let asked = stored.asked();
+        prop_assert_eq!(asked.setup, Setup::Asked);
+        prop_assert_eq!(&asked.credentials, &stored.credentials);
+        prop_assert_eq!(asked.proof, stored.proof);
+        prop_assert_eq!(asked.asked(), asked);
+    }
+
+    #[test]
+    fn a_boot_marks_only_unproven_credentials_proven_and_changes_nothing_else(stored in stored()) {
+        match stored.proven() {
+            None => prop_assert_eq!(stored.proof, Proof::Proven),
+            Some(proven) => {
+                prop_assert_eq!(stored.proof, Proof::Unproven);
+                prop_assert_eq!(proven.proof, Proof::Proven);
+                prop_assert_eq!(&proven.credentials, &stored.credentials);
+                prop_assert_eq!(proven.setup, stored.setup);
+                prop_assert_eq!(proven.proven(), None);
+            }
+        }
+    }
+
+    /// Spec 02: over any run of Joins, requests for setup and boots that join, credentials lose
+    /// their proof only to a Join of other credentials.
+    #[test]
+    fn credentials_lose_their_proof_only_to_a_join_of_other_credentials(
+        stored in prop::option::of(stored_of(near())),
+        changes in prop::collection::vec(change(), 1..16),
+    ) {
+        changes.iter().try_fold(stored, |stored, change| {
+            let next = changed(stored.clone(), change);
+            match (change, &stored, &next) {
+                (Change::Joined(credentials), Some(before), Some(after)) => {
+                    let same = before.credentials == *credentials;
+                    prop_assert_eq!(after.proof == Proof::Proven, same && before.proof == Proof::Proven);
+                }
+                (Change::Joined(_), None, Some(after)) => prop_assert_eq!(after.proof, Proof::Unproven),
+                (Change::Asked | Change::Proven, Some(before), Some(after)) => {
+                    prop_assert_eq!(&after.credentials, &before.credentials);
+                    prop_assert!(before.proof == Proof::Unproven || after.proof == Proof::Proven);
+                }
+                (Change::Asked | Change::Proven, None, None) => {}
+                (change, before, after) => {
+                    prop_assert!(false, "{change:?} took {before:?} to {after:?}");
+                }
+            }
+            Ok(next)
+        })?;
     }
 }

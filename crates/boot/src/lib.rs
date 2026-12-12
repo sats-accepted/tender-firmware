@@ -2,7 +2,7 @@
 //! in time, restarting the board a bounded number of times in a row; and spec 02, When setup
 //! opens: which failed joins wait for a person on the setup screen instead.
 
-use emlit_wifi::Proof;
+use emlit_wifi::{Credentials, Proof, Setup, Stored};
 
 /// Restarts in a row that a failing boot may take before it halts instead.
 pub const LIMIT: u8 = 3;
@@ -39,6 +39,34 @@ pub fn after<E>(stored: u8, reset: Reset, error: E) -> Next<E> {
         }
     } else {
         Next::Halt(error)
+    }
+}
+
+/// What the boot's station does with the credentials NVS holds, once it starts (spec 02).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Station<'a> {
+    /// Join with them.
+    Join(&'a Stored),
+    /// Show setup, on the stored credentials if a person asked for setup on them.
+    Setup(Option<&'a Credentials>),
+}
+
+impl<'a> From<Option<&'a Stored>> for Station<'a> {
+    fn from(stored: Option<&'a Stored>) -> Self {
+        match stored {
+            None => Self::Setup(None),
+            Some(Stored {
+                credentials,
+                setup: Setup::Asked,
+                ..
+            }) => Self::Setup(Some(credentials)),
+            Some(
+                stored @ Stored {
+                    setup: Setup::Unasked,
+                    ..
+                },
+            ) => Self::Join(stored),
+        }
     }
 }
 
@@ -180,6 +208,38 @@ mod tests {
     #[test]
     fn the_deadline_does_not_run_while_setup_waits() {
         assert_eq!(Phase::Setup.deadline(Some(((), LIMIT))), Deadline::Nothing);
+    }
+
+    fn stored(setup: Setup) -> Option<Stored> {
+        let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
+        credentials.map(|(ssid, password)| Stored {
+            credentials: emlit_wifi::Credentials { ssid, password },
+            proof: Proof::Proven,
+            setup,
+        })
+    }
+
+    #[test]
+    fn a_boot_with_no_stored_credentials_opens_setup() {
+        assert_eq!(Station::from(None), Station::Setup(None));
+    }
+
+    #[test]
+    fn a_boot_whose_stored_value_asks_for_setup_opens_it_on_the_stored_credentials() {
+        let asked = stored(Setup::Asked);
+        assert!(asked.as_ref().is_some_and(|asked| {
+            Station::from(Some(asked)) == Station::Setup(Some(&asked.credentials))
+        }));
+    }
+
+    #[test]
+    fn a_boot_joins_with_stored_credentials_that_ask_for_no_setup() {
+        let unasked = stored(Setup::Unasked);
+        assert!(
+            unasked
+                .as_ref()
+                .is_some_and(|unasked| Station::from(Some(unasked)) == Station::Join(unasked))
+        );
     }
 
     #[test]

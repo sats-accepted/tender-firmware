@@ -4,7 +4,7 @@ use core::ffi::CStr;
 
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_ui::{Answer, Elsewhere, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request};
-use emlit_wifi::{AccessPoint, Auth, Credentials, Proof, SCAN_MAX, Scan, Setup, Stored};
+use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::{
@@ -105,7 +105,7 @@ pub fn wait(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
     nvs: &EspNvs<NvsDefault>,
-    proven: Option<&Credentials>,
+    stored: Option<&Stored>,
     zero: impl Fn() -> Result<(), EspError>,
 ) -> Stopped {
     loop {
@@ -121,7 +121,7 @@ pub fn wait(
             Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
             Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup))),
             Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::WifiSetup)),
-            Request::Join(credentials) => join(nvs, credentials, proven, &zero),
+            Request::Join(credentials) => join(nvs, credentials, stored, &zero),
             Request::Scan => Answer::Scan(scan(wifi)),
             Request::Setup => Answer::Setup(NoJoin::Showing),
         };
@@ -131,28 +131,19 @@ pub fn wait(
     }
 }
 
-/// Zeroes the restart count, stores `credentials`, proven only if they are `proven`, and
-/// restarts; the answer is why it could not.
+/// Zeroes the restart count, stores `credentials` over `stored` as Join does, and restarts; the
+/// answer is why it could not.
 pub fn join(
     nvs: &EspNvs<NvsDefault>,
     credentials: Credentials,
-    proven: Option<&Credentials>,
+    stored: Option<&Stored>,
     zero: impl Fn() -> Result<(), EspError>,
 ) -> Answer {
     log::info!(
         "storing the credentials for {:?}, then restarting",
         credentials.ssid.as_str()
     );
-    let proof = if proven == Some(&credentials) {
-        Proof::Proven
-    } else {
-        Proof::Unproven
-    };
-    let stored = Stored {
-        credentials,
-        proof,
-        setup: Setup::Unasked,
-    };
+    let stored = Stored::joined(stored, credentials);
     let written = zero()
         .map_err(|error| format!("clearing the count of boot restarts: {error}"))
         .and_then(|()| {
@@ -175,11 +166,7 @@ pub fn ask(
     let asked = zero()
         .map_err(|error| format!("clearing the count of boot restarts: {error}"))
         .and_then(|()| {
-            stored.map_or(Ok(()), |stored| {
-                let asked = Stored {
-                    setup: Setup::Asked,
-                    ..stored.clone()
-                };
+            stored.map(Stored::asked).map_or(Ok(()), |asked| {
                 put(nvs, &asked)
                     .map_err(|error| format!("writing the request for setup to NVS: {error}"))
             })

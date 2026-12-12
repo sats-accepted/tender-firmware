@@ -1,7 +1,9 @@
 //! Spec 00, Failure Modes: the restart count and the halt, over arbitrary counts, resets and
-//! sequences of boots.
+//! sequences of boots; and spec 02, When setup opens: what the boot's station does with the
+//! credentials NVS holds, over any stored value.
 
-use emlit_boot::{Deadline, LIMIT, Next, Phase, Reset, after};
+use emlit_boot::{Deadline, LIMIT, Next, Phase, Reset, Station, after};
+use emlit_wifi::{Credentials, Proof, Setup, Stored};
 use proptest::prelude::*;
 
 /// A count, near the limit as often as not.
@@ -11,6 +13,26 @@ fn count() -> impl Strategy<Value = u8> {
 
 fn reset() -> impl Strategy<Value = Reset> {
     prop_oneof![Just(Reset::Other), Just(Reset::Software)]
+}
+
+fn stored() -> impl Strategy<Value = Option<Stored>> {
+    let credentials = "Larkspur"
+        .parse()
+        .ok()
+        .zip("correct horse".parse().ok())
+        .map(|(ssid, password)| Credentials { ssid, password });
+    (
+        Just(credentials),
+        prop_oneof![Just(Proof::Proven), Just(Proof::Unproven)],
+        prop_oneof![Just(Setup::Asked), Just(Setup::Unasked)],
+    )
+        .prop_map(|(credentials, proof, setup)| {
+            credentials.map(|credentials| Stored {
+                credentials,
+                proof,
+                setup,
+            })
+        })
 }
 
 fn phase() -> impl Strategy<Value = Phase> {
@@ -192,5 +214,25 @@ proptest! {
             deadline == Deadline::Clear(()),
             phase == Phase::Running && count.is_some_and(|stored| stored != 0)
         );
+    }
+
+    /// Spec 02, When setup opens: a boot with no stored credentials, or whose stored value asks
+    /// for setup, shows setup, on the stored network for the latter; any other joins with them.
+    #[test]
+    fn a_boot_joins_unless_nothing_is_stored_or_the_stored_value_asks_for_setup(
+        stored in prop_oneof![Just(None), stored()],
+    ) {
+        match (Station::from(stored.as_ref()), &stored) {
+            (Station::Setup(None), None) => {}
+            (Station::Setup(Some(credentials)), Some(stored)) => {
+                prop_assert_eq!(stored.setup, Setup::Asked);
+                prop_assert_eq!(credentials, &stored.credentials);
+            }
+            (Station::Join(joining), Some(stored)) => {
+                prop_assert_eq!(stored.setup, Setup::Unasked);
+                prop_assert_eq!(joining, stored);
+            }
+            (station, stored) => prop_assert!(false, "{station:?} from {stored:?}"),
+        }
     }
 }

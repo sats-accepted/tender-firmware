@@ -12,14 +12,14 @@ use std::sync::mpsc::{self, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use emlit_boot::{Deadline, Next, Phase, Reset};
+use emlit_boot::{Deadline, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
     Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report,
     Request, Step, chain,
 };
-use emlit_wifi::{Credentials, Proof, Setup, Stored, Unreadable};
+use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::gpio::Pins;
 use esp_idf_svc::hal::i2c::I2C0;
@@ -236,13 +236,9 @@ fn found(namespace: &EspNvs<NvsDefault>) -> Result<Found<node::Provision>, Error
 
 /// Marks `kept` as joined in NVS, and in memory once stored, if it was not (spec 02).
 fn prove(namespace: &EspNvs<NvsDefault>, kept: &mut Option<Stored>) {
-    if let Some(kept) = kept.as_mut().filter(|kept| kept.proof == Proof::Unproven) {
-        let proven = Stored {
-            proof: Proof::Proven,
-            ..kept.clone()
-        };
+    if let Some(proven) = kept.as_ref().and_then(Stored::proven) {
         match setup::put(namespace, &proven) {
-            Ok(()) => *kept = proven,
+            Ok(()) => *kept = Some(proven),
             Err(error) => log::warn!("marking the credentials as joined in NVS: {error}"),
         }
     }
@@ -497,7 +493,7 @@ impl Waiting<'_> {
         &self,
         wifi: &mut EspWifi<'static>,
         filled: Option<Filled>,
-        proven: Option<&Credentials>,
+        stored: Option<&Stored>,
     ) -> Error {
         if self.taps == Taps::Unread {
             return Error::SetupUntappable;
@@ -508,7 +504,7 @@ impl Waiting<'_> {
         let scan = setup::scan(wifi);
         self.boot.reporter.report(Report::Setup { filled, scan });
         let zero = || self.boot.zero();
-        Error::SetupStopped(setup::wait(wifi, self.backer, self.namespace, proven, zero))
+        Error::SetupStopped(setup::wait(wifi, self.backer, self.namespace, stored, zero))
     }
 }
 
@@ -516,43 +512,26 @@ impl Waiting<'_> {
 fn join(
     wifi: &mut EspWifi<'static>,
     setup: &Waiting<'_>,
-    stored: Option<Stored>,
+    stored: Option<&Stored>,
     reason: &Mutex<Option<u16>>,
 ) -> Result<(), Error> {
-    let station = match &stored {
-        None
-        | Some(Stored {
-            setup: Setup::Asked,
-            ..
-        }) => ClientConfiguration::default(),
-        Some(stored) => station(&stored.credentials)?,
-    };
-    wifi.set_configuration(&Configuration::Client(station))
-        .map_err(Error::WifiConfigure)?;
-    if let Err(error) = start(wifi) {
-        return Err(setup.boot.fail(error));
-    }
-    let stored = match stored {
-        None => return Err(setup.open(wifi, None, None)),
-        Some(Stored {
-            credentials,
-            proof,
-            setup: Setup::Asked,
-        }) => {
-            let proven = (proof == Proof::Proven).then(|| credentials.clone());
-            let filled = Filled {
-                credentials,
+    let joining = match Station::from(stored) {
+        Station::Join(joining) => joining,
+        Station::Setup(asked) => {
+            begin(wifi, setup.boot, ClientConfiguration::default())?;
+            let filled = asked.map(|credentials| Filled {
+                credentials: credentials.clone(),
                 reason: None,
-            };
-            return Err(setup.open(wifi, Some(filled), proven.as_ref()));
+            });
+            return Err(setup.open(wifi, filled, stored));
         }
-        Some(stored) => stored,
     };
-    log::info!("joining {:?}", stored.credentials.ssid.as_str());
+    begin(wifi, setup.boot, station(&joining.credentials)?)?;
+    log::info!("joining {:?}", joining.credentials.ssid.as_str());
     let join = connect(wifi).and_then(|()| wait_for_address(wifi));
     // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
     if let Err(error) = join {
-        if !emlit_boot::opens_setup(stored.proof, failure(&error)) {
+        if !emlit_boot::opens_setup(joining.proof, failure(&error)) {
             return Err(setup.boot.fail(error));
         }
         log::warn!(
@@ -565,12 +544,23 @@ fn join(
             log::warn!("stopping the station's connect before the scan: {error}");
         }
         let filled = Filled {
-            credentials: stored.credentials,
+            credentials: joining.credentials.clone(),
             reason,
         };
-        return Err(setup.open(wifi, Some(filled), None));
+        return Err(setup.open(wifi, Some(filled), stored));
     }
     Ok(())
+}
+
+/// Configures the station and starts it, a start that fails going through [`Boot::fail`].
+fn begin(
+    wifi: &mut EspWifi<'static>,
+    boot: &Boot,
+    station: ClientConfiguration,
+) -> Result<(), Error> {
+    wifi.set_configuration(&Configuration::Client(station))
+        .map_err(Error::WifiConfigure)?;
+    start(wifi).map_err(|error| boot.fail(error))
 }
 
 /// The namespace and the credentials read from it, then marked proven when that was stored, kept
@@ -613,10 +603,7 @@ fn bring_up(
     let Held {
         namespace,
         stored: kept,
-    } = held.insert(Held {
-        namespace,
-        stored: stored.clone(),
-    });
+    } = held.insert(Held { namespace, stored });
 
     let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
     let wifi = EspWifi::new(modem, sys_loop.clone(), None).map_err(Error::WifiDriver)?;
@@ -641,7 +628,7 @@ fn bring_up(
         taps,
     };
 
-    join(wifi, &setup, stored, &reason)?;
+    join(wifi, &setup, kept.as_ref(), &reason)?;
     prove(namespace, kept);
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
@@ -712,9 +699,6 @@ fn serve(
             return;
         }
     };
-    let proven = stored
-        .filter(|stored| stored.proof == Proof::Proven)
-        .map(|stored| &stored.credentials);
     let answer = match request {
         Request::Acknowledge(_) => {
             log::warn!(
@@ -737,7 +721,7 @@ fn serve(
             None
         }
         Request::Join(credentials) => {
-            Some(setup::join(namespace, credentials, proven, || boot.zero()))
+            Some(setup::join(namespace, credentials, stored, || boot.zero()))
         }
         Request::Scan => {
             // ESP-IDF refuses a scan while the station connects (spec 02, Evidence).
