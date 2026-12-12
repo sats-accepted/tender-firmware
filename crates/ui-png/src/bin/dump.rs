@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use emlit_ui::dump::Decoder;
-use emlit_ui::{Frame, chain, draw, samples, write_png};
+use emlit_ui::{Frame, chain, draw, samples};
+use emlit_ui_png::write_png;
 
 /// The longest console line read; a longer one is an error.
 const MAX_LINE: u64 = 4096;

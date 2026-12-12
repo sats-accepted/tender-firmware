@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use crate::frame::{Frame, HEIGHT, WIDTH};
+use emlit_ui::{Frame, HEIGHT, WIDTH};
 
 /// Writes the frame as an 8-bit RGB PNG.
 pub fn write_png<W: Write>(frame: &Frame, out: W) -> Result<(), png::EncodingError> {

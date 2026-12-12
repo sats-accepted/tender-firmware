@@ -1,6 +1,5 @@
 //! Specs 01, 02 and 03: the user interface's pure core. A view model and the screens drawn from it into a
-//! 320x480 RGB565 frame, the same on the host and on the device; and, for the host, the frame
-//! as a PNG.
+//! 320x480 RGB565 frame, the same on the host and on the device.
 
 mod address;
 mod amount;
@@ -10,7 +9,6 @@ mod causes;
 pub mod dump;
 mod fake;
 mod frame;
-mod image;
 mod keyboard;
 mod layout;
 mod model;
@@ -37,7 +35,6 @@ pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
-pub use image::write_png;
 pub use model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;

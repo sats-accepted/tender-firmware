@@ -5,7 +5,8 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use emlit_ui::{Frame, chain, draw, samples, write_png};
+use emlit_ui::{Frame, chain, draw, samples};
+use emlit_ui_png::write_png;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {

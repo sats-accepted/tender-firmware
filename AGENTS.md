@@ -29,7 +29,8 @@ Never implement a spec section because the code lacks it.
 
 ## Targets
 Two targets, one workspace.
-- **Host** (`x86_64-unknown-linux-gnu`): the pure core and all its tests. The
+- **Host** (`x86_64-unknown-linux-gnu`): the pure core and all its tests, and
+  `crates/ui-png`, which writes the UI's frames as PNG files. The
   core must also build for the device. It may use std, as the device has it:
   its purity is the code's organisation, not a compiler setting.
 - **Device** (`riscv32imafc-esp-espidf`, the P4's HP cores): the firmware

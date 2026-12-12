@@ -158,12 +158,12 @@ test-explore cases="4096":
 
 # Write every sample screen as a PNG into dir, as the host renders it
 screens dir="target/screens":
-    cargo run --release -p emlit-ui --bin emlit-screens -- {{quote(dir)}}
+    cargo run --release -p emlit-ui-png --bin emlit-screens -- {{quote(dir)}}
 
 # Rewrite the golden PNGs the UI's tests compare against, for a screen change that is meant
 golden:
-    rm -f crates/ui/tests/golden/*.png
-    @just screens crates/ui/tests/golden
+    rm -f crates/ui-png/tests/golden/*.png
+    @just screens crates/ui-png/tests/golden
 
 # Auto-fix lint issues
 fix:
@@ -199,7 +199,7 @@ run-ui scenario="boot" port="/dev/ttyACM0": (flash-ui scenario port "--monitor" 
 dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
     #!/usr/bin/env bash
     set -eu
-    cargo build --release -p emlit-ui --bin emlit-dump
+    cargo build --release -p emlit-ui-png --bin emlit-dump
     tmp="$(mktemp -d)"
     trap 'kill ${monitor:-} 2>/dev/null; rm -rf "$tmp"' EXIT
     mkfifo "$tmp/console"
@@ -208,7 +208,7 @@ dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
     # terminal in raw mode, which staircases this recipe's output.
     setsid espflash monitor --non-interactive --port {{quote(port)}} >"$tmp/console" 2>"$tmp/log" &
     monitor=$!
-    if ! cargo run -q --release -p emlit-ui --bin emlit-dump -- {{quote(dir)}} {{quote(count)}} \
+    if ! cargo run -q --release -p emlit-ui-png --bin emlit-dump -- {{quote(dir)}} {{quote(count)}} \
         <"$tmp/console"; then
         cat "$tmp/log" >&2
         exit 1

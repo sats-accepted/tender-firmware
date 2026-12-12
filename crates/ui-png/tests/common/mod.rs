@@ -5,7 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
-use emlit_ui::{Frame, HEIGHT, WIDTH, write_png};
+use emlit_ui::{Frame, HEIGHT, WIDTH};
+use emlit_ui_png::write_png;
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")

@@ -3,11 +3,12 @@ members = [
     "crates/boot",
     "crates/seed",
     "crates/ui",
+    "crates/ui-png",
     "crates/wifi",
     "platforms/esp32p4",
 ]
 # The firmware builds only for its chip, through the recipes.
-default-members = ["crates/boot", "crates/seed", "crates/ui", "crates/wifi"]
+default-members = ["crates/boot", "crates/seed", "crates/ui", "crates/ui-png", "crates/wifi"]
 resolver = "3"
 
 [workspace.package]

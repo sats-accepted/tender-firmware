@@ -867,11 +867,19 @@ dependencies = [
  "embedded-graphics",
  "emlit-seed",
  "emlit-wifi",
- "png",
  "profont",
  "proptest",
  "qrcode",
  "rqrr",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "emlit-ui-png"
+version = "0.0.1"
+dependencies = [
+ "emlit-ui",
+ "png",
  "thiserror 2.0.21",
 ]
 
