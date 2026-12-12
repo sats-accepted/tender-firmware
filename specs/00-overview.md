@@ -1059,6 +1059,25 @@ rejoined without a restart.
   220 ms after the start failed. Checked 2026-12-04: `just run`, one boot
   each, the stalling one built with `EMLIT_ELECTRUM_URL` set in the
   environment.
+- At 4daa211, with `compact-graph`, and on the same tree with the feature
+  dropped from the firmware's `lightning` entry, on a VSS store whose graph
+  RGS keeps at 59 nodes and 151 channels, one boot each: free PSRAM reads
+  27,364,652 B with the feature and 27,706,304 B without just after the node
+  starts, and from the next report, 2 minutes on, outside its dips,
+  27,555,584 to 27,560,376 B with it and 27,472,700 to 27,474,732 B without.
+  It dips to as low as 22,117,200 and 21,865,972 B, 5.4 and 5.6 MB below
+  those levels; what holds it is not traced. Those lows are below the
+  24,637,720 B of the 2026-12-04 run above on a larger graph, from an older
+  build; what accounts for the difference is not measured. Internal RAM falls
+  at worst to 366,843 and 362,843 B free, and the image is 11,678,640 and
+  11,671,168 B of the 13,631,488 B factory slot. A graph read back from the
+  store is sized for 115% of its stored channels and nodes, and ldk-node
+  reserves the capacity the firmware sets, 1,000 nodes and 5,000 channels,
+  only for a new graph, so these runs do not measure the feature on a graph
+  sized for 5,000 channels. Checked 2026-12-12: `just monitor` with the
+  feature, for 10.5 minutes, and `just run` without, for 8.5, the board's
+  console; ldk-node fork 734a590 `src/builder.rs` (`network_graph_res`), LDK
+  fork 4298881 `lightning/src/routing/gossip.rs` (`NetworkGraph::read`).
 - electrum-client's fork reads each server line through `Read::take` and fails
   with `Error::LineTooLong` once it reaches `MAX_LINE_BYTES`, 2^23 bytes with
   the newline, without one; the error reaches every waiting call like a read
