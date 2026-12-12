@@ -191,6 +191,18 @@ proptest! {
         prop_assert!(typed.is_some());
     }
 
+    /// Spec 03, Importing: the last word's candidates are "128 of 2048 for 12 words, 8 for 24".
+    #[test]
+    fn the_last_word_matches_128_candidates_of_12_words_and_8_of_24(entropy in entropy()) {
+        let phrase = Phrase::from(&entropy);
+        let last = phrase.at(phrase.words().len() - 1).ok_or_else(|| TestCaseError::fail("no last place"))?;
+        let candidates = match entropy {
+            Entropy::Twelve(_) => 128,
+            Entropy::TwentyFour(_) => 8,
+        };
+        prop_assert_eq!(phrase.pool(last).offer(&Letters::default()), Offer::Count(candidates));
+    }
+
     #[test]
     fn entropy_debug_shows_its_word_count_only(entropy in entropy()) {
         prop_assert_eq!(format!("{entropy:?}"), format!("Entropy({} words)", entropy.words()));
