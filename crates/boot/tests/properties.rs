@@ -184,7 +184,7 @@ proptest! {
     }
 
     #[test]
-    fn a_boot_leaves_booting_at_most_once(steps in steps()) {
+    fn a_boot_leaves_booting_at_its_first_step_for_good(steps in steps()) {
         let phases = steps
             .iter()
             .scan(Phase::Booting, |phase, &step| {
@@ -192,6 +192,11 @@ proptest! {
                 Some(*phase)
             })
             .collect::<Vec<_>>();
+        let left = steps.first().map(|step| match step {
+            Step::Ran => Phase::Running,
+            Step::Waits => Phase::Setup,
+        });
+        prop_assert_eq!(phases.first().copied(), left);
         prop_assert!(phases.windows(2).all(|pair| pair[0] == pair[1]));
         prop_assert!(!phases.contains(&Phase::Halted));
     }
