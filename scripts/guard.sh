@@ -26,8 +26,8 @@ matches() {
 commands='\b(burn[_-](bit|block[_-]data|custom[_-]mac|efuse|key|key[_-]digest)|execute[_-]scripts|read[_-]protect[_-]efuse|set[_-]flash[_-]voltage|write[_-]protect[_-]efuse)\b|\bcheck[_-]error\b.*--recovery|\befuse-(burn|read-protect|write-protect)\b'
 # ESP-IDF v5.5.2's calls that burn eFuses: efuse's esp_efuse.h and private esp_efuse_utility.h,
 # bootloader_support's esp_flash_encrypt.h and esp_secure_boot.h, app_update's esp_ota_ops.h,
-# nvs_sec_provider.h, and the P4's rom/efuse.h and hal/efuse_hal.h.
-calls='\bets_efuse_(program|write_key)\b|\befuse_hal_program\b|\besp_efuse_(batch_write|destroy|disable|enable|set|update|utility|write)[a-z0-9_]*|\besp_flash_encrypt(_check_and_update|_enable|_init)\b|\besp_flash_encryption_(enable_key_mgr|enable_secure_features|set_release_mode)\b|\besp_flash_write_protect_crypt_cnt\b|\besp_ota_revoke_secure_boot_public_key\b|\besp_secure_boot_(enable_secure_features|permanently_enable|v2_permanently_enable)\b|\bnvs_sec_provider_register_hmac\b'
+# nvs_sec_provider.h, and the P4's rom/efuse.h, hal/efuse_hal.h and hal/efuse_ll.h.
+calls='\bets_efuse_(program|write_key)\b|\befuse_hal_program\b|\befuse_ll_set_(conf_write_op_code|pgm_cmd)\b|\besp_efuse_(batch_write|destroy|disable|enable|set|update|utility|write)[a-z0-9_]*|\besp_flash_encrypt(_check_and_update|_enable|_init)\b|\besp_flash_encryption_(enable_key_mgr|enable_secure_features|set_release_mode)\b|\besp_flash_write_protect_crypt_cnt\b|\besp_ota_revoke_secure_boot_public_key\b|\besp_secure_boot_(enable_secure_features|permanently_enable|v2_permanently_enable)\b|\bnvs_sec_provider_register_hmac\b'
 # ESP-IDF v5.5.2's options under which its bootloader, startup code or nvs_flash_init calls the
 # eFuse write API (efuse/src/esp_efuse_startup.c, esp_security/src/init.c, bootloader_support,
 # app_update, nvs_flash, nvs_sec_provider); a bool set to n, or "# ... is not set", enables nothing.
