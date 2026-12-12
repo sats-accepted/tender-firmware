@@ -197,9 +197,16 @@ fn input() -> impl Strategy<Value = Input> {
 }
 
 fn gap() -> impl Strategy<Value = Duration> {
+    let ms = Duration::from_millis(1);
+    let edges = vec![
+        ANSWER_WITHIN.saturating_sub(ms),
+        ANSWER_WITHIN,
+        ANSWER_WITHIN + ms,
+    ];
     prop_oneof![
         3 => (0..500_u64).prop_map(Duration::from_millis),
         1 => (0..20_000_u64).prop_map(Duration::from_millis),
+        1 => prop::sample::select(edges),
     ]
 }
 
@@ -279,6 +286,11 @@ fn takes(answer: &Answer, model: &Model) -> bool {
     }
 }
 
+/// Whether a request made at `since` has gone `ANSWER_WITHIN` unanswered by `now`.
+fn given_up(since: Time, now: Time) -> bool {
+    now.0.saturating_sub(since.0) >= ANSWER_WITHIN
+}
+
 fn waits_for_an_address(model: &Model) -> bool {
     matches!(
         &model.phase,
@@ -305,18 +317,18 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
     };
     let before = ui.model.phase.clone();
     let (model, request) = ui.model.tapped(target, ui.now);
-    let given_up = |since: Time| ui.now.0.saturating_sub(since.0) >= ANSWER_WITHIN;
+    let ended = |since| given_up(since, ui.now);
     let (asked, setup) = match &request {
         None => (ui.asked, ui.setup),
         Some(request) => {
             prop_assert!(asks_from(request, &before), "{request:?} from {before:?}");
             match request {
                 Request::Address => {
-                    prop_assert!(ui.asked.is_none_or(given_up), "asked again at {:?}", ui.now);
+                    prop_assert!(ui.asked.is_none_or(ended), "asked again at {:?}", ui.now);
                     (Some(ui.now), ui.setup)
                 }
                 Request::Setup => {
-                    prop_assert!(ui.setup.is_none_or(given_up), "setup again at {:?}", ui.now);
+                    prop_assert!(ui.setup.is_none_or(ended), "setup again at {:?}", ui.now);
                     (ui.asked, Some(ui.now))
                 }
                 Request::Acknowledge(_)
@@ -382,6 +394,16 @@ fn reported(ui: Ui, report: Report) -> Ui {
 fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
     let model = ui.model.ticked(ui.now);
     prop_assert_eq!(&model.clone().ticked(ui.now), &model);
+    let waiting = |since: Option<Time>| since.is_some_and(|since| !given_up(since, ui.now));
+    prop_assert_eq!(waits_for_an_address(&model), waiting(ui.asked));
+    let asking = matches!(
+        model.phase,
+        Phase::Halted {
+            restart: Restart::Asked(Joining::Asking { .. }),
+            ..
+        }
+    );
+    prop_assert_eq!(asking, waiting(ui.setup));
     if let Phase::Setup(_) = model.phase {
         // Spec 02, When setup opens: setup opened by the boot has no Back.
         let back = model.clone().tapped(Button::Back, ui.now);
