@@ -60,6 +60,22 @@ if [ -n "$env_files" ]; then
     fail "tracked env file (secrets live in the gitignored .env.local):" "$env_files"
 fi
 
+# read_index <path>: sets blob to the path's stage 0 blob, or fails naming why the index holds
+# none and returns 1; exits on a git error.
+read_index() {
+    local entries object
+    entries=$(git ls-files -s -- ":(literal)$1") || exit
+    object=$(awk '$3 == 0 { print $2 }' <<< "$entries")
+    if [ -z "$object" ] && [ -n "$entries" ]; then
+        fail "unmerged, so unchecked: $1"
+        return 1
+    elif [ -z "$object" ]; then
+        fail "not in the index: $1"
+        return 1
+    fi
+    blob=$(git cat-file blob "$object") || exit
+}
+
 header='^//! (Spec ([0-9]{2})|Specs ([0-9]{2}(, [0-9]{2})* and [0-9]{2}))[,:]'
 # Mode, object, stage and path; a conflicted file has stages 1 to 3 and no stage 0.
 staged=$(git ls-files -s -- '*.rs' ':!:build.rs' ':!:**/build.rs')
@@ -82,12 +98,29 @@ done <<< "$staged"
 
 # Clippy reads only the first clippy.toml up from a crate (Clippy book, Configuration), so a
 # crate's repeats the root one whole, after its own first line.
-root=$(git show :clippy.toml)
-configs=$(git ls-files -- '*/clippy.toml')
-while IFS= read -r config; do
-    [ -n "$config" ] || continue
-    repeated=$(git show ":$config" | sed -n "2,$(($(wc -l <<< "$root") + 1))p")
-    [ "$repeated" = "$root" ] || fail "$config does not repeat clippy.toml from its line 2"
-done <<< "$configs"
+configs=$(git ls-files -- '*/clippy.toml' | sort -u)
+if read_index clippy.toml; then
+    root=$blob
+    while IFS= read -r config; do
+        [ -n "$config" ] || continue
+        read_index "$config" || continue
+        repeated=$(sed -n "2,$(($(wc -l <<< "$root") + 1))p" <<< "$blob")
+        [ "$repeated" = "$root" ] || fail "$config does not repeat clippy.toml from its line 2"
+    done <<< "$configs"
+fi
+
+# The pure crates the firmware links keep one clippy.toml, setting both ban lists, four times.
+unset shared
+for config in crates/{boot,seed,ui,wifi}/clippy.toml; do
+    read_index "$config" || continue
+    for key in disallowed-methods disallowed-types; do
+        grep -qx "$key = \\[" <<< "$blob" || fail "$config sets no $key"
+    done
+    if [ -z "${shared+set}" ]; then
+        shared=$blob
+        reference=$config
+    fi
+    [ "$blob" = "$shared" ] || fail "$config differs from $reference"
+done
 
 exit "$status"
