@@ -12,3 +12,6 @@ workspace = true
 bip39 = { version = "3.0.0", default-features = false }
 bitcoin_hashes = { version = "0.14", default-features = false }
 thiserror = "2"
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

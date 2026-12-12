@@ -12,6 +12,8 @@ host := "--release --workspace --exclude emlit-esp32p4"
 # Shell text, expanded where a recipe line runs: espflash's console fails without a
 # controlling terminal
 tty := "(: </dev/tty) 2>/dev/null"
+# Any fixed value; just test-explore runs on random ones
+proptest_seed := "1"
 # The space after "$(" keeps sh from reading "$((" as arithmetic
 headless := "$( " + tty + " || echo --non-interactive)"
 # Flashing resets the board already; a headless console would reset it a second time
@@ -142,13 +144,17 @@ lint:
     cargo clippy {{firmware}} -- --deny warnings
     cargo clippy {{host}} --all-targets -- --deny warnings
 
-# Run the host crates' tests
+# Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
 test:
-    cargo test {{host}}
+    PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}}
 
 # Run tests matching a name (e.g. just test-one pairs)
 test-one name:
-    cargo test {{host}} {{name}}
+    PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}} {{name}}
+
+# Run the host tests with the property tests on a random seed, cases each; failures save a replayed <test>.proptest-regressions
+test-explore cases="4096":
+    env -u PROPTEST_RNG_SEED PROPTEST_CASES={{quote(cases)}} cargo test {{host}}
 
 # Write every sample screen as a PNG into dir, as the host renders it
 screens dir="target/screens":

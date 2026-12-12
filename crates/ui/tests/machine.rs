@@ -1,0 +1,448 @@
+//! Specs 01, 02 and 03, Screens and Rendering: arbitrary sequences of touches, reports, answers
+//! and time drive the view model on the host, as the shell's loop does, behind an arbitrary
+//! backer or the fake node, and the rules below hold after every step.
+
+use core::time::Duration;
+
+use emlit_seed::Entropy;
+use emlit_ui::{
+    Answer, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Network, NoAddress,
+    NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request, Sats,
+    Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
+};
+use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
+use proptest::prelude::*;
+
+/// Spec 01: "After 15 s without an answer the screen gives up on it".
+const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+const BOOT: Time = Time(Duration::from_secs(1_765_000_000));
+
+fn text() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[ -~]{0,40}",
+        prop::collection::vec(any::<char>(), 0..300).prop_map(String::from_iter),
+    ]
+}
+
+/// Anywhere on the panel and a little past it, or on the bar's buttons, where the taps in
+/// tests/taps.rs land.
+fn point() -> impl Strategy<Value = Point> {
+    let (width, height) = (WIDTH.cast_signed(), HEIGHT.cast_signed());
+    prop_oneof![
+        (-8..width + 8, -8..height + 8).prop_map(|(x, y)| Point::new(x, y)),
+        (prop::sample::select(vec![80, 160, 237]), 430..460).prop_map(|(x, y)| Point::new(x, y)),
+    ]
+}
+
+fn time() -> impl Strategy<Value = Time> {
+    (0..2 * BOOT.0.as_secs()).prop_map(|secs| Time(Duration::from_secs(secs)))
+}
+
+fn entropy() -> impl Strategy<Value = Entropy> {
+    prop_oneof![
+        any::<[u8; 16]>().prop_map(Entropy::Twelve),
+        any::<[u8; 32]>().prop_map(Entropy::TwentyFour),
+    ]
+}
+
+fn ssid() -> impl Strategy<Value = Ssid> {
+    "[ -~]{1,32}".prop_filter_map("an SSID", |text| text.parse().ok())
+}
+
+fn scan() -> impl Strategy<Value = Scan> {
+    let auth = prop::sample::select(vec![Auth::Open, Auth::Wep, Auth::Wpa2, Auth::Wpa3]);
+    let point =
+        (auth, any::<i8>(), ssid()).prop_map(|(auth, rssi, ssid)| AccessPoint { auth, rssi, ssid });
+    prop::collection::vec(point, 0..30).prop_map(Scan::kept)
+}
+
+fn unsent() -> impl Strategy<Value = Unsent> {
+    prop_oneof![Just(Unsent::Closed), Just(Unsent::Full)]
+}
+
+fn elsewhere() -> impl Strategy<Value = Elsewhere> {
+    prop_oneof![
+        Just(Elsewhere::Halted),
+        Just(Elsewhere::SeedSetup),
+        Just(Elsewhere::WifiSetup),
+    ]
+}
+
+fn no_scan() -> impl Strategy<Value = NoScan> {
+    prop_oneof![
+        text().prop_map(|reason| NoScan::Driver { reason }),
+        elsewhere().prop_map(NoScan::Elsewhere),
+        unsent().prop_map(NoScan::Unsent),
+    ]
+}
+
+fn no_join() -> impl Strategy<Value = NoJoin> {
+    prop_oneof![
+        elsewhere().prop_map(NoJoin::Elsewhere),
+        Just(NoJoin::Showing),
+        text().prop_map(|reason| NoJoin::Store { reason }),
+        unsent().prop_map(NoJoin::Unsent),
+    ]
+}
+
+fn no_store() -> impl Strategy<Value = NoStore> {
+    prop_oneof![
+        Just(NoStore::Absent),
+        text().prop_map(|reason| NoStore::Count { reason }),
+        Just(NoStore::Differs),
+        elsewhere().prop_map(NoStore::Elsewhere),
+        text().prop_map(|reason| NoStore::Read { reason }),
+        unsent().prop_map(NoStore::Unsent),
+        text().prop_map(|reason| NoStore::Write { reason }),
+    ]
+}
+
+fn no_create() -> impl Strategy<Value = NoCreate> {
+    prop_oneof![
+        elsewhere().prop_map(NoCreate::Elsewhere),
+        text().prop_map(|reason| NoCreate::Off { reason }),
+        text().prop_map(|reason| NoCreate::Read { reason }),
+        Just(NoCreate::Stored),
+        unsent().prop_map(NoCreate::Unsent),
+        text().prop_map(|reason| NoCreate::Write { reason }),
+    ]
+}
+
+fn answer() -> impl Strategy<Value = Answer> {
+    let address = prop_oneof![
+        Just(sample_address()),
+        elsewhere().prop_map(|elsewhere| Err(NoAddress::Elsewhere(elsewhere))),
+        text().prop_map(|reason| Err(NoAddress::Node { reason })),
+        unsent().prop_map(|unsent| Err(NoAddress::Unsent(unsent))),
+    ];
+    prop_oneof![
+        no_store().prop_map(Answer::Acknowledge),
+        address.prop_map(Answer::Address),
+        prop_oneof![entropy().prop_map(Ok), no_create().prop_map(Err)].prop_map(Answer::Create),
+        no_store().prop_map(Answer::Import),
+        no_join().prop_map(Answer::Join),
+        prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
+        no_join().prop_map(Answer::Setup),
+    ]
+}
+
+fn report() -> impl Strategy<Value = Report> {
+    let readings = (
+        any::<usize>(),
+        any::<u64>(),
+        prop::option::of(time()),
+        any::<u64>(),
+    )
+        .prop_map(|(peers, spendable, synced, total)| Readings {
+            peers,
+            spendable: Sats(spendable),
+            synced,
+            total: Sats(total),
+        });
+    let password = prop_oneof!["[ -~]{8,63}", "[0-9a-f]{64}"]
+        .prop_filter_map("a password", |text| text.parse::<Password>().ok());
+    let filled =
+        (ssid(), password, prop::option::of(any::<u16>())).prop_map(|(ssid, password, reason)| {
+            Filled {
+                credentials: Credentials { ssid, password },
+                reason,
+            }
+        });
+    let step = prop_oneof![Just(Step::Clock), Just(Step::Node), Just(Step::Wifi)];
+    prop_oneof![
+        (text(), prop_oneof![Just(Halt::Other), Just(Halt::Seed)])
+            .prop_map(|(error, on)| Report::Halted { error, on }),
+        readings.prop_map(Report::Running),
+        prop::option::of(entropy()).prop_map(|backup| Report::Seed { backup }),
+        (
+            prop::option::of(filled),
+            prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)]
+        )
+            .prop_map(|(filled, scan)| Report::Setup { filled, scan }),
+        step.prop_map(Report::Starting),
+    ]
+}
+
+/// What the shell does next, after a gap since its last step.
+#[derive(Clone, Debug)]
+enum Input {
+    Answer(Answer),
+    /// The finger read down at the point.
+    Press(Point),
+    /// The finger read lifted.
+    Release,
+    Report(Report),
+    /// The finger read down at the point, and lifted at the next step's read.
+    Tap(Point),
+    Wait,
+}
+
+fn touch() -> impl Strategy<Value = Input> {
+    prop_oneof![
+        1 => point().prop_map(Input::Press),
+        1 => Just(Input::Release),
+        6 => point().prop_map(Input::Tap),
+        2 => Just(Input::Wait),
+    ]
+}
+
+fn input() -> impl Strategy<Value = Input> {
+    prop_oneof![
+        3 => answer().prop_map(Input::Answer),
+        1 => point().prop_map(Input::Press),
+        1 => Just(Input::Release),
+        2 => report().prop_map(Input::Report),
+        4 => point().prop_map(Input::Tap),
+        1 => Just(Input::Wait),
+    ]
+}
+
+fn gap() -> impl Strategy<Value = Duration> {
+    prop_oneof![
+        3 => (0..500_u64).prop_map(Duration::from_millis),
+        1 => (0..20_000_u64).prop_map(Duration::from_millis),
+    ]
+}
+
+/// The shell's side of the UI: the model, the finger, the time, and when an address request
+/// went out that no address answer has followed, if one did.
+#[derive(Clone, Debug)]
+struct Ui {
+    model: Model,
+    touch: Touch,
+    now: Time,
+    asked: Option<Time>,
+}
+
+/// The phases each request comes from (specs 01, 02 and 03, Screens).
+fn asks_from(request: &Request, phase: &Phase) -> bool {
+    match request {
+        Request::Acknowledge(_) | Request::Create(_) | Request::Import(_) => {
+            matches!(phase, Phase::Seed(_))
+        }
+        Request::Address => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Status(_),
+                ..
+            }
+        ),
+        Request::Join(_) => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Setup { .. },
+                ..
+            } | Phase::Setup(_)
+        ),
+        Request::Scan => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Setup { .. } | Screen::Status(_),
+                ..
+            } | Phase::Setup(_)
+        ),
+        // Restart is not public; a halt on the seed withholds Wi-Fi (spec 03).
+        Request::Setup => match phase {
+            Phase::Halted { restart, .. } => format!("{restart:?}") != "Withheld",
+            _ => false,
+        },
+    }
+}
+
+fn waits_for_an_address(model: &Model) -> bool {
+    matches!(
+        &model.phase,
+        Phase::Running {
+            screen: Screen::Receive(Receive::Asking { .. })
+                | Screen::Setup {
+                    kept: Kept::Asking { .. },
+                    ..
+                }
+                | Screen::Status(Kept::Asking { .. }),
+            ..
+        }
+    )
+}
+
+/// The UI after the finger is read at `sample`, and the request a tap made, if one did.
+fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestCaseError> {
+    let (touch, tapped) = ui.touch.sampled(&ui.model, sample);
+    if sample.is_none() {
+        prop_assert_eq!(touch, Touch::Up);
+    }
+    prop_assert!(tapped.is_none() || (sample.is_none() && ui.touch != Touch::Up));
+    let Some(target) = tapped else {
+        return Ok((Ui { touch, ..ui }, None));
+    };
+    let before = ui.model.phase.clone();
+    let (model, request) = ui.model.tapped(target, ui.now);
+    let asked = match &request {
+        None => ui.asked,
+        Some(request) => {
+            prop_assert!(asks_from(request, &before), "{request:?} from {before:?}");
+            if *request == Request::Address {
+                let given_up = |since: Time| ui.now.0.saturating_sub(since.0) >= ANSWER_WITHIN;
+                prop_assert!(ui.asked.is_none_or(given_up), "asked again at {:?}", ui.now);
+                Some(ui.now)
+            } else {
+                ui.asked
+            }
+        }
+    };
+    Ok((
+        Ui {
+            model,
+            touch,
+            asked,
+            ..ui
+        },
+        request,
+    ))
+}
+
+fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
+    let address = matches!(answer, Answer::Address(_));
+    let waits = waits_for_an_address(&ui.model);
+    let before = ui.model.clone();
+    let model = ui.model.answered(answer);
+    if address && !waits {
+        prop_assert_eq!(&model, &before, "an address nothing waits for is dropped");
+    }
+    let asked = ui.asked.filter(|_| !address);
+    Ok(Ui { model, asked, ..ui })
+}
+
+fn reported(ui: Ui, report: Report) -> Ui {
+    let model = ui.model.reported(report, ui.now);
+    let asked = ui
+        .asked
+        .filter(|_| matches!(model.phase, Phase::Running { .. }));
+    Ui { model, asked, ..ui }
+}
+
+/// The UI ticked at its time, as the shell ticks it every step.
+fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
+    let model = ui.model.ticked(ui.now);
+    prop_assert_eq!(&model.clone().ticked(ui.now), &model);
+    Ok(Ui { model, ..ui })
+}
+
+fn later(ui: Ui, gap: Duration) -> Ui {
+    let now = Time(ui.now.0 + gap);
+    Ui { now, ..ui }
+}
+
+/// The UI after `input`, and the requests it made.
+fn step(ui: Ui, input: Input) -> Result<(Ui, Vec<Request>), TestCaseError> {
+    let (ui, requests) = match input {
+        Input::Answer(answer) => (answered(ui, answer)?, vec![]),
+        Input::Press(at) => {
+            let (ui, request) = sampled(ui, Some(at))?;
+            (ui, request.into_iter().collect())
+        }
+        Input::Release => {
+            let (ui, request) = sampled(ui, None)?;
+            (ui, request.into_iter().collect())
+        }
+        Input::Report(report) => (reported(ui, report), vec![]),
+        Input::Tap(at) => {
+            let (ui, pressed) = sampled(ui, Some(at))?;
+            let (ui, released) = sampled(ticked(ui)?, None)?;
+            (ui, pressed.into_iter().chain(released).collect())
+        }
+        Input::Wait => (ui, vec![]),
+    };
+    Ok((ticked(ui)?, requests))
+}
+
+fn first(report: Report) -> Ui {
+    Ui {
+        model: Model::new(Network::Mutinynet, report, BOOT),
+        touch: Touch::Up,
+        now: BOOT,
+        asked: None,
+    }
+}
+
+/// The fake node and the UI it backs, the fake's last report, and the time since the image
+/// started.
+struct Backed {
+    fake: Fake,
+    ui: Ui,
+    last: Report,
+    elapsed: Duration,
+}
+
+/// One turn of the UI-only image's loops: the fake reports and answers, then the UI takes the
+/// finger, and the fake takes the requests it makes.
+fn turned(backed: Backed, (gap, input): (Duration, Input)) -> Result<Backed, TestCaseError> {
+    let elapsed = backed.elapsed + gap;
+    let (fake, report, answer) = backed.fake.at(elapsed);
+    let ui = later(backed.ui, gap);
+    let ui = if report == backed.last {
+        ui
+    } else {
+        reported(ui, report.clone())
+    };
+    let ui = match answer {
+        None => ui,
+        Some(answer) => answered(ui, answer)?,
+    };
+    let (ui, requests) = step(ui, input)?;
+    let fake = requests
+        .iter()
+        .fold(fake, |fake, request| fake.asked(request, elapsed));
+    Ok(Backed {
+        fake,
+        ui,
+        last: report,
+        elapsed,
+    })
+}
+
+fn scenario() -> impl Strategy<Value = Scenario> {
+    prop::sample::select(Scenario::ALL.to_vec())
+}
+
+proptest! {
+    #[test]
+    fn behind_any_backer_every_step_keeps_the_screens_rules(
+        report in report(),
+        inputs in prop::collection::vec((gap(), input()), 1..120),
+    ) {
+        inputs.into_iter().try_fold(first(report), |ui, (gap, input)| {
+            step(later(ui, gap), input).map(|(ui, _)| ui)
+        })?;
+    }
+
+    #[test]
+    fn behind_the_fake_node_every_step_keeps_the_screens_rules(
+        scenario in scenario(),
+        touches in prop::collection::vec((gap(), touch()), 1..200),
+    ) {
+        let (fake, report, _) = Fake::new(scenario, BOOT).at(Duration::ZERO);
+        let backed = Backed { fake, ui: first(report.clone()), last: report, elapsed: Duration::ZERO };
+        touches.into_iter().try_fold(backed, turned)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Spec 01, Rendering: one model always gives the same frame, whatever the frame held.
+    #[test]
+    fn every_model_a_sequence_reaches_draws_the_same_frame_over_any_other(
+        report in report(),
+        inputs in prop::collection::vec((gap(), input()), 1..40),
+    ) {
+        let mut shown = Frame::new();
+        inputs.into_iter().try_fold(first(report), |ui, (gap, input)| {
+            let (ui, _) = step(later(ui, gap), input)?;
+            let mut fresh = Frame::new();
+            draw(&ui.model, &mut shown);
+            draw(&ui.model, &mut fresh);
+            prop_assert!(shown.pixels() == fresh.pixels());
+            Ok(ui)
+        })?;
+    }
+}
