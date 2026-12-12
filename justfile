@@ -148,7 +148,7 @@ lint:
 test:
     PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}}
 
-# Run tests matching a name (e.g. just test-one pairs)
+# Run tests matching a name (e.g. just test-one password)
 test-one name:
     PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}} {{name}}
 
