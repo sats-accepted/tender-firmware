@@ -1,7 +1,9 @@
-//! Spec 03, The stored seed and Importing: a seed's entropy and words, the letters typed for a
-//! word, and the value NVS keeps, over arbitrary entropy, letters and bytes.
+//! Spec 03, The stored seed, Where setup sits in the boot and Importing: a seed's entropy and
+//! words, the letters typed for a word, the value NVS keeps, and the requests that change it,
+//! over arbitrary entropy, letters, bytes and requests.
 
 use bip39::{Language, Mnemonic};
+use emlit_seed::slot::{self, Create, Found, Refusal, Store, Storing};
 use emlit_seed::words::{LONGEST, Letter, Letters, OFFERED, Offer, Phrase, Pool, Word};
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, TWELVE, TWENTY_FOUR, Unreadable, VERSION};
 use proptest::prelude::*;
@@ -37,11 +39,66 @@ fn corrupted(value: Vec<u8>) -> impl Strategy<Value = Vec<u8>> {
 }
 
 fn stored() -> impl Strategy<Value = Stored> {
+    stored_of(entropy())
+}
+
+fn stored_of(entropy: impl Strategy<Value = Entropy>) -> impl Strategy<Value = Stored> {
     (
         prop_oneof![Just(Backup::Acknowledged), Just(Backup::Shown)],
-        entropy(),
+        entropy,
     )
         .prop_map(|(backup, entropy)| Stored { backup, entropy })
+}
+
+/// Entropy from two fixed seeds two times in three, so that requests and slots share one.
+fn near() -> impl Strategy<Value = Entropy> {
+    prop_oneof![
+        Just(Entropy::Twelve([0; TWELVE])),
+        Just(Entropy::TwentyFour([0x7f; TWENTY_FOUR])),
+        entropy(),
+    ]
+}
+
+fn slot() -> impl Strategy<Value = Option<Stored>> {
+    prop::option::of(stored_of(near()))
+}
+
+/// A request seed setup makes of the slot; a Create carries the entropy it would draw.
+#[derive(Clone, Debug)]
+enum Request {
+    Create(Entropy),
+    Store(Store),
+}
+
+fn request() -> impl Strategy<Value = Request> {
+    prop_oneof![
+        near().prop_map(Request::Create),
+        near().prop_map(|entropy| Request::Store(Store::Acknowledge(entropy))),
+        near().prop_map(|entropy| Request::Store(Store::Import(entropy))),
+    ]
+}
+
+/// The slot after `request`, as the firmware writes it.
+fn after(slot: Option<Stored>, request: &Request) -> Option<Stored> {
+    match request {
+        Request::Create(drawn) => match slot::create(slot.as_ref()) {
+            Create::Draw => Some(Stored {
+                backup: Backup::Shown,
+                entropy: drawn.clone(),
+            }),
+            Create::Refused | Create::Show(_) => slot,
+        },
+        Request::Store(store) => match slot::store(slot.as_ref(), store) {
+            Storing::Held | Storing::Refused(_) => slot,
+            Storing::Write(written) => Some(written),
+        },
+    }
+}
+
+const fn entropy_of(store: &Store) -> &Entropy {
+    match store {
+        Store::Acknowledge(entropy) | Store::Import(entropy) => entropy,
+    }
 }
 
 /// Letters picked by their place in a to z, each typed if it continues a word of `pool`.
@@ -188,6 +245,109 @@ proptest! {
             if bytes.first().is_some_and(|&found| found != VERSION) {
                 prop_assert!(matches!(error, Unreadable::Version { .. }), "{error:?}");
             }
+        }
+    }
+
+    /// Spec 03: "A stored seed is never replaced or erased by the firmware. The one change it
+    /// takes is its backup going from shown to acknowledged, with the same entropy."
+    #[test]
+    fn a_seed_is_never_replaced(
+        slot in slot(),
+        requests in prop::collection::vec(request(), 1..12),
+    ) {
+        requests.iter().try_fold(slot, |slot, request| {
+            let next = after(slot.clone(), request);
+            match (&slot, &next) {
+                (Some(held), Some(now)) => {
+                    prop_assert_eq!(&held.entropy, &now.entropy);
+                    prop_assert!(held.backup == now.backup || now.backup == Backup::Acknowledged);
+                }
+                (Some(_), None) => prop_assert!(false, "{slot:?} erased by {request:?}"),
+                (None, _) => {}
+            }
+            Ok(next)
+        })?;
+    }
+
+    #[test]
+    fn a_store_writes_only_its_own_seed_acknowledged_and_restarts_only_on_it(
+        slot in slot(),
+        store in near().prop_flat_map(|entropy| prop_oneof![
+            Just(Store::Acknowledge(entropy.clone())),
+            Just(Store::Import(entropy)),
+        ]),
+    ) {
+        let acknowledged = Stored { backup: Backup::Acknowledged, entropy: entropy_of(&store).clone() };
+        match slot::store(slot.as_ref(), &store) {
+            Storing::Held => prop_assert_eq!(slot, Some(acknowledged)),
+            Storing::Refused(Refusal::Absent) => {
+                prop_assert!(slot.is_none() && matches!(store, Store::Acknowledge(_)));
+            }
+            Storing::Refused(Refusal::Differs) => {
+                let shown = Stored { backup: Backup::Shown, entropy: acknowledged.entropy.clone() };
+                let writable = matches!(store, Store::Acknowledge(_)) && slot.as_ref() == Some(&shown);
+                prop_assert!(!writable && slot.is_some_and(|held| held != acknowledged));
+            }
+            Storing::Write(written) => {
+                prop_assert_eq!(&written, &acknowledged);
+                match store {
+                    Store::Acknowledge(entropy) => prop_assert_eq!(
+                        slot,
+                        Some(Stored { backup: Backup::Shown, entropy })
+                    ),
+                    Store::Import(_) => prop_assert_eq!(slot, None),
+                }
+            }
+        }
+    }
+
+    /// Spec 03: a request "finds the slot as setup left it, or as an earlier request it gave up
+    /// on left it", and a store then restarts as if it had stored.
+    #[test]
+    fn a_request_retried_over_what_it_left_does_as_it_did_and_writes_nothing_more(
+        slot in slot(),
+        request in request(),
+    ) {
+        let left = after(slot.clone(), &request);
+        prop_assert_eq!(after(left.clone(), &request), left.clone());
+        match &request {
+            Request::Create(drawn) => match (slot::create(slot.as_ref()), slot::create(left.as_ref())) {
+                (Create::Draw, again) => prop_assert_eq!(again, Create::Show(drawn.clone())),
+                (first, again) => prop_assert_eq!(first, again),
+            },
+            Request::Store(store) => match slot::store(slot.as_ref(), store) {
+                Storing::Held | Storing::Write(_) => {
+                    prop_assert_eq!(slot::store(left.as_ref(), store), Storing::Held);
+                }
+                refused @ Storing::Refused(_) => {
+                    prop_assert_eq!(slot::store(left.as_ref(), store), refused);
+                }
+            },
+        }
+    }
+
+    #[test]
+    fn create_draws_only_into_an_empty_slot_and_shows_only_a_shown_seed(slot in slot()) {
+        match (slot::create(slot.as_ref()), slot) {
+            (Create::Draw, None)
+            | (Create::Refused, Some(Stored { backup: Backup::Acknowledged, .. })) => {}
+            (Create::Show(shown), Some(Stored { backup: Backup::Shown, entropy })) => {
+                prop_assert_eq!(shown, entropy);
+            }
+            (create, slot) => prop_assert!(false, "{create:?} over {slot:?}"),
+        }
+    }
+
+    #[test]
+    fn the_boot_finds_each_slot_by_its_backup(slot in slot()) {
+        let found = Found::from(slot.clone());
+        match (found, slot) {
+            (Found::Absent, None) => {}
+            (Found::Acknowledged(found), Some(Stored { backup: Backup::Acknowledged, entropy }))
+            | (Found::Shown(found), Some(Stored { backup: Backup::Shown, entropy })) => {
+                prop_assert_eq!(found, entropy);
+            }
+            (found, slot) => prop_assert!(false, "{found:?} from {slot:?}"),
         }
     }
 }

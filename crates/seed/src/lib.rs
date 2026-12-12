@@ -1,5 +1,6 @@
 //! Spec 03, The stored seed: a seed's entropy and the one value NVS keeps it in.
 
+pub mod slot;
 pub mod words;
 
 use core::fmt;

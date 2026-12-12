@@ -14,6 +14,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::{Deadline, Next, Phase, Reset};
 use emlit_seed::Entropy;
+use emlit_seed::slot::Found;
 use emlit_ui::{
     Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report,
     Request, Step, chain,
@@ -218,28 +219,19 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     }))
 }
 
-/// What the boot found in the seed's slot, as spec 03's Where setup sits in the boot chooses.
-enum Found {
-    Absent,
-    Acknowledged(node::Provision),
-    Shown(Entropy),
-}
-
-fn found(seed: Option<emlit_seed::Stored>) -> Result<Found, Error> {
-    let Some(seed) = seed else {
-        return Ok(Found::Absent);
-    };
-    log::info!(
-        "seed: {} words, backup {:?}",
-        seed.entropy.words(),
-        seed.backup
-    );
-    match seed.backup {
-        emlit_seed::Backup::Acknowledged => node::Provision::new(&seed.entropy)
-            .map(Found::Acknowledged)
-            .map_err(Error::Provision),
-        emlit_seed::Backup::Shown => Ok(Found::Shown(seed.entropy)),
+/// The seed NVS holds, the node provisioned from it once its backup is acknowledged (spec 03).
+fn found(namespace: &EspNvs<NvsDefault>) -> Result<Found<node::Provision>, Error> {
+    let seed = seed::read(namespace).map_err(Error::Seed)?;
+    if let Some(seed) = &seed {
+        log::info!(
+            "seed: {} words, backup {:?}",
+            seed.entropy.words(),
+            seed.backup
+        );
     }
+    Found::from(seed)
+        .try_map(|entropy| node::Provision::new(&entropy))
+        .map_err(Error::Provision)
 }
 
 /// Marks `kept` as joined in NVS, and in memory once stored, if it was not (spec 02).
@@ -600,8 +592,7 @@ fn bring_up(
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
-    let seed = seed::read(&namespace).map_err(Error::Seed)?;
-    let found = found(seed)?;
+    let found = found(&namespace)?;
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
         Err(error) => {

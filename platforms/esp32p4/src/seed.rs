@@ -4,6 +4,7 @@
 use core::ffi::CStr;
 
 use emlit_esp32p4::ui::{Backer, Stopped};
+use emlit_seed::slot::{self, Create, Refusal, Store, Storing};
 use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use emlit_ui::{Answer, Elsewhere, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request, chain};
@@ -59,12 +60,12 @@ pub fn wait(
         };
         let answer = match request {
             Request::Acknowledge(entropy) => {
-                Answer::Acknowledge(store(namespace, entropy, Over::Shown, &zero))
+                Answer::Acknowledge(store(namespace, &Store::Acknowledge(entropy), &zero))
             }
             Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::SeedSetup))),
             Request::Create(count) => Answer::Create(create(namespace, count)),
             Request::Import(entropy) => {
-                Answer::Import(store(namespace, entropy, Over::Empty, &zero))
+                Answer::Import(store(namespace, &Store::Import(entropy), &zero))
             }
             Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
             Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
@@ -80,25 +81,24 @@ pub fn wait(
 /// backup shown, and answers with it; a slot already holding a shown seed answers with that one,
 /// whatever `count`, as the next boot would show it.
 fn create(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCreate> {
-    match read(namespace) {
-        Err(error) => {
-            return Err(NoCreate::Read {
-                reason: chain(&error),
-            });
-        }
-        Ok(Some(Stored {
-            backup: Backup::Shown,
-            entropy,
-        })) => {
-            log::info!("a seed is already stored with its backup shown; showing it");
-            return Ok(entropy);
-        }
-        Ok(Some(_)) => {
+    let held = read(namespace).map_err(|error| NoCreate::Read {
+        reason: chain(&error),
+    })?;
+    match slot::create(held.as_ref()) {
+        Create::Draw => generate(namespace, count),
+        Create::Refused => {
             log::warn!("refusing to create a seed over another");
-            return Err(NoCreate::Stored);
+            Err(NoCreate::Stored)
         }
-        Ok(None) => {}
+        Create::Show(entropy) => {
+            log::info!("a seed is already stored with its backup shown; showing it");
+            Ok(entropy)
+        }
     }
+}
+
+/// Draws and stores a seed of `count` words, its backup shown, once the RNG's source reads on.
+fn generate(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCreate> {
     entropy::check().map_err(|off| NoCreate::Off {
         reason: off.to_string(),
     })?;
@@ -132,27 +132,12 @@ fn draw<const N: usize>() -> [u8; N] {
     bytes
 }
 
-/// What the slot must hold for a store to write: nothing for an import, the same entropy with
-/// its backup shown for an acknowledgement.
-#[derive(Clone, Copy)]
-enum Over {
-    Empty,
-    Shown,
-}
-
-/// Zeroes the restart count, stores `entropy` with its backup acknowledged, and restarts;
-/// returns only why it could not. A slot already holding the acknowledged seed is not written
-/// again; one holding anything but what `over` names refuses.
+/// Zeroes the restart count, writes what `store` asks of the slot and restarts, or says why not.
 fn store(
     namespace: &EspNvs<NvsDefault>,
-    entropy: Entropy,
-    over: Over,
+    store: &Store,
     zero: impl Fn() -> Result<(), EspError>,
 ) -> NoStore {
-    let stored = Stored {
-        backup: Backup::Acknowledged,
-        entropy,
-    };
     let held = match read(namespace) {
         Ok(held) => held,
         Err(error) => {
@@ -161,32 +146,27 @@ fn store(
             };
         }
     };
-    let write = match (held, over) {
-        (Some(held), _) if held == stored => false,
-        (None, Over::Empty) => true,
-        (Some(held), Over::Shown)
-            if held.backup == Backup::Shown && held.entropy == stored.entropy =>
-        {
-            true
-        }
-        (None, Over::Shown) => {
+    let write = match slot::store(held.as_ref(), store) {
+        Storing::Held => None,
+        Storing::Refused(Refusal::Absent) => {
             log::warn!("refusing to acknowledge a backup: no seed is stored");
             return NoStore::Absent;
         }
-        (Some(_), Over::Empty | Over::Shown) => {
+        Storing::Refused(Refusal::Differs) => {
             log::warn!("refusing to store a seed over another");
             return NoStore::Differs;
         }
+        Storing::Write(stored) => Some(stored),
     };
     let written = zero()
         .map_err(|error| NoStore::Count {
             reason: error.to_string(),
         })
         .and_then(|()| {
-            if !write {
+            let Some(stored) = write else {
                 log::info!("the seed is already stored acknowledged; restarting");
                 return Ok(());
-            }
+            };
             log::info!(
                 "storing a seed of {} words, backup acknowledged, then restarting",
                 stored.entropy.words()
