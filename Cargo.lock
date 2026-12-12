@@ -839,6 +839,7 @@ dependencies = [
  "esp-idf-svc",
  "ft6x36",
  "ldk-node",
+ "lightning",
  "log",
  "mipidsi",
  "ring",

@@ -53,8 +53,8 @@ steps for the maintainer: the recipe to run and the output to expect.
 gate. LDK and ldk-node come from forks that `Cargo.toml` pins by rev, never by
 branch, as the forks' branches move for their other users. To change a fork,
 push to it and move the rev. ldk-node's own `Cargo.toml` pins LDK's rev, so
-moving LDK moves ldk-node too. Use `nix develop -c "command"` if not already in
-the dev shell.
+moving LDK moves ldk-node too, and the firmware's `lightning` entry with it.
+Use `nix develop -c "command"` if not already in the dev shell.
 Use the recipes for everything that is or should be one: building, checking,
 testing, linting, flashing, monitoring. They are the single source of truth for
 targets, features and flags, and remembered invocations go stale, so DO NOT run

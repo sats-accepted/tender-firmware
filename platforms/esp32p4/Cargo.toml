@@ -44,6 +44,8 @@ emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
 ft6x36 = { version = "0.6", default-features = false }
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "734a590ec299778aab664c086106ae9f5b2bed6b", default-features = false, features = ["chain-electrum", "storage-vss"] }
+# Unused in code: its feature drops the graph's cache-line alignment (spec 00). The rev must be ldk-node's.
+lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "42988817f56e3d3a92c4fae57fbd848c09196c4c", default-features = false, features = ["compact-graph"] }
 log = "0.4"
 mipidsi = "0.10"
 # ldk-node's TLS needs ring's RNG, which ring trusts on ESP-IDF only behind this feature.

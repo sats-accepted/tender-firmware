@@ -35,7 +35,7 @@ upstream, the base that branch `wallet-0.3` of
 https://github.com/amackillop/ldk-server builds on (Evidence)) that lets the
 caller size the graph, boxes those messages and the node announcement, and
 drops the x86-64 cache-line alignment of the graph's entries under a
-`compact-graph` feature.
+`compact-graph` feature, which the firmware turns on.
 The graph is then 8 MB empty on the board. The fork also counts
 lightning-net-tokio's connections with a mutex on targets without 64-bit
 atomics, such as the board's.
@@ -49,8 +49,9 @@ have to be found and ported by hand; a fork with a few patches takes them by
 rebase, as the rust-lightning fork does. Plain LDK would give one TLS stack
 instead of two, no tokio and a smaller image. How much smaller is not
 measured: LDK's `lightning` crate is 4.8 MB of ldk-node's image, and a
-plain-LDK node would link most of it too, as the routing-only firmware uses
-little of it (inferred). Emlit builds ldk-node from a fork (branch
+plain-LDK node would link most of it too, as the routing-only firmware on
+LDK 0.3-rc3, before 67fc4ca, linked little of it (inferred). Emlit builds
+ldk-node from a fork (branch
 `emlit-call-timeout` of https://github.com/amackillop/ldk-node, on that LDK)
 that lets the caller size the graph and set the RGS download timeout, numbers
 VssStore's writes with a mutex on targets without 64-bit atomics, and ends each
