@@ -5,13 +5,16 @@
 use core::time::Duration;
 
 use emlit_seed::Entropy;
-use emlit_ui::{
-    Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Joining, Kept, Model, Network,
-    NoAddress, NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request,
-    Restart, Sats, Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
-};
 use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
+
+use crate::model::Restart;
+use crate::setup::Joining;
+use crate::{
+    Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Network, NoAddress,
+    NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request, Sats,
+    Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
+};
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
@@ -210,7 +213,6 @@ fn gap() -> impl Strategy<Value = Duration> {
     ]
 }
 
-/// The shell's side of the UI: the model, the finger and the time.
 #[derive(Clone, Debug)]
 struct Ui {
     model: Model,

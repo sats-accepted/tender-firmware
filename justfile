@@ -152,7 +152,7 @@ test:
 test-one name:
     PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}} {{name}}
 
-# Run the host tests with the property tests on a random seed, cases each; failures save a replayed <test>.proptest-regressions
+# Run the host tests with the property tests on a random seed, cases each; failures save a replayed <test>.proptest-regressions, or proptest-regressions/<module>.txt for a test in src
 test-explore cases="4096":
     env -u PROPTEST_RNG_SEED PROPTEST_CASES={{quote(cases)}} cargo test {{host}}
 
