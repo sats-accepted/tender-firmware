@@ -203,14 +203,18 @@ fn gap() -> impl Strategy<Value = Duration> {
     ]
 }
 
-/// The shell's side of the UI: the model, the finger, the time, and when an address request
-/// went out that no address answer has followed, if one did.
+/// The shell's side of the UI: the model, the finger and the time.
 #[derive(Clone, Debug)]
 struct Ui {
     model: Model,
     touch: Touch,
     now: Time,
+    /// When an address request went out that no address answer, nor any report that leaves
+    /// the running phase, has followed.
     asked: Option<Time>,
+    /// When a request for setup went out that no setup answer, nor any report but a halt off the
+    /// seed, has followed.
+    setup: Option<Time>,
 }
 
 /// The phases each request comes from (specs 01, 02 and 03, Screens).
@@ -277,16 +281,25 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
     };
     let before = ui.model.phase.clone();
     let (model, request) = ui.model.tapped(target, ui.now);
-    let asked = match &request {
-        None => ui.asked,
+    let given_up = |since: Time| ui.now.0.saturating_sub(since.0) >= ANSWER_WITHIN;
+    let (asked, setup) = match &request {
+        None => (ui.asked, ui.setup),
         Some(request) => {
             prop_assert!(asks_from(request, &before), "{request:?} from {before:?}");
-            if *request == Request::Address {
-                let given_up = |since: Time| ui.now.0.saturating_sub(since.0) >= ANSWER_WITHIN;
-                prop_assert!(ui.asked.is_none_or(given_up), "asked again at {:?}", ui.now);
-                Some(ui.now)
-            } else {
-                ui.asked
+            match request {
+                Request::Address => {
+                    prop_assert!(ui.asked.is_none_or(given_up), "asked again at {:?}", ui.now);
+                    (Some(ui.now), ui.setup)
+                }
+                Request::Setup => {
+                    prop_assert!(ui.setup.is_none_or(given_up), "setup again at {:?}", ui.now);
+                    (ui.asked, Some(ui.now))
+                }
+                Request::Acknowledge(_)
+                | Request::Create(_)
+                | Request::Import(_)
+                | Request::Join(_)
+                | Request::Scan => (ui.asked, ui.setup),
             }
         }
     };
@@ -295,6 +308,7 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
             model,
             touch,
             asked,
+            setup,
             ..ui
         },
         request,
@@ -303,6 +317,7 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
 
 fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     let address = matches!(answer, Answer::Address(_));
+    let setup = ui.setup.filter(|_| !matches!(answer, Answer::Setup(_)));
     let waits = waits_for_an_address(&ui.model);
     let before = ui.model.clone();
     let model = ui.model.answered(answer);
@@ -310,15 +325,34 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
         prop_assert_eq!(&model, &before, "an address nothing waits for is dropped");
     }
     let asked = ui.asked.filter(|_| !address);
-    Ok(Ui { model, asked, ..ui })
+    Ok(Ui {
+        model,
+        asked,
+        setup,
+        ..ui
+    })
 }
 
 fn reported(ui: Ui, report: Report) -> Ui {
+    let setup = ui.setup.filter(|_| {
+        matches!(
+            report,
+            Report::Halted {
+                on: Halt::Other,
+                ..
+            }
+        )
+    });
     let model = ui.model.reported(report, ui.now);
     let asked = ui
         .asked
         .filter(|_| matches!(model.phase, Phase::Running { .. }));
-    Ui { model, asked, ..ui }
+    Ui {
+        model,
+        asked,
+        setup,
+        ..ui
+    }
 }
 
 fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
@@ -360,6 +394,7 @@ fn first(report: Report) -> Ui {
         touch: Touch::Up,
         now: BOOT,
         asked: None,
+        setup: None,
     }
 }
 
