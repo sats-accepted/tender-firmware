@@ -392,23 +392,23 @@ impl Seed {
         (seed, None)
     }
 
-    /// The seed screens once `answer` comes (spec 03, Generating and Importing).
-    pub(crate) fn took(self, answer: Answer) -> Self {
+    /// The seed screens once `answer` comes at `now` (spec 03, Generating and Importing).
+    pub(crate) fn took(self, answer: Answer, now: Time) -> Self {
         match (answer, self) {
             (
                 Answer::Acknowledge(error),
                 Self::Storing(Storing {
                     before: before @ Before::Backup(_),
-                    state: Stored::Asking { .. },
+                    state: Stored::Asking { since, .. },
                 }),
             )
             | (
                 Answer::Import(error),
                 Self::Storing(Storing {
                     before: before @ Before::Review(_),
-                    state: Stored::Asking { .. },
+                    state: Stored::Asking { since, .. },
                 }),
-            ) => Self::Storing(Storing {
+            ) if waiting(since, now) => Self::Storing(Storing {
                 before,
                 state: Stored::Failed { error },
             }),
@@ -941,7 +941,7 @@ mod tests {
     fn a_refused_import_says_why_and_back_returns_to_review() {
         let (storing, _) =
             restored(ZEROS_12, Button::TwelveWords).tapped(Button::Import.into(), NOW);
-        let failed = storing.took(Answer::Import(NoStore::Differs));
+        let failed = storing.took(Answer::Import(NoStore::Differs), NOW);
         assert_eq!(failed.bar(), Bar::one(Button::Back));
         assert_eq!(
             texts(&tap(failed, Button::Back.into())),
@@ -975,13 +975,15 @@ mod tests {
             tap(Seed::Start(None), Button::Create.into()).tapped(Button::TwelveWords.into(), NOW);
         let created = Entropy::Twelve([0; 16]);
         assert_eq!(
-            creating.clone().took(Answer::Create(Ok(created.clone()))),
+            creating
+                .clone()
+                .took(Answer::Create(Ok(created.clone())), NOW),
             Seed::Backup(Backup::new(created))
         );
         let off = NoCreate::Off {
             reason: "Timer reads 0".to_owned(),
         };
-        let refused = creating.took(Answer::Create(Err(off.clone())));
+        let refused = creating.took(Answer::Create(Err(off.clone())), NOW);
         assert_eq!(refused, Seed::Start(Some(Uncreated::Refused(off))));
         assert_eq!(refused.bar(), Bar::two(Button::Create, Button::Restore));
     }
@@ -997,14 +999,14 @@ mod tests {
             .tapped(Button::Import.into(), NOW)
             .0;
         assert_eq!(
-            importing.took(Answer::Create(Ok(created.clone()))),
+            importing.took(Answer::Create(Ok(created.clone())), NOW),
             Seed::Backup(Backup::new(created))
         );
         let off = NoCreate::Off {
             reason: "Timer reads 0".to_owned(),
         };
         assert_eq!(
-            unanswered.took(Answer::Create(Err(off.clone()))),
+            unanswered.took(Answer::Create(Err(off.clone())), NOW),
             Seed::Start(Some(Uncreated::Refused(off)))
         );
     }
@@ -1039,7 +1041,7 @@ mod tests {
         assert_eq!(
             storing
                 .clone()
-                .took(Answer::Create(Ok(Entropy::TwentyFour([0; 32])))),
+                .took(Answer::Create(Ok(Entropy::TwentyFour([0; 32]))), NOW),
             storing
         );
     }
@@ -1117,10 +1119,10 @@ mod tests {
         let backup = Seed::Backup(Backup::new(Entropy::Twelve([0; 16])));
         let (storing, _) = backup.clone().tapped(Button::Written.into(), NOW);
         assert_eq!(
-            storing.clone().took(Answer::Import(NoStore::Differs)),
+            storing.clone().took(Answer::Import(NoStore::Differs), NOW),
             storing
         );
-        let failed = storing.took(Answer::Acknowledge(NoStore::Absent));
+        let failed = storing.took(Answer::Acknowledge(NoStore::Absent), NOW);
         assert_eq!(failed.bar(), Bar::one(Button::Back));
         assert_eq!(tap(failed, Button::Back.into()), backup);
     }

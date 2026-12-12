@@ -385,9 +385,9 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
 fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     let address = matches!(answer, Answer::Address(_));
     let setup = ui.setup.filter(|_| !matches!(answer, Answer::Setup(_)));
-    let takes = takes(&answer, &ui.model);
     let before = ui.model.clone();
-    let model = ui.model.answered(answer);
+    let takes = takes(&answer, &before.clone().ticked(ui.now));
+    let model = ui.model.answered(answer, ui.now);
     if !takes {
         prop_assert_eq!(&model, &before, "an answer nothing waits for is dropped");
     }

@@ -154,9 +154,12 @@ pub fn samples() -> [Sample; 43] {
         named("setup-restarting", model(Phase::Setup(joined()))),
         named(
             "setup-not-stored",
-            model(Phase::Setup(joined().refused(NoJoin::Store {
-                reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
-            }))),
+            model(Phase::Setup(joined().refused(
+                NoJoin::Store {
+                    reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+                },
+                NOW,
+            ))),
         ),
         named("setup-by-hand", by_hand()),
         named(
@@ -171,13 +174,14 @@ pub fn samples() -> [Sample; 43] {
         ),
         named(
             "seed-create-refused",
-            restoring(&[Button::Create, Button::TwelveWords], &[]).answered(Answer::Create(Err(
-                NoCreate::Off {
+            restoring(&[Button::Create, Button::TwelveWords], &[]).answered(
+                Answer::Create(Err(NoCreate::Off {
                     reason: "the RNG's SAR ADC entropy source is off: Sar1Digital reads 0, Timer \
                              reads 0"
                         .to_owned(),
-                },
-            ))),
+                })),
+                NOW,
+            ),
         ),
         named("seed-count", restoring(&[Button::Restore], &[])),
         named("seed-word", restoring(&TWELVE, &[letters("ab")])),
@@ -213,6 +217,7 @@ pub fn samples() -> [Sample; 43] {
                 Answer::Import(NoStore::Write {
                     reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
                 }),
+                NOW,
             ),
         ),
         named("seed-backup", backup(Entropy::Twelve([0; 16]))),
@@ -314,7 +319,7 @@ fn by_hand() -> Model {
         },
     };
     let (asking, _) = status.tapped(Button::Wifi, NOW);
-    asking.answered(Answer::Scan(Ok(access_points())))
+    asking.answered(Answer::Scan(Ok(access_points())), NOW)
 }
 
 /// The password screen of the sample scan's first row, `text` typed and then `keys`.

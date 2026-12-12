@@ -558,7 +558,7 @@ mod tests {
         let fake = request.map_or(fake.clone(), |request| fake.asked(&request, asked));
         let (_, report, answer) = fake.at(elapsed);
         let model = model.reported(report, now(elapsed));
-        let model = answer.map_or(model.clone(), |answer| model.answered(answer));
+        let model = answer.map_or(model.clone(), |answer| model.answered(answer, now(elapsed)));
         let mut frame = Frame::new();
         draw(&model, &mut frame);
         frame

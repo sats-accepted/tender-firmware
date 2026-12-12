@@ -360,11 +360,11 @@ impl Setup {
         (Self { networks, view }, request)
     }
 
-    /// Setup once `answer` comes: a join's refusal or a scan, each shown if waited for.
-    pub(crate) fn took(self, answer: Answer) -> Self {
+    /// Setup once `answer` comes at `now`: a join's refusal or a scan, each shown if waited for.
+    pub(crate) fn took(self, answer: Answer, now: Time) -> Self {
         match answer {
-            Answer::Join(error) => self.refused(error),
-            Answer::Scan(scan) => self.answered(scan),
+            Answer::Join(error) => self.refused(error, now),
+            Answer::Scan(scan) => self.answered(scan, now),
             Answer::Acknowledge(_)
             | Answer::Address(_)
             | Answer::Create(_)
@@ -373,19 +373,21 @@ impl Setup {
         }
     }
 
-    /// Setup once a scan is answered: shown if one is waited for, else unchanged.
-    pub(crate) fn answered(self, scan: Result<Scan, NoScan>) -> Self {
+    /// Setup once a scan is answered at `now`: shown if one is waited for then, else unchanged.
+    pub(crate) fn answered(self, scan: Result<Scan, NoScan>, now: Time) -> Self {
         let networks = match self.networks {
-            Networks::Asking { .. } => scan.into(),
+            Networks::Asking { since, .. } if waiting(since, now) => scan.into(),
             networks => networks,
         };
         Self { networks, ..self }
     }
 
-    /// Setup once a join is refused: shown if Join waits, else unchanged.
-    pub(crate) fn refused(self, error: NoJoin) -> Self {
+    /// Setup once a join is refused at `now`: shown if Join waits then, else unchanged.
+    pub(crate) fn refused(self, error: NoJoin, now: Time) -> Self {
         let view = match self.view {
-            View::Joining(Joining::Asking { .. }) => View::Joining(Joining::Failed { error }),
+            View::Joining(Joining::Asking { since, .. }) if waiting(since, now) => {
+                View::Joining(Joining::Failed { error })
+            }
             view => view,
         };
         Self { view, ..self }
@@ -772,15 +774,16 @@ mod tests {
     fn a_scan_unanswered_for_15_s_is_given_up_on() {
         let (asking, _) = found(1).tapped(Button::Scan.into(), START);
         let late = Time(ANSWER_WITHIN);
+        assert_eq!(asking.clone().answered(Ok(Scan::default()), late), asking);
         assert_eq!(asking.ticked(late).networks, Networks::Unanswered);
     }
 
     #[test]
     fn only_a_waiting_scan_takes_an_answer() {
         let shown = found(1);
-        assert_eq!(shown.clone().answered(Ok(Scan::default())), shown);
+        assert_eq!(shown.clone().answered(Ok(Scan::default()), START), shown);
         let (asking, _) = shown.tapped(Button::Scan.into(), START);
-        assert_eq!(asking.answered(Ok(Scan::default())), found(0));
+        assert_eq!(asking.answered(Ok(Scan::default()), START), found(0));
     }
 
     fn tap(setup: Setup, target: Target) -> Setup {
@@ -868,7 +871,9 @@ mod tests {
         let error = NoJoin::Store {
             reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
         };
-        let refused = joining.clone().refused(error.clone());
+        let late = joining.clone().refused(error.clone(), Time(ANSWER_WITHIN));
+        assert_eq!(late, joining);
+        let refused = joining.clone().refused(error.clone(), START);
         assert_eq!(view(&refused), &View::Joining(Joining::Failed { error }));
         assert_eq!(refused.bar(Opened::Boot), Bar::one(Button::Networks));
         assert!(matches!(

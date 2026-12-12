@@ -33,7 +33,9 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::Setup,
                 ),
             ) => model,
-            (model, Some(Request::Address)) => model.answered(Answer::Address(sample_address())),
+            (model, Some(Request::Address)) => {
+                model.answered(Answer::Address(sample_address()), Time(Duration::ZERO))
+            }
         },
     }
 }

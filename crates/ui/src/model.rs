@@ -84,19 +84,20 @@ impl Model {
         (Self { network, phase }, request)
     }
 
-    /// The model once the backer answers: an address shown if the receive screen is waiting
-    /// for it, else kept for its next visit; setup's and seed setup's answers shown where they
-    /// wait. An answer nothing asked for changes nothing.
+    /// The model once the backer answers at `now`: an address shown if the receive screen is
+    /// waiting for it, else kept for its next visit; setup's and seed setup's answers shown where
+    /// they wait, until [`ANSWER_WITHIN`] after the request. Any other answer changes nothing, but
+    /// a seed or a refusal to create still shows after the give-up (spec 03, Generating).
     #[must_use]
-    pub fn answered(self, answer: Answer) -> Self {
+    pub fn answered(self, answer: Answer, now: Time) -> Self {
         let phase = match (answer, self.phase) {
             (
                 Answer::Setup(error),
                 Phase::Halted {
                     error: halt,
-                    restart: Restart::Asked(Joining::Asking { .. }),
+                    restart: Restart::Asked(Joining::Asking { since, .. }),
                 },
-            ) => Phase::Halted {
+            ) if waiting(since, now) => Phase::Halted {
                 error: halt,
                 restart: Restart::Asked(Joining::Failed { error }),
             },
@@ -110,10 +111,10 @@ impl Model {
             ) => Phase::Running {
                 age,
                 readings,
-                screen: screen.answered(answer),
+                screen: screen.answered(answer, now),
             },
-            (answer, Phase::Seed(seed)) => Phase::Seed(seed.took(answer)),
-            (answer, Phase::Setup(setup)) => Phase::Setup(setup.took(answer)),
+            (answer, Phase::Seed(seed)) => Phase::Seed(seed.took(answer, now)),
+            (answer, Phase::Setup(setup)) => Phase::Setup(setup.took(answer, now)),
             (_, phase) => phase,
         };
         Self { phase, ..self }
@@ -292,29 +293,33 @@ pub enum Screen {
 }
 
 impl Screen {
-    /// The screen once an address request is answered: shown if the receive screen waits for
-    /// it, kept if the status screen does.
-    fn answered(self, answer: Answer) -> Self {
+    /// The screen once an address request is answered at `now`: shown if the receive screen
+    /// waits for it then, kept if the status screen does.
+    fn answered(self, answer: Answer, now: Time) -> Self {
         match (answer, self) {
-            (Answer::Address(address), Self::Receive(Receive::Asking { .. })) => {
+            (Answer::Address(address), Self::Receive(Receive::Asking { since, .. }))
+                if waiting(since, now) =>
+            {
                 Self::Receive(address.into())
             }
             (
                 Answer::Address(address),
                 Self::Setup {
                     setup,
-                    kept: Kept::Asking { .. },
+                    kept: Kept::Asking { since },
                 },
-            ) => Self::Setup {
+            ) if waiting(since, now) => Self::Setup {
                 setup,
                 kept: address.map_or(Kept::Nothing, Kept::Address),
             },
-            (Answer::Address(address), Self::Status(Kept::Asking { .. })) => {
+            (Answer::Address(address), Self::Status(Kept::Asking { since }))
+                if waiting(since, now) =>
+            {
                 Self::Status(address.map_or(Kept::Nothing, Kept::Address))
             }
             (answer @ (Answer::Join(_) | Answer::Scan(_)), Self::Setup { setup, kept }) => {
                 Self::Setup {
-                    setup: setup.took(answer),
+                    setup: setup.took(answer, now),
                     kept,
                 }
             }
@@ -571,8 +576,8 @@ mod tests {
     fn the_receive_screen_shows_the_answer_it_waits_for() {
         let [_, _, _, _, _, receive, failed_screen, ..] = samples().map(|sample| sample.model);
         let (asking, _) = status().tapped(Button::Receive, NOW);
-        assert_eq!(asking.clone().answered(answered()), receive);
-        let failure = asking.answered(failed());
+        assert_eq!(asking.clone().answered(answered(), NOW), receive);
+        let failure = asking.answered(failed(), NOW);
         assert!(matches!(
             failure.phase,
             Phase::Running {
@@ -586,8 +591,10 @@ mod tests {
     #[test]
     fn a_later_visit_shows_the_handed_out_address_without_asking() {
         let (shown, _) = status().tapped(Button::Receive, NOW);
-        let (revisited, requests) =
-            taps(shown.answered(answered()), &[Button::Back, Button::Receive]);
+        let (revisited, requests) = taps(
+            shown.answered(answered(), NOW),
+            &[Button::Back, Button::Receive],
+        );
         assert_eq!(requests, []);
         assert_eq!(revisited, samples()[5].model);
     }
@@ -608,7 +615,7 @@ mod tests {
     #[test]
     fn an_answer_after_back_is_shown_on_the_next_visit() {
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
-        let (back, requests) = away.answered(answered()).tapped(Button::Receive, NOW);
+        let (back, requests) = away.answered(answered(), NOW).tapped(Button::Receive, NOW);
         assert_eq!(requests, None);
         assert_eq!(back, samples()[5].model);
     }
@@ -616,10 +623,13 @@ mod tests {
     #[test]
     fn after_a_failure_the_next_visit_asks_again() {
         let (shown, _) = status().tapped(Button::Receive, NOW);
-        let (_, requests) = taps(shown.answered(failed()), &[Button::Back, Button::Receive]);
+        let (_, requests) = taps(
+            shown.answered(failed(), NOW),
+            &[Button::Back, Button::Receive],
+        );
         assert_eq!(requests, [Request::Address]);
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
-        let (_, request) = away.answered(failed()).tapped(Button::Receive, NOW);
+        let (_, request) = away.answered(failed(), NOW).tapped(Button::Receive, NOW);
         assert_eq!(request, Some(Request::Address));
     }
 
@@ -636,6 +646,28 @@ mod tests {
             }
         ));
         assert_eq!(asking.ticked(Time(NOW.0 + ANSWER_WITHIN)), unanswered);
+    }
+
+    #[test]
+    fn an_answer_15_s_after_its_request_is_dropped_with_no_tick_between() {
+        let late = Time(NOW.0 + ANSWER_WITHIN);
+        let in_time = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
+        let (asking, _) = status().tapped(Button::Receive, NOW);
+        assert_eq!(asking.clone().answered(answered(), late), asking);
+        assert_eq!(asking.answered(answered(), in_time), samples()[5].model);
+        let [_, _, _, _, halted, ..] = samples().map(|sample| sample.model);
+        let (asking, _) = halted.tapped(Button::Wifi, NOW);
+        let refusal = || Answer::Setup(NoJoin::Showing);
+        assert_eq!(asking.clone().answered(refusal(), late), asking);
+        assert!(matches!(
+            asking.answered(refusal(), in_time).phase,
+            Phase::Halted {
+                restart: Restart::Asked(Joining::Failed {
+                    error: NoJoin::Showing
+                }),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -663,7 +695,7 @@ mod tests {
                         ..
                     }
                 ))
-                .all(|model| model.clone().answered(answered()) == model)
+                .all(|model| model.clone().answered(answered(), NOW) == model)
         );
     }
 
@@ -741,7 +773,7 @@ mod tests {
         let error = NoJoin::Store {
             reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
         };
-        let refused = asking.answered(Answer::Setup(error.clone()));
+        let refused = asking.answered(Answer::Setup(error.clone()), NOW);
         assert!(matches!(
             refused.phase,
             Phase::Halted {

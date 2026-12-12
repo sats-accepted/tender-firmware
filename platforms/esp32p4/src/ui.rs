@@ -223,7 +223,10 @@ pub fn run(
             (Some(model), None) => model,
             (Some(model), Some(report)) => model.reported(report, now),
         };
-        let current = ui.answers.try_iter().fold(current, Model::answered);
+        let current = ui
+            .answers
+            .try_iter()
+            .fold(current, |model, answer| model.answered(answer, now));
         let (current, request) = match &mut finger {
             None => (current, None),
             Some(finger) => finger.read(current, now),
@@ -235,7 +238,7 @@ pub fn run(
                 Err(error) => {
                     let unsent = unsent(&error);
                     let (TrySendError::Disconnected(request) | TrySendError::Full(request)) = error;
-                    current.answered(unanswerable(&request, unsent))
+                    current.answered(unanswerable(&request, unsent), now)
                 }
             },
         };
