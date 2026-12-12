@@ -15,23 +15,24 @@ fn reset() -> impl Strategy<Value = Reset> {
     prop_oneof![Just(Reset::Other), Just(Reset::Software)]
 }
 
-fn stored() -> impl Strategy<Value = Option<Stored>> {
-    let credentials = "Larkspur"
-        .parse()
-        .ok()
-        .zip("correct horse".parse().ok())
-        .map(|(ssid, password)| Credentials { ssid, password });
+fn credentials() -> impl Strategy<Value = Credentials> {
+    let ssid = prop_oneof!["[ -~]{1,32}", "\\PC{1,8}"]
+        .prop_filter_map("an SSID of at most 32 bytes", |text| text.parse().ok());
+    let password = prop_oneof!["[ -~]{8,63}", "[0-9A-Fa-f]{64}"]
+        .prop_filter_map("a password within the bounds", |text| text.parse().ok());
+    (ssid, password).prop_map(|(ssid, password)| Credentials { ssid, password })
+}
+
+fn stored() -> impl Strategy<Value = Stored> {
     (
-        Just(credentials),
+        credentials(),
         prop_oneof![Just(Proof::Proven), Just(Proof::Unproven)],
         prop_oneof![Just(Setup::Asked), Just(Setup::Unasked)],
     )
-        .prop_map(|(credentials, proof, setup)| {
-            credentials.map(|credentials| Stored {
-                credentials,
-                proof,
-                setup,
-            })
+        .prop_map(|(credentials, proof, setup)| Stored {
+            credentials,
+            proof,
+            setup,
         })
 }
 
@@ -225,7 +226,7 @@ proptest! {
     /// for setup, shows setup, on the stored network for the latter; any other joins with them.
     #[test]
     fn a_boot_joins_unless_nothing_is_stored_or_the_stored_value_asks_for_setup(
-        stored in prop_oneof![Just(None), stored()],
+        stored in prop::option::of(stored()),
     ) {
         match (Station::from(stored.as_ref()), &stored) {
             (Station::Setup(None), None) => {}
