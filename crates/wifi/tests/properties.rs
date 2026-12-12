@@ -215,15 +215,21 @@ proptest! {
 
     #[test]
     fn a_scan_keeps_the_strongest_20_strongest_first(
-        points in prop::collection::vec(access_point(), 0..64),
+        points in prop_oneof![
+            prop::collection::vec(access_point(), 0..64),
+            prop::collection::vec(access_point(), 1..8)
+                .prop_flat_map(|few| prop::collection::vec(prop::sample::select(few), 0..64)),
+        ],
     ) {
         let kept = Vec::from(Scan::kept(points.clone()));
-        prop_assert_eq!(kept.len(), points.len().min(SCAN_MAX));
-        prop_assert!(kept.windows(2).all(|pair| pair[0].rssi >= pair[1].rssi));
-        let weakest = kept.last().map_or(i8::MAX, |point| point.rssi);
-        let mut stronger = points.iter().filter(|point| point.rssi > weakest);
-        prop_assert!(stronger.all(|point| kept.contains(point)));
-        prop_assert!(kept.iter().all(|point| points.contains(point)));
+        let mut strongest = points.iter().map(|point| point.rssi).collect::<Vec<_>>();
+        strongest.sort_unstable_by_key(|&rssi| core::cmp::Reverse(rssi));
+        strongest.truncate(SCAN_MAX);
+        prop_assert_eq!(kept.iter().map(|point| point.rssi).collect::<Vec<_>>(), strongest);
+        let count = |among: &[AccessPoint], point| {
+            among.iter().filter(|&other| other == point).count()
+        };
+        prop_assert!(kept.iter().all(|point| count(&kept, point) <= count(&points, point)));
     }
 
     #[test]
