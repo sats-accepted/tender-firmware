@@ -294,18 +294,17 @@ fn main() -> Result<Infallible, Error> {
         .map_err(Error::DeadlineSpawn)?;
     let taps = start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
     heap::log();
-    let mut link = None;
-    let mut held = None;
-    let Err(error) = bring_up(
-        peripherals.modem,
-        &boot,
-        &backer,
-        &mut link,
-        &mut held,
-        taps,
-    );
-    boot.halt(&error);
-    drop(link);
+    let held = match bring_up(peripherals.modem, &boot, &backer, taps) {
+        HaltOutcome::Held { error, held, link } => {
+            boot.halt(&error);
+            drop(link);
+            Some(held)
+        }
+        HaltOutcome::Unheld(error) => {
+            boot.halt(&error);
+            None
+        }
+    };
     halted(&backer, held.as_ref(), &boot)
 }
 
@@ -421,8 +420,33 @@ impl Boot {
 }
 
 struct Link {
+    /// The station's last `wifi_err_reason_t`, as its disconnect event gave it.
+    reason: Arc<Mutex<Option<u16>>>,
     _reasons: EspSubscription<'static, System>,
     wifi: EspWifi<'static>,
+}
+
+impl Link {
+    fn up(modem: Modem<'static>) -> Result<Self, Error> {
+        let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
+        let wifi = EspWifi::new(modem, sys_loop.clone(), None).map_err(Error::WifiDriver)?;
+        let reason = Arc::new(Mutex::new(None));
+        let heard = Arc::clone(&reason);
+        let reasons = sys_loop
+            .subscribe::<WifiEvent, _>(move |event| {
+                if let WifiEvent::StaDisconnected(disconnected) = event {
+                    log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
+                    *heard.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(disconnected.reason());
+                }
+            })
+            .map_err(Error::WifiReasons)?;
+        Ok(Self {
+            reason,
+            _reasons: reasons,
+            wifi,
+        })
+    }
 }
 
 /// Whether a person can tap the screen: it, its touch controller and the UI's thread all came up.
@@ -564,20 +588,49 @@ fn begin(
 }
 
 /// The namespace and the credentials read from it, then marked proven when that was stored, kept
-/// past a halt for the halted screen's Wi-Fi button; unset on a halt before they were read.
+/// past a halt for the halted screen's Wi-Fi button.
 struct Held {
     namespace: EspNvs<NvsDefault>,
     stored: Option<Stored>,
 }
 
-fn bring_up(
-    modem: Modem<'static>,
-    boot: &Arc<Boot>,
-    backer: &Backer,
-    link: &mut Option<Link>,
-    held: &mut Option<Held>,
-    taps: Taps,
-) -> Result<Infallible, Error> {
+/// Why `bring_up` stopped, and what of the namespace and the station it had brought up.
+enum HaltOutcome {
+    /// After it read the credentials, with the station if it and its disconnect subscription came
+    /// up.
+    Held {
+        error: Error,
+        held: Held,
+        link: Option<Link>,
+    },
+    /// Before it had read the credentials.
+    Unheld(Error),
+}
+
+fn bring_up(modem: Modem<'static>, boot: &Arc<Boot>, backer: &Backer, taps: Taps) -> HaltOutcome {
+    let (mut held, provision) = match read(boot, backer, taps) {
+        Ok(read) => read,
+        Err(error) => return HaltOutcome::Unheld(error),
+    };
+    let mut link = match Link::up(modem) {
+        Ok(link) => link,
+        Err(error) => {
+            return HaltOutcome::Held {
+                error,
+                held,
+                link: None,
+            };
+        }
+    };
+    let Err(error) = run(boot, backer, &mut held, &mut link, provision, taps);
+    HaltOutcome::Held {
+        error,
+        held,
+        link: Some(link),
+    }
+}
+
+fn read(boot: &Boot, backer: &Backer, taps: Taps) -> Result<(Held, node::Provision), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
@@ -600,27 +653,22 @@ fn bring_up(
 
     boot.step(Step::Wifi)?;
     let stored = stored(&namespace)?;
+    Ok((Held { namespace, stored }, provision))
+}
+
+fn run(
+    boot: &Arc<Boot>,
+    backer: &Backer,
+    held: &mut Held,
+    link: &mut Link,
+    provision: node::Provision,
+    taps: Taps,
+) -> Result<Infallible, Error> {
     let Held {
         namespace,
         stored: kept,
-    } = held.insert(Held { namespace, stored });
-
-    let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
-    let wifi = EspWifi::new(modem, sys_loop.clone(), None).map_err(Error::WifiDriver)?;
-    let reason = Arc::new(Mutex::new(None));
-    let heard = Arc::clone(&reason);
-    let reasons = sys_loop
-        .subscribe::<WifiEvent, _>(move |event| {
-            if let WifiEvent::StaDisconnected(disconnected) = event {
-                log::warn!("disconnected, wifi_err_reason_t {}", disconnected.reason());
-                *heard.lock().unwrap_or_else(PoisonError::into_inner) = Some(disconnected.reason());
-            }
-        })
-        .map_err(Error::WifiReasons)?;
-    let Link { wifi, .. } = link.insert(Link {
-        _reasons: reasons,
-        wifi,
-    });
+    } = held;
+    let Link { reason, wifi, .. } = link;
     let setup = Waiting {
         boot,
         backer,
@@ -628,7 +676,7 @@ fn bring_up(
         taps,
     };
 
-    join(wifi, &setup, kept.as_ref(), &reason)?;
+    join(wifi, &setup, kept.as_ref(), reason)?;
     prove(namespace, kept);
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
