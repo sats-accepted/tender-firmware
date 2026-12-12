@@ -255,6 +255,30 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
     }
 }
 
+/// Whether the phase can take the answer; any other leaves the model as it was.
+fn takes(answer: &Answer, model: &Model) -> bool {
+    match (answer, &model.phase) {
+        (Answer::Address(_), _) => waits_for_an_address(model),
+        (Answer::Acknowledge(_) | Answer::Create(_) | Answer::Import(_), Phase::Seed(_))
+        | (
+            Answer::Join(_) | Answer::Scan(_),
+            Phase::Running {
+                screen: Screen::Setup { .. },
+                ..
+            }
+            | Phase::Setup(_),
+        )
+        | (
+            Answer::Setup(_),
+            Phase::Halted {
+                restart: Restart::Asked(Joining::Asking { .. }),
+                ..
+            },
+        ) => true,
+        _ => false,
+    }
+}
+
 fn waits_for_an_address(model: &Model) -> bool {
     matches!(
         &model.phase,
@@ -318,11 +342,11 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
 fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     let address = matches!(answer, Answer::Address(_));
     let setup = ui.setup.filter(|_| !matches!(answer, Answer::Setup(_)));
-    let waits = waits_for_an_address(&ui.model);
+    let takes = takes(&answer, &ui.model);
     let before = ui.model.clone();
     let model = ui.model.answered(answer);
-    if address && !waits {
-        prop_assert_eq!(&model, &before, "an address nothing waits for is dropped");
+    if !takes {
+        prop_assert_eq!(&model, &before, "an answer nothing waits for is dropped");
     }
     let asked = ui.asked.filter(|_| !address);
     Ok(Ui {
