@@ -25,7 +25,7 @@ fn text() -> impl Strategy<Value = String> {
 }
 
 /// Anywhere on the panel and a little past it, or on the bar's buttons, where the taps in
-/// tests/taps.rs land.
+/// crates/ui-png/tests/taps.rs land.
 fn point() -> impl Strategy<Value = Point> {
     let (width, height) = (WIDTH.cast_signed(), HEIGHT.cast_signed());
     prop_oneof![
@@ -168,12 +168,10 @@ fn report() -> impl Strategy<Value = Report> {
 #[derive(Clone, Debug)]
 enum Input {
     Answer(Answer),
-    /// The finger read down at the point.
     Press(Point),
-    /// The finger read lifted.
     Release,
     Report(Report),
-    /// The finger read down at the point, and lifted at the next step's read.
+    /// The finger read down at the point, and lifted at the next read.
     Tap(Point),
     Wait,
 }
@@ -265,7 +263,6 @@ fn waits_for_an_address(model: &Model) -> bool {
     )
 }
 
-/// The UI after the finger is read at `sample`, and the request a tap made, if one did.
 fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestCaseError> {
     let (touch, tapped) = ui.touch.sampled(&ui.model, sample);
     if sample.is_none() {
@@ -321,7 +318,6 @@ fn reported(ui: Ui, report: Report) -> Ui {
     Ui { model, asked, ..ui }
 }
 
-/// The UI ticked at its time, as the shell ticks it every step.
 fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
     let model = ui.model.ticked(ui.now);
     prop_assert_eq!(&model.clone().ticked(ui.now), &model);
@@ -333,7 +329,6 @@ fn later(ui: Ui, gap: Duration) -> Ui {
     Ui { now, ..ui }
 }
 
-/// The UI after `input`, and the requests it made.
 fn step(ui: Ui, input: Input) -> Result<(Ui, Vec<Request>), TestCaseError> {
     let (ui, requests) = match input {
         Input::Answer(answer) => (answered(ui, answer)?, vec![]),
