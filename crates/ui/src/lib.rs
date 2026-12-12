@@ -35,14 +35,14 @@ pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
-pub use model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+pub use model::{Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
+pub use setup::Joining;
 pub use spinner::Spinner;
 pub use touch::Touch;
 pub use update::{Frames, Update};
 
-use model::{ANSWER_WITHIN, Restart};
-use setup::Joining;
+use model::ANSWER_WITHIN;
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {

@@ -6,9 +6,9 @@ use core::time::Duration;
 
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Network, NoAddress,
-    NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request, Sats,
-    Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
+    Answer, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Joining, Kept, Model, Network, NoAddress,
+    NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request, Restart,
+    Sats, Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
 };
 use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
@@ -240,11 +240,14 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             } | Phase::Setup(_)
         ),
-        // Restart is not public; a halt on the seed withholds Wi-Fi (spec 03).
-        Request::Setup => match phase {
-            Phase::Halted { restart, .. } => format!("{restart:?}") != "Withheld",
-            _ => false,
-        },
+        Request::Setup => matches!(
+            phase,
+            Phase::Halted {
+                restart: Restart::Asked(Joining::Failed { .. } | Joining::Unanswered)
+                    | Restart::Offered,
+                ..
+            }
+        ),
     }
 }
 
