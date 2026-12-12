@@ -97,15 +97,20 @@ while IFS=$'\t' read -r entry file; do
 done <<< "$staged"
 
 # Clippy reads only the first clippy.toml up from a crate (Clippy book, Configuration), so a
-# crate's repeats the root one whole, after its own first line.
+# crate's holds the root one's lines in order after its own first line, adding lines only
+# at the end of a root list or after the root's last line.
 configs=$(git ls-files -- '*/clippy.toml' | sort -u)
 if read_index clippy.toml; then
     root=$blob
     while IFS= read -r config; do
         [ -n "$config" ] || continue
         read_index "$config" || continue
-        repeated=$(sed -n "2,$(($(wc -l <<< "$root") + 1))p" <<< "$blob")
-        [ "$repeated" = "$root" ] || fail "$config does not repeat clippy.toml from its line 2"
+        awk 'NR == FNR { root[++n] = $0; next }
+            FNR == 1 { next }
+            held < n && $0 == root[held + 1] { held++; next }
+            held < n && root[held + 1] != "]" { misplaced = 1 }
+            END { exit misplaced || held < n }' <(printf '%s\n' "$root") <(printf '%s\n' "$blob") ||
+            fail "$config does not extend clippy.toml from its line 2"
     done <<< "$configs"
 fi
 

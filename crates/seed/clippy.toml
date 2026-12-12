@@ -5,6 +5,8 @@ allow-panic-in-tests = true
 allow-unwrap-in-tests = true
 disallowed-macros = [
     { path = "std::dbg", reason = "it writes to stderr, which on the device is the serial console" },
+    { path = "std::eprint", reason = "it writes to stderr, which on the device is the serial console" },
+    { path = "std::eprintln", reason = "it writes to stderr, which on the device is the serial console" },
 ]
 disallowed-methods = [
     { path = "std::time::Instant::elapsed", reason = "the pure core reads no clock: the shell passes the time in" },
