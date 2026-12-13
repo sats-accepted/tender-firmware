@@ -5,7 +5,7 @@ use crate::image::HEAD;
 /// The header is the prefix and then the signature.
 pub const PREFIX: usize = 16;
 pub const SIGNATURE: usize = 7_856;
-const HEADER: usize = PREFIX + SIGNATURE;
+pub const HEADER: usize = PREFIX + SIGNATURE;
 const MAGIC: [u8; 8] = *b"EMLITUPD";
 const FORMAT: u8 = 1;
 
@@ -15,7 +15,7 @@ pub enum FileError {
     #[error("the update's format is {found}, and this updater reads only {FORMAT}")]
     Format { found: u8 },
     #[error("the update's image is {image} B, more than the {slot} B of the node's slot")]
-    Long { image: u64, slot: u64 },
+    Long { image: u64, slot: usize },
     #[error("not an update: it starts with {found:02x?}, not {MAGIC:02x?}")]
     Magic { found: [u8; 8] },
     #[error("the update's reserved bytes are {found:02x?}, not zeros")]
@@ -25,15 +25,15 @@ pub enum FileError {
 }
 
 /// The length of the image in an update file of `file` bytes, for a slot of `slot`.
-pub fn image_length(file: u64, slot: u64) -> Result<u64, FileError> {
+pub fn image_length(file: u64, slot: usize) -> Result<usize, FileError> {
     let image = file
         .checked_sub(HEADER as u64)
         .filter(|&image| image >= HEAD as u64)
         .ok_or(FileError::Short { file })?;
-    if image > slot {
-        return Err(FileError::Long { image, slot });
-    }
-    Ok(image)
+    usize::try_from(image)
+        .ok()
+        .filter(|&image| image <= slot)
+        .ok_or(FileError::Long { image, slot })
 }
 
 /// Checks the start of the header, which the signature follows.
@@ -98,13 +98,13 @@ mod tests {
     fn a_length_is_checked_against_the_slot() {
         let shortest = (HEADER + HEAD) as u64;
         let slot = 0xE0_0000;
-        let file = |image: u64| HEADER as u64 + image;
-        assert_eq!(image_length(shortest, slot), Ok(HEAD as u64));
+        let file = |image: usize| (HEADER + image) as u64;
+        assert_eq!(image_length(shortest, slot), Ok(HEAD));
         assert_eq!(image_length(file(slot), slot), Ok(slot));
         assert_eq!(
             image_length(file(slot + 1), slot),
             Err(FileError::Long {
-                image: slot + 1,
+                image: 0xE0_0001,
                 slot
             })
         );
