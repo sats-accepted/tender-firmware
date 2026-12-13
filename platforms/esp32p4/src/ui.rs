@@ -4,13 +4,13 @@ use core::convert::Infallible;
 use core::time::Duration;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_board::display::{self, Panel};
 use emlit_board::touch::Controller;
 use emlit_ui::{
-    Answer, Frames, Model, Network, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report,
-    Request, Time, Touch, Unsent, chain, draw,
+    Answer, Frames, Model, Network, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Region,
+    Report, Request, Time, Touch, Unsent, chain, draw,
 };
 
 /// Between reads of the slot, the answers and the finger.
@@ -168,13 +168,39 @@ impl Finger {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Sent {
+    pub duration: Duration,
+    pub region: Region,
+}
+
+/// Timings of one redraw; `sent` is `None` when the drawn frame matched the last sent.
+#[derive(Clone, Copy, Debug)]
+pub struct Redraw {
+    pub diffed: Duration,
+    pub drawn: Duration,
+    pub sent: Option<Sent>,
+}
+
 /// Nothing shows before the first report. Calls `first_shown` once, after the first frame.
 pub fn run(
+    panel: Panel,
+    controller: Option<Controller>,
+    ui: &Ui,
+    network: Network,
+    first_shown: impl FnOnce(),
+) -> Result<Infallible, display::Error> {
+    run_observed(panel, controller, ui, network, first_shown, |_| {})
+}
+
+/// As [`run`], calling `on_redraw` after each model change.
+pub fn run_observed(
     mut panel: Panel,
     controller: Option<Controller>,
     ui: &Ui,
     network: Network,
     first_shown: impl FnOnce(),
+    mut on_redraw: impl FnMut(Redraw),
 ) -> Result<Infallible, display::Error> {
     let mut finger = controller.map(|controller| Finger {
         controller,
@@ -215,15 +241,31 @@ pub fn run(
         };
         let current = current.ticked(now);
         if shown.as_ref() != Some(&current) {
+            let draw_start = Instant::now();
             draw(&current, frames.drawn());
-            if let Some(update) = frames.update() {
+            let drawn = draw_start.elapsed();
+            let diff_start = Instant::now();
+            let update = frames.update();
+            let diffed = diff_start.elapsed();
+            let sent = if let Some(update) = update {
+                let region = update.region();
+                let send_start = Instant::now();
                 // Returning drops the panel, leaving the backlight's gate to its pull-down (spec
                 // 01, Evidence).
                 panel.show(update)?;
+                let duration = send_start.elapsed();
                 if let Some(first_shown) = first_shown.take() {
                     first_shown();
                 }
-            }
+                Some(Sent { duration, region })
+            } else {
+                None
+            };
+            on_redraw(Redraw {
+                diffed,
+                drawn,
+                sent,
+            });
             shown = Some(current.clone());
         }
         model = Some(current);

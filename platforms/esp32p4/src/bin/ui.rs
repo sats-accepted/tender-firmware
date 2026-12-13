@@ -5,10 +5,10 @@ use std::io::Write;
 use std::time::Instant;
 
 use emlit_board::display::{self, Panel};
-use emlit_esp32p4::ui::{self, Backer};
+use emlit_esp32p4::ui::{self, Backer, Redraw};
 use emlit_esp32p4::{heap, trial};
 use emlit_ui::{
-    Fake, Frame, Model, Network, Report, Scenario, Time, Update, draw, dump, same, samples,
+    Fake, Frame, Model, Network, PIXELS, Report, Scenario, Time, Update, draw, dump, same, samples,
 };
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
@@ -78,13 +78,27 @@ fn main() -> Result<(), Error> {
                 .name("fake-node".to_owned())
                 .spawn(move || fake_node(fake, &backer, started))
                 .map_err(Error::Spawn)?;
-            let Err(error) = ui::run(panel, controller, &ui, Network::Mutinynet, trial::pass);
+            let Err(error) = ui::run_observed(
+                panel,
+                controller,
+                &ui,
+                Network::Mutinynet,
+                trial::pass,
+                log_redraw,
+            );
             Err(Error::Ui(error))
         }
         Image::Samples => {
             let mut frame = Frame::new();
+            let mut previous = Frame::new();
             samples().iter().try_for_each(|sample| {
-                show(&mut panel, &mut frame, &sample.model, sample.name)?;
+                show(
+                    &mut panel,
+                    &mut frame,
+                    &mut previous,
+                    &sample.model,
+                    sample.name,
+                )?;
                 trial::pass();
                 std::thread::sleep(SAMPLE_PERIOD);
                 Ok(())
@@ -119,28 +133,75 @@ fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
     }
 }
 
+fn log_redraw(redraw: Redraw) {
+    let active = redraw
+        .drawn
+        .saturating_add(redraw.diffed)
+        .saturating_add(redraw.sent.map_or(Duration::ZERO, |sent| sent.duration));
+    match redraw.sent {
+        None => {
+            log::info!(
+                "redraw: drawn in {:?}, diffed in {:?} (unchanged), active {active:?}",
+                redraw.drawn,
+                redraw.diffed,
+            );
+        }
+        Some(sent) => {
+            let bytes = usize::from(sent.region.width()) * usize::from(sent.region.height()) * 2;
+            log::info!(
+                "redraw: drawn in {:?}, diffed in {:?}, sent {}x{} ({bytes} B) in {:?}, active {active:?}",
+                redraw.drawn,
+                redraw.diffed,
+                sent.region.width(),
+                sent.region.height(),
+                sent.duration,
+            );
+        }
+    }
+}
+
 fn show(
     panel: &mut Panel,
     frame: &mut Frame,
+    previous: &mut Frame,
     model: &Model,
     name: &'static str,
 ) -> Result<(), Error> {
-    let start = Instant::now();
+    let draw_start = Instant::now();
     draw(model, frame);
-    let drawn = start.elapsed();
+    let drawn = draw_start.elapsed();
+    let diff_start = Instant::now();
+    let region = frame.changed(previous);
+    let diffed = diff_start.elapsed();
+    let send_start = Instant::now();
     panel
         .show(Update::whole(frame))
         .map_err(|source| Error::Sample { name, source })?;
-    let shown = start.elapsed();
+    let sent = send_start.elapsed();
+    let dump_start = Instant::now();
     let mut console = std::io::stdout().lock();
     if let Err(error) = dump::encode(name, frame).try_for_each(|line| writeln!(console, "{line}")) {
         log::warn!("dumping {name} to the console: {error}");
     }
     drop(console);
-    log::info!(
-        "{name}: drawn in {drawn:?}, sent in {:?}, dumped in {:?}",
-        shown.saturating_sub(drawn),
-        start.elapsed().saturating_sub(shown)
-    );
+    let dumped = dump_start.elapsed();
+    match region {
+        None => {
+            log::info!(
+                "{name}: drawn in {drawn:?}, diffed in {diffed:?} (unchanged), sent in {sent:?} ({} B), dumped in {dumped:?}",
+                PIXELS * 2,
+            );
+        }
+        Some(region) => {
+            let dirty_bytes = usize::from(region.width()) * usize::from(region.height()) * 2;
+            log::info!(
+                "{name}: drawn in {drawn:?}, diffed in {diffed:?} ({}x{}, {dirty_bytes} B), sent in {sent:?} ({} B), dumped in {dumped:?}",
+                region.width(),
+                region.height(),
+                PIXELS * 2,
+            );
+        }
+    }
+    core::mem::swap(frame, previous);
     Ok(())
 }
