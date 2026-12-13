@@ -257,6 +257,21 @@ dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
         exit 1
     fi
 
+# Build the node and sign it as an update for the card (spec 04, Images), with the PEM private key
+# that key names; file goes to the card as EMLIT/UPDATE.BIN
+sign-update key file="target/UPDATE.BIN": build
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    espflash save-image --chip esp32p4 --flash-size 16mb --bootloader {{out}}/build/bootloader.bin {{out}}/emlit-esp32p4 "$tmp/image"
+    { printf 'emlit update v1'; openssl dgst -sha256 -binary "$tmp/image"; } > "$tmp/message"
+    openssl pkeyutl -sign -rawin -inkey {{quote(key)}} -in "$tmp/message" -out "$tmp/signature"
+    { printf 'EMLITUPD\x01\0\0\0\0\0\0\0'; cat "$tmp/signature" "$tmp/image"; } > "$tmp/update"
+    mv "$tmp/update" {{quote(file)}}
+    echo "the image's SHA-256, as the updater shows it:"
+    sha256sum < "$tmp/image" | grep -oE '[0-9a-f]{4}' | paste -sd ' ' | fold -sw 20
+
 # Reset the board and print its console until interrupted, symbolising with the image's ELF
 monitor port="/dev/ttyACM0" image="emlit-esp32p4":
     espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/{{image}}

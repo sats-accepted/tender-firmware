@@ -93,6 +93,8 @@
             util-linux
             # Supply chain: advisories, sources, bans, licenses
             cargo-deny
+            # just sign-update: SLH-DSA from 3.5 on
+            openssl
             # Nix tooling
             nixfmt
             statix
