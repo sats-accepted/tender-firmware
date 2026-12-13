@@ -47,6 +47,14 @@ impl Region {
         self.bottom
     }
 
+    pub const fn width(self) -> u16 {
+        self.right - self.left + 1
+    }
+
+    pub const fn height(self) -> u16 {
+        self.bottom - self.top + 1
+    }
+
     /// The smallest region holding both.
     fn union(self, other: Self) -> Self {
         Self {
@@ -77,7 +85,7 @@ impl Frame {
     }
 
     /// The smallest region holding every pixel that differs from `sent`'s, if any does.
-    pub(crate) fn changed(&self, sent: &Self) -> Option<Region> {
+    pub fn changed(&self, sent: &Self) -> Option<Region> {
         self.rows()
             .zip(sent.rows())
             .zip(0..)
@@ -218,6 +226,18 @@ mod tests {
         let corner = Point::new((WIDTH - 1).cast_signed(), (HEIGHT - 1).cast_signed());
         let frame = with(&[Point::zero(), corner]);
         assert_eq!(frame.changed(&Frame::new()), Some(Region::WHOLE));
+    }
+
+    #[test]
+    fn a_regions_dimensions_include_both_edges() {
+        assert_eq!((Region::WHOLE.width(), Region::WHOLE.height()), (320, 480));
+        let single = Region {
+            left: 10,
+            top: 20,
+            right: 10,
+            bottom: 20,
+        };
+        assert_eq!((single.width(), single.height()), (1, 1));
     }
 
     #[test]

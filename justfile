@@ -169,6 +169,10 @@ test-explore cases="4096":
 screens dir="target/screens":
     cargo run --release -p emlit-ui-png --bin emlit-screens -- {{quote(dir)}}
 
+# Benchmark UI screen drawing and frame diffing on the host
+bench-ui runs="200" warmup="20":
+    cargo run --release -p emlit-ui-png --bin emlit-bench-ui -- {{quote(runs)}} {{quote(warmup)}}
+
 # Rewrite the golden PNGs the UI's tests compare against, for a screen change that is meant
 golden:
     rm -f crates/ui-png/tests/golden/*.png

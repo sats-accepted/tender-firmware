@@ -9,6 +9,10 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
+name = "emlit-bench-ui"
+path = "src/bin/bench.rs"
+
+[[bin]]
 name = "emlit-dump"
 path = "src/bin/dump.rs"
 
