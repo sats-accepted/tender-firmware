@@ -479,7 +479,8 @@ fn start_ui(
     ui: Ui,
     first_shown: SyncSender<()>,
 ) -> Taps {
-    let (panel, controller) = match emlit_board::devices(spi, i2c, pins) {
+    let pins = emlit_board::Pins::from(pins);
+    let (panel, controller) = match emlit_board::devices(spi, i2c, pins.display, pins.touch) {
         Ok(devices) => devices,
         Err(error) => {
             log::warn!("no screen: {}", chain(&error));

@@ -63,8 +63,9 @@ fn main() -> Result<(), Error> {
     log::info!("emlit {} UI-only, {NAME}", env!("CARGO_PKG_VERSION"));
 
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
+    let pins = emlit_board::Pins::from(peripherals.pins);
     let (mut panel, controller) =
-        emlit_board::devices(peripherals.spi2, peripherals.i2c0, peripherals.pins)
+        emlit_board::devices(peripherals.spi2, peripherals.i2c0, pins.display, pins.touch)
             .map_err(Error::Panel)?;
     heap::log();
 

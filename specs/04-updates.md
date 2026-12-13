@@ -42,7 +42,7 @@ running partition, and a reset mid-write would leave no image that boots:
 the updater is what runs while the node's slot is incomplete (Evidence).
 
 **Rejected: the updater in C.** Without a screen it measured 363,120 B
-with the card, a SHA-256 and mbedTLS's ECDSA, against 564,584 B in Rust
+with the card, a SHA-256 and mbedTLS's ECDSA, against 608,608 B in Rust
 with SLH-DSA and a screen; both fit the updater's slot (Evidence). In Rust
 the updater shares one host-tested core with the node: the image's parser,
 the version order and the signature check. In C that core would be
@@ -111,7 +111,7 @@ only USB. It changes only by `just flash-updater`.
   about 3.0 MB above the node's image (Evidence). It grows into the spare
   by changing its size alone, to at most `0xEEE000`.
 - The updater's slot is 1 MiB at the top of flash. The updater measured
-  564,584 B with the card, the checks and a screen, before
+  608,608 B with the card, the checks and a screen, before
   touch (Evidence).
 - The bootloader boots the node when `otadata` selects ota_0 and the node's
   image verifies; the updater when `otadata` is erased or invalid, when the
@@ -151,9 +151,9 @@ only USB. It changes only by `just flash-updater`.
   on a file that isn't an SLH-DSA-SHA2-128s public key.
 - The updater accepts an update file only if these pass, in order, before
   anything on flash changes:
-  1. the header's magic and format;
-  2. the image's length: at least the image header, one segment header and
+  1. the image's length: at least the image header, one segment header and
      the description, at most the node's slot;
+  2. the header's magic, format and zero bytes;
   3. the image's header: magic `0xE9`, chip id `0x0012` (ESP32-P4), a
      revision range holding the board's v1.3, at most 16 segments, and a
      digest appended, without which the bootloader checks no SHA-256;
@@ -460,11 +460,13 @@ For each point a reset can come at:
   `--erase-data-parts`. It refuses a table whose sizes sum past the flash, an
   `otadata` other than `0x2000`, and an app offset not 64 KiB-aligned; ESP-IDF
   wants app sizes 4 KiB-aligned without secure boot. Its images always have
-  `hash_appended` set; `save-image` writes the same bytes as `flash`. Checked
-  2026-12-07: espflash v4.4.0 `espflash/src/image_format/idf.rs:319-329`,
-  `:401-408`, `:591-634`, `:650-672`, `target/mod.rs:332`,
-  `cli/mod.rs:172-181`, `:271-284`, `:764-773`; esp-idf-part 0.6.0
-  `src/lib.rs:262-345`; ESP-IDF v5.5.2
+  `hash_appended` set, and the bootloader's header but for the minimum
+  revision, which is `--min-chip-rev`'s, 0 unless given, whatever the sdkconfig
+  says. So nothing on a v1.x board refuses an image for v3.x; `save-image`
+  writes the same bytes as `flash`. Checked 2026-12-07: espflash v4.4.0
+  `espflash/src/image_format/idf.rs:319-329`, `:401-408`, `:591-634`,
+  `:650-672`, `target/mod.rs:332`, `cli/mod.rs:172-181`, `:271-284`,
+  `:764-773`; esp-idf-part 0.6.0 `src/lib.rs:262-345`; ESP-IDF v5.5.2
   `components/partition_table/gen_esp32part.py:118-131`.
 - The updater's size, loaded sections by `just size`, one build each of a
   throwaway package, not committed, under the firmware's profile and sdkconfig
@@ -475,6 +477,8 @@ For each point a reset can come at:
   names ESP-Hosted or Wi-Fi. Checked 2026-12-11. In C under `idf.py`, with
   ESP-IDF's sdmmc, FAT and mbedTLS (SHA-256, and ECDSA), no screen and no
   ESP-Hosted: 363,120 B. Checked 2026-12-07.
+  The updater itself, reading and checking the card with fips205, its screen
+  included: 608,608 B. Checked 2026-12-11.
 - esp-idf-sys takes its components and sdkconfig defaults from the package
   `ESP_IDF_SYS_ROOT_CRATE` names. It finds those files from the workspace, which
   embuild takes to be the target directory's parent unless `CARGO_WORKSPACE_DIR`
@@ -523,10 +527,12 @@ For each point a reset can come at:
 - OpenSSL 3.6.5 makes an SLH-DSA-SHA2-128s key (`openssl genpkey -algorithm
   SLH-DSA-SHA2-128s`) and signs a raw message with it (`openssl pkeyutl -sign
   -rawin`), in 0.2 s on the desktop and differently each time. The DER public
-  key is 50 bytes, the key itself the last 32. Both verifiers below accept such
-  a signature as the pure variant with an empty context, and refuse it with a
-  bit of the message or of any of every seventh byte of the signature flipped.
-  Checked 2026-12-11: a throwaway key.
+  key is 50 bytes, the key itself the last 32 and the algorithm before it, OID
+  2.16.840.1.101.3.4.3.20 (128f, the next in NIST's list, is .21). Both
+  verifiers below accept such a signature as the pure variant with an empty
+  context, and refuse it with a bit of the message or of any of every seventh
+  byte of the signature flipped. Checked 2026-12-11: a throwaway key; `openssl
+  list -signature-algorithms`.
 - The verifier is fips205 0.5.0. It has no `unsafe`, allocates nothing, takes
   SHA-256 from sha2 0.10, and its repository runs NIST's ACVP sigVer vectors
   through the pure interface the update's signature uses. slh-dsa 0.2.0 comes

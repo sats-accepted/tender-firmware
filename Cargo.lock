@@ -918,6 +918,7 @@ dependencies = [
  "crc32fast",
  "embedded-graphics",
  "emlit-seed",
+ "emlit-update",
  "emlit-wifi",
  "profont",
  "proptest",
@@ -951,8 +952,10 @@ dependencies = [
  "embuild",
  "emlit-board",
  "emlit-ui",
+ "emlit-update",
  "esp-idf-svc",
  "log",
+ "sha2",
  "thiserror 2.0.21",
 ]
 

@@ -43,7 +43,7 @@ pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
 pub use touch::Touch;
 pub use update::{Frames, Update};
-pub use updater::{Updater, draw as draw_updater, samples as updater_samples};
+pub use updater::{Found, Updater, draw as draw_updater, samples as updater_samples};
 
 use model::{ANSWER_WITHIN, Restart};
 use setup::Joining;

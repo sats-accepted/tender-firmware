@@ -14,6 +14,7 @@ bech32 = "0.11"
 crc32fast = "1"
 embedded-graphics = "0.8"
 emlit-seed = { path = "../seed" }
+emlit-update = { path = "../update" }
 emlit-wifi = { path = "../wifi" }
 profont = "0.7"
 qrcode = { version = "0.15", default-features = false }

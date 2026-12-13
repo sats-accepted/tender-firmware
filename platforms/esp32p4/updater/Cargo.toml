@@ -14,13 +14,18 @@ harness = false
 
 # The node's sdkconfig, and none of its components: no ESP-Hosted (spec 04, Boundaries).
 [package.metadata.esp-idf-sys]
-esp_idf_sdkconfig_defaults = ["platforms/esp32p4/sdkconfig.defaults"]
+esp_idf_sdkconfig_defaults = [
+    "platforms/esp32p4/sdkconfig.defaults",
+    "platforms/esp32p4/updater/sdkconfig.defaults",
+]
 
 [dependencies]
 emlit-board = { path = "../board" }
 emlit-ui = { path = "../../../crates/ui" }
+emlit-update = { path = "../../../crates/update" }
 esp-idf-svc = "0.53"
 log = "0.4"
+sha2 = { version = "0.10", default-features = false }
 thiserror = "2"
 
 [build-dependencies]
