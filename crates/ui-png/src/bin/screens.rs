@@ -5,7 +5,7 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use emlit_ui::{Frame, chain, draw, samples};
+use emlit_ui::{Frame, chain, draw, draw_updater, samples, updater_samples};
 use emlit_ui_png::write_png;
 
 #[derive(Debug, thiserror::Error)]
@@ -52,13 +52,20 @@ fn run() -> Result<(), Error> {
         source,
     })?;
     let mut frame = Frame::new();
-    samples().iter().try_for_each(|sample| {
-        draw(&sample.model, &mut frame);
-        let path = dir.join(format!("{}.png", sample.name));
+    let save = |name: &str, frame: &Frame| {
+        let path = dir.join(format!("{name}.png"));
         let file = File::create(&path).map_err(|source| Error::Create {
             path: path.clone(),
             source,
         })?;
-        write_png(&frame, BufWriter::new(file)).map_err(|source| Error::Encode { path, source })
+        write_png(frame, BufWriter::new(file)).map_err(|source| Error::Encode { path, source })
+    };
+    samples().iter().try_for_each(|sample| {
+        draw(&sample.model, &mut frame);
+        save(sample.name, &frame)
+    })?;
+    updater_samples().iter().try_for_each(|(name, updater)| {
+        draw_updater(updater, &mut frame);
+        save(name, &frame)
     })
 }

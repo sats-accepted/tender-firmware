@@ -897,6 +897,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "emlit-updater"
+version = "0.0.1"
+dependencies = [
+ "embuild",
+ "emlit-board",
+ "emlit-ui",
+ "esp-idf-svc",
+ "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "emlit-wifi"
 version = "0.0.1"
 dependencies = [

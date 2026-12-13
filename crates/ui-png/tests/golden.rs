@@ -2,19 +2,25 @@
 
 use std::error::Error;
 
-use emlit_ui::{Frame, draw, samples};
+use emlit_ui::{Frame, draw, draw_updater, samples, updater_samples};
 
 mod common;
 
 #[test]
 fn every_sample_matches_its_golden() -> Result<(), Box<dyn Error>> {
     let mut frame = Frame::new();
-    let failures = samples()
-        .iter()
-        .map(|sample| {
-            draw(&sample.model, &mut frame);
-            common::compared(&frame, sample.name, sample.name)
-        })
+    let screens = samples().into_iter().map(|sample| {
+        draw(&sample.model, &mut frame);
+        (sample.name, frame.clone())
+    });
+    let mut updater_frame = Frame::new();
+    let updaters = updater_samples().into_iter().map(|(name, updater)| {
+        draw_updater(&updater, &mut updater_frame);
+        (name, updater_frame.clone())
+    });
+    let failures = screens
+        .chain(updaters)
+        .map(|(name, frame)| common::compared(&frame, name, name))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .flatten()

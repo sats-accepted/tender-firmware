@@ -7,6 +7,7 @@ members = [
     "crates/wifi",
     "platforms/esp32p4",
     "platforms/esp32p4/board",
+    "platforms/esp32p4/updater",
 ]
 # The firmware builds only for its chip, through the recipes.
 default-members = ["crates/boot", "crates/seed", "crates/ui", "crates/ui-png", "crates/wifi"]

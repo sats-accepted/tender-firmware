@@ -9,7 +9,6 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 
 use crate::button::{self, Bar};
 use crate::frame::{Frame, HEIGHT, WIDTH};
-use crate::model::Network;
 use crate::style::{
     ACCENT, BACKGROUND, BAD, BODY_FONT, FIGURE_FALLBACK, FIGURE_FONTS, HEADING_FONT, MUTED, TEXT,
 };
@@ -36,10 +35,11 @@ pub struct Body {
     bottom: i32,
 }
 
-/// Clears the frame, draws the header and `bar`, and returns the body between them.
-pub fn screen(network: Network, bar: Bar, frame: &mut Frame) -> Body {
+/// Clears the frame, draws the header, with `right` at its right, and `bar`, and returns the body
+/// between them.
+pub fn screen(right: &str, bar: Bar, frame: &mut Frame) -> Body {
     let Ok(()) = frame.clear(BACKGROUND);
-    header(network, frame);
+    header(right, frame);
     bar.draw(frame);
     Body {
         bottom: match bar {
@@ -49,20 +49,20 @@ pub fn screen(network: Network, bar: Bar, frame: &mut Frame) -> Body {
     }
 }
 
-/// The app's name, the network, and a rule under them.
-fn header(network: Network, frame: &mut Frame) {
+/// The app's name, `right`, and a rule under them.
+fn header(right: &str, frame: &mut Frame) {
     let style = MonoTextStyle::new(HEADING_FONT, TEXT);
     let Ok(_) =
         Text::with_baseline("emlit", Point::new(MARGIN, MARGIN), style, Baseline::Top).draw(frame);
-    let right = TextStyleBuilder::new()
+    let aligned = TextStyleBuilder::new()
         .alignment(Alignment::Right)
         .baseline(Baseline::Top)
         .build();
     let Ok(_) = Text::with_text_style(
-        &network.to_string(),
+        right,
         Point::new(RIGHT, MARGIN),
         MonoTextStyle::new(HEADING_FONT, ACCENT),
-        right,
+        aligned,
     )
     .draw(frame);
     let Ok(()) = Line::new(

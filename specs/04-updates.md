@@ -118,9 +118,10 @@ only USB. It changes only by `just flash-updater`.
   node's image fails a check, or when it never marked itself valid
   (Rollback). With the updater's slot holding no image,
   it tries the node's slot next (Evidence).
-- `just flash` writes the node into the slot named `node`, never into the
-  factory slot espflash picks by default, with the table pinned at
-  `0x8000`. `just flash-updater` writes the updater into `updater`. Neither
+- `just flash` writes the node into the slot named `node`, and
+  `just flash-updater` the updater into `updater`, which espflash would
+  otherwise write over the node, the first app in the table. Both pin the
+  table at `0x8000`. Neither
   erases `nvs` or `otadata` (Evidence).
 
 ### Images
@@ -445,7 +446,11 @@ For each point a reset can come at:
   slot, erasing it whole up front unless given a size, and does not wrap
   `esp_partition_get_sha256` or `esp_image_verify`; `EspPartition` wraps raw
   read, write and erase of any partition. Checked 2026-12-07: esp-idf-svc
-  0.53.0 `src/ota.rs:541-561`, `src/partition.rs:299-553`.
+  0.53.0 `src/ota.rs:541-561`, `src/partition.rs:299-553`. Every way to make
+  an `EspPartition`, `find_first` included, is an unsafe fn, as two for one
+  partition must not be alive at once, so the updater's lookup of a
+  partition is an unsafe block. Checked 2026-12-13: esp-idf-svc 0.53.0
+  `src/partition.rs:196`, `:255`, `:270`, `:286`, `:310`.
 - espflash 4.4.0 writes the bootloader at `0x2000` on the P4, the table at
   `--partition-table-offset` or else the lowest partition's offset less
   `0x1000`, and the app into `--target-app-partition`, else the partition

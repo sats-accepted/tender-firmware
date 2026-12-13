@@ -1,4 +1,4 @@
-//! Specs 01, 02 and 03: the user interface's pure core. A view model and the screens drawn from it into a
+//! Specs 01, 02, 03 and 04: the user interface's pure core. A view model and the screens drawn from it into a
 //! 320x480 RGB565 frame, the same on the host and on the device.
 
 mod address;
@@ -25,6 +25,7 @@ mod target;
 mod text;
 mod touch;
 mod update;
+mod updater;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::Sats;
@@ -42,13 +43,14 @@ pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
 pub use touch::Touch;
 pub use update::{Frames, Update};
+pub use updater::{Updater, draw as draw_updater, samples as updater_samples};
 
 use model::{ANSWER_WITHIN, Restart};
 use setup::Joining;
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {
-    let body = layout::screen(model.network, Bar::on(model), frame);
+    let body = layout::screen(&model.network.to_string(), Bar::on(model), frame);
     match &model.phase {
         Phase::Halted {
             restart: Restart::Asked(restart @ Joining::Asking { .. }),

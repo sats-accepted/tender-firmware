@@ -8,7 +8,12 @@ set dotenv-filename := ".env.local"
 target := "riscv32imafc-esp-espidf"
 firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " -Zbuild-std=std,panic_abort"
 out := "target/" + target + "/firmware"
-host := "--release --workspace --exclude emlit-board --exclude emlit-esp32p4"
+host := "--release --workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude emlit-updater"
+# Without CARGO_WORKSPACE_DIR the build under target/updater drops sdkconfig.defaults unsaid (spec
+# 04, Evidence)
+updater_env := "ESP_IDF_SYS_ROOT_CRATE=emlit-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
+updater := "--profile firmware -p emlit-updater --target " + target + " -Zbuild-std=std,panic_abort --target-dir target/updater"
+updater_out := "target/updater/" + target + "/firmware"
 # Shell text, expanded where a recipe line runs: espflash's console fails without a
 # controlling terminal
 tty := "(: </dev/tty) 2>/dev/null"
@@ -22,7 +27,10 @@ headless_after_flash := "$( " + tty + " || echo --non-interactive --no-reset)"
 flash_baud := "2000000"
 # The firmware's console rate (spec 01, Evidence)
 console_baud := "115200"
-espflash_flash := "espflash flash --baud " + flash_baud + " --bootloader " + out + "/build/bootloader.bin --partition-table platforms/esp32p4/partitions.csv"
+partitions := "platforms/esp32p4/partitions.csv"
+espflash_flash := "espflash flash --baud " + flash_baud + " --partition-table " + partitions + " --partition-table-offset 0x8000"
+flash_node := espflash_flash + " --bootloader " + out + "/build/bootloader.bin --target-app-partition node"
+flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootloader.bin --target-app-partition updater"
 
 default:
     @just --list
@@ -142,6 +150,7 @@ size elf=(out + "/emlit-esp32p4") base="":
 # Lint the firmware and the host crates with clippy
 lint:
     cargo clippy {{firmware}} -- --deny warnings
+    {{updater_env}} cargo clippy {{updater}} -- --deny warnings
     cargo clippy {{host}} --all-targets -- --deny warnings
 
 # Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
@@ -168,6 +177,7 @@ golden:
 # Auto-fix lint issues
 fix:
     cargo clippy {{firmware}} --fix --allow-dirty --allow-staged
+    {{updater_env}} cargo clippy {{updater}} --fix --allow-dirty --allow-staged
     cargo clippy {{host}} --all-targets --fix --allow-dirty --allow-staged
 
 # Read the chip, revision, flash and MAC from the ROM bootloader; writes nothing
@@ -176,10 +186,43 @@ board-info port="/dev/ttyACM0":
 
 # Flash the node's image with the bootloader ESP-IDF built for it and emlit's partition table
 flash port="/dev/ttyACM0" *flags: build
-    {{espflash_flash}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4
+    {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
+
+# Build the updater (spec 04)
+build-updater:
+    {{updater_env}} cargo build {{updater}}
+
+# Flash the updater's image into its slot, with the bootloader and partition table as flash does
+flash-updater port="/dev/ttyACM0" *flags: build-updater
+    {{flash_updater}} {{flags}} --port {{quote(port)}} {{updater_out}}/emlit-updater
+
+# Flash the updater, then print the console from the first boot until interrupted
+run-updater port="/dev/ttyACM0": (flash-updater port "--monitor" headless_after_flash)
+
+# Save the flash that otadata and the updater take in backups/, counting the bytes not erased
+read-updater-flash port="/dev/ttyACM0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p backups
+    file="backups/updater-flash-$(date -u +%Y%m%dT%H%M%SZ).bin"
+    espflash read-flash --baud {{flash_baud}} --port {{quote(port)}} 0xEFE000 0x102000 "$file"
+    written() { LC_ALL=C tr -d '\377' | wc -c; }
+    echo "otadata: $(head -c 8192 "$file" | written) of 8192 B not erased"
+    echo "updater: $(tail -c +8193 "$file" | written) of 1048576 B not erased"
+
+# The maintainer's, by hand: erase otadata or updater, and no other partition (spec 04, Recovery)
+erase-partition name port="/dev/ttyACM0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name={{quote(name)}}
+    case "$name" in
+        otadata|updater) ;;
+        *) echo "only otadata or updater, not $name" >&2; exit 1;;
+    esac
+    espflash erase-parts --baud {{flash_baud}} --port {{quote(port)}} --partition-table {{partitions}} "$name"
 
 # Build only the UI-only image, without relinking the node's, behind a fake node following
 # scenario (boot, halted, address-fails, seed, setup), or showing each sample once (samples)
@@ -188,7 +231,7 @@ build-ui scenario="boot":
 
 # Flash the UI-only image for scenario: no node, no Wi-Fi, nothing secret
 flash-ui scenario="boot" port="/dev/ttyACM0" *flags: (build-ui scenario)
-    {{espflash_flash}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4-ui
+    {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4-ui
 
 # Flash the UI-only image for scenario, then print the console from the first boot until
 # interrupted

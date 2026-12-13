@@ -1,3 +1,5 @@
-# Name,  Type, SubType, Offset,  Size
-nvs,     data, nvs,     0x9000,  0x6000
-factory, app,  factory, 0x10000, 0xD00000
+# Name,  Type, SubType, Offset,   Size
+nvs,     data, nvs,     0x9000,   0x6000
+node,    app,  ota_0,   0x10000,  0xE00000
+otadata, data, ota,     0xEFE000, 0x2000
+updater, app,  factory, 0xF00000, 0x100000
