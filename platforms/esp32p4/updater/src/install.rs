@@ -1,5 +1,7 @@
 //! Spec 04, The update, steps 5 to 9: the node's slot rewritten, its first sector last.
 
+use std::time::Instant;
+
 use emlit_ui::{Installing, Stage};
 use emlit_update::{HEADER, Miswritten, Refused, SECTOR, Signed, Version, erased, keep, rechecked};
 use sha2::{Digest, Sha256};
@@ -50,14 +52,17 @@ impl Install {
         may_install: impl FnOnce(Version) -> Result<(), Refused>,
         mut shown: impl FnMut(Installing),
     ) -> Result<(), Error> {
+        let install_began = Instant::now();
         let mut show = |stage, done: usize, of: usize| {
             shown(Installing::new(self.version, stage, done as u64, of as u64));
         };
+        let otadata_began = Instant::now();
         show(Stage::Clearing, 0, 1);
         Otadata::find()?.erase()?;
         show(Stage::Clearing, 1, 1);
-        log::info!("otadata erased");
+        log::info!("otadata erased in {:?}", otadata_began.elapsed());
 
+        let erase_began = Instant::now();
         let erasing = erased(self.image);
         show(Stage::Erasing, 0, erasing);
         (0..erasing).step_by(BLOCK).try_for_each(|at| {
@@ -66,8 +71,12 @@ impl Install {
             show(Stage::Erasing, end, erasing);
             Ok::<_, Flash>(())
         })?;
-        log::info!("{erasing} B of the slot erased");
+        log::info!(
+            "{erasing} B of the slot erased in {:?}",
+            erase_began.elapsed()
+        );
 
+        let write_began = Instant::now();
         let mut kept = Box::new([0xFF; SECTOR]);
         let mut file = update::open().map_err(Error::Reopen)?;
         let mut chunks = Chunks::new();
@@ -81,10 +90,12 @@ impl Install {
             Ok::<_, Error>(())
         })?;
         log::info!(
-            "{} B written after the first sector",
-            self.image.saturating_sub(SECTOR)
+            "{} B written after the first sector in {:?}",
+            self.image.saturating_sub(SECTOR),
+            write_began.elapsed()
         );
 
+        let check_began = Instant::now();
         #[expect(clippy::indexing_slicing, reason = "kept is SECTOR bytes")]
         let first = &kept[..self.image.min(SECTOR)];
         let mut hash = Sha256::new_with_prefix(first);
@@ -102,10 +113,19 @@ impl Install {
             })?;
         rechecked(&kept, hash.finalize().into(), self.signed, may_install)
             .map_err(Error::Miswritten)?;
-        log::info!("the slot holds the signed image but for its first sector");
+        log::info!(
+            "read back and hashed {} B in {:?}; the slot holds the signed image but for its first sector",
+            self.image,
+            check_began.elapsed()
+        );
 
+        let first_began = Instant::now();
         slot.write(0, first)?;
-        log::info!("the first sector written");
+        log::info!(
+            "the first sector written in {:?}; install took {:?}",
+            first_began.elapsed(),
+            install_began.elapsed()
+        );
         Ok(())
     }
 }

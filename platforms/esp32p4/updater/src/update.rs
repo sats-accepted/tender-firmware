@@ -82,15 +82,19 @@ pub fn check(
     let version = node(&head).map_err(Error::Image)?;
     may_install(version)?;
 
+    let read_began = Instant::now();
     let mut hash = Sha256::new_with_prefix(head);
     Chunks::new().read(&mut file, HEADER + HEAD, image - HEAD, |_, piece| {
         hash.update(piece);
         Ok::<_, Error>(())
     })?;
+    let sha256 = hash.finalize().into();
+    log::info!(
+        "hashed {image} B while reading from the card in {:?}",
+        read_began.elapsed()
+    );
     let began = Instant::now();
-    let signed = KEY
-        .ok_or(Error::Keyless)?
-        .check(hash.finalize().into(), &signature)?;
+    let signed = KEY.ok_or(Error::Keyless)?.check(sha256, &signature)?;
     log::info!("the signature checked in {:?}", began.elapsed());
     Ok(Update {
         image,
