@@ -17,8 +17,9 @@ public and permanent: code, specs, commit messages and their history.
 `specs/template.md`, mechanisms only. `PLAN.md` (what ships next) and
 `FUTURE.md` (what was deferred) sit at the root because they are not specs and
 decay on purpose. `PLAN.md` is not in git: ticking a step or rewriting the plan
-is an edit, never a commit, and `just wt` links the one file into every
-worktree. A reason that must outlast the plan goes in the spec it changes.
+is an edit, never a commit, and it lives only in the main checkout: a session in
+a worktree edits it there by path. A reason that must outlast the plan goes in
+the spec it changes.
 Start at `specs/00-overview.md`, and read the owning spec before changing code
 it describes.
 
