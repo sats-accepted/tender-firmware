@@ -35,6 +35,8 @@ pub enum Report {
 /// What the boot halted on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Halt {
+    /// Checking the image's version, before Wi-Fi (spec 04).
+    Floor,
     Other,
     /// Reading or setting up the seed, before Wi-Fi (spec 03).
     Seed,

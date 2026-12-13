@@ -115,7 +115,7 @@ if read_index clippy.toml; then
 fi
 
 unset shared
-for config in crates/{boot,seed,ui,wifi}/clippy.toml; do
+for config in crates/{boot,seed,ui,update,wifi}/clippy.toml; do
     read_index "$config" || continue
     for key in disallowed-methods disallowed-types; do
         grep -qx "$key = \\[" <<< "$blob" || fail "$config sets no $key"

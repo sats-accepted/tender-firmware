@@ -41,6 +41,7 @@ emlit-board = { path = "board" }
 emlit-boot = { path = "../../crates/boot" }
 emlit-seed = { path = "../../crates/seed" }
 emlit-ui = { path = "../../crates/ui" }
+emlit-update = { path = "../../crates/update" }
 emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "734a590ec299778aab664c086106ae9f5b2bed6b", default-features = false, features = ["chain-electrum", "storage-vss"] }

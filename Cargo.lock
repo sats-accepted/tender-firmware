@@ -848,6 +848,7 @@ dependencies = [
  "emlit-boot",
  "emlit-seed",
  "emlit-ui",
+ "emlit-update",
  "emlit-wifi",
  "esp-idf-svc",
  "ldk-node",
@@ -893,6 +894,13 @@ dependencies = [
  "embedded-graphics",
  "emlit-ui",
  "png",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "emlit-update"
+version = "0.0.1"
+dependencies = [
  "thiserror 2.0.21",
 ]
 

@@ -188,7 +188,8 @@ only USB. It changes only by `just flash-updater`.
   state; from that halt a person can still ask for an update, which
   erases only `otadata`. A node that cannot read the floor, for any reason
   but its absence, or cannot raise it, halts with why, as for the seed
-  (spec 03). This holds for an image flashed over USB as for one installed
+  (spec 03). Neither halt has a Wi-Fi button, as setup would restart into
+  the same one. This holds for an image flashed over USB as for one installed
   from the card: no node runs older code against state a newer one wrote.
 - The updater reads the floor and writes no NVS value. One that cannot
   read the floor installs nothing and says why. It installs an image at or

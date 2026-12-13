@@ -231,12 +231,12 @@ pub enum Restart {
     Asked(Joining),
     /// Wi-Fi is shown, untapped.
     Offered,
-    /// No Wi-Fi button, so no request for setup (spec 03).
+    /// No Wi-Fi button, so no request for setup (specs 03 and 04).
     Withheld,
 }
 
 impl Restart {
-    /// After another halt report: a request kept, unless the halt is on the seed.
+    /// After another halt report: a request kept, unless the halt withholds it.
     fn after(self, on: Halt) -> Self {
         match (self, on) {
             (asked @ Self::Asked(_), Halt::Other) => asked,
@@ -248,8 +248,8 @@ impl Restart {
 impl From<Halt> for Restart {
     fn from(on: Halt) -> Self {
         match on {
+            Halt::Floor | Halt::Seed => Self::Withheld,
             Halt::Other => Self::Offered,
-            Halt::Seed => Self::Withheld,
         }
     }
 }
@@ -784,14 +784,16 @@ mod tests {
     }
 
     #[test]
-    fn a_halt_on_the_seed_withholds_wi_fi() {
-        let report = Report::Halted {
-            error: "reading the seed".to_owned(),
-            on: Halt::Seed,
-        };
-        let halted = Model::new(Network::Mutinynet, report, NOW);
-        assert_eq!(Bar::on(&halted), Bar::Empty);
-        assert_eq!(halted.clone().tapped(Button::Wifi, NOW), (halted, None));
+    fn a_halt_on_the_seed_or_the_version_withholds_wi_fi() {
+        for on in [Halt::Floor, Halt::Seed] {
+            let report = Report::Halted {
+                error: "halted".to_owned(),
+                on,
+            };
+            let halted = Model::new(Network::Mutinynet, report, NOW);
+            assert_eq!(Bar::on(&halted), Bar::Empty);
+            assert_eq!(halted.clone().tapped(Button::Wifi, NOW), (halted, None));
+        }
     }
 
     #[test]

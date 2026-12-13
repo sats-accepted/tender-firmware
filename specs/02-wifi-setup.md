@@ -115,10 +115,11 @@ well.
   node runs. Setup opened this way has Back on the networks screen, which
   returns to the status screen with nothing stored. Its Join restarts the
   board, which stops the node as any reset does (spec 00, Failure Modes).
-- The halted screen, but on a halt on the seed (spec 03), has a Wi-Fi button
-  that marks the stored value as asking for setup and restarts the board, as a
-  halt has no station to scan with (spec 00, Failure Modes). A request
-  unanswered for 15 s fails, as a scan does, and the halted screen says so.
+- The halted screen, but on a halt on the seed (spec 03) or the version
+  floor (spec 04), has a Wi-Fi button that marks the stored value as asking
+  for setup and restarts the board, as a halt has no station to scan with
+  (spec 00, Failure Modes). A request unanswered for 15 s fails, as a scan
+  does, and the halted screen says so.
 - The starting screen has no Wi-Fi button: the boot is joining.
 - Setup opened by the boot has no Back, as the boot has no network to
   return to.

@@ -1,6 +1,7 @@
 //! Specs 00, 01, 02, 03 and 04: the node's image, which owns the board's peripherals.
 
 mod entropy;
+mod floor;
 mod node;
 mod nvs;
 mod seed;
@@ -82,6 +83,8 @@ enum Error {
     DeadlineSpawn(#[source] std::io::Error),
     #[error("taking the system event loop")]
     EventLoop(#[source] EspError),
+    #[error("checking this image's version against those that have run here")]
+    Floor(#[source] floor::Error),
     #[error("the boot halted while a step was stuck, so it stops here")]
     Halted,
     #[error("reading the station's IP address")]
@@ -510,6 +513,7 @@ fn start_ui(
 
 const fn halted_on(error: &Error) -> Halt {
     match error {
+        Error::Floor(_) => Halt::Floor,
         Error::Nvs(_)
         | Error::Provision(_)
         | Error::Seed(_)
@@ -682,6 +686,7 @@ fn read(
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
+    floor::raise(&namespace).map_err(Error::Floor)?;
     boot.step(Step::Wifi)?;
     pass_trial(shown);
     let found = found(&namespace)?;
