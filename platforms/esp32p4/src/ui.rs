@@ -199,18 +199,20 @@ impl Finger {
     }
 }
 
-/// Nothing shows before the first report.
+/// Nothing shows before the first report. Calls `first_shown` once, after the first frame.
 pub fn run(
     mut panel: Panel,
     controller: Option<Controller>,
     ui: &Ui,
     network: Network,
+    first_shown: impl FnOnce(),
 ) -> Result<Infallible, display::Error> {
     let mut finger = controller.map(|controller| Finger {
         controller,
         failed: false,
         touch: Touch::Up,
     });
+    let mut first_shown = Some(first_shown);
     let mut frames = Frames::default();
     let mut model: Option<Model> = None;
     let mut shown: Option<Model> = None;
@@ -249,6 +251,9 @@ pub fn run(
                 // Returning drops the panel, leaving the backlight's gate to its pull-down (spec
                 // 01, Evidence).
                 panel.show(update)?;
+                if let Some(first_shown) = first_shown.take() {
+                    first_shown();
+                }
             }
             shown = Some(current.clone());
         }

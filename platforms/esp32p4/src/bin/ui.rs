@@ -5,8 +5,8 @@ use std::io::Write;
 use std::time::Instant;
 
 use emlit_esp32p4::display::{self, Panel};
-use emlit_esp32p4::heap;
 use emlit_esp32p4::ui::{self, Backer};
+use emlit_esp32p4::{heap, trial};
 use emlit_ui::{
     Fake, Frame, Model, Network, Report, Scenario, Time, Update, draw, dump, same, samples,
 };
@@ -76,13 +76,14 @@ fn main() -> Result<(), Error> {
                 .name("fake-node".to_owned())
                 .spawn(move || fake_node(fake, &backer, started))
                 .map_err(Error::Spawn)?;
-            let Err(error) = ui::run(panel, controller, &ui, Network::Mutinynet);
+            let Err(error) = ui::run(panel, controller, &ui, Network::Mutinynet, trial::pass);
             Err(Error::Ui(error))
         }
         Image::Samples => {
             let mut frame = Frame::new();
             samples().iter().try_for_each(|sample| {
                 show(&mut panel, &mut frame, &sample.model, sample.name)?;
+                trial::pass();
                 std::thread::sleep(SAMPLE_PERIOD);
                 Ok(())
             })?;

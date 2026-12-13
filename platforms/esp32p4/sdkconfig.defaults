@@ -11,3 +11,5 @@ CONFIG_SPIRAM=y
 CONFIG_LWIP_TCP_WND_DEFAULT=65535
 # A full window of 1,440 B segments (46) has to fit the mailbox
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
+# An image the updater selects gets one boot to mark itself valid (spec 04, Rollback); no eFuse
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

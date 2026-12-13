@@ -5,6 +5,7 @@ pub mod display;
 pub mod heap;
 pub mod psram;
 pub mod touch;
+pub mod trial;
 pub mod ui;
 
 #[global_allocator]

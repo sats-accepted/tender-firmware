@@ -8,7 +8,7 @@ mod setup;
 
 use core::convert::Infallible;
 use core::time::Duration;
-use std::sync::mpsc::{self, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,7 +33,7 @@ use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
-use emlit_esp32p4::{heap, psram};
+use emlit_esp32p4::{heap, psram, trial};
 
 emlit_esp32p4::describe!("emlit-node");
 
@@ -63,6 +63,9 @@ const WIFI_KEY: &str = match setup::KEY.to_str() {
 };
 
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The UI polls for a report every 20 ms and sends a frame in about 40 (spec 01, Evidence).
+const FIRST_FRAME: Duration = Duration::from_secs(5);
 
 const POLL: Duration = Duration::from_millis(100);
 
@@ -294,9 +297,16 @@ fn main() -> Result<Infallible, Error> {
         .stack_size(DEADLINE_STACK)
         .spawn(move || deadline.watch())
         .map_err(Error::DeadlineSpawn)?;
-    let taps = start_ui(peripherals.spi2, peripherals.i2c0, peripherals.pins, ui);
+    let (first_shown, shown) = mpsc::sync_channel(1);
+    let taps = start_ui(
+        peripherals.spi2,
+        peripherals.i2c0,
+        peripherals.pins,
+        ui,
+        first_shown,
+    );
     heap::log();
-    let held = match bring_up(peripherals.modem, &boot, &backer, taps) {
+    let held = match bring_up(peripherals.modem, &boot, &backer, taps, &shown) {
         HaltOutcome::Held { error, held, link } => {
             boot.halt(&error);
             drop(link);
@@ -458,7 +468,14 @@ enum Taps {
     Unread,
 }
 
-fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) -> Taps {
+/// `first_shown` hears of the first frame, or is dropped if there will be none.
+fn start_ui(
+    spi: SPI2<'static>,
+    i2c: I2C0<'static>,
+    pins: Pins,
+    ui: Ui,
+    first_shown: SyncSender<()>,
+) -> Taps {
     let (panel, controller) = match ui::devices(spi, i2c, pins) {
         Ok(devices) => devices,
         Err(error) => {
@@ -475,7 +492,10 @@ fn start_ui(spi: SPI2<'static>, i2c: I2C0<'static>, pins: Pins, ui: Ui) -> Taps 
         .name("ui".to_owned())
         .stack_size(UI_STACK)
         .spawn(move || {
-            let Err(error) = ui::run(panel, controller, &ui, node::SCREEN_NETWORK);
+            let first_shown = || {
+                first_shown.send(()).ok();
+            };
+            let Err(error) = ui::run(panel, controller, &ui, node::SCREEN_NETWORK, first_shown);
             log::warn!("the screen stopped: {}", chain(&error));
         });
     match spawned {
@@ -596,6 +616,19 @@ struct Held {
     stored: Option<Stored>,
 }
 
+/// Must follow a report, as the screen shows nothing before one.
+fn pass_trial(shown: &Receiver<()>) {
+    match shown.recv_timeout(FIRST_FRAME) {
+        Ok(()) => trial::pass(),
+        Err(RecvTimeoutError::Disconnected) => {
+            log::warn!("no screen, so not marking this image valid");
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            log::warn!("no frame shown in {FIRST_FRAME:?}, so not marking this image valid");
+        }
+    }
+}
+
 /// Why `bring_up` stopped, and what of the namespace and the station it had brought up.
 enum HaltOutcome {
     /// After it read the credentials, with the station if it and its disconnect subscription came
@@ -609,8 +642,14 @@ enum HaltOutcome {
     Unheld(Error),
 }
 
-fn bring_up(modem: Modem<'static>, boot: &Arc<Boot>, backer: &Backer, taps: Taps) -> HaltOutcome {
-    let (mut held, provision) = match read(boot, backer, taps) {
+fn bring_up(
+    modem: Modem<'static>,
+    boot: &Arc<Boot>,
+    backer: &Backer,
+    taps: Taps,
+    shown: &Receiver<()>,
+) -> HaltOutcome {
+    let (mut held, provision) = match read(boot, backer, taps, shown) {
         Ok(read) => read,
         Err(error) => return HaltOutcome::Unheld(error),
     };
@@ -632,11 +671,18 @@ fn bring_up(modem: Modem<'static>, boot: &Arc<Boot>, backer: &Backer, taps: Taps
     }
 }
 
-fn read(boot: &Boot, backer: &Backer, taps: Taps) -> Result<(Held, node::Provision), Error> {
+fn read(
+    boot: &Boot,
+    backer: &Backer,
+    taps: Taps,
+    shown: &Receiver<()>,
+) -> Result<(Held, node::Provision), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
+    boot.step(Step::Wifi)?;
+    pass_trial(shown);
     let found = found(&namespace)?;
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
