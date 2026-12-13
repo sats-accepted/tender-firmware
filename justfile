@@ -72,7 +72,7 @@ check-nix:
 build:
     cargo build {{firmware}}
 
-# An ELF's loaded code and data by crate, or its change from base; approximate, as LTO inlines
+# An ELF's loaded code and data by crate and slot budget, or its change from base; approximate, as LTO inlines
 size elf=(out + "/emlit-esp32p4") base="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -137,14 +137,41 @@ size elf=(out + "/emlit-esp32p4") base="":
     }
     by_crate {{quote(elf)}} > "$tmp/elf"
     if [ -n {{quote(base)}} ]; then by_crate {{quote(base)}}; fi > "$tmp/base"
+    slot_name="node"
+    slot_hex="0"
+    if [ -z {{quote(base)}} ]; then
+        if [ "$(basename {{quote(elf)}})" = "emlit-updater" ]; then slot_name="updater"; fi
+        slot_hex=$(awk -F ',' -v name="$slot_name" '$1 == name { gsub(/[[:space:]]/, "", $5); print $5 }' {{quote(partitions)}})
+        [ -n "$slot_hex" ] || { echo "no $slot_name partition in {{partitions}}" >&2; exit 1; }
+    fi
     gawk -F '\t' '
         FILENAME ~ /base$/ { code[$1] -= $2; data[$1] -= $3; seen[$1]; next }
         { code[$1] += $2; data[$1] += $3; seen[$1] }
         END { for (c in seen) if (code[c] || data[c]) print code[c] + data[c] "\t" code[c] "\t" data[c] "\t" c }
-    ' "$tmp/base" "$tmp/elf" | sort -t "$(printf '\t')" -k1,1nr | gawk -F '\t' -v total={{quote(if base == "" { "loaded sections" } else { "change in loaded sections" })}} '
+    ' "$tmp/base" "$tmp/elf" | sort -t "$(printf '\t')" -k1,1nr | gawk -F '\t' \
+        -v total={{quote(if base == "" { "loaded sections" } else { "change in loaded sections" })}} \
+        -v is_diff={{if base == "" { "0" } else { "1" }}} \
+        -v slot_name="$slot_name" \
+        -v slot_hex="$slot_hex" \
+        -v slot_bytes="$((slot_hex))" \
+        -v dual_ota="$((0x7F0000))" '
+        function budget(used, limit, label,   diff, pct) {
+            diff = used - limit
+            pct = (used * 100.0) / limit
+            if (diff > 0)
+                printf "%10d %21s  over %d B %s (%.1f%%)\n", diff, "", limit, label, pct
+            else
+                printf "%10d %21s  free in %d B %s (%.1f%%)\n", -diff, "", limit, label, pct
+        }
         BEGIN { printf "%10s %10s %10s  %s\n", "bytes", "code", "data", "crate" }
         { printf "%10d %10d %10d  %s\n", $1, $2, $3, $4; t += $1; c += $2; d += $3 }
-        END { printf "%10d %10d %10d  %s\n", t, c, d, total }
+        END {
+            printf "%10d %10d %10d  %s\n", t, c, d, total
+            if (!is_diff) {
+                budget(t, slot_bytes, slot_name " slot (" slot_hex ")")
+                if (slot_name == "node") budget(t, dual_ota, "dual-OTA slot (spec 04, 0x7F0000)")
+            }
+        }
     '
 
 # Lint the firmware and the host crates with clippy
