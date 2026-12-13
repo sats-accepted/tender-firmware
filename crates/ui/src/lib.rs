@@ -44,7 +44,7 @@ pub use spinner::Spinner;
 pub use touch::Touch;
 pub use update::{Frames, Update};
 pub use updater::{
-    CONFIRM_WITHIN, Choice, Confirm, Found, Read, Updater, draw as draw_updater,
+    CONFIRM_WITHIN, Choice, Confirm, Found, Installing, Read, Stage, Updater, draw as draw_updater,
     samples as updater_samples,
 };
 

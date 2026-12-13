@@ -1,5 +1,6 @@
 //! Spec 04: the updater's image.
 
+mod install;
 mod slot;
 mod update;
 
@@ -24,6 +25,7 @@ use esp_idf_svc::hal::sd::mmc::SDMMC0;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp_idf_svc::sys::{ESP_ERR_NVS_NOT_FOUND, EspError};
 
+use install::Install;
 use slot::Slot;
 
 emlit_board::describe!("emlit-updater");
@@ -37,6 +39,8 @@ const FAILED_READS: u32 = 50;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error("installing the update")]
+    Install(#[source] install::Error),
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
     #[error("starting the node")]
@@ -68,8 +72,6 @@ enum Uninstalled {
     Unseen,
     #[error("no touch controller to confirm the update with")]
     Untouchable,
-    #[error("Install was tapped, but this updater does not write the node's slot")]
-    Unwritten,
     #[error(transparent)]
     Update(#[from] update::Error),
 }
@@ -118,22 +120,32 @@ fn run(
     screen.show(&Updater::Checking);
     let mut slot = Slot::find()?;
     let uninstalled = match offered(&mut slot, sdmmc, regulator, pins) {
-        Ok(found) => match screen.confirm(found, || has_node(&slot, found)) {
-            Ok(Choice::Cancel) => Uninstalled::Cancelled,
-            Ok(Choice::Install) => Uninstalled::Unwritten,
-            Ok(Choice::Timeout) => Uninstalled::Timeout,
-            Err(unconfirmed) => unconfirmed,
+        Ok(offer) => match screen.confirm(offer.found, || has_node(&slot, offer.found)) {
+            Ok(Choice::Cancel) => Some(Uninstalled::Cancelled),
+            Ok(Choice::Install) => {
+                log::info!("installing {}", offer.install.version);
+                let may_install =
+                    |version| may_install(version, offer.floor, offer.found.installed);
+                offer
+                    .install
+                    .run(&mut slot, may_install, |installing| {
+                        screen.show(&Updater::Installing(installing));
+                    })
+                    .map_err(Error::Install)?;
+                None
+            }
+            Ok(Choice::Timeout) => Some(Uninstalled::Timeout),
+            Err(unconfirmed) => Some(unconfirmed),
         },
-        Err(uninstalled) => uninstalled,
+        Err(uninstalled) => Some(uninstalled),
     };
-    let why = chain(&uninstalled);
-    log::info!("not installed: {why}");
-    *refused = Some(why.clone());
-    if !matches!(
-        uninstalled,
-        Uninstalled::Cancelled | Uninstalled::Timeout | Uninstalled::Unwritten
-    ) {
-        screen.linger(&Updater::Refused { why });
+    if let Some(uninstalled) = uninstalled {
+        let why = chain(&uninstalled);
+        log::info!("not installed: {why}");
+        *refused = Some(why.clone());
+        if !matches!(uninstalled, Uninstalled::Cancelled | Uninstalled::Timeout) {
+            screen.linger(&Updater::Refused { why });
+        }
     }
     screen.show(&Updater::Starting);
     slot.select().map_err(Error::Start)?;
@@ -150,24 +162,37 @@ fn has_node(slot: &Slot, found: Found) -> bool {
             .is_ok_and(|given_up| given_up)
 }
 
+/// An update the card holds that may be installed, with the card it is on.
+struct Offer {
+    _card: Card,
+    floor: Option<Version>,
+    found: Found,
+    install: Install,
+}
+
 /// The update on the card, if it may be installed.
 fn offered(
     slot: &mut Slot,
     sdmmc: SDMMC0<'static>,
     regulator: LDO4<'static, Adjustable>,
     pins: card::Pins,
-) -> Result<Found, Uninstalled> {
+) -> Result<Offer, Uninstalled> {
     let floor = floor()?;
     let installed = slot.node().map_err(Uninstalled::Slot)?;
-    let _card = Card::mount(sdmmc, regulator, pins).map_err(Uninstalled::Card)?;
+    let card = Card::mount(sdmmc, regulator, pins).map_err(Uninstalled::Card)?;
     let update = update::check(slot.size(), |offered| {
         may_install(offered, floor, installed)
     })?;
     log::info!("the card holds version {}", update.version);
-    Ok(Found {
-        installed,
-        offered: update.version,
-        sha256: update.signed.sha256(),
+    Ok(Offer {
+        _card: card,
+        floor,
+        found: Found {
+            installed,
+            offered: update.version,
+            sha256: update.signed.sha256(),
+        },
+        install: Install::from(update),
     })
 }
 

@@ -3,13 +3,15 @@
 use core::ops::ControlFlow;
 use core::time::Duration;
 
-use embedded_graphics::prelude::Point;
+use embedded_graphics::Drawable;
+use embedded_graphics::prelude::{Point, Primitive, Size};
+use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use emlit_update::Version;
 
 use crate::button::{Bar, Button};
 use crate::frame::Frame;
-use crate::layout::{self, BODY, LINE_HEIGHT, SUBTITLE, text, title};
-use crate::style::{BODY_FONT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
+use crate::layout::{self, BODY, Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, title};
+use crate::style::{ACCENT, BODY_FONT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
 use crate::touch::Touch;
 
 /// How long the confirm screen waits for a tap when it has a node to go back to (spec 04, The
@@ -23,6 +25,7 @@ pub enum Updater {
     Checking,
     /// The card holds an update it would install, waiting for Install or Cancel.
     Confirm(Confirm),
+    Installing(Installing),
     /// Nothing to install, or no way to confirm it, so it goes on to the node.
     Refused {
         why: String,
@@ -57,6 +60,82 @@ enum Wait {
     /// There is no node to go back to.
     Unlimited,
 }
+
+/// Installing `offered`, `percent` of the way through `stage`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Installing {
+    offered: Version,
+    percent: u64,
+    stage: Stage,
+}
+
+/// A part of an install (spec 04, The update, steps 5 to 8).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stage {
+    /// Reading the slot back.
+    Checking,
+    /// Erasing `otadata`, before the node's slot is touched.
+    Clearing,
+    Erasing,
+    Writing,
+}
+
+impl Installing {
+    /// `done` of the stage's `of` bytes, which changes the screen once a percent; a stage of no
+    /// bytes is done.
+    #[must_use]
+    pub fn new(offered: Version, stage: Stage, done: u64, of: u64) -> Self {
+        Self {
+            offered,
+            percent: done
+                .min(of)
+                .saturating_mul(100)
+                .checked_div(of)
+                .unwrap_or(100),
+            stage,
+        }
+    }
+
+    fn draw(self, body: Body, frame: &mut Frame) {
+        title(&format!("Installing {}", self.offered), WAIT, frame);
+        let doing = match self.stage {
+            Stage::Checking => "checking the image as written",
+            Stage::Clearing => "clearing the boot selection",
+            Stage::Erasing => "erasing the node's slot",
+            Stage::Writing => "writing the image from the card",
+        };
+        text(doing, BODY_FONT, MUTED, SUBTITLE, frame);
+        let bar = Rectangle::new(Point::new(MARGIN, BAR_TOP), Size::new(LINE, BAR_HEIGHT));
+        let Ok(()) = bar
+            .into_styled(PrimitiveStyle::with_stroke(ACCENT, 2))
+            .draw(frame);
+        let filled = u32::try_from(self.percent).map_or(LINE, |percent| LINE * percent / 100);
+        let Ok(()) = Rectangle::new(bar.top_left, Size::new(filled, BAR_HEIGHT))
+            .into_styled(PrimitiveStyle::with_fill(ACCENT))
+            .draw(frame);
+        let below = BAR_TOP + BAR_HEIGHT.cast_signed() + 8;
+        text(
+            &format!("{} %", self.percent),
+            BODY_FONT,
+            TEXT,
+            below,
+            frame,
+        );
+        let warning = match self.stage {
+            Stage::Checking => Some("A reset now leaves no node, and the updater starts over."),
+            Stage::Clearing => None,
+            Stage::Erasing | Stage::Writing => {
+                Some("Keep the card in. A reset now leaves no node, and the updater starts over.")
+            }
+        };
+        if let Some(warning) = warning {
+            body.paragraph(warning, MUTED, below + 3 * LINE_HEIGHT, frame);
+        }
+    }
+}
+
+const BAR_TOP: i32 = SUBTITLE + 40;
+const BAR_HEIGHT: u32 = 16;
 
 /// One read of the touch controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -215,6 +294,7 @@ pub fn draw(updater: &Updater, frame: &mut Frame) {
     match updater {
         Updater::Checking => doing("Checking", "the node and the card", frame),
         Updater::Confirm(confirm) => confirm.draw(frame),
+        Updater::Installing(installing) => installing.draw(body, frame),
         Updater::Refused { why } => {
             title("Not installing", WAIT, frame);
             body.paragraph(why, TEXT, SUBTITLE, frame);
@@ -231,10 +311,11 @@ fn doing(heading: &str, what: &str, frame: &mut Frame) {
 
 /// One of each state the updater's screen draws, with the name its golden PNG goes by.
 #[must_use]
-pub fn samples() -> [(&'static str, Updater); 7] {
+pub fn samples() -> [(&'static str, Updater); 11] {
+    let offered = Version::new(0, 2, 0);
     let found = |installed| Found {
         installed,
-        offered: Version::new(0, 2, 0),
+        offered,
         sha256: [
             0, 7, 14, 21, 28, 35, 42, 49, 56, 63, 70, 77, 84, 91, 98, 105, 112, 119, 126, 133, 140,
             147, 154, 161, 168, 175, 182, 189, 196, 203, 210, 217,
@@ -250,6 +331,22 @@ pub fn samples() -> [(&'static str, Updater); 7] {
         (
             "updater-confirm-over-none",
             Updater::Confirm(Confirm::unlimited(found(None))),
+        ),
+        (
+            "updater-installing-clearing",
+            Updater::Installing(Installing::new(offered, Stage::Clearing, 0, 1)),
+        ),
+        (
+            "updater-installing-erasing",
+            Updater::Installing(Installing::new(offered, Stage::Erasing, 0, 1)),
+        ),
+        (
+            "updater-installing-writing",
+            Updater::Installing(Installing::new(offered, Stage::Writing, 37, 100)),
+        ),
+        (
+            "updater-installing-checking",
+            Updater::Installing(Installing::new(offered, Stage::Checking, 1, 1)),
         ),
         (
             "updater-refused",
@@ -362,6 +459,18 @@ mod tests {
                 ENDS
             )),
             Some(ControlFlow::Break(Choice::Timeout))
+        );
+    }
+
+    #[test]
+    fn the_install_screen_changes_once_a_percent() {
+        let at = |done| Installing::new(FOUND.offered, Stage::Writing, done, 1_000);
+        assert_eq!(at(10), at(19));
+        assert_ne!(at(19), at(20));
+        assert_eq!(at(1_000), at(2_000));
+        assert_eq!(
+            Installing::new(FOUND.offered, Stage::Writing, 0, 0),
+            at(1_000)
         );
     }
 

@@ -1,7 +1,7 @@
 //! Spec 04, Images: the update on the card, and the checks it must pass.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Instant;
 
 use emlit_board::card;
@@ -13,8 +13,9 @@ use sha2::{Digest, Sha256};
 
 const NAME: &str = "EMLIT/UPDATE.BIN";
 /// Read from the card at a time.
-const CHUNK: usize = 64 * 1024;
-const SECTOR: usize = 512;
+pub const CHUNK: usize = 64 * 1024;
+/// The card's sector, which FAT reads fast only from the start of.
+const CARD_SECTOR: usize = 512;
 const CACHE_LINE: usize = 64;
 
 const DER: &[u8] = include_bytes!(env!("EMLIT_UPDATE_KEY_FILE"));
@@ -24,8 +25,20 @@ const KEY: Option<Key> = match (DER, Key::from_der(DER)) {
     (_, key) => key,
 };
 
+/// A failed read of `length` bytes of the update at `at` in the file.
+#[derive(Debug, thiserror::Error)]
+#[error("reading {length} B of {NAME} on the card at {at:#x}")]
+pub struct CardRead {
+    at: usize,
+    length: usize,
+    #[source]
+    source: io::Error,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Chunk(#[from] CardRead),
     #[error("{NAME} on the card")]
     File(#[source] FileError),
     #[error("{NAME} on the card")]
@@ -43,6 +56,8 @@ pub enum Error {
 }
 
 pub struct Update {
+    /// The image's length in bytes, at most the slot's.
+    pub image: usize,
     pub signed: Signed,
     pub version: Version,
 }
@@ -52,7 +67,7 @@ pub fn check(
     slot: usize,
     may_install: impl FnOnce(Version) -> Result<(), Refused>,
 ) -> Result<Update, Error> {
-    let mut file = File::open(format!("{}/{NAME}", card::ROOT)).map_err(Error::Open)?;
+    let mut file = open()?;
     let length = file.metadata().map_err(Error::Read)?.len();
     let image = image_length(length, slot).map_err(Error::File)?;
 
@@ -67,36 +82,84 @@ pub fn check(
     let version = node(&head).map_err(Error::Image)?;
     may_install(version)?;
 
-    let sha256 = hash(&head, &mut file, image - HEAD).map_err(Error::Read)?;
+    let mut hash = Sha256::new_with_prefix(head);
+    Chunks::new().read(&mut file, HEADER + HEAD, image - HEAD, |_, piece| {
+        hash.update(piece);
+        Ok::<_, Error>(())
+    })?;
     let began = Instant::now();
-    let signed = KEY.ok_or(Error::Keyless)?.check(sha256, &signature)?;
+    let signed = KEY
+        .ok_or(Error::Keyless)?
+        .check(hash.finalize().into(), &signature)?;
     log::info!("the signature checked in {:?}", began.elapsed());
-    Ok(Update { signed, version })
+    Ok(Update {
+        image,
+        signed,
+        version,
+    })
 }
 
-/// The SHA-256 of `head` and the `left` bytes of `file` after it.
-fn hash(head: &[u8; HEAD], file: &mut File, mut left: usize) -> io::Result<[u8; 32]> {
-    // ESP-IDF's driver reads many sectors at once only into a buffer aligned to a cache line, and
-    // FAT only from a sector's start (v5.5.2 `components/sdmmc/sdmmc_cmd.c:593`).
-    let mut room = vec![0; CHUNK + CACHE_LINE];
-    let aligned = (CACHE_LINE - room.as_ptr().addr() % CACHE_LINE) % CACHE_LINE;
+/// The update file on the mounted card.
+pub fn open() -> Result<File, Error> {
+    File::open(format!("{}/{NAME}", card::ROOT)).map_err(Error::Open)
+}
+
+/// A buffer the card reads into fast, [`CHUNK`] bytes at a time.
+pub struct Chunks(Vec<u8>);
+
+impl Chunks {
+    pub fn new() -> Self {
+        Self(vec![0; CHUNK + CACHE_LINE])
+    }
+
+    /// [`CHUNK`] bytes, aligned for the card.
     #[expect(
         clippy::indexing_slicing,
-        reason = "aligned < CACHE_LINE, so CHUNK bytes from it fit in room"
+        reason = "aligned < CACHE_LINE, so CHUNK bytes from it fit in the buffer"
     )]
-    let chunk = &mut room[aligned..aligned + CHUNK];
-    let mut most = SECTOR - (HEADER + HEAD) % SECTOR;
-    let mut hash = Sha256::new_with_prefix(head);
-    while left > 0 {
-        #[expect(
-            clippy::indexing_slicing,
-            reason = "most is at most SECTOR, then CHUNK, within chunk's CHUNK bytes"
-        )]
-        let piece = &mut chunk[..most.min(left)];
-        file.read_exact(piece)?;
-        hash.update(&*piece);
-        left -= piece.len();
-        most = CHUNK;
+    pub fn buffer(&mut self) -> &mut [u8] {
+        // ESP-IDF's driver reads many sectors at once only into a buffer aligned to a cache line,
+        // and FAT only from a sector's start (v5.5.2 `components/sdmmc/sdmmc_cmd.c:593`).
+        let aligned = (CACHE_LINE - self.0.as_ptr().addr() % CACHE_LINE) % CACHE_LINE;
+        &mut self.0[aligned..aligned + CHUNK]
     }
-    Ok(hash.finalize().into())
+
+    /// Hands `each` the `length` bytes of `file` from `start`, a piece at a time, with how many
+    /// bytes came before the piece. Moves the file's position.
+    pub fn read<E: From<CardRead>>(
+        &mut self,
+        file: &mut File,
+        start: usize,
+        length: usize,
+        mut each: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let chunk = self.buffer();
+        file.seek(SeekFrom::Start(start as u64))
+            .map_err(|source| CardRead {
+                at: start,
+                length,
+                source,
+            })?;
+        let first = CARD_SECTOR - start % CARD_SECTOR;
+        core::iter::once(first)
+            .chain(core::iter::repeat(CHUNK))
+            .scan(0, |done, most| {
+                let at = *done;
+                *done += most.min(length - at);
+                (at < length).then_some(at..*done)
+            })
+            .try_for_each(|piece| {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "a piece is at most CARD_SECTOR or CHUNK bytes, within chunk's CHUNK"
+                )]
+                let into = &mut chunk[..piece.len()];
+                file.read_exact(into).map_err(|source| CardRead {
+                    at: start + piece.start,
+                    length: piece.len(),
+                    source,
+                })?;
+                each(piece.start, into)
+            })
+    }
 }

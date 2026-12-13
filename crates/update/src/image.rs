@@ -90,11 +90,11 @@ fn text(field: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A node's image as `espflash` heads it, at version 1.2.3.
-    fn head() -> [u8; HEAD] {
+    pub(crate) fn head() -> [u8; HEAD] {
         let mut head = [0; HEAD];
         head[0] = 0xE9;
         head[1] = 7;

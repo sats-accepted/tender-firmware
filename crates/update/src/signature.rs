@@ -76,8 +76,13 @@ impl Signed {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A [`Signed`] for `sha256`, whatever signed it.
+    pub(crate) const fn signed(sha256: [u8; 32]) -> Signed {
+        Signed(sha256)
+    }
 
     /// A throwaway key's, and its signature over "emlit update v1" and the digest below, both by
     /// OpenSSL 3.6.5.
