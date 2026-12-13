@@ -8,7 +8,7 @@ set dotenv-filename := ".env.local"
 target := "riscv32imafc-esp-espidf"
 firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " -Zbuild-std=std,panic_abort"
 out := "target/" + target + "/firmware"
-host := "--release --workspace --exclude emlit-esp32p4"
+host := "--release --workspace --exclude emlit-board --exclude emlit-esp32p4"
 # Shell text, expanded where a recipe line runs: espflash's console fails without a
 # controlling terminal
 tty := "(: </dev/tty) 2>/dev/null"

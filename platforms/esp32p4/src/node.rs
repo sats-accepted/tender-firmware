@@ -17,8 +17,9 @@ use ldk_node::bitcoin::Network;
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
+use emlit_board::psram;
+use emlit_esp32p4::heap;
 use emlit_esp32p4::ui::{Answerer, Reporter};
-use emlit_esp32p4::{heap, psram};
 
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
 const ELECTRUM_URL: Option<&str> = non_empty(option_env!("EMLIT_ELECTRUM_URL"));

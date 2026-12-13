@@ -820,6 +820,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "emlit-board"
+version = "0.0.1"
+dependencies = [
+ "emlit-ui",
+ "esp-idf-svc",
+ "ft6x36",
+ "log",
+ "mipidsi",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "emlit-boot"
 version = "0.0.1"
 dependencies = [
@@ -832,16 +844,15 @@ name = "emlit-esp32p4"
 version = "0.0.1"
 dependencies = [
  "embuild",
+ "emlit-board",
  "emlit-boot",
  "emlit-seed",
  "emlit-ui",
  "emlit-wifi",
  "esp-idf-svc",
- "ft6x36",
  "ldk-node",
  "lightning",
  "log",
- "mipidsi",
  "ring",
  "secp256k1",
  "thiserror 2.0.21",

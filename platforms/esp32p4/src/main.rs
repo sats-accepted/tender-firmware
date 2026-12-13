@@ -32,10 +32,11 @@ use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
+use emlit_board::psram;
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
-use emlit_esp32p4::{heap, psram, trial};
+use emlit_esp32p4::{heap, trial};
 
-emlit_esp32p4::describe!("emlit-node");
+emlit_board::describe!("emlit-node");
 
 /// ldk-node needs about 100 KB of it (spec 00, Constraints).
 const NODE_STACK: usize = 160 * 1024;
@@ -476,7 +477,7 @@ fn start_ui(
     ui: Ui,
     first_shown: SyncSender<()>,
 ) -> Taps {
-    let (panel, controller) = match ui::devices(spi, i2c, pins) {
+    let (panel, controller) = match emlit_board::devices(spi, i2c, pins) {
         Ok(devices) => devices,
         Err(error) => {
             log::warn!("no screen: {}", chain(&error));

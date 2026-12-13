@@ -6,16 +6,12 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use emlit_board::display::{self, Panel};
+use emlit_board::touch::Controller;
 use emlit_ui::{
     Answer, Frames, Model, Network, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report,
     Request, Time, Touch, Unsent, chain, draw,
 };
-use esp_idf_svc::hal::gpio::Pins;
-use esp_idf_svc::hal::i2c::I2C0;
-use esp_idf_svc::hal::spi::SPI2;
-
-use crate::display::{self, Panel};
-use crate::touch::{self, Controller};
 
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
@@ -117,33 +113,6 @@ impl Backer {
     pub fn answerer(&self) -> Answerer {
         self.answers.clone()
     }
-}
-
-pub fn devices(
-    spi: SPI2<'static>,
-    i2c: I2C0<'static>,
-    pins: Pins,
-) -> Result<(Panel, Option<Controller>), display::Error> {
-    let touch = touch::Pins {
-        reset: pins.gpio29,
-        scl: pins.gpio8,
-        sda: pins.gpio7,
-    };
-    let controller = Controller::new(i2c, touch)
-        .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
-        .ok();
-    let panel = Panel::new(
-        spi,
-        display::Pins {
-            backlight: pins.gpio28,
-            cs: pins.gpio23,
-            dc: pins.gpio26,
-            mosi: pins.gpio20,
-            reset: pins.gpio27,
-            sclk: pins.gpio21,
-        },
-    )?;
-    Ok((panel, controller))
 }
 
 /// A clock before 1970 reads as 1970.

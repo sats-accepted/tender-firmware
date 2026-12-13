@@ -1,0 +1,22 @@
+[package]
+name = "emlit-board"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# No test harness on the device; also keeps rust-analyzer from looking for one.
+[lib]
+harness = false
+doctest = false
+
+[dependencies]
+emlit-ui = { path = "../../../crates/ui" }
+esp-idf-svc = "0.53"
+ft6x36 = { version = "0.6", default-features = false }
+log = "0.4"
+mipidsi = "0.10"
+thiserror = "2"

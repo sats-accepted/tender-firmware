@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::io::Write;
 use std::time::Instant;
 
-use emlit_esp32p4::display::{self, Panel};
+use emlit_board::display::{self, Panel};
 use emlit_esp32p4::ui::{self, Backer};
 use emlit_esp32p4::{heap, trial};
 use emlit_ui::{
@@ -13,7 +13,7 @@ use emlit_ui::{
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
 
-emlit_esp32p4::describe!("emlit-ui");
+emlit_board::describe!("emlit-ui");
 
 #[derive(Clone, Copy)]
 enum Image {
@@ -64,7 +64,8 @@ fn main() -> Result<(), Error> {
 
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let (mut panel, controller) =
-        ui::devices(peripherals.spi2, peripherals.i2c0, peripherals.pins).map_err(Error::Panel)?;
+        emlit_board::devices(peripherals.spi2, peripherals.i2c0, peripherals.pins)
+            .map_err(Error::Panel)?;
     heap::log();
 
     match IMAGE {
