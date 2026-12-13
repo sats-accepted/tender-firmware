@@ -42,11 +42,11 @@ running partition, and a reset mid-write would leave no image that boots:
 the updater is what runs while the node's slot is incomplete (Evidence).
 
 **Rejected: the updater in C.** Without a screen it measured 363,120 B
-with the card, a SHA-256 and mbedTLS's ECDSA, against 608,608 B in Rust
-with SLH-DSA and a screen; both fit the updater's slot (Evidence). In Rust
-the updater shares one host-tested core with the node: the image's parser,
-the version order and the signature check. In C that core would be
-written and tested twice.
+with the card, a SHA-256 and mbedTLS's ECDSA, against 611,990 B in Rust
+with SLH-DSA, a screen and touch; both fit the updater's slot (Evidence).
+In Rust the updater shares one host-tested core with the node: the
+image's parser, the version order and the signature check. In C that core
+would be written and tested twice.
 
 **Rejected: the updater as another image of the node's package.** That
 package's components pull ESP-Hosted into every image, where its constructor
@@ -111,8 +111,7 @@ only USB. It changes only by `just flash-updater`.
   about 3.0 MB above the node's image (Evidence). It grows into the spare
   by changing its size alone, to at most `0xEEE000`.
 - The updater's slot is 1 MiB at the top of flash. The updater measured
-  608,608 B with the card, the checks and a screen, before
-  touch (Evidence).
+  611,990 B with the card, the checks, a screen and touch (Evidence).
 - The bootloader boots the node when `otadata` selects ota_0 and the node's
   image verifies; the updater when `otadata` is erased or invalid, when the
   node's image fails a check, or when it never marked itself valid
@@ -215,16 +214,19 @@ only USB. It changes only by `just flash-updater`.
   2. mounts the card and checks the update file (Images), reading the
      image's header and description from the pass that hashes it;
   3. with no file, a file that fails a check, or one it need not install:
-     shows why for 30 s, then goes back to the node: it selects the slot if
-     its image verifies, whatever it holds, and was not given up on
-     (Rollback), and restarts, else keeps showing why and waits (Recovery);
+     says why, on the screen for 30 s if it has one, then goes back to the
+     node: it selects the slot if its image verifies, whatever it holds,
+     and was not given up on (Rollback), and restarts, else keeps showing
+     why and waits (Recovery);
   4. otherwise shows the installed node's version, the file's, and the
      SHA-256 of its image, and waits for a tap: Install goes on, and Cancel
-     goes back to the node as in step 3. When the node's slot holds an
-     `emlit-node` image that verifies and was not given up on, no tap
-     within 300 s of the screen coming up counts as Cancel, and the screen
-     shows the time left. With no such node it waits however long. Without
-     a touch controller it goes back as if cancelled;
+     goes back to the node as step 3 does after its 30 s. When the node's
+     slot holds an `emlit-node` image that verifies and was not given up
+     on, no tap within 300 s of the screen coming up counts as Cancel, and
+     the screen shows the time left. With no such node it waits however
+     long. Without a screen or a touch controller, or once every touch read
+     has failed for 1 s, it says why, on the screen for 30 s if it has
+     one, and goes back as if cancelled;
   5. erases `otadata`, unless it reads erased;
   6. erases the node's slot as far as the image reaches;
   7. reads the image from the card again, keeps its first 4 KiB sector,
@@ -513,7 +515,8 @@ For each point a reset can come at:
   ESP-IDF's sdmmc, FAT and mbedTLS (SHA-256, and ECDSA), no screen and no
   ESP-Hosted: 363,120 B. Checked 2026-12-07.
   The updater itself, reading and checking the card with fips205, its screen
-  included: 608,608 B. Checked 2026-12-11.
+  included: 608,608 B; with the confirm screen's touch, 611,990 B. Checked
+  2026-12-11.
 - esp-idf-sys takes its components and sdkconfig defaults from the package
   `ESP_IDF_SYS_ROOT_CRATE` names. It finds those files from the workspace, which
   embuild takes to be the target directory's parent unless `CARGO_WORKSPACE_DIR`

@@ -1,15 +1,15 @@
-//! Spec 01, Screens: taps, from samples of where the finger is, in panel coordinates.
+//! Specs 01 and 04, Screens: taps, from samples of where the finger is, in panel coordinates.
 
 use embedded_graphics::prelude::Point;
 
 use crate::model::Model;
 use crate::target::Target;
 
-/// The finger between samples.
+/// The finger between samples, and what of `T` the press landed on.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Touch {
+pub enum Touch<T = Target> {
     /// Down since a press, on what it landed on if anything, last read at `at`.
-    Down { target: Option<Target>, at: Point },
+    Down { target: Option<T>, at: Point },
     #[default]
     Up,
 }
@@ -19,20 +19,25 @@ impl Touch {
     /// if lifting it made a tap on the model's screen: a release on what the press landed on.
     #[must_use]
     pub fn sampled(self, model: &Model, sample: Option<Point>) -> (Self, Option<Target>) {
+        self.sampled_on(|point| Target::at(model, point), sample)
+    }
+}
+
+impl<T: Copy + PartialEq> Touch<T> {
+    /// As [`Touch::sampled`], on a screen where `on` gives what a point lands on.
+    #[must_use]
+    pub fn sampled_on(
+        self,
+        on: impl Fn(Point) -> Option<T>,
+        sample: Option<Point>,
+    ) -> (Self, Option<T>) {
         match (self, sample) {
-            (Self::Down { target, at }, None) => (
-                Self::Up,
-                target.filter(|&target| Target::at(model, at) == Some(target)),
-            ),
+            (Self::Down { target, at }, None) => {
+                (Self::Up, target.filter(|&target| on(at) == Some(target)))
+            }
             (Self::Down { target, .. }, Some(at)) => (Self::Down { target, at }, None),
             (Self::Up, None) => (Self::Up, None),
-            (Self::Up, Some(at)) => (
-                Self::Down {
-                    target: Target::at(model, at),
-                    at,
-                },
-                None,
-            ),
+            (Self::Up, Some(at)) => (Self::Down { target: on(at), at }, None),
         }
     }
 }

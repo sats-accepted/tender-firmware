@@ -105,7 +105,8 @@ impl Slot {
         esp!(selected).map_err(Error::Select)
     }
 
-    fn given_up_on(&self) -> Result<bool, Error> {
+    /// Whether the bootloader gave up on the slot's image (spec 04, Rollback).
+    pub fn given_up_on(&self) -> Result<bool, Error> {
         let mut state = esp_ota_img_states_t_ESP_OTA_IMG_UNDEFINED;
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         // SAFETY: the handle points into ESP-IDF's partition table, which stays loaded while the app

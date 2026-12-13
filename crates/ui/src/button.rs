@@ -1,4 +1,4 @@
-//! Specs 01, 02 and 03, Screens: the buttons a tap acts on, across a screen's bottom.
+//! Specs 01, 02, 03 and 04, Screens: the buttons a tap acts on, across a screen's bottom.
 
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
@@ -18,10 +18,14 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
     Back,
+    /// Goes back to the node without installing (spec 04).
+    Cancel,
     /// Draws a new seed (spec 03).
     Create,
     /// Stores the restored seed and restarts (spec 03).
     Import,
+    /// Installs the update shown (spec 04).
+    Install,
     Join,
     More,
     /// Back to the networks screen.
@@ -194,8 +198,10 @@ impl Button {
     const fn label(self) -> &'static str {
         match self {
             Self::Back => "Back",
+            Self::Cancel => "Cancel",
             Self::Create => "Create",
             Self::Import => "Import",
+            Self::Install => "Install",
             Self::Join => "Join",
             Self::More => "More",
             Self::Networks => "Networks",
