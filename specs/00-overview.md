@@ -281,7 +281,8 @@ as above, saying so, and leave the count as stored. The count carries only
 across software restarts, the board's own and those ESP-Hosted's host takes
 when the C6 stops answering over SDIO (Evidence): any other reset, by hand, by
 power or by a panic, starts it over, and a boot whose node runs clears it, as
-do Join on the setup screen (spec 02) and Acknowledge and Import (spec 03). If
+do Join on the setup screen (spec 02), Acknowledge and Import (spec 03), and
+Update (spec 04). If
 the count's NVS namespace cannot be opened, the boot halts with why, as its
 Wi-Fi credentials are kept there too (spec 02). If the count cannot be read,
 the boot logs why and boots without restarts, halting where it would have
