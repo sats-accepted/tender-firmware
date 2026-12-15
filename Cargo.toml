@@ -64,5 +64,5 @@ codegen-units = 1
 debug = "line-tables-only"
 
 [patch.crates-io]
-# Upstream electrum-client 0.25.2 does not build for the device, nor caps a line or a call (spec 00).
-electrum-client = { git = "https://github.com/amackillop/rust-electrum-client", rev = "7d38b810f7f66cf4f2c7d11e4aae87985bc4537f" }
+# Upstream aws-lc-sys 0.48.0 does not build for the device (spec 00).
+aws-lc-sys = { git = "https://github.com/amackillop/aws-lc-rs", rev = "de09f685e43ef9cdfa97f529aa856a9e0a428fa8" }

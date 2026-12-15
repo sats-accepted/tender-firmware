@@ -3,8 +3,6 @@ linker = "ldproxy"
 rustflags = [
   # ESP-IDF 5 has a 64-bit time_t
   "--cfg", "espidf_time64",
-  # ldk-node's chain-electrum needs LDK's ElectrumSyncClient, gated on this (spec 00, Evidence)
-  "--cfg", "buggy_electrum_sync",
 ]
 
 [env]
@@ -18,3 +16,6 @@ AR_riscv32imafc_esp_espidf = "riscv32-esp-elf-ar"
 # extensions; no PIC, whose GOT the ESP-IDF linker script discards; and __ILP32__, by which ring's
 # C finds a 32-bit target and which ESP's RISC-V GCC does not define.
 CFLAGS_riscv32imafc_esp_espidf = "-march=rv32imafc_zicsr_zifencei -mabi=ilp32f -fno-pic -D__ILP32__"
+# The CPU jitter source stalled the first TLS handshake 4.1 s on the board; without it aws-lc seeds
+# from getentropy (spec 00, Evidence).
+AWS_LC_SYS_NO_JITTER_ENTROPY_riscv32imafc_esp_espidf = "1"

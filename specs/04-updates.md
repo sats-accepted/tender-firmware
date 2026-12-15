@@ -658,7 +658,7 @@ point a reset can come at:
   and the lock's `manifest_hash`; the dev shell's nightly builds std
   under `-Zbuild-std` from rust-src's `library/Cargo.lock`, whose
   dependencies are crates.io crates, each with a `checksum`; the node
-  reads `EMLIT_VSS_URL`, `EMLIT_ELECTRUM_URL` and `EMLIT_RGS_URL` with
+  reads `EMLIT_VSS_URL`, `EMLIT_ESPLORA_URL` and `EMLIT_RGS_URL` with
   `option_env!` (`platforms/esp32p4/src/node.rs:24-27`), which the
   justfile loads from `.env.local`. Checked 2026-12-12: those files; the
   nightly of 2026-10-19 that `flake.nix` pins.
@@ -676,7 +676,7 @@ point a reset can come at:
   on the starting screen, or panics counted as restarts, would.
 - **Reproducible builds:** published images come from the project's Nix
   build (Images), and whether it makes the same bytes on every machine is
-  open. The node compiles in the VSS, Electrum and RGS URLs, which a
+  open. The node compiles in the VSS, Esplora and RGS URLs, which a
   `just` build takes from `.env.local`, outside the repo, so the Nix
   build has to take them as inputs and a release has to publish them. Two
   sets of inputs are downloaded during a

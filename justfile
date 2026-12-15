@@ -1,4 +1,4 @@
-# EMLIT_VSS_URL, EMLIT_ELECTRUM_URL and EMLIT_RGS_URL, compiled into the
+# EMLIT_VSS_URL, EMLIT_ESPLORA_URL and EMLIT_RGS_URL, compiled into the
 # firmware; gitignored. The seed is set up and Wi-Fi credentials entered on the
 # board (specs 02 and 03).
 # Single-quote the values: unquoted and double-quoted ones expand `$`.

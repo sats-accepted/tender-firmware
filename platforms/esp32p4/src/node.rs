@@ -22,8 +22,8 @@ use emlit_esp32p4::heap;
 use emlit_esp32p4::ui::{Answerer, Reporter};
 
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
-const ELECTRUM_URL: Option<&str> = non_empty(option_env!("EMLIT_ELECTRUM_URL"));
-/// ldk-node appends `/<timestamp>` (ldk-node 36a5ed4 `src/gossip.rs:93`).
+const ESPLORA_URL: Option<&str> = non_empty(option_env!("EMLIT_ESPLORA_URL"));
+/// ldk-node appends `/<timestamp>` (ldk-node 175cd67 `src/gossip.rs:130`).
 const RGS_URL: Option<&str> = non_empty(option_env!("EMLIT_RGS_URL"));
 const STORE_ID: &str = "emlit";
 
@@ -60,9 +60,9 @@ pub enum Error {
     RuntimeHandle(#[source] BuildError),
     #[error("putting tokio's thread stacks in PSRAM")]
     StackConfig(#[source] EspError),
-    #[error("starting the node, chain from Electrum at {electrum_url}, state in VSS at {vss_url}")]
+    #[error("starting the node, chain from Esplora at {esplora_url}, state in VSS at {vss_url}")]
     Start {
-        electrum_url: &'static str,
+        esplora_url: &'static str,
         #[source]
         source: NodeError,
         vss_url: &'static str,
@@ -77,8 +77,8 @@ pub enum ProvisionError {
         #[source]
         source: bip39::Error,
     },
-    #[error("no EMLIT_ELECTRUM_URL in the build environment")]
-    NoElectrumUrl,
+    #[error("no EMLIT_ESPLORA_URL in the build environment")]
+    NoEsploraUrl,
     #[error("no EMLIT_RGS_URL in the build environment")]
     NoRgsUrl,
     #[error("no EMLIT_VSS_URL in the build environment")]
@@ -86,7 +86,7 @@ pub enum ProvisionError {
 }
 
 pub struct Provision {
-    electrum_url: &'static str,
+    esplora_url: &'static str,
     keys: NodeEntropy,
     rgs_url: &'static str,
     vss_url: &'static str,
@@ -101,7 +101,7 @@ impl Provision {
                 source,
             })?;
         Ok(Self {
-            electrum_url: ELECTRUM_URL.ok_or(ProvisionError::NoElectrumUrl)?,
+            esplora_url: ESPLORA_URL.ok_or(ProvisionError::NoEsploraUrl)?,
             keys: NodeEntropy::from_bip39_mnemonic(mnemonic, None),
             rgs_url: RGS_URL.ok_or(ProvisionError::NoRgsUrl)?,
             vss_url: VSS_URL.ok_or(ProvisionError::NoVssUrl)?,
@@ -137,11 +137,11 @@ fn log_status(node: &Node) {
     heap::log();
 }
 
-/// Stops the node again, by dropping it (ldk-node 36a5ed4 `src/lib.rs:3005`), if `started` returns
+/// Stops the node again, by dropping it (ldk-node 175cd67 `src/lib.rs:3341`), if `started` returns
 /// false once it has started.
 pub fn run(
     Provision {
-        electrum_url,
+        esplora_url,
         keys,
         rgs_url,
         vss_url,
@@ -168,7 +168,7 @@ pub fn run(
     let mut builder = Builder::new();
     builder
         .set_network(NETWORK)
-        .set_chain_source_electrum(electrum_url.to_owned(), None)
+        .set_chain_source_esplora(esplora_url.to_owned(), None)
         .set_gossip_source_rgs(rgs_url.to_owned())
         .set_network_graph_capacity(GRAPH_NODES, GRAPH_CHANNELS)
         .set_log_facade_logger();
@@ -184,13 +184,13 @@ pub fn run(
         )
         .map_err(|source| Error::Build { vss_url, source })?;
     node.start().map_err(|source| Error::Start {
-        electrum_url,
+        esplora_url,
         source,
         vss_url,
     })?;
     log::info!(
-        "node {} started on mutinynet, state in VSS at {vss_url}, chain from Electrum at \
-         {electrum_url}, graph from RGS at {rgs_url}",
+        "node {} started on mutinynet, state in VSS at {vss_url}, chain from Esplora at \
+         {esplora_url}, graph from RGS at {rgs_url}",
         node.node_id()
     );
     if !started() {

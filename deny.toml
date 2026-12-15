@@ -70,7 +70,8 @@ exceptions = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-git = [
+    # Its aws-lc-sys/aws-lc submodule comes from amackillop/aws-lc, which cargo deny does not see.
+    "https://github.com/amackillop/aws-lc-rs",
     "https://github.com/amackillop/ldk-node",
-    "https://github.com/amackillop/rust-electrum-client",
     "https://github.com/amackillop/rust-lightning",
 ]
