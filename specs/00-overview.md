@@ -1094,6 +1094,17 @@ rejoined without a restart.
   esplora-client 0.12.3 `src/async.rs:108-115`; bdk_esplora 0.22.3
   `src/async_ext.rs:335-345`, `:380`; rust-lightning 8653ce2e1
   `lightning-transaction-sync/src/esplora.rs:103-108`.
+- The development Esplora server is Blockstream's electrs (a5e1bd6), the
+  Esplora REST API, on mutinynet over plain HTTP. It takes a request body of
+  at most 1,000,000 B within 30 s and the request's headers within 10 s. A
+  script's first history page holds up to 50 unconfirmed and 25 confirmed
+  transactions, and each later page (`/txs/chain/:last_seen`) 25 confirmed. By
+  default it fails a UTXO lookup past 500 UTXOs (`utxos-limit`) and a UTXO or
+  stats lookup past about 100,000 history rows scanned
+  (`history-scan-limit`); other lookup failures answer 503, which both clients
+  retry. Checked 2026-12-15: Blockstream/electrs a5e1bd6 `src/rest.rs:54-61`,
+  `:769-770`, `:825`, `:1427-1437`, `:1458-1470`, `:2081-2091`,
+  `src/config.rs:335-344`.
 - On the wallet-0.3 forks (ldk-node 175cd67, rust-lightning 8653ce2e1) with
   Esplora and aws-lc, the firmware ELF's loaded sections are 12,629,746 B,
   which leaves 2,050,318 B of the 14,680,064 B node slot. That is 924,280 B
