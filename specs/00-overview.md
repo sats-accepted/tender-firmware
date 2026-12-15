@@ -190,7 +190,10 @@ up to 1 GiB, and the wallet reads a script's history page after page with no
 limit on pages, so the server, or anyone on that network, can make the board
 hold as much as it can send before the request's deadline or the sync's
 timeout ends it (Evidence; inferred). Whether PSRAM holds that beside a graph
-larger than mutinynet's is not measured.
+larger than mutinynet's is not measured. The wallet never sees a script's
+unconfirmed transactions past the server's first 50, and one malformed header
+line can lift the limit on response headers of LDK's sync and of VSS's
+client (Evidence; inferred).
 
 ## Failure Modes
 
@@ -231,9 +234,11 @@ name's lookup runs on one of tokio's four blocking threads, and a dropped
 request leaves it running until it returns, bounded by no timeout. Lookups
 stuck that way can fill the pool, and a `block_on` on the node's worker then
 waits behind them, stalling the node (Evidence; inferred from the code, not
-measured). Once the node runs, a sync or fee update that fails is logged and
-runs again at its next interval: 30 s for the Lightning wallet, 80 s on-chain,
-10 minutes for fees.
+measured). A failed request's error carries the response's whole body, which
+ldk-node logs for the on-chain wallet's client, and the console takes about
+11.5 KB a second (Evidence; inferred). Once the node runs, a sync or fee
+update that fails is logged and runs again at its next interval: 30 s for the
+Lightning wallet, 80 s on-chain, 10 minutes for fees.
 
 A boot whose station fails to start or has not reported started 15 s after the
 start call returns, fails to connect or has not associated 15 s after the
@@ -1105,6 +1110,46 @@ rejoined without a restart.
   retry. Checked 2026-12-15: Blockstream/electrs a5e1bd6 `src/rest.rs:54-61`,
   `:769-770`, `:825`, `:1427-1437`, `:1458-1470`, `:2081-2091`,
   `src/config.rs:335-344`.
+- electrs answers a later history page asked from a `last_seen` that is not a
+  confirmed transaction of its index with an empty page, and serves
+  unconfirmed transactions only on the first page, at most 50. bdk_esplora
+  0.22.3 asks for the next page whenever one holds 25 or more, from the last
+  transaction on it, so a first page of 25 or more unconfirmed and no
+  confirmed ends its walk with one empty page, and a script's unconfirmed
+  transactions past 50 never reach the wallet, which marks any of them it
+  already holds as evicted (inferred from the code). bdk's master also fails a
+  walk that pages from the same cursor twice, which 0.22.3 does not. Checked
+  2026-12-15: Blockstream/electrs a5e1bd6 `src/new_index/schema.rs:983-987`,
+  `:1013-1025`, `src/rest.rs:1427-1437`, `:1458-1470`; bdk_esplora 0.22.3
+  `src/async_ext.rs:335-351`; bitcoindevkit/bdk ba47dc5
+  `crates/esplora/src/async_ext.rs:343-358`.
+- Both clients' backoff over six retries sleeps 16,128 ms in all, longer than
+  the fee update's 10 s timeout, so a server that answers 503, as electrs does
+  to a lookup it fails, fails a fee update at its 10 s timeout and a sync
+  after about 16 s of retries. Both clients put a failed request's whole body
+  in `Error::HttpResponse`, and both print it whole: 0.13.0 as
+  `HTTP error {status}: {message}`, 0.12.3 through its `Debug`. ldk-node logs
+  the 0.12.3 client's errors, on the fee update, the on-chain sync and
+  broadcasts, with that `Display`, so its bodies reach the console at 115,200
+  baud, about 11.5 KB a second, from the task that made the request
+  (inferred); LDK's sync turns every 0.13.0 error into a `TxSyncError::Failed`
+  that carries nothing of it. Checked 2026-12-15: esplora-client 0.13.0
+  `src/lib.rs:377-385`, `src/async.rs:185-191`; esplora-client 0.12.3
+  `src/lib.rs:242-246`, `src/async.rs:108-115`; ldk-node 175cd67
+  `src/chain/esplora.rs:205-210`, `:379`, `:449-468`; rust-lightning 8653ce2e1
+  `lightning-transaction-sync/src/error.rs:55-66`; Blockstream/electrs a5e1bd6
+  `src/rest.rs:2081-2091`.
+- bitreq 0.3.8 reads a header or trailer line of up to one byte short of what
+  remains of its header budget, then subtracts the line's length plus 2 for
+  its CRLF. A line that ends in a bare LF and is exactly one byte short takes
+  the budget one below zero: a panic with overflow checks, and in a build
+  without them, as the firmware's profile is, a wrap to `usize::MAX`, which
+  lifts the cap for every header after it (inferred from the code, not
+  tested). vss-client-ng 0.6.0, VSS's client, sends its requests through
+  bitreq too. bitreq 0.4.4 has the same lines. Checked 2026-12-15: bitreq
+  0.3.8 `src/response.rs:514-516`, `:624-626`, `:669-695`; bitreq 0.4.4
+  `src/response.rs:516`, `:626`; vss-client-ng 0.6.0 `src/client.rs:205-210`;
+  the Cargo Book, Profiles (`overflow-checks`, off in `release`).
 - On the wallet-0.3 forks (ldk-node 175cd67, rust-lightning 8653ce2e1) with
   Esplora and aws-lc, the firmware ELF's loaded sections are 12,629,746 B,
   which leaves 2,050,318 B of the 14,680,064 B node slot. That is 924,280 B
