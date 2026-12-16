@@ -4,6 +4,7 @@
 pub mod card;
 pub mod description;
 pub mod display;
+pub mod dma;
 pub mod floor;
 pub mod nvs;
 pub mod psram;

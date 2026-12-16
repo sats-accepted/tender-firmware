@@ -14,8 +14,11 @@ use mipidsi::models::ST7796;
 use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
 use mipidsi::{Builder, Display, InitError};
 
-/// The bytes the SPI driver moves per transfer, and mipidsi gathers pixels into.
-const TRANSFER: usize = 4092;
+use crate::dma::{self, DmaBuf};
+
+/// The bytes the SPI driver moves per transfer, and mipidsi gathers pixels into: 64-byte-aligned
+/// and within the P4's 32,767 B DMA limit (`spi_reg.h:495`).
+const TRANSFER: usize = 16 * 1024;
 
 type Spi = SpiDeviceDriver<'static, SpiDriver<'static>>;
 type Pin = PinDriver<'static, Output>;
@@ -35,6 +38,8 @@ pub struct Pins {
 pub enum Error {
     #[error("taking the backlight's pin, GPIO 28")]
     Backlight(#[source] EspError),
+    #[error("allocating the panel's SPI DMA buffer")]
+    Buffer(#[source] dma::Error),
     #[error("taking the data/command pin, GPIO 26")]
     Dc(#[source] EspError),
     #[error("initialising the ST7796: {0:?}")]
@@ -67,12 +72,16 @@ impl Panel {
             Option::<esp_idf_svc::hal::gpio::AnyIOPin>::None,
             Some(pins.cs),
             &DriverConfig::new().dma(Dma::Auto(TRANSFER)),
-            &Config::new().baudrate(80.MHz().into()).data_mode(MODE_3),
+            &Config::new()
+                .baudrate(80.MHz().into())
+                .data_mode(MODE_3)
+                .polling(false)
+                .write_only(true),
         )
         .map_err(Error::Spi)?;
         let dc = PinDriver::output(pins.dc).map_err(Error::Dc)?;
         let reset = PinDriver::output(pins.reset).map_err(Error::Reset)?;
-        let buffer = Box::leak(vec![0; TRANSFER].into_boxed_slice());
+        let buffer = DmaBuf::zeroed(TRANSFER).map_err(Error::Buffer)?.leak();
         let display = Builder::new(ST7796, SpiInterface::new(spi, dc, buffer))
             .reset_pin(reset)
             .color_order(ColorOrder::Bgr)
