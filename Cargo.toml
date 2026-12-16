@@ -58,6 +58,7 @@ debug = true
 # Every device recipe builds this profile, so ESP-IDF is built once.
 [profile.firmware]
 inherits = "release"
+opt-level = "z"
 # Halves the firmware with LDK linked in (2.5 MB to 1.3 MB), at about twice the build time.
 lto = "fat"
 codegen-units = 1
