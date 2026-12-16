@@ -181,19 +181,45 @@ out on-chain before it can fail back the incoming HTLC it forwarded, which
 must happen before that one expires (Evidence; the last deadline inferred).
 The server also learns, tied to the node's network address, every script the
 on-chain wallet watches (each address it has revealed, and on a full scan the
-ones past those on each of its two keychains, until 20 unused in a row, up to
-23 of those), every transaction and output LDK registers, each channel's among
-them, every transaction the node fetches, and every transaction it broadcasts,
-as the node's own (Evidence). Each response is read whole into memory before
-it is parsed, the on-chain wallet's with no limit on its size and LDK's sync's
-up to 1 GiB, and the wallet reads a script's history page after page with no
-limit on pages, so the server, or anyone on that network, can make the board
-hold as much as it can send before the request's deadline or the sync's
-timeout ends it (Evidence; inferred). Whether PSRAM holds that beside a graph
-larger than mutinynet's is not measured. The wallet never sees a script's
-unconfirmed transactions past the server's first 50, and one malformed header
-line can lift the limit on response headers of LDK's sync and of VSS's
-client (Evidence; inferred).
+ones past those on each of its two keychains, until 20 unused in a row), every
+transaction and output LDK registers, each channel's among them, every
+transaction the node fetches, and every transaction it broadcasts, as the
+node's own (Evidence). The node limits each response it reads: a raw
+transaction to 4 MiB, above the 4,000,000-byte consensus maximum, and any
+other answer it reads whole, JSON, hex or text, to 1 MiB, far above the few
+kilobytes those answers take (inferred). It follows no redirect and keeps at
+most 512 B of an error's body. The on-chain wallet takes no transaction from
+Esplora's JSON, whose size has no consensus bound: one standard-relay
+transaction prints as about 6.9 MB (Evidence). It reads a script's history
+pages as they arrive, keeping of each transaction only its id, its status and
+the outputs its inputs spend, its prevouts, and fetches each transaction it
+lacks raw. One transaction's prevouts may count at most 1 MiB, 44 bytes and
+the script for each; past that the page fails, and with it every on-chain
+wallet sync from then on, as the sync stops at the first script that fails. A
+standard transaction counts at most about 230 KB, so passing the limit takes a
+non-standard transaction, which only a miner who takes them puts on chain
+(Evidence; inferred). The prevouts one page keeps may hold at most 4 MiB of
+memory; a transaction whose prevouts would pass that is kept without them, and
+the wallet cannot tell its fee. About 11 of the standard-relay transactions
+with the most inputs, about 1.1 million vB in one page, use up most of it
+(Evidence; inferred). The wallet makes one request at a time, as each walk in
+flight holds its own page's prevouts and the transactions it has fetched
+(inferred); LDK's sync, the fee update and broadcasts run beside it, each
+under the same response limits, and whether PSRAM holds their worst case
+together beside a graph larger than mutinynet's is not measured. The wallet
+reads a script's history page after page with no limit on pages, as a limit
+would let anyone stop its sync with enough small payments to one address,
+about a thousand for 40 pages (inferred). Channel monitoring does not depend
+on the wallet's sync, as LDK's sync fetches transactions raw (Evidence). What
+the wallet keeps has no bound: it holds every transaction its scripts'
+histories list, with the prevouts it was given, until the sync ends, and then
+keeps them in memory and in its store. About 50 or fewer of the standard-relay
+transactions with the most inputs paying the node's addresses, about 5 million
+vB, would fill PSRAM, and the wallet would then fail on every load (Evidence;
+inferred, not measured). The wallet never sees a script's unconfirmed
+transactions past the server's first 50, and one malformed header line can
+lift the limit on response headers of LDK's sync and of VSS's client
+(Evidence; inferred).
 
 ## Failure Modes
 
@@ -234,11 +260,10 @@ name's lookup runs on one of tokio's four blocking threads, and a dropped
 request leaves it running until it returns, bounded by no timeout. Lookups
 stuck that way can fill the pool, and a `block_on` on the node's worker then
 waits behind them, stalling the node (Evidence; inferred from the code, not
-measured). A failed request's error carries the response's whole body, which
-ldk-node logs for the on-chain wallet's client, and the console takes about
-11.5 KB a second (Evidence; inferred). Once the node runs, a sync or fee
-update that fails is logged and runs again at its next interval: 30 s for the
-Lightning wallet, 80 s on-chain, 10 minutes for fees.
+measured). A failed request's error keeps at most 512 B of the response's
+body, which ldk-node logs for the on-chain wallet's client. Once the node
+runs, a sync or fee update that fails is logged and runs again at its next
+interval: 30 s for the Lightning wallet, 80 s on-chain, 10 minutes for fees.
 
 A boot whose station fails to start or has not reported started 15 s after the
 start call returns, fails to connect or has not associated 15 s after the
@@ -947,11 +972,12 @@ rejoined without a restart.
   Checked 2026-11-29: bkb, BOLT 2, BOLT 3 and BOLT 5.
 - Esplora looks a script up by its script hash too. bdk_esplora 0.22.3 asks
   for the history of every script the wallet has revealed; a full scan also
-  walks past them on each keychain, 4 scripts at a time (ldk-node's
-  `BDK_CLIENT_CONCURRENCY`), and stops once a batch leaves 20
-  (`full_scan_stop_gap`) unused ones in a row, so up to 23 unrevealed scripts
-  per keychain reach the server. It takes a transaction's confirmation from
-  the server's status and checks no Merkle proof. LDK's Esplora sync asks by
+  walks past them on each keychain, in batches of its `parallel_requests`
+  scripts, and stops once a batch leaves 20 (`full_scan_stop_gap`) unused ones
+  in a row, so up to 19 plus a batch of unrevealed scripts per keychain reach
+  the server: 20 at one request at a time, 23 at ldk-node's default of 4
+  (`BDK_CLIENT_CONCURRENCY`). It takes a transaction's confirmation from the
+  server's status and checks no Merkle proof. LDK's Esplora sync asks by
   transaction id and outpoint: for each registered transaction its Merkle
   block, checking the proof against the header the server sends, and for each
   registered output its spend. That the server can map a script hash back to
@@ -1123,6 +1149,85 @@ rejoined without a restart.
   `:1013-1025`, `src/rest.rs:1427-1437`, `:1458-1470`; bdk_esplora 0.22.3
   `src/async_ext.rs:335-351`; bitcoindevkit/bdk ba47dc5
   `crates/esplora/src/async_ext.rs:343-358`.
+- Esplora prints a transaction's JSON with every input's prevout, its witness
+  as hex and, for a P2WSH spend, the witness script as assembly as well. A
+  one-byte push in a branch that never runs, `OP_1NEGATE` among them, is valid
+  and standard, as only opcodes above `OP_16` count toward the 201-opcode
+  limit, and prints as about 16 characters of assembly, so such a witness
+  script takes about 18 bytes of JSON for each of its bytes, against at most
+  about 4.5 a weight unit for a transaction's base fields and 2 for other
+  witness bytes; that a transaction of such scripts is the largest in JSON for
+  its weight is inferred from those rates. Re-serialized with electrs
+  a5e1bd6's structures and rust-bitcoin 0.32.8, the release electrs pins: a
+  standard-relay transaction of 399,622 WU, 106 inputs each spending a
+  3,600-byte P2WSH script, the most standardness allows, is 386,425 B raw and
+  6,924,131 B as JSON, 17.3 B a weight unit; one of 3,986,078 WU with
+  10,000-byte scripts, the consensus limit, is 3,937,697 B raw and 70,763,195
+  B as JSON. A raw transaction is at most about 4,000,000 B, as each byte
+  weighs at least one unit of a block's 4,000,000, so it fits 4 MiB (4,194,304
+  B). LDK's sync fetches the transactions it confirms from `/tx/:txid/raw`.
+  bdk_esplora collects every script's history with `try_collect`, so one
+  script's failure fails the whole full scan or sync, and ldk-node then
+  applies no update. The sizes are derived, not taken from a running electrs.
+  Checked 2026-12-15: Blockstream/electrs a5e1bd6 `src/rest.rs:143-393`
+  (`TransactionValue`, `TxInValue`, `TxOutValue`), `src/util/script.rs:44-81`
+  (`get_innerscripts`), `Cargo.lock` (bitcoin 0.32.8); Bitcoin Core v29.0
+  `src/policy/policy.h:34`, `:54` (`MAX_STANDARD_TX_WEIGHT`,
+  `MAX_STANDARD_P2WSH_SCRIPT_SIZE`), `src/script/script.h:31`, `:40`,
+  `src/script/interpreter.cpp:427`, `:451`; rust-lightning 8653ce2e1
+  `lightning-transaction-sync/src/esplora.rs:382`; esplora-client 0.13.0
+  `src/async.rs:344-345`; bdk_esplora 0.22.3 `src/async_ext.rs:360`; ldk-node
+  175cd67 `src/chain/esplora.rs:160-215`.
+- The on-chain wallet's raw walk comes from forks: esplora-client from branch
+  `bounds-0.12` of https://github.com/amackillop/rust-esplora-client, on
+  v0.12.3, and bdk_esplora from branch `esplora-raw-walk` of
+  https://github.com/amackillop/bdk, on bdk_esplora 0.22.3. The client's
+  `HistoryReader` reads a history page as it arrives and keeps of each
+  transaction its txid, status and prevouts, failing a prevout script over
+  10,000 B, which no valid spend can have. `max_history_prevout_bytes` counts
+  44 B and the script for each of a transaction's prevouts and fails the page
+  past it. `max_history_page_prevout_bytes` counts what the page's prevouts
+  hold: a slot of `(OutPoint, TxOut)`, 64 B on the device, for each a list has
+  room for, the old slots too while a list doubles, and each script's bytes; a
+  transaction past it comes back as `Prevouts::Dropped`, and bdk_esplora lists
+  it in its `ScanResponse` beside the update. `TxSource::Raw` fetches from
+  `/tx/:txid/raw` each transaction the request does not expect for its script
+  and checks its txid. A standard transaction may spend any output but one of
+  no known type or of an unknown witness version, while an output is standard
+  only as a known type, a bare multisig of at most 3 keys among them, so the
+  longest spendable script a standard transaction creates is a 1-of-3 bare
+  multisig of uncompressed keys, 201 B, and as each counts 3 of the 2,500
+  legacy signature operations BIP 54 allows a transaction, it spends at most
+  833 of them. BIP 54, Specification: "If the total summed over all
+  transaction inputs is strictly higher than 2500, the transaction is
+  invalid", and "`CHECKMULTISIG` and `CHECKMULTISIGVERIFY` immediately
+  preceded by `OP_1` through `OP_16` are counted as 1 to 16 signature
+  operations"; Miner forward compatibility: "Bitcoin Core version 30.0 and
+  later will not generate a block template including a transaction that
+  violates the signature operations limit". With a scriptSig of about 62 B, a
+  signature with the 21-byte r of the nonce 1/2, such an input weighs 412 WU,
+  and with the rest of its 400,000 WU spent on 34-byte P2WSH outputs, a
+  standard transaction counts at most about 230 KB. Spending only P2WSH
+  outputs with a one-byte witness script, 167 WU an input, it spends about
+  2,395, counting 187 KB but holding about 344 KB once its list has grown to
+  4,096 slots, and about 463 KB while it grows, so 11 fit in 4 MiB. bdk_wallet
+  keeps every transaction an update brings, and the floating txouts that are
+  its prevouts, in its `TxGraph` in memory and in its store; a 2,395-input
+  transaction holds about 0.19 MB parsed and its prevouts at least about 0.27
+  MB more there, before the graph's indexes of its spends. Free PSRAM fell to
+  between about 22 and 25 MB in the runs on mutinynet's graph above, so about
+  50 such transactions or fewer fill it. The sizes are inferred from the rules
+  and from 32-bit layouts, not measured. Checked 2026-12-16: bkb, BIP 54
+  (Specification; Miner forward compatibility); the esplora-client fork
+  1dcd91d `src/history.rs`, `src/lib.rs`
+  (`Builder::max_history_page_prevout_bytes`); the bdk fork 1028b3f
+  `crates/esplora/src/lib.rs` (`TxSource`, `ScanResponse`),
+  `crates/esplora/src/async_ext.rs`; Bitcoin Core v32.1
+  `src/policy/policy.cpp:80-98` (`IsStandard`), `:170-194`
+  (`CheckSigopsBIP54`), `:214-263` (`ValidateInputsStandardness`),
+  `src/policy/policy.h:38`, `:46` (`MAX_STANDARD_TX_WEIGHT`,
+  `MAX_TX_LEGACY_SIGOPS`); bdk_chain 0.23.4 `src/tx_graph.rs:176-190`,
+  `:238-240` (`TxGraph`, `TxNodeInternal::Partial`).
 - Both clients' backoff over six retries sleeps 16,128 ms in all, longer than
   the fee update's 10 s timeout, so a server that answers 503, as electrs does
   to a lookup it fails, fails a fee update at its 10 s timeout and a sync
@@ -1220,6 +1325,11 @@ rejoined without a restart.
   can hide a revoked commitment or let an HTLC deadline pass (Boundaries), or
   check what it says against others; and what Esplora's polling costs the
   device in bandwidth, not measured. Settled once the services are public.
+- **Wallet state on mainnet:** the on-chain wallet keeps every transaction its
+  scripts' histories list, in full and with its prevouts, so enough large
+  payments to the node's addresses fill PSRAM (Boundaries). Refusing large
+  transactions would refuse payments. Settled by a wallet that keeps of a
+  transaction only what it needs: its txid, its fee and its own outputs.
 - **Storage on mainnet:** channel state on the microSD card (for flash wear),
   in wear-levelled flash, or in VSS behind a copy on the device, as LDK
   anticipates for remote backups. VSS alone, as in development, is unsafe for
