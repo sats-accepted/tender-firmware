@@ -319,8 +319,10 @@ rejoined without a restart.
   default: a v1.x image needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`, and a
   minimum revision of v0.1 or v1.0 keeps the flash at 80 MHz, which v0.0 caps
   at 40 MHz.
-- 768 KB of HP L2 memory and 32 MB of PSRAM; a firmware with Wi-Fi has about
-  600 KiB of internal heap.
+- 768 KB of HP L2 memory and 32 MB of PSRAM; with the 256 KB L2 cache
+  (`CONFIG_CACHE_L2_CACHE_256KB=y`, taking 128 KB more L2 memory than
+  ESP-IDF's 128 KB default), a firmware with Wi-Fi has about 470 KiB of
+  internal heap (about 600 KiB at 128 KB L2 cache).
 - 16 MiB of flash. With ldk-node the image is about 11.7 MB, more than two app
   slots in 16 MiB can hold. secp256k1's precomputed tables are built small,
   1 MB less flash for signing about 1.6 to 1.7 times and verifying about 1.25
@@ -522,10 +524,15 @@ rejoined without a restart.
   use before the download: the snapshot as downloaded (free PSRAM fell
   1,540,396 B across the download), the empty graph, and the sync's peak above
   its start. Checked 2026-11-17: `just run`, summed from its readings.
-- The P4 runs at 360 MHz with 128 KB of L2 cache in front of 200 MHz PSRAM.
-  That cache misses on the graph account for most of the 270-fold gap to the
-  desktop is inferred, not measured. Checked 2026-11-15: the build's sdkconfig
-  (`ESP_DEFAULT_CPU_FREQ_MHZ`, `CACHE_L2_CACHE_SIZE`, `SPIRAM_SPEED`).
+- The P4 runs at 360 MHz in front of 200 MHz PSRAM. The 2026-11-17 routing
+  measurements used ESP-IDF's 128 KB L2 cache default (that cache misses on
+  the graph account for most of the 270-fold gap to the desktop is inferred,
+  not measured). `sdkconfig.defaults` selects 256 KB
+  (`CONFIG_CACHE_L2_CACHE_256KB=y`), reducing `SRAM_HIGH_SIZE` by 128 KiB from
+  384 KiB to 256 KiB. Checked 2026-11-15 and 2026-12-16: the build's sdkconfig
+  (`ESP_DEFAULT_CPU_FREQ_MHZ`, `CACHE_L2_CACHE_SIZE`, `SPIRAM_SPEED`), and
+  ESP-IDF v5.5.6 `components/esp_system/ld/esp32p4/memory.ld.in:31` /
+  `components/heap/port/esp32p4/memory_layout.c:89`.
 - The task watchdog fires when an idle task it watches has not run for 5 s,
   and watches both cores' idle tasks. Routing back to back with them watched,
   it printed register dumps naming CPU 0's idle task. Checked 2026-11-15: the

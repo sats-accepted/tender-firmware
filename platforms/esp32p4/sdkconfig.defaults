@@ -7,11 +7,17 @@ CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 CONFIG_ESP32P4_REV_MIN_1=y
 # The board's 32 MB of in-package PSRAM; P4 defaults (16-line, 200 MHz) match the factory firmware
 CONFIG_SPIRAM=y
+# Default writes/reads one word per 32 B across 32 MB PSRAM at boot (~1 s; ESP-IDF esp_psram.c:693)
+CONFIG_SPIRAM_MEMTEST=n
+# ESP-IDF defaults to 128 KB L2 cache; 256 KB takes 128 KB from internal L2MEM (memory.ld.in:31)
+CONFIG_CACHE_L2_CACHE_256KB=y
 # The partition table is partitions.csv, which `just flash` hands to espflash; esp-idf-sys would
 # ignore a custom table set here
 # Throughput is window / RTT: the 5,760 B default gave ~14 KB/s from rapidsync at ~250 ms
 CONFIG_LWIP_TCP_WND_DEFAULT=65535
 # A full window of 1,440 B segments (46) has to fit the mailbox
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
+# Single device: drop lwIP's RFC 4330 random 0-5 s delay before the first SNTP query
+CONFIG_LWIP_SNTP_STARTUP_DELAY=n
 # An image the updater selects gets one boot to mark itself valid (spec 04, Rollback); no eFuse
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
