@@ -5,6 +5,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Instant;
 
 use emlit_board::card;
+use emlit_board::dma::{self, DmaBuf};
 use emlit_update::{
     FileError, HEAD, HEADER, ImageError, Key, PREFIX, Refused, SIGNATURE, Signed, Untrusted,
     Version, check_prefix, image_length, node,
@@ -16,7 +17,6 @@ const NAME: &str = "EMLIT/UPDATE.BIN";
 pub const CHUNK: usize = 64 * 1024;
 /// The card's sector, which FAT reads fast only from the start of.
 const CARD_SECTOR: usize = 512;
-const CACHE_LINE: usize = 64;
 
 const DER: &[u8] = include_bytes!(env!("EMLIT_UPDATE_KEY_FILE"));
 const KEY: Option<Key> = match (DER, Key::from_der(DER)) {
@@ -37,6 +37,8 @@ pub struct CardRead {
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("allocating the card transfer buffer")]
+    Buffer(#[source] dma::Error),
     #[error(transparent)]
     Chunk(#[from] CardRead),
     #[error("{NAME} on the card")]
@@ -84,10 +86,15 @@ pub fn check(
 
     let read_began = Instant::now();
     let mut hash = Sha256::new_with_prefix(head);
-    Chunks::new().read(&mut file, HEADER + HEAD, image - HEAD, |_, piece| {
-        hash.update(piece);
-        Ok::<_, Error>(())
-    })?;
+    Chunks::new().map_err(Error::Buffer)?.read(
+        &mut file,
+        HEADER + HEAD,
+        image - HEAD,
+        |_, piece| {
+            hash.update(piece);
+            Ok::<_, Error>(())
+        },
+    )?;
     let sha256 = hash.finalize().into();
     log::info!(
         "hashed {image} B while reading from the card in {:?}",
@@ -108,24 +115,19 @@ pub fn open() -> Result<File, Error> {
     File::open(format!("{}/{NAME}", card::ROOT)).map_err(Error::Open)
 }
 
-/// A buffer the card reads into fast, [`CHUNK`] bytes at a time.
-pub struct Chunks(Vec<u8>);
+/// A [`CHUNK`]-byte, 64-byte-aligned internal DMA buffer for card and flash transfers.
+pub struct Chunks(DmaBuf);
 
 impl Chunks {
-    pub fn new() -> Self {
-        Self(vec![0; CHUNK + CACHE_LINE])
+    pub fn new() -> Result<Self, dma::Error> {
+        // Internal DRAM avoids esp_flash's 32 B write / 16 KiB read bounce paths (v5.5.6
+        // `esp_flash_api.c:955-973,:1125-1152`), and 64 B alignment keeps SDMMC multi-block reads.
+        DmaBuf::zeroed(CHUNK).map(Self)
     }
 
-    /// [`CHUNK`] bytes, aligned for the card.
-    #[expect(
-        clippy::indexing_slicing,
-        reason = "aligned < CACHE_LINE, so CHUNK bytes from it fit in the buffer"
-    )]
+    /// [`CHUNK`] bytes, aligned in internal DMA RAM.
     pub fn buffer(&mut self) -> &mut [u8] {
-        // ESP-IDF's driver reads many sectors at once only into a buffer aligned to a cache line,
-        // and FAT only from a sector's start (v5.5.2 `components/sdmmc/sdmmc_cmd.c:593`).
-        let aligned = (CACHE_LINE - self.0.as_ptr().addr() % CACHE_LINE) % CACHE_LINE;
-        &mut self.0[aligned..aligned + CHUNK]
+        &mut self.0
     }
 
     /// Hands `each` the `length` bytes of `file` from `start`, a piece at a time, with how many

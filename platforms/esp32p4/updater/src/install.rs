@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use emlit_board::dma;
 use emlit_ui::{Installing, Stage};
 use emlit_update::{HEADER, Miswritten, Refused, SECTOR, Signed, Version, erased, keep, rechecked};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,8 @@ const BLOCK: usize = 64 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("allocating the flash transfer buffer")]
+    Buffer(#[source] dma::Error),
     #[error(transparent)]
     Flash(#[from] Flash),
     #[error("checking the slot as written, still without its first sector")]
@@ -52,6 +55,7 @@ impl Install {
         may_install: impl FnOnce(Version) -> Result<(), Refused>,
         mut shown: impl FnMut(Installing),
     ) -> Result<(), Error> {
+        let mut chunks = Chunks::new().map_err(Error::Buffer)?;
         let install_began = Instant::now();
         let mut show = |stage, done: usize, of: usize| {
             shown(Installing::new(self.version, stage, done as u64, of as u64));
@@ -79,7 +83,6 @@ impl Install {
         let write_began = Instant::now();
         let mut kept = Box::new([0xFF; SECTOR]);
         let mut file = update::open().map_err(Error::Reopen)?;
-        let mut chunks = Chunks::new();
         show(Stage::Writing, 0, self.image);
         chunks.read(&mut file, HEADER, self.image, |at, piece| {
             let (to, rest) = keep(&mut kept, at, piece);
