@@ -637,18 +637,18 @@ fn draw_word(typing: &Typing, frame: &mut Frame) {
     draw_offered(&offer, frame);
     let live = typing.live();
     keys().for_each(|(target, area)| {
-        let (label, lit) = match target {
-            Target::Letter(letter) => (letter.char().to_string(), live.contains(letter)),
-            _ => ("del".to_owned(), true),
+        let mut glyph = [0; 4];
+        let (label, font, lit) = match target {
+            Target::Letter(letter) => (
+                &*letter.char().encode_utf8(&mut glyph),
+                KEY_FONT,
+                live.contains(letter),
+            ),
+            _ => ("del", BODY_FONT, true),
         };
         let color = if lit { TEXT } else { FAINT };
         outline(area, if lit { MUTED } else { FAINT }, 1, frame);
-        let font = if label.len() == 1 {
-            KEY_FONT
-        } else {
-            BODY_FONT
-        };
-        centred(&label, area, font, color, frame);
+        centred(label, area, font, color, frame);
     });
 }
 

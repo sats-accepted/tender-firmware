@@ -177,6 +177,78 @@ impl Model {
         };
         Self { phase, ..self }
     }
+
+    /// Whether `self` and `other` draw the same pixels, ignoring unrendered running state.
+    #[must_use]
+    pub fn same_shown(&self, other: &Self) -> bool {
+        if self.network != other.network {
+            return false;
+        }
+        match (&self.phase, &other.phase) {
+            (
+                Phase::Running {
+                    age: _,
+                    readings: _,
+                    screen: Screen::Receive(left),
+                },
+                Phase::Running {
+                    age: _,
+                    readings: _,
+                    screen: Screen::Receive(right),
+                },
+            ) => left == right,
+            (
+                Phase::Running {
+                    age: _,
+                    readings: _,
+                    screen:
+                        Screen::Setup {
+                            kept: _,
+                            setup: left,
+                        },
+                },
+                Phase::Running {
+                    age: _,
+                    readings: _,
+                    screen:
+                        Screen::Setup {
+                            kept: _,
+                            setup: right,
+                        },
+                },
+            ) => left == right,
+            (
+                Phase::Running {
+                    age: left_age,
+                    readings:
+                        Readings {
+                            peers: left_peers,
+                            spendable: left_spendable,
+                            synced: _,
+                            total: left_total,
+                        },
+                    screen: Screen::Status(_),
+                },
+                Phase::Running {
+                    age: right_age,
+                    readings:
+                        Readings {
+                            peers: right_peers,
+                            spendable: right_spendable,
+                            synced: _,
+                            total: right_total,
+                        },
+                    screen: Screen::Status(_),
+                },
+            ) => {
+                left_age == right_age
+                    && left_peers == right_peers
+                    && left_spendable == right_spendable
+                    && left_total == right_total
+            }
+            (left, right) => left == right,
+        }
+    }
 }
 
 /// Time since the Unix epoch, as the shell's clock reads it.
@@ -956,5 +1028,75 @@ mod tests {
                 .chain([away])
                 .all(|model| (model.clone().ticked(later) == model) != waiting(&model))
         );
+    }
+
+    fn rendered(model: &Model) -> crate::Frame {
+        let mut frame = crate::Frame::new();
+        crate::draw(model, &mut frame);
+        frame
+    }
+
+    #[test]
+    fn age_and_readings_changes_leave_receive_and_setup_shown_unchanged() {
+        let receive = samples()
+            .into_iter()
+            .find(|sample| sample.name == "receive")
+            .unwrap()
+            .model;
+        let setup_hand = samples()
+            .into_iter()
+            .find(|sample| sample.name == "setup-by-hand")
+            .unwrap()
+            .model;
+        let setup_boot = samples()
+            .into_iter()
+            .find(|sample| sample.name == "setup-networks")
+            .unwrap()
+            .model;
+        let later = at(120);
+        let updated = Readings {
+            peers: 9,
+            spendable: Sats(99_999),
+            synced: Some(later),
+            total: Sats(123_456),
+        };
+
+        for base in [receive.clone(), setup_hand.clone()] {
+            let ticked = base.clone().ticked(later);
+            assert_ne!(ticked, base);
+            assert!(base.same_shown(&ticked));
+            assert_eq!(rendered(&base), rendered(&ticked));
+
+            let reported = base
+                .clone()
+                .reported(Report::Running(updated.clone()), later);
+            assert_ne!(reported, base);
+            assert!(base.same_shown(&reported));
+            assert_eq!(rendered(&base), rendered(&reported));
+        }
+
+        assert!(!setup_hand.same_shown(&setup_boot));
+
+        let status_base = status();
+        let status_keeping = status_keeping();
+        assert_ne!(status_base, status_keeping);
+        assert!(status_base.same_shown(&status_keeping));
+        assert_eq!(rendered(&status_base), rendered(&status_keeping));
+
+        let status_resynced = status_base.clone().reported(
+            Report::Running(Readings {
+                synced: Some(Time(NOW.0.saturating_sub(Duration::from_secs(181)))),
+                ..crate::sample::running()
+            }),
+            NOW,
+        );
+        assert_ne!(status_resynced, status_base);
+        assert!(status_base.same_shown(&status_resynced));
+        assert_eq!(rendered(&status_base), rendered(&status_resynced));
+
+        let status_ticked = status_base.clone().ticked(later);
+        assert!(!status_base.same_shown(&status_ticked));
+        let status_reported = status_base.clone().reported(Report::Running(updated), NOW);
+        assert!(!status_base.same_shown(&status_reported));
     }
 }

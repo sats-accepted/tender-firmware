@@ -30,10 +30,6 @@ impl Word {
     pub fn text(self) -> &'static str {
         list()[usize::from(self.0)]
     }
-
-    fn all() -> impl Iterator<Item = Self> {
-        (0..LIST).filter_map(|index| u16::try_from(index).ok().map(Self))
-    }
 }
 
 impl fmt::Debug for Word {
@@ -239,14 +235,32 @@ impl From<&Leading> for Pool {
     }
 }
 
+enum PoolWords<'a> {
+    All(core::ops::Range<usize>),
+    Last(core::slice::Iter<'a, Word>),
+}
+
+impl Iterator for PoolWords<'_> {
+    type Item = Word;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::All(range) => range
+                .next()
+                .and_then(|index| u16::try_from(index).ok().map(Word)),
+            Self::Last(words) => words.next().copied(),
+        }
+    }
+}
+
 impl Pool {
     pub const ALL: Self = Self(Kind::All);
 
-    fn words(&self) -> impl Iterator<Item = Word> + '_ {
-        Word::all().filter(move |word| match &self.0 {
-            Kind::All => true,
-            Kind::Last(words) => words.binary_search(word).is_ok(),
-        })
+    fn words(&self) -> PoolWords<'_> {
+        match &self.0 {
+            Kind::All => PoolWords::All(0..LIST),
+            Kind::Last(words) => PoolWords::Last(words.iter()),
+        }
     }
 
     fn matching<'a>(&'a self, letters: &'a Letters) -> impl Iterator<Item = Word> + 'a {
@@ -271,21 +285,22 @@ impl Pool {
 
     pub fn offer(&self, letters: &Letters) -> Offer {
         let mut offered = [None; OFFERED];
-        let count = self.matching(letters).fold(0, |count, word| {
-            if let Some(slot) = offered.get_mut(count) {
-                *slot = Some(word);
-            }
-            count + 1
-        });
+        let typed = letters.as_str();
+        let (count, exact) = self
+            .matching(letters)
+            .fold((0, None), |(count, exact), word| {
+                if let Some(slot) = offered.get_mut(count) {
+                    *slot = Some(word);
+                }
+                let exact = exact.or_else(|| (word.text() == typed).then_some(word));
+                (count + 1, exact)
+            });
         if count <= OFFERED {
             return Offer::Words(Offered(offered));
         }
-        match self
-            .matching(letters)
-            .find(|word| word.text() == letters.as_str())
-        {
-            Some(word) => Offer::Typed(word),
+        match exact {
             None => Offer::Count(count),
+            Some(word) => Offer::Typed(word),
         }
     }
 }
@@ -551,7 +566,7 @@ mod tests {
     use super::*;
 
     fn word(text: &str) -> Option<Word> {
-        Word::all().find(|word| word.text() == text)
+        Pool::ALL.words().find(|word| word.text() == text)
     }
 
     /// Empty if any word is not in the list, so a typo fails the test that uses it.
@@ -768,7 +783,7 @@ mod tests {
 
     #[test]
     fn four_letters_identify_every_word() {
-        assert!(Word::all().all(|word| {
+        assert!(Pool::ALL.words().all(|word| {
             let text = word.text();
             let prefix = letters(text.get(..4).unwrap_or(text));
             Pool::ALL.matching(&prefix).count() == 1 || text.len() < 4
@@ -777,7 +792,7 @@ mod tests {
 
     #[test]
     fn no_letter_continues_a_whole_word_so_letters_never_overfill() {
-        assert!(Word::all().all(|word| {
+        assert!(Pool::ALL.words().all(|word| {
             let typed = letters(word.text());
             typed.as_str() == word.text() && Pool::ALL.live(&typed) == Live(0)
                 || word.text().len() < LONGEST

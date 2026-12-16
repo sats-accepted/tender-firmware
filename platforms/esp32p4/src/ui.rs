@@ -193,7 +193,7 @@ pub fn run(
     run_observed(panel, controller, ui, network, first_shown, |_| {})
 }
 
-/// As [`run`], calling `on_redraw` after each model change.
+/// As [`run`], calling `on_redraw` after each redraw.
 pub fn run_observed(
     mut panel: Panel,
     controller: Option<Controller>,
@@ -240,7 +240,10 @@ pub fn run_observed(
             },
         };
         let current = current.ticked(now);
-        if shown.as_ref() != Some(&current) {
+        if !shown
+            .as_ref()
+            .is_some_and(|shown| shown.same_shown(&current))
+        {
             let draw_start = Instant::now();
             draw(&current, frames.drawn());
             let drawn = draw_start.elapsed();

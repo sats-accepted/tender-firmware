@@ -553,11 +553,17 @@ proptest! {
     ) {
         let mut shown = Frame::new();
         inputs.into_iter().try_fold(first(report), |ui, (gap, input)| {
+            let previous = ui.model.clone();
             let (ui, _) = step(later(ui, gap), input)?;
             let mut fresh = Frame::new();
             draw(&ui.model, &mut shown);
             draw(&ui.model, &mut fresh);
             prop_assert_eq!(shown.raw_pixels(), fresh.raw_pixels());
+            if previous.same_shown(&ui.model) {
+                let mut before = Frame::new();
+                draw(&previous, &mut before);
+                prop_assert_eq!(before.raw_pixels(), fresh.raw_pixels());
+            }
             Ok(ui)
         })?;
     }
