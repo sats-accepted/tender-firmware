@@ -41,8 +41,6 @@ emlit_board::describe!("emlit-node");
 
 /// ldk-node needs about 100 KB of it (spec 00, Constraints).
 const NODE_STACK: usize = 160 * 1024;
-/// In internal RAM (spec 00, Constraints).
-const UI_STACK: usize = 16 * 1024;
 const DEADLINE_STACK: usize = 8 * 1024;
 
 /// Longer than a boot takes to halt on a VSS it cannot reach (spec 00, Failure Modes).
@@ -494,7 +492,7 @@ fn start_ui(
     };
     let spawned = std::thread::Builder::new()
         .name("ui".to_owned())
-        .stack_size(UI_STACK)
+        .stack_size(ui::STACK)
         .spawn(move || {
             let first_shown = || {
                 first_shown.send(()).ok();

@@ -586,8 +586,7 @@ mod tests {
     use emlit_wifi::Scan;
 
     fn status() -> Model {
-        let [_, running, ..] = samples();
-        running.model
+        samples().swap_remove(1).model
     }
 
     fn answered() -> Answer {
@@ -613,8 +612,11 @@ mod tests {
 
     #[test]
     fn only_a_tap_on_the_shown_receive_button_asks_for_an_address() {
-        let [starting, running, _, _, halted, receive, _, asking, ..] =
-            samples().map(|sample| sample.model);
+        let starting = sample("status-starting").unwrap();
+        let running = sample("status-running").unwrap();
+        let halted = sample("status-halted").unwrap();
+        let receive = sample("receive").unwrap();
+        let asking = sample("receive-asking").unwrap();
         assert_eq!(
             running.clone().tapped(Button::Receive, NOW),
             (asking, Some(Request::Address))
@@ -646,7 +648,8 @@ mod tests {
 
     #[test]
     fn the_receive_screen_shows_the_answer_it_waits_for() {
-        let [_, _, _, _, _, receive, failed_screen, ..] = samples().map(|sample| sample.model);
+        let receive = sample("receive").unwrap();
+        let failed_screen = sample("receive-failed").unwrap();
         let (asking, _) = status().tapped(Button::Receive, NOW);
         assert_eq!(asking.clone().answered(answered(), NOW), receive);
         let failure = asking.answered(failed(), NOW);
@@ -707,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_request_unanswered_for_15_s_is_given_up_on() {
-        let [_, _, _, _, _, _, _, _, unanswered, ..] = samples().map(|sample| sample.model);
+        let unanswered = sample("receive-unanswered").unwrap();
         let (asking, _) = status().tapped(Button::Receive, NOW);
         let before = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
         assert!(matches!(
@@ -727,7 +730,7 @@ mod tests {
         let (asking, _) = status().tapped(Button::Receive, NOW);
         assert_eq!(asking.clone().answered(answered(), late), asking);
         assert_eq!(asking.answered(answered(), in_time), samples()[5].model);
-        let [_, _, _, _, halted, ..] = samples().map(|sample| sample.model);
+        let halted = sample("status-halted").unwrap();
         let (asking, _) = halted.tapped(Button::Wifi, NOW);
         let refusal = || Answer::Setup(NoJoin::Showing);
         assert_eq!(asking.clone().answered(refusal(), late), asking);
@@ -839,7 +842,7 @@ mod tests {
 
     #[test]
     fn wi_fi_on_the_halted_screen_asks_for_setup_and_shows_a_refusal() {
-        let [_, _, _, _, halted, ..] = samples().map(|sample| sample.model);
+        let halted = sample("status-halted").unwrap();
         let (asking, request) = halted.tapped(Button::Wifi, NOW);
         assert_eq!(request, Some(Request::Setup));
         let error = NoJoin::Store {
@@ -870,7 +873,7 @@ mod tests {
 
     #[test]
     fn a_repeated_halt_report_keeps_a_request_for_setup_unless_on_the_seed() {
-        let [_, _, _, _, halted, ..] = samples().map(|sample| sample.model);
+        let halted = sample("status-halted").unwrap();
         let (asking, _) = halted.tapped(Button::Wifi, NOW);
         let restart = |on| match asking
             .clone()
@@ -929,7 +932,7 @@ mod tests {
 
     #[test]
     fn a_node_that_starts_running_shows_the_status_screen() {
-        let [starting, ..] = samples().map(|sample| sample.model);
+        let starting = sample("status-starting").unwrap();
         let reported = starting.reported(Report::Running(readings(None)), NOW);
         assert!(matches!(
             reported.phase,
@@ -942,7 +945,8 @@ mod tests {
 
     #[test]
     fn a_halt_leaves_the_receive_screen_for_the_halted_one() {
-        let [_, _, _, _, halted, receive, ..] = samples().map(|sample| sample.model);
+        let halted = sample("status-halted").unwrap();
+        let receive = sample("receive").unwrap();
         let error = match &halted.phase {
             Phase::Halted { error, .. } => Some(error.clone()),
             Phase::Running { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => {
@@ -963,7 +967,8 @@ mod tests {
 
     #[test]
     fn the_first_report_gives_the_model_and_a_running_one_the_status_screen() {
-        let [starting, running, ..] = samples().map(|sample| sample.model);
+        let starting = sample("status-starting").unwrap();
+        let running = sample("status-running").unwrap();
         let network = Network::Mutinynet;
         let first = Model::new(network, Report::Starting(Step::Wifi), Time(Duration::ZERO));
         assert_eq!(first, starting);
@@ -973,7 +978,8 @@ mod tests {
 
     #[test]
     fn a_starting_report_shows_the_step_with_its_spinner_at_now() {
-        let [starting, running, ..] = samples().map(|sample| sample.model);
+        let starting = sample("status-starting").unwrap();
+        let running = sample("status-running").unwrap();
         let reported = running.reported(Report::Starting(Step::Wifi), Time(Duration::ZERO));
         assert_eq!(reported, starting);
     }
@@ -1023,8 +1029,8 @@ mod tests {
         let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
         assert!(
             samples()
-                .map(|sample| sample.model)
                 .into_iter()
+                .map(|sample| sample.model)
                 .chain([away])
                 .all(|model| (model.clone().ticked(later) == model) != waiting(&model))
         );

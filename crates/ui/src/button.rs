@@ -224,7 +224,10 @@ mod tests {
 
     #[test]
     fn each_screen_shows_its_buttons() {
-        let bars = samples().map(|sample| (sample.name, Bar::on(&sample.model)));
+        let bars: Vec<_> = samples()
+            .into_iter()
+            .map(|sample| (sample.name, Bar::on(&sample.model)))
+            .collect();
         let status = Bar::two(Button::Wifi, Button::Receive);
         let back = Bar::one(Button::Back);
         let scan = Bar::one(Button::Scan);

@@ -13,6 +13,8 @@ use emlit_ui::{
     Report, Request, Time, Touch, Unsent, chain, draw,
 };
 
+/// In internal RAM (spec 00, Constraints).
+pub const STACK: usize = 16 * 1024;
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
 

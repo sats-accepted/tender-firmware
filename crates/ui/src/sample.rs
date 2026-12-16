@@ -33,7 +33,8 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 
 /// One of each state the screens draw, in the order the UI-only image shows them.
 #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
-pub fn samples() -> [Sample; 43] {
+#[must_use]
+pub fn samples() -> Vec<Sample> {
     let model = |phase| Model {
         network: NETWORK,
         phase,
@@ -53,190 +54,180 @@ pub fn samples() -> [Sample; 43] {
             view: View::Networks,
         }))
     };
-    let named = |name, model| Sample { name, model };
     let entered = |text: &str, keys: &[Key]| model(Phase::Setup(entered(text, keys)));
     let joined = || {
         let (setup, _) = self::entered("correct horse", &[]).tapped(Button::Join.into(), NOW);
         setup
     };
     let found = || Found::from(access_points());
-    [
-        Sample {
-            name: "status-starting",
-            model: model(Phase::Starting {
-                spinner: Spinner::default(),
-                step: Step::Wifi,
-            }),
-        },
-        Sample {
-            name: "status-running",
-            model: status(running()),
-        },
-        Sample {
-            name: "status-never-synced",
-            model: status(Readings {
-                peers: 0,
-                spendable: Sats(0),
-                synced: None,
-                total: Sats(0),
-            }),
-        },
-        // The whole supply, as the widest balance the screen must fit.
-        Sample {
-            name: "status-supply",
-            model: status(Readings {
-                peers: 12,
-                spendable: Sats(2_100_000_000_000_000),
-                synced: Some(ago(1_440)),
-                total: Sats(2_100_000_000_000_000),
-            }),
-        },
-        Sample {
-            name: "status-halted",
-            model: halted(),
-        },
-        Sample {
-            name: "receive",
-            model: receive(address().into()),
-        },
-        Sample {
-            name: "receive-failed",
-            model: receive(Receive::Failed {
-                error: NoAddress::Node {
-                    reason: "Failed to conduct wallet operation.".to_owned(),
-                },
-            }),
-        },
-        Sample {
-            name: "receive-asking",
-            model: receive(Receive::Asking {
-                since: NOW,
-                spinner: Spinner::at(NOW),
-            }),
-        },
-        Sample {
-            name: "receive-unanswered",
-            model: receive(Receive::Unanswered),
-        },
-        named("setup-networks", setup(Networks::Found(found()))),
-        named(
-            "setup-networks-more",
-            setup(Networks::Found(found().next())),
+
+    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 43]` is never built on the stack.
+    let mut list = Vec::with_capacity(43);
+    let mut push = |name, model| list.push(Sample { name, model });
+    push(
+        "status-starting",
+        model(Phase::Starting {
+            spinner: Spinner::default(),
+            step: Step::Wifi,
+        }),
+    );
+    push("status-running", status(running()));
+    push(
+        "status-never-synced",
+        status(Readings {
+            peers: 0,
+            spendable: Sats(0),
+            synced: None,
+            total: Sats(0),
+        }),
+    );
+    // The whole supply, as the widest balance the screen must fit.
+    push(
+        "status-supply",
+        status(Readings {
+            peers: 12,
+            spendable: Sats(2_100_000_000_000_000),
+            synced: Some(ago(1_440)),
+            total: Sats(2_100_000_000_000_000),
+        }),
+    );
+    push("status-halted", halted());
+    push("receive", receive(address().into()));
+    push(
+        "receive-failed",
+        receive(Receive::Failed {
+            error: NoAddress::Node {
+                reason: "Failed to conduct wallet operation.".to_owned(),
+            },
+        }),
+    );
+    push(
+        "receive-asking",
+        receive(Receive::Asking {
+            since: NOW,
+            spinner: Spinner::at(NOW),
+        }),
+    );
+    push("receive-unanswered", receive(Receive::Unanswered));
+    push("setup-networks", setup(Networks::Found(found())));
+    push(
+        "setup-networks-more",
+        setup(Networks::Found(found().next())),
+    );
+    push(
+        "setup-scanning",
+        setup(Networks::Asking {
+            since: NOW,
+            spinner: Spinner::at(NOW),
+        }),
+    );
+    push(
+        "setup-no-networks",
+        setup(Networks::Found(Found::default())),
+    );
+    push("setup-scan-failed", setup(scan_failed()));
+    push("setup-unanswered", setup(Networks::Unanswered));
+    push("setup-name", model(Phase::Setup(named_hidden("Hidden"))));
+    push("setup-password", entered("correct horse", &[]));
+    push("setup-password-short", entered("seven77", &[Key::Shift]));
+    push(
+        "setup-password-shown",
+        entered("correct horse", &[Key::Show, Key::Layer]),
+    );
+    push(
+        "setup-password-key",
+        entered(
+            &"0123456789abcdef".repeat(4),
+            &[Key::Show, Key::Layer, Key::Shift],
         ),
-        named(
-            "setup-scanning",
-            setup(Networks::Asking {
-                since: NOW,
-                spinner: Spinner::at(NOW),
-            }),
-        ),
-        named(
-            "setup-no-networks",
-            setup(Networks::Found(Found::default())),
-        ),
-        named("setup-scan-failed", setup(scan_failed())),
-        named("setup-unanswered", setup(Networks::Unanswered)),
-        named("setup-name", model(Phase::Setup(named_hidden("Hidden")))),
-        named("setup-password", entered("correct horse", &[])),
-        named("setup-password-short", entered("seven77", &[Key::Shift])),
-        named(
-            "setup-password-shown",
-            entered("correct horse", &[Key::Show, Key::Layer]),
-        ),
-        named(
-            "setup-password-key",
-            entered(
-                &"0123456789abcdef".repeat(4),
-                &[Key::Show, Key::Layer, Key::Shift],
-            ),
-        ),
-        named("setup-join-failed", model(Phase::Setup(join_failed()))),
-        named("setup-restarting", model(Phase::Setup(joined()))),
-        named(
-            "setup-not-stored",
-            model(Phase::Setup(joined().refused(
-                NoJoin::Store {
-                    reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
-                },
-                NOW,
-            ))),
-        ),
-        named("setup-by-hand", by_hand()),
-        named(
-            "status-halted-restarting",
-            halted().tapped(Button::Wifi, NOW).0,
-        ),
-        named("seed-start", restoring(&[], &[])),
-        named("seed-create-count", restoring(&[Button::Create], &[])),
-        named(
-            "seed-creating",
-            restoring(&[Button::Create, Button::TwelveWords], &[]),
-        ),
-        named(
-            "seed-create-refused",
-            restoring(&[Button::Create, Button::TwelveWords], &[]).answered(
-                Answer::Create(Err(NoCreate::Off {
-                    reason: "the RNG's SAR ADC entropy source is off: Sar1Digital reads 0, Timer \
-                             reads 0"
-                        .to_owned(),
-                })),
-                NOW,
-            ),
-        ),
-        named("seed-count", restoring(&[Button::Restore], &[])),
-        named("seed-word", restoring(&TWELVE, &[letters("ab")])),
-        named("seed-word-offered", restoring(&TWELVE, &[letters("abs")])),
-        named("seed-word-one", restoring(&TWELVE, &[letters("zoo")])),
-        named("seed-word-typed", restoring(&TWELVE, &[letters("can")])),
-        named(
-            "seed-word-last",
-            restoring(&TWELVE, &[words(&ZEROS_12[..11]), letters("a")]),
-        ),
-        named("seed-review", restoring(&TWELVE, &[words(&ZEROS_12)])),
-        named(
-            "seed-review-wrong",
-            restoring(
-                &TWELVE,
-                &[words(&ZEROS_12), vec![Target::Word(3)], words(&["ability"])],
-            ),
-        ),
-        named(
-            "seed-review-more",
-            restoring(
-                &[Button::Restore, Button::TwentyFourWords],
-                &[words(&ZEROS_24), vec![Button::More.into()]],
-            ),
-        ),
-        named(
-            "seed-restarting",
-            restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]),
-        ),
-        named(
-            "seed-not-stored",
-            restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]).answered(
-                Answer::Import(NoStore::Write {
-                    reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
-                }),
-                NOW,
-            ),
-        ),
-        named("seed-backup", backup(Entropy::Twelve([0; 16]))),
-        named(
-            "seed-backup-more",
-            backup(Entropy::TwentyFour([0; 32]))
-                .tapped(Button::More, NOW)
-                .0,
-        ),
-        named(
-            "seed-halted",
-            model(Phase::Halted {
-                error: "reading the seed: the seed in NVS key \"emlit\"/\"seed0\" does not \
-                        parse: the stored seed is format version 2, 18 bytes, not version 1"
+    );
+    push("setup-join-failed", model(Phase::Setup(join_failed())));
+    push("setup-restarting", model(Phase::Setup(joined())));
+    push(
+        "setup-not-stored",
+        model(Phase::Setup(joined().refused(
+            NoJoin::Store {
+                reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+            },
+            NOW,
+        ))),
+    );
+    push("setup-by-hand", by_hand());
+    push(
+        "status-halted-restarting",
+        halted().tapped(Button::Wifi, NOW).0,
+    );
+    push("seed-start", restoring(&[], &[]));
+    push("seed-create-count", restoring(&[Button::Create], &[]));
+    push(
+        "seed-creating",
+        restoring(&[Button::Create, Button::TwelveWords], &[]),
+    );
+    push(
+        "seed-create-refused",
+        restoring(&[Button::Create, Button::TwelveWords], &[]).answered(
+            Answer::Create(Err(NoCreate::Off {
+                reason: "the RNG's SAR ADC entropy source is off: Sar1Digital reads 0, Timer \
+                         reads 0"
                     .to_owned(),
-                restart: Restart::Withheld,
-            }),
+            })),
+            NOW,
         ),
-    ]
+    );
+    push("seed-count", restoring(&[Button::Restore], &[]));
+    push("seed-word", restoring(&TWELVE, &[letters("ab")]));
+    push("seed-word-offered", restoring(&TWELVE, &[letters("abs")]));
+    push("seed-word-one", restoring(&TWELVE, &[letters("zoo")]));
+    push("seed-word-typed", restoring(&TWELVE, &[letters("can")]));
+    push(
+        "seed-word-last",
+        restoring(&TWELVE, &[words(&ZEROS_12[..11]), letters("a")]),
+    );
+    push("seed-review", restoring(&TWELVE, &[words(&ZEROS_12)]));
+    push(
+        "seed-review-wrong",
+        restoring(
+            &TWELVE,
+            &[words(&ZEROS_12), vec![Target::Word(3)], words(&["ability"])],
+        ),
+    );
+    push(
+        "seed-review-more",
+        restoring(
+            &[Button::Restore, Button::TwentyFourWords],
+            &[words(&ZEROS_24), vec![Button::More.into()]],
+        ),
+    );
+    push(
+        "seed-restarting",
+        restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]),
+    );
+    push(
+        "seed-not-stored",
+        restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]).answered(
+            Answer::Import(NoStore::Write {
+                reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+            }),
+            NOW,
+        ),
+    );
+    push("seed-backup", backup(Entropy::Twelve([0; 16])));
+    push(
+        "seed-backup-more",
+        backup(Entropy::TwentyFour([0; 32]))
+            .tapped(Button::More, NOW)
+            .0,
+    );
+    push(
+        "seed-halted",
+        model(Phase::Halted {
+            error: "reading the seed: the seed in NVS key \"emlit\"/\"seed0\" does not \
+                    parse: the stored seed is format version 2, 18 bytes, not version 1"
+                .to_owned(),
+            restart: Restart::Withheld,
+        }),
+    );
+    list
 }
 
 /// BIP 39's published English test vectors, never a real seed (spec 03, Secrets).

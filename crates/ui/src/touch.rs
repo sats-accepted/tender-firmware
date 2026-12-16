@@ -56,8 +56,7 @@ mod tests {
     const OFF: Point = Point::new(ON.x, RIGHT.top_left.y - 1);
 
     fn status() -> Model {
-        let [_, running, ..] = samples();
-        running.model
+        samples().swap_remove(1).model
     }
 
     /// What is tapped as the finger is read at each of `samples` in turn.

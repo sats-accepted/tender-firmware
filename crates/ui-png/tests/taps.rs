@@ -42,7 +42,7 @@ fn tapped(model: Model, at: Point) -> Model {
 
 #[test]
 fn a_script_of_taps_goes_to_the_receive_screen_and_back() -> Result<(), Box<dyn Error>> {
-    let [_, running, ..] = samples();
+    let running = samples().swap_remove(1);
     let mut frame = Frame::new();
     let failures = SCRIPT
         .iter()
