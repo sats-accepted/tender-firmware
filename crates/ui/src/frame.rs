@@ -1,9 +1,12 @@
 //! Spec 01, Rendering: the 320x480 RGB565 frame, in the panel's portrait orientation.
 
 use core::convert::Infallible;
+use core::ops::ControlFlow;
 
+use embedded_graphics::geometry::Dimensions;
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, Size};
+use embedded_graphics::primitives::Rectangle;
 
 pub const WIDTH: u32 = 320;
 pub const HEIGHT: u32 = 480;
@@ -117,11 +120,39 @@ impl Frame {
         self.pixels.as_chunks().0.iter()
     }
 
+    fn rows_mut(&mut self) -> impl Iterator<Item = &mut [Rgb565; WIDTH as usize]> {
+        self.pixels.as_chunks_mut().0.iter_mut()
+    }
+
+    fn clip(&self, area: &Rectangle) -> Option<Clipped> {
+        let clipped = area.intersection(&self.bounding_box());
+        if clipped.is_zero_sized() {
+            return None;
+        }
+        Some(Clipped {
+            height: usize::try_from(clipped.size.height).ok()?,
+            skip_left: usize::try_from(clipped.top_left.x.abs_diff(area.top_left.x)).ok()?,
+            skip_top: usize::try_from(clipped.top_left.y.abs_diff(area.top_left.y)).ok()?,
+            width: usize::try_from(clipped.size.width).ok()?,
+            x: usize::try_from(clipped.top_left.x).ok()?,
+            y: usize::try_from(clipped.top_left.y).ok()?,
+        })
+    }
+
     fn index(point: Point) -> Option<usize> {
         let x = u32::try_from(point.x).ok().filter(|x| *x < WIDTH)?;
         let y = u32::try_from(point.y).ok().filter(|y| *y < HEIGHT)?;
         usize::try_from(y * WIDTH + x).ok()
     }
+}
+
+struct Clipped {
+    height: usize,
+    skip_left: usize,
+    skip_top: usize,
+    width: usize,
+    x: usize,
+    y: usize,
 }
 
 impl TryFrom<Vec<Rgb565>> for Frame {
@@ -166,6 +197,73 @@ impl DrawTarget for Frame {
             .for_each(|(index, color)| {
                 if let Some(pixel) = self.pixels.get_mut(index) {
                     *pixel = color;
+                }
+            });
+        Ok(())
+    }
+
+    fn fill_contiguous<I>(&mut self, area: &Rectangle, colors: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Self::Color>,
+    {
+        let Some(clipped) = self.clip(area) else {
+            return Ok(());
+        };
+        let Ok(area_width) = usize::try_from(area.size.width) else {
+            return Ok(());
+        };
+        let skip_right = area_width
+            .saturating_sub(clipped.skip_left)
+            .saturating_sub(clipped.width);
+        let mut colors = colors.into_iter();
+        if let Some(skip) = clipped.skip_top.checked_mul(area_width) {
+            if skip > 0 && colors.nth(skip - 1).is_none() {
+                return Ok(());
+            }
+        } else if (0..clipped.skip_top).any(|_| colors.nth(area_width - 1).is_none()) {
+            return Ok(());
+        }
+        let columns = clipped.x..clipped.x.saturating_add(clipped.width);
+        let _ = self
+            .rows_mut()
+            .skip(clipped.y)
+            .take(clipped.height)
+            .try_for_each(|row| {
+                if clipped.skip_left > 0 && colors.nth(clipped.skip_left - 1).is_none() {
+                    return ControlFlow::Break(());
+                }
+                let Some(span) = row.get_mut(columns.clone()) else {
+                    return ControlFlow::Break(());
+                };
+                let written = span
+                    .iter_mut()
+                    .zip(&mut colors)
+                    .fold(0, |count, (slot, color)| {
+                        *slot = color;
+                        count + 1
+                    });
+                if written < clipped.width {
+                    return ControlFlow::Break(());
+                }
+                if skip_right > 0 && colors.nth(skip_right - 1).is_none() {
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+        Ok(())
+    }
+
+    fn fill_solid(&mut self, area: &Rectangle, color: Self::Color) -> Result<(), Self::Error> {
+        let Some(clipped) = self.clip(area) else {
+            return Ok(());
+        };
+        let columns = clipped.x..clipped.x.saturating_add(clipped.width);
+        self.rows_mut()
+            .skip(clipped.y)
+            .take(clipped.height)
+            .for_each(|row| {
+                if let Some(span) = row.get_mut(columns.clone()) {
+                    span.fill(color);
                 }
             });
         Ok(())
@@ -277,5 +375,68 @@ mod tests {
                 .position(|pixel| *pixel == Rgb565::WHITE),
             Some(322)
         );
+    }
+
+    #[test]
+    fn fill_solid_matches_draw_iter_across_clipping_and_empty_areas() {
+        use embedded_graphics::primitives::PointsIter;
+
+        let areas = [
+            Rectangle::new(Point::new(10, 20), Size::new(15, 7)),
+            Rectangle::new(Point::new(-3, -2), Size::new(6, 5)),
+            Rectangle::new(Point::new(317, 476), Size::new(10, 10)),
+            Rectangle::new(Point::new(-4, -4), Size::new(328, 488)),
+            Rectangle::new(Point::new(-10, -10), Size::new(5, 5)),
+            Rectangle::new(Point::new(320, 0), Size::new(5, 5)),
+            Rectangle::new(Point::new(0, 480), Size::new(5, 5)),
+            Rectangle::new(Point::new(5, 5), Size::new(0, 10)),
+            Rectangle::new(Point::new(5, 5), Size::new(10, 0)),
+        ];
+        for area in areas {
+            let mut fast = Frame::new();
+            let mut reference = Frame::new();
+            let Ok(()) = fast.fill_solid(&area, Rgb565::RED);
+            let Ok(()) = reference.draw_iter(area.points().map(|p| Pixel(p, Rgb565::RED)));
+            assert_eq!(fast, reference, "area {area:?}");
+        }
+    }
+
+    #[test]
+    fn fill_contiguous_matches_draw_iter_across_clipping_and_short_iterators() {
+        use embedded_graphics::primitives::PointsIter;
+
+        let palette = (0_u32..).map(|i| {
+            Rgb565::new(
+                (i % 32) as u8,
+                ((i / 32) % 64) as u8,
+                ((i / 2048) % 32) as u8,
+            )
+        });
+        let cases = [
+            (Rectangle::new(Point::new(10, 20), Size::new(12, 8)), 100),
+            (Rectangle::new(Point::new(-3, -2), Size::new(7, 6)), 100),
+            (Rectangle::new(Point::new(316, 477), Size::new(8, 7)), 100),
+            (
+                Rectangle::new(Point::new(-2, -1), Size::new(324, 482)),
+                200_000,
+            ),
+            (Rectangle::new(Point::new(-10, 0), Size::new(5, 5)), 100),
+            (Rectangle::new(Point::new(320, 480), Size::new(5, 5)), 100),
+            (Rectangle::new(Point::new(5, 5), Size::new(0, 4)), 100),
+            (Rectangle::new(Point::new(0, -3), Size::new(10, 6)), 15),
+            (Rectangle::new(Point::new(-2, 0), Size::new(8, 3)), 13),
+            (Rectangle::new(Point::new(318, 0), Size::new(5, 2)), 7),
+        ];
+        for (area, limit) in cases {
+            let mut fast = Frame::new();
+            let mut reference = Frame::new();
+            let Ok(()) = fast.fill_contiguous(&area, palette.clone().take(limit));
+            let Ok(()) = reference.draw_iter(
+                area.points()
+                    .zip(palette.clone().take(limit))
+                    .map(|(p, c)| Pixel(p, c)),
+            );
+            assert_eq!(fast, reference, "area {area:?}, limit {limit}");
+        }
     }
 }
