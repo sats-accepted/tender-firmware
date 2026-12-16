@@ -47,7 +47,7 @@ esp-idf-svc = "0.53"
 ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "175cd67409805cde4fc40ce657eabd5fe6265fd5", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-vss"] }
 # Unused in code: its feature drops the graph's cache-line alignment (spec 00). The rev must be ldk-node's.
 lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "8653ce2e17a32b679326e2e181c2318968190385", default-features = false, features = ["compact-graph"] }
-log = "0.4"
+log = { version = "0.4", features = ["release_max_level_info"] }
 # ring still links, through rustls-webpki and the provider bitreq and reqwest turn on; it trusts
 # ESP-IDF's RNG only behind this feature.
 ring = { version = "0.17", features = ["less-safe-getrandom-espidf"] }

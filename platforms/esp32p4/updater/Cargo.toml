@@ -24,7 +24,7 @@ emlit-board = { path = "../board" }
 emlit-ui = { path = "../../../crates/ui" }
 emlit-update = { path = "../../../crates/update" }
 esp-idf-svc = "0.53"
-log = "0.4"
+log = { version = "0.4", features = ["release_max_level_info"] }
 thiserror = "2"
 
 [build-dependencies]

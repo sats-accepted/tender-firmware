@@ -6,13 +6,14 @@ set dotenv-filename := ".env.local"
 
 # The P4's HP cores under ESP-IDF; tier 3, so std is built from source
 target := "riscv32imafc-esp-espidf"
-firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " -Zbuild-std=std,panic_abort"
+build_std := "-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size,backtrace-trace-only"
+firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " " + build_std
 out := "target/" + target + "/firmware"
 host := "--release --workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude emlit-updater"
 # Without CARGO_WORKSPACE_DIR the build under target/updater drops sdkconfig.defaults unsaid (spec
 # 04, Evidence)
 updater_env := "ESP_IDF_SYS_ROOT_CRATE=emlit-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
-updater := "--profile firmware -p emlit-updater --target " + target + " -Zbuild-std=std,panic_abort --target-dir target/updater"
+updater := "--profile firmware -p emlit-updater --target " + target + " " + build_std + " --target-dir target/updater"
 updater_out := "target/updater/" + target + "/firmware"
 # Shell text, expanded where a recipe line runs: espflash's console fails without a
 # controlling terminal

@@ -18,6 +18,6 @@ emlit-ui = { path = "../../../crates/ui" }
 emlit-update = { path = "../../../crates/update" }
 esp-idf-svc = "0.53"
 ft6x36 = { version = "0.6", default-features = false }
-log = "0.4"
+log = { version = "0.4", features = ["release_max_level_info"] }
 mipidsi = "0.10"
 thiserror = "2"
