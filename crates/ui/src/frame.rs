@@ -4,6 +4,7 @@ use core::convert::Infallible;
 use core::ops::ControlFlow;
 
 use embedded_graphics::geometry::Dimensions;
+use embedded_graphics::pixelcolor::raw::{RawData, RawU16};
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, Size};
 use embedded_graphics::primitives::Rectangle;
@@ -69,21 +70,25 @@ impl Region {
     }
 }
 
-/// One screenful of pixels, row by row from the top left.
+/// One screenful of pixels, row by row from the top left, as raw RGB565 `u16`s.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
-    pixels: Box<[Rgb565]>,
+    pixels: Box<[u16]>,
 }
 
 impl Frame {
     /// A black frame.
     pub fn new() -> Self {
         Self {
-            pixels: vec![Rgb565::BLACK; PIXELS].into_boxed_slice(),
+            pixels: vec![raw(Rgb565::BLACK); PIXELS].into_boxed_slice(),
         }
     }
 
-    pub fn pixels(&self) -> &[Rgb565] {
+    pub fn pixels(&self) -> impl ExactSizeIterator<Item = Rgb565> + DoubleEndedIterator + '_ {
+        self.pixels.iter().copied().map(pixel)
+    }
+
+    pub fn raw_pixels(&self) -> &[u16] {
         &self.pixels
     }
 
@@ -93,7 +98,10 @@ impl Frame {
             .zip(sent.rows())
             .zip(0..)
             .filter_map(|((row, was), y)| {
-                let differs = |(now, was): (&Rgb565, &Rgb565)| now != was;
+                if row == was {
+                    return None;
+                }
+                let differs = |(now, was): (&u16, &u16)| now != was;
                 let left = row.iter().zip(was).position(differs)?;
                 let right = row.iter().zip(was).rposition(differs)?;
                 #[expect(clippy::cast_possible_truncation, reason = "below WIDTH")]
@@ -113,14 +121,20 @@ impl Frame {
         self.rows()
             .skip(usize::from(region.top))
             .take(usize::from(region.bottom - region.top) + 1)
-            .flat_map(move |row| row.get(columns.clone()).unwrap_or_default().iter().copied())
+            .flat_map(move |row| {
+                row.get(columns.clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+                    .map(pixel)
+            })
     }
 
-    fn rows(&self) -> impl Iterator<Item = &[Rgb565; WIDTH as usize]> {
+    fn rows(&self) -> impl Iterator<Item = &[u16; WIDTH as usize]> {
         self.pixels.as_chunks().0.iter()
     }
 
-    fn rows_mut(&mut self) -> impl Iterator<Item = &mut [Rgb565; WIDTH as usize]> {
+    fn rows_mut(&mut self) -> impl Iterator<Item = &mut [u16; WIDTH as usize]> {
         self.pixels.as_chunks_mut().0.iter_mut()
     }
 
@@ -155,11 +169,26 @@ struct Clipped {
     y: usize,
 }
 
-impl TryFrom<Vec<Rgb565>> for Frame {
-    type Error = Vec<Rgb565>;
+#[inline]
+fn raw(color: Rgb565) -> u16 {
+    // Without these arms, RawU16::from keeps Frame::clear from lowering to memset without LTO.
+    match color {
+        Rgb565::BLACK => 0,
+        Rgb565::WHITE => u16::MAX,
+        other => RawU16::from(other).into_inner(),
+    }
+}
 
-    /// The pixels, row by row, if there are exactly a frame's worth.
-    fn try_from(pixels: Vec<Rgb565>) -> Result<Self, Self::Error> {
+#[inline]
+fn pixel(raw: u16) -> Rgb565 {
+    Rgb565::from(RawU16::new(raw))
+}
+
+impl TryFrom<Vec<u16>> for Frame {
+    type Error = Vec<u16>;
+
+    /// The raw RGB565 pixels, row by row, if there are exactly a frame's worth.
+    fn try_from(pixels: Vec<u16>) -> Result<Self, Self::Error> {
         if pixels.len() == PIXELS {
             Ok(Self {
                 pixels: pixels.into_boxed_slice(),
@@ -193,7 +222,7 @@ impl DrawTarget for Frame {
     {
         pixels
             .into_iter()
-            .filter_map(|Pixel(point, color)| Some((Self::index(point)?, color)))
+            .filter_map(|Pixel(point, color)| Some((Self::index(point)?, raw(color))))
             .for_each(|(index, color)| {
                 if let Some(pixel) = self.pixels.get_mut(index) {
                     *pixel = color;
@@ -239,7 +268,7 @@ impl DrawTarget for Frame {
                     .iter_mut()
                     .zip(&mut colors)
                     .fold(0, |count, (slot, color)| {
-                        *slot = color;
+                        *slot = raw(color);
                         count + 1
                     });
                 if written < clipped.width {
@@ -257,6 +286,7 @@ impl DrawTarget for Frame {
         let Some(clipped) = self.clip(area) else {
             return Ok(());
         };
+        let color = raw(color);
         let columns = clipped.x..clipped.x.saturating_add(clipped.width);
         self.rows_mut()
             .skip(clipped.y)
@@ -270,7 +300,7 @@ impl DrawTarget for Frame {
     }
 
     fn clear(&mut self, color: Self::Color) -> Result<(), Self::Error> {
-        self.pixels.fill(color);
+        self.pixels.fill(raw(color));
         Ok(())
     }
 }
@@ -357,11 +387,7 @@ mod tests {
     #[test]
     fn the_whole_frames_pixels_are_all_of_them() {
         let frame = with(&[Point::new(5, 5)]);
-        assert!(
-            frame
-                .pixels_in(Region::WHOLE)
-                .eq(frame.pixels().iter().copied())
-        );
+        assert!(frame.pixels_in(Region::WHOLE).eq(frame.pixels()));
     }
 
     #[test]
@@ -369,10 +395,7 @@ mod tests {
         let mut frame = Frame::new();
         let Ok(()) = frame.draw_iter([Pixel(Point::new(2, 1), Rgb565::WHITE)]);
         assert_eq!(
-            frame
-                .pixels()
-                .iter()
-                .position(|pixel| *pixel == Rgb565::WHITE),
+            frame.pixels().position(|pixel| pixel == Rgb565::WHITE),
             Some(322)
         );
     }

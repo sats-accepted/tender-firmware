@@ -557,7 +557,7 @@ proptest! {
             let mut fresh = Frame::new();
             draw(&ui.model, &mut shown);
             draw(&ui.model, &mut fresh);
-            prop_assert!(shown.pixels() == fresh.pixels());
+            prop_assert_eq!(shown.raw_pixels(), fresh.raw_pixels());
             Ok(ui)
         })?;
     }

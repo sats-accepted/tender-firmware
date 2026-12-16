@@ -4,8 +4,6 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use embedded_graphics::pixelcolor::Rgb565;
-use embedded_graphics::pixelcolor::raw::{RawData, RawU16};
 
 use crate::frame::{Frame, PIXELS};
 
@@ -27,11 +25,11 @@ const MAX_RUN_BYTES: usize = PIXELS * RUN_BYTES;
 pub fn encode<'a>(name: &'a str, frame: &'a Frame) -> impl Iterator<Item = String> + 'a {
     let begin = format!(
         "{PREFIX}{BEGIN} {name} {BYTES} {:08x}",
-        checksum(frame.pixels())
+        checksum(frame.raw_pixels())
     );
-    let mut bytes = runs(frame.pixels()).flat_map(|(count, pixel)| {
+    let mut bytes = runs(frame.raw_pixels()).flat_map(|(count, pixel)| {
         let [count_high, count_low] = count.to_be_bytes();
-        let [pixel_high, pixel_low] = raw(pixel).to_be_bytes();
+        let [pixel_high, pixel_low] = pixel.to_be_bytes();
         [count_high, count_low, pixel_high, pixel_low]
     });
     let body = core::iter::from_fn(move || {
@@ -43,22 +41,18 @@ pub fn encode<'a>(name: &'a str, frame: &'a Frame) -> impl Iterator<Item = Strin
         .chain(core::iter::once(format!("{PREFIX}{END}")))
 }
 
-fn raw(pixel: Rgb565) -> u16 {
-    RawU16::from(pixel).into_inner()
-}
-
-fn checksum(pixels: &[Rgb565]) -> u32 {
+fn checksum(pixels: &[u16]) -> u32 {
     pixels
         .iter()
         .fold(crc32fast::Hasher::new(), |mut hasher, pixel| {
-            hasher.update(&raw(*pixel).to_be_bytes());
+            hasher.update(&pixel.to_be_bytes());
             hasher
         })
         .finalize()
 }
 
 /// Consecutive equal pixels as (count, pixel), each run at most `u16::MAX` long.
-fn runs(pixels: &[Rgb565]) -> impl Iterator<Item = (u16, Rgb565)> + '_ {
+fn runs(pixels: &[u16]) -> impl Iterator<Item = (u16, u16)> + '_ {
     pixels
         .chunk_by(|a, b| a == b)
         .flat_map(|run| run.chunks(usize::from(u16::MAX)))
@@ -238,7 +232,7 @@ fn finish(name: String, expected: u32, bytes: &[u8]) -> Result<(String, Frame), 
         Vec::with_capacity(PIXELS),
         |mut pixels, &[count_high, count_low, pixel_high, pixel_low]| {
             let count = usize::from(u16::from_be_bytes([count_high, count_low]));
-            let pixel = Rgb565::from(RawU16::new(u16::from_be_bytes([pixel_high, pixel_low])));
+            let pixel = u16::from_be_bytes([pixel_high, pixel_low]);
             match count {
                 0 => Err(Error::ZeroRun { name: name.clone() }),
                 _ if pixels.len() + count > PIXELS => Err(Error::Overrun { name: name.clone() }),
@@ -315,7 +309,7 @@ mod tests {
     #[test]
     fn runs_longer_than_a_count_split() {
         let frame = Frame::new();
-        let runs: Vec<_> = runs(frame.pixels()).map(|(count, _)| count).collect();
+        let runs: Vec<_> = runs(frame.raw_pixels()).map(|(count, _)| count).collect();
         assert_eq!(runs, [u16::MAX, u16::MAX, 22_530]);
     }
 

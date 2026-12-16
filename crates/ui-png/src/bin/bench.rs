@@ -138,7 +138,7 @@ fn run() -> Result<(), Error> {
         let model = find(name)?;
         let summary = measure(config, || {
             draw(black_box(model), black_box(&mut frame));
-            black_box(frame.pixels().first());
+            black_box(frame.raw_pixels().first());
         })?;
         print_row(&format!("draw/{name}"), summary, "");
         Ok::<_, Error>(())

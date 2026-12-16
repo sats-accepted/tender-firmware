@@ -13,7 +13,7 @@ use emlit_ui::{
     reason = "x < WIDTH, y < HEIGHT (rqrr 0.11); a frame holds WIDTH * HEIGHT pixels"
 )]
 fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> {
-    let pixels = frame.pixels();
+    let pixels: Vec<_> = frame.pixels().collect();
     let (width, height) = (WIDTH as usize, HEIGHT as usize);
     let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
         pixels[y * width + x].g() << 2

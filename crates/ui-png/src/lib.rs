@@ -17,7 +17,7 @@ pub fn write_png<W: Write>(frame: &Frame, out: W) -> Result<(), png::EncodingErr
 
 /// The frame as 8-bit RGB triples, each channel widened by repeating its high bits.
 pub fn to_rgb888(frame: &Frame) -> Vec<u8> {
-    frame.pixels().iter().copied().flat_map(widen).collect()
+    frame.pixels().flat_map(widen).collect()
 }
 
 fn widen(color: Rgb565) -> [u8; 3] {
