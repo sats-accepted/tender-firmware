@@ -5,8 +5,8 @@ use std::time::Instant;
 use emlit_board::dma;
 use emlit_ui::{Installing, Stage};
 use emlit_update::{HEADER, Miswritten, Refused, SECTOR, Signed, Version, erased, keep, rechecked};
-use sha2::{Digest, Sha256};
 
+use crate::sha256::{self, Sha256};
 use crate::slot::{self, Flash, Otadata, Slot};
 use crate::update::{self, CHUNK, CardRead, Chunks, Update};
 
@@ -19,6 +19,8 @@ pub enum Error {
     Buffer(#[source] dma::Error),
     #[error(transparent)]
     Flash(#[from] Flash),
+    #[error("hashing the image read back from the slot")]
+    Hash(#[source] sha256::Error),
     #[error("checking the slot as written, still without its first sector")]
     Miswritten(#[source] Miswritten),
     #[error(transparent)]
@@ -101,7 +103,7 @@ impl Install {
         let check_began = Instant::now();
         #[expect(clippy::indexing_slicing, reason = "kept is SECTOR bytes")]
         let first = &kept[..self.image.min(SECTOR)];
-        let mut hash = Sha256::new_with_prefix(first);
+        let mut hash = Sha256::with_prefix(first).map_err(Error::Hash)?;
         let block = chunks.buffer();
         show(Stage::Checking, 0, self.image);
         (SECTOR..self.image)
@@ -110,12 +112,12 @@ impl Install {
                 #[expect(clippy::indexing_slicing, reason = "block is CHUNK bytes")]
                 let piece = &mut block[..(self.image - at).min(CHUNK)];
                 slot.read(at, piece)?;
-                hash.update(&*piece);
+                hash.update(piece).map_err(Error::Hash)?;
                 show(Stage::Checking, at + piece.len(), self.image);
-                Ok::<_, Flash>(())
+                Ok::<_, Error>(())
             })?;
-        rechecked(&kept, hash.finalize().into(), self.signed, may_install)
-            .map_err(Error::Miswritten)?;
+        let digest = hash.finish().map_err(Error::Hash)?;
+        rechecked(&kept, digest, self.signed, may_install).map_err(Error::Miswritten)?;
         log::info!(
             "read back and hashed {} B in {:?}; the slot holds the signed image but for its first sector",
             self.image,

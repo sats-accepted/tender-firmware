@@ -1,6 +1,7 @@
 //! Spec 04: the updater's image.
 
 mod install;
+mod sha256;
 mod slot;
 mod update;
 

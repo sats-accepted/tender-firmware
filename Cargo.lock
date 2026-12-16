@@ -976,7 +976,6 @@ dependencies = [
  "emlit-update",
  "esp-idf-svc",
  "log",
- "sha2",
  "thiserror 2.0.21",
 ]
 

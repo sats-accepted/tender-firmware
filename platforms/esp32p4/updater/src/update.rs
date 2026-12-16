@@ -10,7 +10,8 @@ use emlit_update::{
     FileError, HEAD, HEADER, ImageError, Key, PREFIX, Refused, SIGNATURE, Signed, Untrusted,
     Version, check_prefix, image_length, node,
 };
-use sha2::{Digest, Sha256};
+
+use crate::sha256::{self, Sha256};
 
 const NAME: &str = "EMLIT/UPDATE.BIN";
 /// Read from the card at a time.
@@ -43,6 +44,8 @@ pub enum Error {
     Chunk(#[from] CardRead),
     #[error("{NAME} on the card")]
     File(#[source] FileError),
+    #[error("hashing {NAME} on the card")]
+    Hash(#[source] sha256::Error),
     #[error("{NAME} on the card")]
     Image(#[source] ImageError),
     #[error("this updater was built without a key, so it trusts no update")]
@@ -85,17 +88,14 @@ pub fn check(
     may_install(version)?;
 
     let read_began = Instant::now();
-    let mut hash = Sha256::new_with_prefix(head);
+    let mut hash = Sha256::with_prefix(&head).map_err(Error::Hash)?;
     Chunks::new().map_err(Error::Buffer)?.read(
         &mut file,
         HEADER + HEAD,
         image - HEAD,
-        |_, piece| {
-            hash.update(piece);
-            Ok::<_, Error>(())
-        },
+        |_, piece| hash.update(piece).map_err(Error::Hash),
     )?;
-    let sha256 = hash.finalize().into();
+    let sha256 = hash.finish().map_err(Error::Hash)?;
     log::info!(
         "hashed {image} B while reading from the card in {:?}",
         read_began.elapsed()
