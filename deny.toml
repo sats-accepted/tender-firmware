@@ -72,6 +72,10 @@ unknown-git = "deny"
 allow-git = [
     # Its aws-lc-sys/aws-lc submodule comes from amackillop/aws-lc, which cargo deny does not see.
     "https://github.com/amackillop/aws-lc-rs",
+    # bdk_chain, bdk_core and bdk_esplora, patched as ldk-node's Cargo.toml says.
+    "https://github.com/amackillop/bdk",
     "https://github.com/amackillop/ldk-node",
+    # Both esplora-clients, patched as ldk-node's Cargo.toml says.
+    "https://github.com/amackillop/rust-esplora-client",
     "https://github.com/amackillop/rust-lightning",
 ]

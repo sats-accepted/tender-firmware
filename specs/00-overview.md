@@ -1016,15 +1016,29 @@ rejoined without a restart.
   connections and FilesystemStore's writes without 64-bit atomics, and
   c541875f2 adds `compact-graph`; 8653ce2e1 broadcasts a splice released by a
   monitor update, and the rest are LSPS2, splicing and in-flight limit changes
-  by their subjects. The ldk-node fork at 175cd67 is 37 commits past its merge
+  by their subjects. The ldk-node fork at c3eb0b6 is 39 commits past its merge
   base with ldk-node's main, 09dc29489, carries emlit's 514904c (the graph's
   sizing), f8449d5 (VssStore without `AtomicU64`), 12dc983 (RGS syncs counted
   in 32 bits) and 87ef9ed (`our_to_self_delay`), and 534a695, which bounded
   Electrum calls and went with Electrum's code, and pins rust-lightning
-  8653ce2e1. Checked 2026-12-15: `git describe`, `git rev-list` and `git log`
-  of both forks against LDK's 0.3 branch and ldk-node's main, and GitHub's
-  compare of each patch against the pinned head; ldk-node 175cd67
-  `Cargo.toml`.
+  8653ce2e1. Its last two are 8902f23, which changes how an LSPS2 service
+  serves a buy and the splice depth it sets on its clients' channels at start,
+  in code that runs only on a node set up as an LSPS2 service, which emlit's is
+  not; and c3eb0b6, which adds `EsploraSyncConfig`'s response limits, raw walk
+  and concurrency, each defaulting to what the node did before, and patches
+  crates.io's bdk_chain, bdk_core and bdk_esplora to branch `esplora-raw-walk`
+  of https://github.com/amackillop/bdk at 1028b3f, and its esplora-client
+  0.12.3 and 0.13.0 to branches `bounds-0.12` (1dcd91d) and `bounds-0.13`
+  (6ad2278) of https://github.com/amackillop/rust-esplora-client. Cargo applies
+  only the patches of the workspace it builds, so emlit's root `Cargo.toml`
+  carries the same five. Checked 2026-12-15 and 2026-12-17: `git describe`,
+  `git rev-list` and `git log` of both forks against LDK's 0.3 branch and
+  ldk-node's main, and GitHub's compare of each patch against the pinned head;
+  `git ls-remote` of the bdk and rust-esplora-client forks, whose three
+  branches were at those revs; emlit's `Cargo.lock` (the versions); ldk-node
+  c3eb0b6 `Cargo.toml:247-254`, `src/builder.rs:604-606`,
+  `src/liquidity/service/lsps2.rs:228-229` (8902f23's diff); the Cargo Book,
+  Overriding Dependencies (`[patch]`).
 - On the rc4 forks, with the seed set up on the screen (spec 03), the image is
   12,738,928 B of the 13,631,488 B factory slot. Without the seed setup its
   ELF's loaded sections are 492,820 B larger than with the forks on v0.3-rc3

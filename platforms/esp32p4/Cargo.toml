@@ -44,7 +44,7 @@ emlit-ui = { path = "../../crates/ui" }
 emlit-update = { path = "../../crates/update" }
 emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "175cd67409805cde4fc40ce657eabd5fe6265fd5", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-vss"] }
+ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "c3eb0b614c6fc9e7844977f825ac6bd083b4b84d", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-vss"] }
 # Unused in code: its feature drops the graph's cache-line alignment (spec 00). The rev must be ldk-node's.
 lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "8653ce2e17a32b679326e2e181c2318968190385", default-features = false, features = ["compact-graph"] }
 log = { version = "0.4", features = ["release_max_level_info"] }
