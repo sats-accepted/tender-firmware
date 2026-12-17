@@ -549,9 +549,13 @@ point a reset can come at:
 - espflash writes the flash mode when one is given, and the flash size and
   frequency always, its defaults when none is given, into the bootloader's
   header before the app's header is made from it, so the flags
-  `save-image` gets change the image's bytes and its SHA-256. Checked
-  2026-12-11: espflash v4.4.0 `espflash/src/image_format/idf.rs:361-373`,
-  `:401-408`.
+  `save-image` gets change the image's bytes and its SHA-256. Without
+  `--flash-freq 80mhz`, `save-image` overwrites `bootloader.bin`'s `0x4f`
+  (16 MB, 80 MHz) header byte 3 with `0x40` (40 MHz); both `espflash flash`
+  and `sign-update` (`espflash save-image`) in `justfile` pass
+  `--flash-freq 80mhz` to keep `0x4f`. Checked 2026-12-11 and 2026-12-17:
+  espflash v4.4.0 `espflash/src/image_format/idf.rs:361-373`, `:401-408`, and
+  `espflash save-image` output headers on `emlit-esp32p4`.
 - The updater's size, loaded sections by `just size`, one build each of a
   throwaway package, not committed, under the firmware's profile and sdkconfig
   defaults, without esp_hosted or esp_wifi_remote: with the card mounted

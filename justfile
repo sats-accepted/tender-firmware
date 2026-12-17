@@ -29,7 +29,8 @@ flash_baud := "2000000"
 # The firmware's console rate (spec 01, Evidence)
 console_baud := "115200"
 partitions := "platforms/esp32p4/partitions.csv"
-espflash_flash := "espflash flash --baud " + flash_baud + " --partition-table " + partitions + " --partition-table-offset 0x8000"
+# --flash-freq 80mhz stops espflash overwriting bootloader.bin's 80 MHz header (0x4f) with 40 MHz (0x40)
+espflash_flash := "espflash flash --baud " + flash_baud + " --flash-freq 80mhz --partition-table " + partitions + " --partition-table-offset 0x8000"
 flash_node := espflash_flash + " --bootloader " + out + "/build/bootloader.bin --target-app-partition node"
 flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootloader.bin --target-app-partition updater"
 
@@ -312,7 +313,7 @@ sign-update key file="target/UPDATE.BIN" image="":
             || { echo "$image is not an app image: its first byte is not 0xE9" >&2; exit 1; }
     else
         {{just_executable()}} --justfile {{quote(justfile())}} build
-        espflash save-image --chip esp32p4 --flash-size 16mb --bootloader {{out}}/build/bootloader.bin {{out}}/emlit-esp32p4 "$tmp/image"
+        espflash save-image --chip esp32p4 --flash-size 16mb --flash-freq 80mhz --bootloader {{out}}/build/bootloader.bin {{out}}/emlit-esp32p4 "$tmp/image"
     fi
     { printf 'emlit update v1'; openssl dgst -sha256 -binary "$tmp/image"; } > "$tmp/message"
     openssl pkeyutl -sign -rawin -inkey {{quote(key)}} -in "$tmp/message" -out "$tmp/signature"

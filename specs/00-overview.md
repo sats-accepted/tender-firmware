@@ -405,7 +405,13 @@ rejoined without a restart.
   `components/spi_flash/esp32p4/Kconfig.flash_freq:3-12`; a v5.5.6 build
   with only `_SELECTS_REV_LESS_V3=y` generated `CONFIG_ESP32P4_REV_MIN_0=y`
   and `CONFIG_ESPTOOLPY_FLASHFREQ="40m"`, and with `_REV_MIN_1=y` added
-  `CONFIG_ESP32P4_REV_MIN_FULL=1` and `"80m"`, for the node and the updater.
+  `CONFIG_ESP32P4_REV_MIN_FULL=1` and `"80m"`, for the node and the updater
+  (`bootloader.bin` header byte 3 = `0x4f`). Even with `bootloader.bin` at
+  `0x4f`, espflash v4.4.0 overwrites header byte 3 to `0x40` (40 MHz) unless
+  `--flash-freq 80mhz` is passed; `justfile` passes `--flash-freq 80mhz` to
+  both `espflash flash` and `espflash save-image` (checked 2026-12-17:
+  `espflash save-image` header byte 3 is `0x40` without the flag and `0x4f`
+  with it; `espflash flash --help`).
 - esp-hal's SDMMC driver implements `sdio::MmcBus`, and embassy-net-esp-hosted
   0.3.0 has an SDIO transport over it that needs the C6 in packet mode, not
   ESP-Hosted-MCU's default streaming mode. Checked 2026-11-14:
