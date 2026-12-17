@@ -51,8 +51,9 @@ plain-LDK node would link most of it too, as the routing-only firmware on
 LDK 0.3-rc3, before 67fc4ca, linked little of it (inferred). Emlit builds
 ldk-node from a fork (branch
 `wallet-0.3` of https://github.com/amackillop/ldk-node, on that LDK)
-that lets the caller size the graph and set the RGS download timeout, and
-numbers VssStore's writes and counts RGS syncs without 64-bit atomics.
+that lets the caller size the graph, set the RGS download timeout and bound
+what its Esplora clients read, and numbers VssStore's writes and counts RGS
+syncs without 64-bit atomics.
 ldk-node's TLS is rustls over aws-lc-rs, whose C comes from forks too
 (aws-lc-sys from branch `espidf` of https://github.com/amackillop/aws-lc-rs,
 on 0.48.0, with AWS-LC from branch `espidf` of
@@ -200,7 +201,8 @@ standard transaction counts at most about 230 KB, so passing the limit takes a
 non-standard transaction, which only a miner who takes them puts on chain
 (Evidence; inferred). The prevouts one page keeps may hold at most 4 MiB of
 memory; a transaction whose prevouts would pass that is kept without them, and
-the wallet cannot tell its fee. About 11 of the standard-relay transactions
+the wallet cannot tell its fee: the node logs the transaction's txid as a
+warning and records its fee as 0. About 11 of the standard-relay transactions
 with the most inputs, about 1.1 million vB in one page, use up most of it
 (Evidence; inferred). The wallet makes one request at a time, as each walk in
 flight holds its own page's prevouts and the transactions it has fetched
@@ -992,21 +994,22 @@ rejoined without a restart.
   time out the HTLC (to prevent the remote node fulfilling it and claiming the
   funds) before the local node can back-fail any corresponding incoming HTLC".
   Checked 2026-11-29: bkb, BOLT 2, BOLT 3 and BOLT 5.
-- Esplora looks a script up by its script hash too. bdk_esplora 0.22.3 asks
-  for the history of every script the wallet has revealed; a full scan also
-  walks past them on each keychain, in batches of its `parallel_requests`
-  scripts, and stops once a batch leaves 20 (`full_scan_stop_gap`) unused ones
-  in a row, so up to 19 plus a batch of unrevealed scripts per keychain reach
-  the server: 20 at one request at a time, 23 at ldk-node's default of 4
-  (`BDK_CLIENT_CONCURRENCY`). It takes a transaction's confirmation from the
-  server's status and checks no Merkle proof. LDK's Esplora sync asks by
-  transaction id and outpoint: for each registered transaction its Merkle
-  block, checking the proof against the header the server sends, and for each
-  registered output its spend. That the server can map a script hash back to
-  its address is inferred. Checked 2026-12-15: bdk_esplora 0.22.3
-  `src/async_ext.rs:304-384` (`fetch_txs_with_keychain_spks`); ldk-node
-  175cd67 `src/config.rs:146-175`, `src/chain/esplora.rs`
-  (`sync_onchain_wallet`); rust-lightning 8653ce2e1
+- Esplora looks a script up by its script hash too. bdk_esplora 0.22.3 asks for
+  the history of every script the wallet has revealed; a full scan also walks
+  past them on each keychain, in batches of its `parallel_requests` scripts,
+  and stops once a batch leaves 20 (`full_scan_stop_gap`) unused ones in a row,
+  so up to 19 plus a batch of unrevealed scripts per keychain reach the server:
+  20 at the one request at a time the node sets, 23 at ldk-node's default of 4
+  (`DEFAULT_ONCHAIN_WALLET_SYNC_CONCURRENCY`). It takes a transaction's
+  confirmation from the server's status and checks no Merkle proof. LDK's
+  Esplora sync asks by transaction id and outpoint: for each registered
+  transaction its Merkle block, checking the proof against the header the
+  server sends, and for each registered output its spend. That the server can
+  map a script hash back to its address is inferred. Checked 2026-12-15 and
+  2026-12-17: bdk_esplora 0.22.3 `src/async_ext.rs:304-384`
+  (`fetch_txs_with_keychain_spks`); ldk-node 175cd67 `src/config.rs:146-175`,
+  `src/chain/esplora.rs` (`sync_onchain_wallet`); ldk-node c3eb0b6
+  `src/config.rs:177`, `src/chain/esplora.rs:245-271`; rust-lightning 8653ce2e1
   `lightning-transaction-sync/src/esplora.rs:301-395`.
 - Branch `wallet-0.3` of the rust-lightning fork at 8653ce2e1 is 53 commits
   past v0.3-rc5, a merge of v0.3-rc5 among them, none on LDK's 0.3 branch (at
@@ -1132,7 +1135,27 @@ rejoined without a restart.
   `src/runtime.rs:169-179`, `:316-324`; bitreq 0.3.8 `src/connection.rs:331`;
   hyper-util 0.1.22 `src/client/legacy/connect/dns.rs:122`; tokio 1.54.1
   `src/net/addr.rs:182`, `src/runtime/runtime.rs:466`.
-- What the two Esplora clients bound in a response, as ldk-node builds them.
+- The node sets ldk-node's `EsploraSyncConfig` in
+  `platforms/esp32p4/src/node.rs` (`esplora_sync_config`): the on-chain
+  wallet's sync on `EsploraTxSource::Raw` at one request at a time, and
+  `EsploraResponseLimits` of 4,194,304 B for a raw body
+  (`max_raw_response_size`), 1,048,576 B for any other
+  (`max_response_size`), no redirect (`max_redirects` 0), 512 B of an error's
+  body (`max_error_message_len`), 1,048,576 B of prevouts for one transaction
+  (`max_history_prevout_bytes`) and 4,194,304 B for one page
+  (`max_history_page_prevout_bytes`); the timeouts, the retries and the stop
+  gap stay ldk-node's defaults. ldk-node hands the first four limits to both
+  clients' builders and the prevout limits to the on-chain wallet's alone,
+  clamps the concurrency to 1 to 64, and takes each on-chain sync through
+  `sync_with_source` or `full_scan_with_source`. A sync whose
+  `ScanResponse::prevouts_dropped` is not empty logs, at warn, their count and
+  their txids, then applies the update; a transaction the wallet cannot compute
+  the fee of is recorded with a fee of 0. Checked 2026-12-17: ldk-node c3eb0b6
+  `src/config.rs:177-188`, `:807-822`, `:826-846`, `:853-891`,
+  `src/chain/esplora.rs:61-68`, `:74-87`, `:163-177`, `:245-271`, `:584-631`,
+  `src/wallet/mod.rs:3812` (`onchain_payment_fields_locked`).
+- What the two Esplora clients bound in a response with ldk-node's defaults,
+  some of which the node replaces (above).
   esplora-client 0.12.3, on reqwest 0.12.28 and hyper 1.13.1: the status line
   and headers must fit hyper's read buffer, 417,792 B (8,192 + 4,096 × 100),
   with at most 100 headers; a chunked body's extensions and its trailers are
@@ -1274,7 +1297,10 @@ rejoined without a restart.
   broadcasts, with that `Display`, so its bodies reach the console at 115,200
   baud, about 11.5 KB a second, from the task that made the request
   (inferred); LDK's sync turns every 0.13.0 error into a `TxSyncError::Failed`
-  that carries nothing of it. Checked 2026-12-15: esplora-client 0.13.0
+  that carries nothing of it. With the node's `max_error_message_len` of 512,
+  the forks keep at most 512 B of the body in the error. Checked 2026-12-15
+  and 2026-12-17: esplora-client 1dcd91d `src/async.rs:769-790`, 6ad2278
+  `src/lib.rs:145-155`; esplora-client 0.13.0
   `src/lib.rs:377-385`, `src/async.rs:185-191`; esplora-client 0.12.3
   `src/lib.rs:242-246`, `src/async.rs:108-115`; ldk-node 175cd67
   `src/chain/esplora.rs:205-210`, `:379`, `:449-468`; rust-lightning 8653ce2e1
@@ -1297,7 +1323,12 @@ rejoined without a restart.
   more than the master ELF the aws-lc spike built, 11,705,466 B; the largest
   parts are code without a Rust source, AWS-LC's C among it, then reqwest,
   esplora-client, hyper-util and hyper. Checked 2026-12-15: `just size`, alone
-  and against that ELF.
+  and against that ELF. On ldk-node c3eb0b6, with its Esplora forks and the
+  node's limits set, the ELF's loaded sections are 8,696,344 B, leaving
+  5,983,720 B of the node slot: 27,922 B more than on 175cd67 with the same
+  firmware profile, mostly serde_json, esplora-client and bdk_esplora, and 104
+  B of it setting the limits. Checked 2026-12-17: `just size`, alone and
+  against the ELFs of 976da8e and of the pin without the limits.
 - secp256k1-sys's `lowmemory` feature takes ECMULT_WINDOW_SIZE from 15 to 4 and
   ECMULT_GEN_PREC_BITS from 4 to 2, and the image links one secp256k1, 0.29.100,
   which forwards it. Its tables `pre_g`, `pre_g_128` and `ecmult_gen_prec_table`

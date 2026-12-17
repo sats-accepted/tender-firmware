@@ -14,6 +14,7 @@ use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use ldk_node::bip39::{self, Mnemonic};
 use ldk_node::bitcoin::Network;
+use ldk_node::config::{EsploraResponseLimits, EsploraSyncConfig, EsploraTxSource};
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
@@ -32,6 +33,22 @@ const NETWORK: Network = Network::Signet;
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
+
+/// Requests the on-chain wallet's sync keeps in flight; each walk holds its own page's prevouts
+/// and the transactions it fetched (spec 00, Boundaries).
+const WALLET_SYNC_REQUESTS: u32 = 1;
+/// Bytes of a raw transaction or block, above the 4,000,000 consensus allows (spec 00).
+const MAX_RAW_RESPONSE: u32 = 4 * 1024 * 1024;
+/// Bytes of any other body read whole: JSON, hex or text (spec 00, Boundaries).
+const MAX_RESPONSE: u32 = 1024 * 1024;
+/// Bytes of an error response's body kept in the error (spec 00, Boundaries).
+const MAX_ERROR_TEXT: u32 = 512;
+/// A redirect could lead to another host (spec 00, Boundaries).
+const MAX_REDIRECTS: u32 = 0;
+/// Bytes of prevouts one transaction may count; past it every on-chain sync fails (spec 00).
+const MAX_TX_PREVOUTS: u32 = 1024 * 1024;
+/// Bytes one history page's prevouts may hold; past it a transaction loses its fee (spec 00).
+const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
 
 const WORKERS: usize = 1;
 const BLOCKING_THREADS: usize = 4;
@@ -137,6 +154,24 @@ fn log_status(node: &Node) {
     heap::log();
 }
 
+/// The on-chain wallet takes transactions raw, and every body read whole is bounded (spec 00,
+/// Boundaries); retries, timeouts and the stop gap stay ldk-node's.
+fn esplora_sync_config() -> EsploraSyncConfig {
+    EsploraSyncConfig {
+        onchain_wallet_sync_concurrency: WALLET_SYNC_REQUESTS,
+        onchain_wallet_tx_source: EsploraTxSource::Raw,
+        response_limits: EsploraResponseLimits {
+            max_error_message_len: Some(MAX_ERROR_TEXT),
+            max_history_page_prevout_bytes: Some(MAX_PAGE_PREVOUTS),
+            max_history_prevout_bytes: Some(MAX_TX_PREVOUTS),
+            max_raw_response_size: Some(MAX_RAW_RESPONSE),
+            max_redirects: Some(MAX_REDIRECTS),
+            max_response_size: Some(MAX_RESPONSE),
+        },
+        ..EsploraSyncConfig::default()
+    }
+}
+
 /// Stops the node again, by dropping it (ldk-node 175cd67 `src/lib.rs:3341`), if `started` returns
 /// false once it has started.
 pub fn run(
@@ -168,7 +203,7 @@ pub fn run(
     let mut builder = Builder::new();
     builder
         .set_network(NETWORK)
-        .set_chain_source_esplora(esplora_url.to_owned(), None)
+        .set_chain_source_esplora(esplora_url.to_owned(), Some(esplora_sync_config()))
         .set_gossip_source_rgs(rgs_url.to_owned())
         .set_network_graph_capacity(GRAPH_NODES, GRAPH_CHANNELS)
         .set_log_facade_logger();
