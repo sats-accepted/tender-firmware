@@ -113,7 +113,7 @@ fn no_create() -> impl Strategy<Value = NoCreate> {
     ]
 }
 
-fn answer() -> impl Strategy<Value = Answer> {
+fn answer() -> BoxedStrategy<Answer> {
     let address = prop_oneof![
         Just(sample_address()),
         elsewhere().prop_map(|elsewhere| Err(NoAddress::Elsewhere(elsewhere))),
@@ -129,9 +129,10 @@ fn answer() -> impl Strategy<Value = Answer> {
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
         no_join().prop_map(Answer::Setup),
     ]
+    .boxed()
 }
 
-fn report() -> impl Strategy<Value = Report> {
+fn report() -> BoxedStrategy<Report> {
     let readings = (
         any::<usize>(),
         any::<u64>(),
@@ -166,6 +167,7 @@ fn report() -> impl Strategy<Value = Report> {
             .prop_map(|(filled, scan)| Report::Setup { filled, scan }),
         step.prop_map(Report::Starting),
     ]
+    .boxed()
 }
 
 /// What the shell does next, after a gap since its last step.

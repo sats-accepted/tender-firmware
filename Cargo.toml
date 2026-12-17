@@ -50,6 +50,13 @@ allow_attributes = "deny"
 allow_attributes_without_reason = "deny"
 float_arithmetic = "deny"
 
+[profile.test]
+opt-level = 0
+
+# Without optimising test deps, proptest, png, rqrr and fips205 dominate test runtime.
+[profile.test.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = "s"
 # Symbols stay in the ELF for backtraces; the flashed image leaves them out.

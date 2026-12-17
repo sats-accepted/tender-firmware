@@ -9,7 +9,7 @@ target := "riscv32imafc-esp-espidf"
 build_std := "-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size,backtrace-trace-only -Zpanic-immediate-abort --config 'profile.firmware.panic=\"immediate-abort\"'"
 firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " " + build_std
 out := "target/" + target + "/firmware"
-host := "--release --workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude emlit-updater"
+host := "--workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude emlit-updater"
 # Without CARGO_WORKSPACE_DIR the build under target/updater drops sdkconfig.defaults unsaid (spec
 # 04, Evidence)
 updater_env := "ESP_IDF_SYS_ROOT_CRATE=emlit-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())

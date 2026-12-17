@@ -11,16 +11,15 @@ fn every_sample_matches_its_golden() -> Result<(), Box<dyn Error>> {
     let mut frame = Frame::new();
     let screens = samples().into_iter().map(|sample| {
         draw(&sample.model, &mut frame);
-        (sample.name, frame.clone())
+        common::compared(&frame, sample.name, sample.name)
     });
     let mut updater_frame = Frame::new();
     let updaters = updater_samples().into_iter().map(|(name, updater)| {
         draw_updater(&updater, &mut updater_frame);
-        (name, updater_frame.clone())
+        common::compared(&updater_frame, name, name)
     });
     let failures = screens
         .chain(updaters)
-        .map(|(name, frame)| common::compared(&frame, name, name))
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .flatten()
