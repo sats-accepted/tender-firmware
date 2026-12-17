@@ -411,6 +411,13 @@ must already survive (spec 00).
   Join on the same network stored, restarted, and the boot joined at
   12.0 s without setup. Checked 2026-12-02 with the node image at dd398b3;
   the halted screen's Wi-Fi button was not tried on the board.
+- The board's factory C6 slave overwrites `ScanMethod::FastScan` back to
+  `CompleteScan(Signal)` (`WIFI_ALL_CHANNEL_SCAN` /
+  `WIFI_CONNECT_AP_BY_SIGNAL`), so setting `FastScan` on the P4 has no effect
+  on the factory C6 firmware. Checked 2026-12-17: a temporary board probe on
+  fd46f3f (not committed) setting `ScanMethod::FastScan` and reading back
+  `wifi.get_configuration()` logged `scan_method=CompleteScan(Signal)`,
+  matching `esp_hosted` 1.4.7 `slave/main/slave_control.c:935-936`.
 
 ## Open Questions
 

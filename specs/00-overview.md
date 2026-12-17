@@ -409,9 +409,13 @@ rejoined without a restart.
   (`bootloader.bin` header byte 3 = `0x4f`). Even with `bootloader.bin` at
   `0x4f`, espflash v4.4.0 overwrites header byte 3 to `0x40` (40 MHz) unless
   `--flash-freq 80mhz` is passed; `justfile` passes `--flash-freq 80mhz` to
-  both `espflash flash` and `espflash save-image` (checked 2026-12-17:
-  `espflash save-image` header byte 3 is `0x40` without the flag and `0x4f`
-  with it; `espflash flash --help`).
+  both `espflash flash` and `espflash save-image`. On a cold boot with
+  `--flash-freq 80mhz`, the board logged `SPI mode:DIO, clock div:1`,
+  `boot.esp32p4: SPI Speed : 80MHz`, and loaded the 8.67 MB node image in
+  1,462 ms (75 to 1,537 ms), against 1,847 ms (77 to 1,924 ms) at 40 MHz on
+  e04c04a before c5664ab. Checked 2026-12-17: `espflash save-image` header
+  byte 3 (`0x40` without the flag, `0x4f` with it), `espflash flash --help`,
+  and board cold boots via `just run` / `just monitor` at e04c04a and fd46f3f.
 - esp-hal's SDMMC driver implements `sdio::MmcBus`, and embassy-net-esp-hosted
   0.3.0 has an SDIO transport over it that needs the C6 in packet mode, not
   ESP-Hosted-MCU's default streaming mode. Checked 2026-11-14:
@@ -535,10 +539,15 @@ rejoined without a restart.
   the graph account for most of the 270-fold gap to the desktop is inferred,
   not measured). `sdkconfig.defaults` selects 256 KB
   (`CONFIG_CACHE_L2_CACHE_256KB=y`), reducing `SRAM_HIGH_SIZE` by 128 KiB from
-  384 KiB to 256 KiB. Checked 2026-11-15 and 2026-12-16: the build's sdkconfig
-  (`ESP_DEFAULT_CPU_FREQ_MHZ`, `CACHE_L2_CACHE_SIZE`, `SPIRAM_SPEED`), and
-  ESP-IDF v5.5.6 `components/esp_system/ld/esp32p4/memory.ld.in:31` /
-  `components/heap/port/esp32p4/memory_layout.c:89`.
+  384 KiB to 256 KiB. On a board cold boot of the Esplora node image at
+  80 MHz flash and 256 KB L2 cache, after node start and a 140 ms RGS
+  background sync, internal heap read 482,351 B total, 280,331 B free, lowest
+  181,636 B, largest block 86,016 B. Checked 2026-11-15, 2026-12-16 and
+  2026-12-17: the build's sdkconfig (`ESP_DEFAULT_CPU_FREQ_MHZ`,
+  `CACHE_L2_CACHE_SIZE`, `SPIRAM_SPEED`), ESP-IDF v5.5.6
+  `components/esp_system/ld/esp32p4/memory.ld.in:31` /
+  `components/heap/port/esp32p4/memory_layout.c:89`, and `just run` /
+  `just monitor` at fd46f3f.
 - The task watchdog fires when an idle task it watches has not run for 5 s,
   and watches both cores' idle tasks. Routing back to back with them watched,
   it printed register dumps naming CPU 0's idle task. Checked 2026-11-15: the
