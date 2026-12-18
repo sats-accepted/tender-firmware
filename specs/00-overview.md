@@ -102,12 +102,16 @@ nothing and would make desktop and device measurements incomparable.
   the ChannelManager state written before it, and is durable once the server
   acknowledges it; until then LDK keeps the channel frozen and sends nothing
   that depends on the update.
-- The node sets every channel peer a `to_self_delay` of 2016 blocks, about
-  two weeks, where LDK's default is 144, about a day: after a revoked
+- The node sets every channel peer a `to_self_delay` of 1440 blocks, about
+  ten days, where LDK's default is 144, about a day: after a revoked
   commitment confirms, the node has that long to come online and take the
   peer's output (Boundaries). An offline board is the normal case, and
-  nothing else watches for the node. 2016 is the most an LDK peer accepts by
-  default, a limit LDK says lnd shares (Evidence).
+  nothing else watches for the node. An LSPS2 LSP caps the delay a client
+  may set (`max_client_to_self_delay`), and ldk-node's client skips every
+  offer whose cap is below its own delay; the development LSP caps it at
+  1440, so a longer delay would never get the node its first channel, the
+  one the LSP opens just in time (Evidence). 2016 is the most an LDK peer
+  accepts, whatever its settings, a limit LDK says lnd shares (Evidence).
 - The device reaches the network through the C6, on 2.4 GHz Wi-Fi only, with
   credentials entered on its screen and kept in NVS (spec 02).
 - The firmware runs on chip revision v1.x; an image for v3.x is a separate
@@ -1009,16 +1013,32 @@ rejoined without a restart.
   ldk-node 514904c with aws-lc-sys built through environment variables in
   place of the forks, which selected `getentropy` by `OPENSSL_SOLARIS`;
   aws-lc-sys 0.48.0 `builder/main.rs` (`should_build_jitter_entropy`).
-- LDK sets a peer's `to_self_delay` to `our_to_self_delay` on channels it
-  opens and accepts, by default
-  `BREAKDOWN_TIMEOUT` = `6 * 24` blocks, and by default refuses a channel
-  whose peer asks it for more than `MAX_LOCAL_BREAKDOWN_TIMEOUT` =
-  `2 * 6 * 24 * 7` blocks, which "matches the maximum required amount in lnd
-  as of March 2021". ldk-node changes neither and offers no setting for them.
-  Checked 2026-12-03: rust-lightning `lightning/src/ln/channel.rs:4157`,
-  `:4633`, `lightning/src/ln/channelmanager.rs:3209`, `:3212`,
-  `lightning/src/util/config.rs:265`, `:409` (fork 3ec4cc1); ldk-node
-  `src/config.rs:564` to `:585` (fork 6c0cd1a).
+- LDK sets a peer's `to_self_delay` to `our_to_self_delay` on channels it opens
+  and accepts, by default `BREAKDOWN_TIMEOUT` = `6 * 24` blocks, and refuses a
+  channel whose peer asks it for more than its `their_to_self_delay`, by
+  default and at most `MAX_LOCAL_BREAKDOWN_TIMEOUT` = `2 * 6 * 24 * 7` blocks,
+  which "matches the maximum required amount in lnd as of March 2021". The
+  ldk-node fork sets `our_to_self_delay` from `Config::our_to_self_delay` (from
+  87ef9ed), `None` keeping LDK's default, and leaves `their_to_self_delay` at
+  LDK's. Checked 2026-12-18: rust-lightning
+  `lightning/src/ln/channel.rs:4364-4368`, `:4587`, `:4906`, `:5343-5345`,
+  `lightning/src/ln/channelmanager.rs:3295-3298`,
+  `lightning/src/util/config.rs:271`, `:415` (fork 8653ce2e1); ldk-node
+  `src/config.rs:420-426`, `:679-681` (fork c3eb0b6).
+- bLIP 52, 1. API Information: "`max_client_to_self_delay` is a maximum number
+  of blocks that the client is allowed to set its `to_self_delay` parameter";
+  5. Channel Opening And Forwarding: the LSP and client "MUST negotiate" that
+  "The client-provided `to_self_delay` is less than or equal to the agreed-upon
+  `max_client_to_self_delay`". ldk-node's LSPS2 client skips an offer (logged
+  at debug, which the firmware compiles out) or a held lease (not logged) whose
+  `max_client_to_self_delay` is below the node's `our_to_self_delay`, fails a
+  request left with no offer with `LiquidityToSelfDelayTooHigh`, logged at
+  error, and refuses a buy of such an offer the same way. The development LSP's
+  cap is 1440, as its LSPS2 `get_info` offers give it (reported by the
+  maintainer, 2026-12-18). Checked 2026-12-18: bkb, bLIP 52; ldk-node
+  `src/liquidity/client/lsps2/state.rs:440`, `:483`, `:531-535`,
+  `src/liquidity/client/lsps2/mod.rs:481-500`, `:673-695`, `:826-852` (fork
+  c3eb0b6).
 - BOLT 2, The `open_channel` Message: "`to_self_delay` is the number of blocks
   that the other node's to-self outputs must be delayed, using
   `OP_CHECKSEQUENCEVERIFY` delays; this is how long it will have to wait in

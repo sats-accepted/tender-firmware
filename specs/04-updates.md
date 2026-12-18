@@ -254,7 +254,7 @@ only USB. It changes only by `just flash-updater`.
   selects the node's slot. Without one, any reset after Update, a power
   cut included, would leave an unattended board on the confirm screen for
   good, its node offline and not watching its channels: once the
-  2016-block delay on a revoked commitment's output runs out, the peer can
+  1440-block delay on a revoked commitment's output runs out, the peer can
   spend it first (spec 00). With it, such a boot reaches its node at most
   300 s later than it would have. 300 s is to read and compare 64 hex
   digits, which the screen shows as 16 groups of four, against a person's
