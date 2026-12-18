@@ -332,7 +332,7 @@ Does not own: the bootloader, which ESP-IDF builds and `just flash` writes;
 the restart count and the 480 s deadline (spec 00), which the updater
 neither reads nor runs; the seed and the Wi-Fi credentials (specs 02, 03),
 which it never reads; the card's other files; the SD driver's setup, which
-it shares with whatever else uses the card (Open Questions, Storage).
+it shares with whatever else uses the card.
 
 The node asks main for the update across spec 01's boundary, as for Join.
 Every flash write, `otadata` and `ver_floor` included, runs on main, whose
@@ -701,12 +701,6 @@ point a reset can come at:
   every board that installs what it signs. Requiring m signatures of n
   keys would take m holders; each signature adds 7,856 bytes to the header
   and the format byte would change.
-- **Storage:** if channel state moves to the card ("Storage on mainnet",
-  spec 00), the card holds both state and updates, the node and the updater
-  share one SD setup, and the updater must still never write the card; the
-  floor already covers state on the card, as it is raised before any state
-  is written. If state moves to wear-levelled flash instead, its partition
-  comes out of the node's spare, under 1 MB, or the node's slot shrinks.
 - **Update time:** verifying the signature, erasing and writing about
   11.7 MB of flash, reading it from the card twice, and hashing the slot up
   to four times (the updater's first step, its read-back, ESP-IDF's check

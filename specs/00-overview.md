@@ -2,20 +2,20 @@
 
 ## Motivation
 
-A non-custodial Lightning node that runs on a microcontroller: the keys, the
-signing and the channel state live on a device small enough to carry, and it
-pays an invoice without a phone or a server holding funds for it. The node is
-ldk-node on LDK, in Rust.
+A non-custodial Lightning node that runs on a microcontroller: the keys and
+the signing live on a device small enough to carry, and it pays an invoice
+without a phone or a server holding funds for it. The node is ldk-node on
+LDK, in Rust.
 
 The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: an ESP32-P4
 with 32 MB of PSRAM, 16 MB of flash, a microSD slot and an ESP32-C6 for
 Wi-Fi. The layout leaves room for other chip families, each under
 `platforms/`.
 
-The node manages its channels and signs for itself, persists channel state on
-the device, reaches Lightning peers over Wi-Fi, takes chain data from a remote
-source, and recovers from a crash at any point. It computes its own routes
-over the public graph, which a Rapid Gossip Sync (RGS) server delivers.
+The node manages its channels and signs for itself, persists channel state to
+a VSS server, reaches Lightning peers over Wi-Fi, takes chain data from a
+remote source, and recovers from a crash at any point. It computes its own
+routes over the public graph, which a Rapid Gossip Sync (RGS) server delivers.
 
 **Rejected: no_std on esp-hal.** Pure Rust on a stable toolchain, and the
 simplest build. esp-hal does not support the board's chip revision (v1.3).
@@ -72,13 +72,15 @@ how they are built, not traced call by call). Keeping the ADC source on costs
 the ADC and an ADC running for as long as the node does; its power draw is not
 measured.
 
-**Rejected for development: state on the device.** A store on the SD card or
-in flash needs a filesystem mounted under ldk-node's filesystem store, and
-its wear and the stalls its writes cause measured (Open Questions, Storage on
-mainnet). VSS (lightningdevkit/vss-server) is a store ldk-node already
-speaks, and one the node would want as a backup anyway. Off the device, the
-node's state survives a reset and a lost board alike, as long as the seed
-does and no second board runs on it (Boundaries).
+**Rejected: state on the device.** The node keeps its state in VSS
+(lightningdevkit/vss-server) alone, on every network, so that it can also run
+where there is no local storage at all, such as a serverless host. VSS is a
+store ldk-node already speaks. Off the device, the node's state survives a
+reset and a lost board alike, as long as the seed does and no second board
+runs on it. The cost is trusting the server for availability and freshness
+(Boundaries), trust that can be reduced later. A store on the SD card or in
+flash would also need a filesystem mounted under ldk-node's filesystem store,
+and its wear and the stalls its writes cause measured.
 
 **Rejected: forcing the core to no_std on ESP-IDF.** The device has std, and
 LDK's std build changes no graph data layout, so a no_std core would save
@@ -94,13 +96,12 @@ nothing and would make desktop and device measurements incomparable.
   or an RGS URL does not start the node.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
-- On mutinynet the node keeps all its state, graph and scorer included, in a
-  VSS server on the developer's network, and none on the device besides its
-  seed. A channel
-  monitor update goes to the server only after the ChannelManager state
-  written before it, and is durable once the server acknowledges it; until
-  then LDK keeps the channel frozen and sends nothing that depends on the
-  update.
+- The node keeps all its state, graph and scorer included, in a VSS server, and
+  none on the device besides its seed; on mutinynet the server is on the
+  developer's network. A channel monitor update goes to the server only after
+  the ChannelManager state written before it, and is durable once the server
+  acknowledges it; until then LDK keeps the channel frozen and sends nothing
+  that depends on the update.
 - The node sets every channel peer a `to_self_delay` of 2016 blocks, about
   two weeks, where LDK's default is 144, about a day: after a revoked
   commitment confirms, the node has that long to come online and take the
@@ -137,9 +138,9 @@ Owns: keys and signing, channel state, peer connections, route computation.
 
 Does not own: the Bitcoin chain. During development chain data comes from an
 Esplora server the developer runs on mutinynet (Blockstream's electrs), over
-plain HTTP, as VSS is. During development it does not
-own durable storage either: a VSS server holds the node's state, which the node
-encrypts with keys derived from its seed.
+plain HTTP, as VSS is. It does not own durable storage either: a VSS server
+holds the node's state, which the node encrypts with keys derived from its
+seed.
 
 Assumes: ESP-IDF and FreeRTOS underneath, the C6 running ESP-Hosted slave
 firmware, a 2.4 GHz network in reach. An RGS server supplies the graph and is
@@ -149,20 +150,29 @@ the developer runs, as mutinynet's public one has stopped updating. The node
 reaches it over plain HTTP, so anyone on the network between the two can do
 the same.
 
-During development the VSS server is reachable whenever the node runs, and
-it and the network between them are trusted with the node's state. The
-server sees no contents, but it does see ciphertext and its sizes, the
-timing, the store id, a public key derived from the seed, and obfuscated keys
-that are the same on every write, so which keys are rewritten and how often.
-Requests go over plain HTTP, and VSS's signature-auth token covers neither
-the request nor a nonce, so anyone on the network who sees one request can
-replay its token for a day, deleting keys or putting back a value seen
-earlier. A channel monitor served back older, by the server or by such a
-replay, is a revoked state, and the peer can take the whole channel for it
-being broadcast; that the node would broadcast it is inferred. One board runs
-on a seed at a time: VssStore writes every key unconditionally, the last
-write winning, so two boards on one seed overwrite each other's channel
-monitors (inferred to end the same way).
+On every network the node trusts the VSS server with its state, for
+availability and for freshness. Without the server the node cannot start, and
+while it runs, a write the server does not acknowledge freezes a channel or
+reboots the board (Failure Modes). The server sees no contents, but it does see
+ciphertext and its sizes, the timing, the store id, a public key derived from
+the seed, and obfuscated keys that are the same on every write, so which keys
+are rewritten and how often. Nothing VssStore stores dates a value, so the
+server, or anyone who restores an old backup of it, can serve back a consistent
+older set of the node's state, and a node that keeps no state of its own cannot
+tell it from the current one (Evidence). The oldest such set is an empty store,
+from which the node starts as a new one with no channels (inferred). A channel
+monitor served back older is a revoked state, and the peer can take the whole
+channel for it being broadcast. An honest peer proves the node stale as they
+reconnect, and LDK then panics rather than broadcast (Failure Modes); a server
+colluding with the peer can withhold that proof, and the peer can then take the
+channel once the node broadcasts the revoked commitment (inferred). During
+development the network between the node and the server is trusted as much as
+the server: requests go over plain HTTP, and VSS's signature-auth token covers
+neither the request nor a nonce, so anyone on the network who sees one request
+can replay its token for a day, deleting keys or putting back a value seen
+earlier. One board runs on a seed at a time: VssStore writes every key
+unconditionally, the last write winning, so two boards on one seed overwrite
+each other's channel monitors (inferred to end the same way).
 
 During development the Esplora server and the network between them are trusted
 with chain data. Requests and answers go unencrypted. LDK's sync checks that a
@@ -229,18 +239,30 @@ To be written as each mechanism gets its own spec. The rule every one of them
 inherits: a reset can come at any instruction, and the node must come back
 without losing what it signed.
 
-During development the node needs the VSS server to run and to start, and a
-wall clock within a day of the server's, as every request signs the time. A
-write that still fails after the client's retries, up to about five minutes
-of them, does one of three things. A monitor write is not tried again, and
-its channel stays frozen until the node restarts. A ChannelManager write, or
-a graph or scorer write as the node stops, panics ldk-node's background
-processor, which aborts the firmware and reboots the board. Any other graph
-or scorer write is only logged. Building the node reads its state from VSS,
-so while the server is down the node cannot start: the build fails once the
-client's retries run out, and the firmware logs the error, shows it as the
-halt (spec 01), drops Wi-Fi, as nothing uses it once the node has halted, and
-waits for a reset or for a person to ask for setup (spec 02).
+The node needs the VSS server to run and to start, and a wall clock within a
+day of the server's, as every request signs the time. A write that still fails
+after the client's retries, up to about five minutes of them, does one of three
+things. A monitor write is not tried again, and its channel stays frozen until
+the node restarts. A ChannelManager write, or a graph or scorer write as the
+node stops, panics ldk-node's background processor, which aborts the firmware
+and reboots the board. Any other graph or scorer write is only logged. Building
+the node reads its state from VSS, so while the server is down the node cannot
+start: the build fails once the client's retries run out, and the firmware logs
+the error, shows it as the halt (spec 01), drops Wi-Fi, as nothing uses it once
+the node has halted, and waits for a reset or for a person to ask for setup
+(spec 02).
+
+A node started on state older than a channel's latest learns it from an honest
+peer as they reconnect: the peer's `channel_reestablish` carries a revocation
+secret that proves the node's state old, and LDK logs that it has fallen behind
+and panics rather than broadcast its commitment, as BOLT 2 requires (Evidence).
+The panic aborts the firmware and reboots the board, which loads the same state
+again, so the board reboots each time it reconnects to that peer; the restart
+count, which a panic starts over, never halts it, and the whole node is down
+from shortly after every boot. LDK sends the peer no `error`, which BOLT 2 says
+it SHOULD, so an honest peer does not fail the channel, and the channel's funds
+stay locked until the peer force-closes; LDK's panic message says how to
+recover (Evidence; inferred).
 
 Building the node does not contact the Esplora server. Starting it updates the
 fee estimates, then syncs the Lightning wallet, and fails if either fails or
@@ -915,6 +937,29 @@ rejoined without a restart.
   far from now". Checked 2026-11-20: vss-client-ng 0.6.0
   `src/headers/sigs_auth.rs`; vss-server `auth-impls/src/signature.rs`
   (4063706).
+- VssStore seals a version inside each encrypted value, but writes -1 as
+  that version for every value and drops it on read. The counter that
+  numbers its writes starts at 1 on every start and only orders the writes
+  to one key within a run, so VssStore cannot tell an older value from a
+  newer one. LDK's load compares the ChannelManager with each monitor,
+  force-closing a channel whose manager is behind its monitor and refusing to
+  load when a monitor is behind its manager, so only a consistent older set
+  passes (inferred). Checked 2026-12-18: ldk-node `src/io/vss_store.rs:107-110`,
+  `:187-200`, `:567`, `:584-589`, `:752-773` (fork c3eb0b6); vss-client-ng
+  0.6.0 `src/util/storable_builder.rs:46-52`, `:70-97`; rust-lightning
+  `lightning/src/ln/channelmanager.rs:20298-20306`, `:20717-20733` (fork
+  8653ce2e1).
+- BOLT 2, Message Retransmission: a receiving node, "if
+  `next_revocation_number` is greater than expected above, AND
+  `your_last_per_commitment_secret` is correct for that
+  `next_revocation_number` minus 1: MUST NOT broadcast its commitment
+  transaction. SHOULD send an `error` to request the peer to fail the
+  channel." LDK checks that secret against its signer's point for the
+  commitment the peer names, then logs and panics: "We have fallen behind -
+  we have received proof that if we broadcast our counterparty is going to
+  claim all our funds." Checked 2026-12-18: bkb, BOLT 2; rust-lightning
+  `lightning/src/ln/channel.rs:11097-11110`, `:11146-11159` (fork
+  8653ce2e1).
 - BOLT 5, Revoked Transaction Close Handling: "If any node tries to cheat by
   broadcasting an outdated commitment transaction (any previous commitment
   transaction besides the most current one), the other node in the channel
@@ -1392,21 +1437,19 @@ rejoined without a restart.
   can hide a revoked commitment or let an HTLC deadline pass (Boundaries), or
   check what it says against others; and what Esplora's polling costs the
   device in bandwidth, not measured. Settled once the services are public.
+- **VSS on mainnet:** TLS in place of plain HTTP, so that the network between
+  the node and the server is no longer trusted as the server is (Boundaries).
+  Settled once the services are public.
 - **Wallet state on mainnet:** the on-chain wallet keeps every transaction its
   scripts' histories list, in full and with its prevouts, so enough large
   payments to the node's addresses fill PSRAM (Boundaries). Refusing large
   transactions would refuse payments. Settled by a wallet that keeps of a
   transaction only what it needs: its txid, its fee and its own outputs.
-- **Storage on mainnet:** channel state on the microSD card (for flash wear),
-  in wear-levelled flash, or in VSS behind a copy on the device, as LDK
-  anticipates for remote backups. VSS alone, as in development, is unsafe for
-  real funds: without the network the node stalls or cannot start, and the
-  server can roll it back (Boundaries). Settled by write rate per payment
-  and card reliability.
 - **Time:** where the node gets wall-clock time for invoice expiry (SNTP or
   block headers).
-- **Backups and recovery:** on mainnet, VSS behind the copy on the device
-  (Storage on mainnet), or a watchtower.
+- **Backups and recovery:** whether a watchtower watches the node's channels
+  while the board is offline, as the VSS server holds the only copy of its
+  state (Boundaries).
 - **Provisioning:** how the VSS URL, the Esplora URL and the RGS URL reach
   the device; the seed is set up and the Wi-Fi credentials entered on its
   screen (specs 02 and 03). In NVS the seed sits in plain text while flash
