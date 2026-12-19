@@ -68,9 +68,10 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
 <crate>` to move one dependency.
 
 ## Guidelines
-- **Durable before visible.** State that a message depends on is on flash
-  before the message leaves the device. A reset can come at any instruction; a
-  node that forgets what it signed loses funds.
+- **Durable before visible.** State that a message depends on is durable in
+  the node's store, acknowledged by the VSS server, before the message leaves
+  the device. A reset can come at any instruction; a node that forgets what it
+  signed loses funds.
 - **Bounded by construction.** Memory is finite and peers are adversarial.
   Every buffer, queue and collection fed from outside has a named limit, and
   reaching it is an error variant, never a panic, an abort or a silent drop.
