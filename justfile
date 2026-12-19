@@ -37,7 +37,7 @@ flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootl
 default:
     @just --list
 
-# Run all checks: the commit gate, also run by the pre-commit hook
+# Run all checks: full validation and merge gate (adds nix flake check and network audit)
 check:
     @just guard
     nix flake check
@@ -46,6 +46,15 @@ check:
     @just lint
     @just test
     @just audit
+
+# Fast offline local commit gate, run by the pre-commit hook
+pre-commit:
+    @just guard
+    @just check-nix
+    cargo fmt --check
+    @just lint
+    @just test
+    cargo deny --offline check --hide-inclusion-graph bans licenses sources
 
 # Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, or a stale or missing clippy.toml
 guard:

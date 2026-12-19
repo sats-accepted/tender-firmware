@@ -1,5 +1,5 @@
-# Supply-chain policy for `cargo deny check` (just audit, part of the
-# commit gate). Advisories come from the RustSec database.
+# Supply-chain policy for `cargo deny check`: offline bans, licenses and sources
+# run in `just pre-commit`, full `just audit` (with RustSec advisories) in `just check`.
 
 # The device, plus the host that runs build scripts and proc macros: without
 # this, checks run over the lock's cross-platform union.
