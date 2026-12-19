@@ -14,7 +14,7 @@ use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use ldk_node::bip39::{self, Mnemonic};
 use ldk_node::bitcoin::Network;
-use ldk_node::config::{EsploraResponseLimits, EsploraSyncConfig, EsploraTxSource};
+use ldk_node::config::{Config, EsploraResponseLimits, EsploraSyncConfig, EsploraTxSource};
 use ldk_node::entropy::NodeEntropy;
 use ldk_node::{BuildError, Builder, Node, NodeError};
 
@@ -33,6 +33,8 @@ const NETWORK: Network = Network::Signet;
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
+/// Blocks a peer waits after force-closing; an LSPS2 cap below it means no JIT channel (spec 00).
+const TO_SELF_DELAY: u16 = 1440;
 
 /// Requests the on-chain wallet's sync keeps in flight; each walk holds its own page's prevouts
 /// and the transactions it fetched (spec 00, Boundaries).
@@ -200,7 +202,10 @@ pub fn run(
         .map_err(Error::Runtime)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
 
-    let mut builder = Builder::new();
+    let mut builder = Builder::from_config(Config {
+        our_to_self_delay: Some(TO_SELF_DELAY),
+        ..Config::default()
+    });
     builder
         .set_network(NETWORK)
         .set_chain_source_esplora(esplora_url.to_owned(), Some(esplora_sync_config()))
