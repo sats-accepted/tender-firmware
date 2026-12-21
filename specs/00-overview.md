@@ -4,8 +4,9 @@
 
 A non-custodial Lightning node that runs on a microcontroller: the keys and
 the signing live on a device small enough to carry, and it pays an invoice
-without a phone or a server holding funds for it. The node is ldk-node on
-LDK, in Rust.
+without a phone or a server holding funds for it. The node is Tender's
+library (`tender-node`, https://github.com/sats-accepted/tender) over ldk-node
+and LDK, in Rust.
 
 The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: an ESP32-P4
 with 32 MB of PSRAM, 16 MB of flash, a microSD slot and an ESP32-C6 for
@@ -63,6 +64,12 @@ entropy, which ESP-IDF does not have, and includes socket and terminal headers
 that ESP-IDF's toolchain does not ship. The forks take entropy from ESP-IDF's
 `getentropy` and build without sockets or terminals (Evidence).
 
+**Rejected: emlit's own integration over ldk-node.** Tender drains and records
+ldk-node's events and carries the one-LSP policy emlit shares: zero-conf opens
+and splices, zero-fee commitments, no anchor fee reserve, one balance, and
+spending fee limits. Keeping that policy in Tender avoids maintaining a second
+copy of the same persistence and event-handling rules inside emlit.
+
 **Rejected: seeding a software DRBG once and turning the ADC source off.**
 ESP-IDF suggests it for an application that cannot keep the source on. LDK
 already works that way, from the seed and its start time, but TLS (rustls with
@@ -92,8 +99,15 @@ nothing and would make desktop and device measurements incomparable.
   keys.
 - The node's keys come from a BIP 39 seed set up on the device's screen,
   generated there or typed in, and kept in NVS (spec 03), so every boot of a
-  board is the same node. An image built without a VSS URL, an Esplora URL
-  or an RGS URL does not start the node.
+  board is the same node. An image built without a VSS URL, an Esplora URL, an
+  RGS URL, an LSP node id or an LSP address, or with an unparseable Esplora
+  URL, RGS URL, LSP node id or LSP address, does not start the node.
+- The node sets Tender's default fee limits: `max_liquidity_fee` at 2%
+  proportional (no total cap), `max_onchain_fee_rate` at 25 sat/vB,
+  `max_splice_in_fee_share` at 30%, and `max_routing_fee` unset (defaulting to
+  1% + 50 sat). Once a channel exists, Tender automatically splices confirmed
+  on-chain deposits into it, so `max_onchain_fee_rate` and
+  `max_splice_in_fee_share` spend funds without a tap.
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - The node keeps all its state, graph and scorer included, in a VSS server, and
@@ -154,6 +168,16 @@ the developer runs, as mutinynet's public one has stopped updating. The node
 reaches it over plain HTTP, so anyone on the network between the two can do
 the same.
 
+Tender trusts the configured LSP for zero-confirmation opens and inbound
+splices (`trusted_peers_0conf`, `inbound_splice_min_depth = 0`) and keeps no
+on-chain anchor fee reserve for it (`trusted_peers_no_reserve`) with zero-fee
+commitments (requiring `submitpackage`), risking a double-spent unconfirmed
+funding transaction or a force-close that never confirms if the LSP refuses
+to bump it (Evidence). Outbound splices wait for one confirmation
+(`outbound_splice_min_depth = 1`) and the wallet contributes only to its own
+splices (`contribute_only_to_own_splices = true`). Separately, emlit assumes
+the LSP imposes no channel reserve on the node (`disable_client_reserve`).
+
 On every network the node trusts the VSS server with its state, for
 availability and for freshness. Without the server the node cannot start, and
 while it runs, a write the server does not acknowledge freezes a channel or
@@ -176,7 +200,11 @@ neither the request nor a nonce, so anyone on the network who sees one request
 can replay its token for a day, deleting keys or putting back a value seen
 earlier. One board runs on a seed at a time: VssStore writes every key
 unconditionally, the last write winning, so two boards on one seed overwrite
-each other's channel monitors (inferred to end the same way).
+each other's channel monitors (inferred to end the same way). The VSS store id
+is derived from the seed by `Mnemonic::vss_store_id` (HMAC-SHA256 keyed by the
+`m/877'` private key, 64 lowercase hex characters), and after `VssStore`
+checks `vss_schema_version`, Tender checks `tender / "" / schema_version` and
+refuses a store that holds LDK keys without a `tender` namespace.
 
 During development the Esplora server and the network between them are trusted
 with chain data. Requests and answers go unencrypted. LDK's sync checks that a
@@ -249,12 +277,20 @@ after the client's retries, up to about five minutes of them, does one of three
 things. A monitor write is not tried again, and its channel stays frozen until
 the node restarts. A ChannelManager write, or a graph or scorer write as the
 node stops, panics ldk-node's background processor, which aborts the firmware
-and reboots the board. Any other graph or scorer write is only logged. Building
-the node reads its state from VSS, so while the server is down the node cannot
-start: the build fails once the client's retries run out, and the firmware logs
-the error, shows it as the halt (spec 01), drops Wi-Fi, as nothing uses it once
-the node has halted, and waits for a reset or for a person to ask for setup
-(spec 02).
+and reboots the board. Any other graph or scorer write is only logged.
+`VssStore` reads `vss_schema_version` from VSS first, then Tender reads its
+`tender` schema key and builds ldk-node; while the server is down, `VssStore`
+setup (or a later read) fails once the client's retries run out, and the
+firmware logs the error, shows it as the halt (spec 01), drops Wi-Fi, as
+nothing uses it once the node has halted, and waits for a reset or for a
+person to ask for setup (spec 02).
+
+If Tender's event loop ends (`Wallet::events_ended()`), the firmware stops the
+wallet cleanly (`Wallet::stop()`) and halts with that cause.
+
+If the first balance read fails (once `VssStore`'s retries run out) or a local
+`status()` read fails (runtime shut down), the firmware stops the wallet
+cleanly (`Wallet::stop()`) and halts with that cause.
 
 A node started on state older than a channel's latest learns it from an honest
 peer as they reconnect: the peer's `channel_reestablish` carries a revocation
@@ -271,9 +307,9 @@ recover (Evidence; inferred).
 Building the node does not contact the Esplora server. Starting it updates the
 fee estimates, then syncs the Lightning wallet, and fails if either fails or
 outlasts its timeout, 10 s and 30 s; the firmware then halts as above
-(Evidence). With a zero-fee-commitment channel, or with such channels enabled
-in ldk-node's config, off by default, the start also checks that the server
-takes `submitpackage`, and fails if that check does. Each request has one
+(Evidence). Tender enables zero-fee commitments from the first start, so
+starting always checks that the server takes `submitpackage`, and fails if
+that check does. Each request has one
 deadline 10 s after it starts (`per_request_timeout_secs`), covering the host
 name's lookup, the connect, the request and the whole response. A failed
 connect, a reset and the deadline fail the request without a retry; only a
@@ -304,13 +340,15 @@ fail to associate opens the setup screen instead (spec 02).
 A boot never hangs, except while it waits for a person on a setup screen,
 where the deadline does not run and which ends in a restart, or in a halt if
 the screen stops (specs 02 and 03).
-One whose node is not running 480 s after the firmware started, before the
-screen comes up, restarts the board the same way, whatever step it is stuck in,
-or halts if it is stuck before it has read its count.
+One whose node is not running with its first balance reading 480 s after the
+firmware started, before the screen comes up, restarts the board the same way,
+whatever step it is stuck in, or halts if it is stuck before it has read its
+count.
 480 s is longer than a boot takes that halts on a VSS it cannot reach: about
 60 s for the Wi-Fi bounds above with ESP-Hosted's 5 s on each of their calls to
-the C6, at most 30 s for the clock, and the node's first request to VSS, whose
-retries run out after up to about five minutes (Evidence). One that halts on an
+the C6, at most 30 s for the clock, and `VssStore`'s first request to VSS
+(`vss_schema_version`), whose retries run out after up to about five minutes
+(Evidence). One that halts on an
 Esplora server that accepts and then stalls takes about 10 s after the build,
 and one that answers each request just inside its deadline at most about 40 s,
 the fee update's timeout and the Lightning wallet sync's (inferred from the
@@ -1200,8 +1238,10 @@ rejoined without a restart.
   `src/runtime.rs:169-179`, `:316-324`; bitreq 0.3.8 `src/connection.rs:331`;
   hyper-util 0.1.22 `src/client/legacy/connect/dns.rs:122`; tokio 1.54.1
   `src/net/addr.rs:182`, `src/runtime/runtime.rs:466`.
-- The node sets ldk-node's `EsploraSyncConfig` in
-  `platforms/esp32p4/src/node.rs` (`esplora_sync_config`): the on-chain
+- Tender configures ldk-node's `EsploraSyncConfig` in `tender-node`
+  (`crates/node/src/lib.rs:211-238`) with floors enforced in
+  `crates/node/src/settings.rs:229-381`, and the firmware supplies its limits
+  in `platforms/esp32p4/src/node.rs` (`esplora_limits`): the on-chain
   wallet's sync on `EsploraTxSource::Raw` at one request at a time, and
   `EsploraResponseLimits` of 4,194,304 B for a raw body
   (`max_raw_response_size`), 1,048,576 B for any other
@@ -1219,6 +1259,77 @@ rejoined without a restart.
   `src/config.rs:177-188`, `:807-822`, `:826-846`, `:853-891`,
   `src/chain/esplora.rs:61-68`, `:74-87`, `:163-177`, `:245-271`, `:584-631`,
   `src/wallet/mod.rs:3812` (`onchain_payment_fields_locked`).
+- Tender `8b1a9deb1d7c456269b947f82514108a4e34e230` (on `ldk-node`
+  `1567da0e12a70739d7e6be0207fe72d195bd58d9`) configures the node in
+  `crates/node/src/lib.rs:178-207` with `trusted_peers_0conf`,
+  `inbound_splice_min_depth: Some(0)`, `outbound_splice_min_depth: Some(1)`,
+  `contribute_only_to_own_splices: Some(true)`, `trusted_peers_no_reserve`,
+  `enable_zero_fee_commitments: true`, `listening_addresses: None`, and
+  `ToSelfDelay::default()` (1,440 blocks, `tender-core/src/to_self_delay.rs`).
+  `submitpackage` is checked on start when zero-fee commitments are enabled
+  (`ldk-node 1567da0` `src/lib.rs:367-369`, `src/chain/mod.rs:355-362`,
+  `src/chain/esplora.rs:104-126`). `trusted_peers_no_reserve` warns that a
+  force-close may not confirm if the peer refuses to bump it (`ldk-node
+  1567da0` `src/config.rs:558-568`). `Mnemonic::vss_store_id` derives the
+  64-character lowercase hex store id from `m/877'` (`mnemonic.rs:373-391`),
+  and `ensure_fresh_store` refuses stores with LDK keys and no `tender`
+  namespace (`kv.rs:1134-1143, 1174-1177, 1227-1274`) after
+  `VssStoreBuilder::build_with_sigs_auth` checks `vss_schema_version`
+  (`ldk-node 1567da0` `src/io/vss_store.rs:136-152, 957-977, 989-1010`,
+  returning `VssStoreBuildError::StoreSetupFailed`, `"Store setup failed"`).
+  `Wallet::balance()` lists `tender / splice_ins` from VSS on every call
+  (`balance.rs:330-377`), `Wallet::status()` is local with 0 VSS requests
+  (`status.rs:84-98`), `Wallet::events_ended()` reports loop shutdown
+  (`wait.rs:470-479, 824-826`), and `Wallet::drop` only spawns shutdown while
+  `Wallet::stop` awaits it (`lib.rs:761-794`). The fee-limit defaults come
+  from each type: `MaxLiquidityFee::default()`
+  (`tender-core/src/fee_limit.rs:25-33`, 2% proportional, `total: None`),
+  `MaxOnchainFeeRate::default()` (`tender-core/src/fee_rate.rs:151-158`, 25
+  sat/vB), `MaxSpliceInFeeShare::default()`
+  (`tender-core/src/splice_in.rs:92, 110-114`, 30%), and `None` for
+  `max_routing_fee` (`MaxRoutingFee::resolve`,
+  `tender-core/src/fee_limit.rs:50-59`, 1% + 50 sat).
+  `Wallet::status()` and `Wallet::new_address()` both hop through
+  `spawn_blocking` on the runtime's blocking pool (`lib.rs:706-712`).
+  Checked 2026-12-21: Tender `8b1a9de`, `ldk-node 1567da0`.
+- Protocol definitions behind Tender's LSP policy and key derivation, checked
+  2026-12-21 with `bkb`:
+  - BOLT 2 (`02-peer-protocol.md`): `open_channel` `#### Requirements`: a
+    receiver fails a channel if "the `channel_type` includes `option_zeroconf`
+    and it does not trust the sender to open an unconfirmed channel."; and "if
+    `channel_type` includes `zero_fee_commitments`: MUST set `feerate_per_kw`
+    to `0`."; `accept_channel` `#### Requirements`: "if `channel_type`
+    includes `option_zeroconf`: MUST set `minimum_depth` to zero.";
+    `update_fee` `#### Requirements`: "When using `zero_fee_commitments`,
+    nodes: MUST NOT send `update_fee`."; `open_channel` `#### Rationale`: "The
+    *channel reserve* is specified by the peer's `channel_reserve_satoshis`:
+    1% of the channel total is suggested. Each side of a channel maintains this
+    reserve so it always has something to lose if it were to try to broadcast
+    an old, revoked commitment transaction."
+  - BOLT 3 (`03-transactions.md`), `## Commitment Transaction`: "version: 3
+    when using `zero_fee_commitments`, otherwise 2".
+    `#### shared_anchor Output (zero_fee_commitments)`: "This output can be
+    spent by anyone to provide incentive to mine the transaction, using
+    child-pays-for-parent." "It is using the following standard P2A
+    (pay-to-anchor) script: `OP_1 <0x4e73>`" and "The standard dust limit for
+    this type of script is `240 sat`."
+  - BOLT 9 (`09-features.md`): bits `40/41` `zero_fee_commitments` ("Zero-fee
+    commitment and HTLC transactions", requires `option_channel_type`) and
+    `50/51` `option_zeroconf` ("Understands zeroconf channel types", requires
+    `option_scid_alias`).
+  - bLIP-52 (LSPS2), `lsps2.buy`: "`client_trusts_lsp` is an *optional*
+    Boolean. If not specified, it defaults to `false`. If specified and `true`,
+    the client MUST trust the LSP to actually create and confirm a valid
+    channel funding transaction." `### 5. Channel Opening And Forwarding`: "The
+    LSP MUST ensure the channel is large enough to transmit the
+    `payment_size_msat - opening_fee`, plus any reserve needed on the LSP
+    side." and "Clients MAY reject the channel open attempt if any other
+    parameters or options are not desired by the client (for example, it MAY
+    reject non-zero channel reserve requirements imposed on the client by the
+    LSP)."
+  - BIP 32, `Private parent key → private child key`: "Check whether i ≥ 2^31
+    (whether the child is a hardened key)." "If so (hardened child): let
+    I = HMAC-SHA512(Key = c_par, Data = 0x00 || ser_256(k_par) || ser_32(i))."
 - What the two Esplora clients bound in a response with ldk-node's defaults,
   some of which the node replaces (above).
   esplora-client 0.12.3, on reqwest 0.12.28 and hyper 1.13.1: the status line
@@ -1481,8 +1592,9 @@ rejoined without a restart.
 - **Backups and recovery:** whether a watchtower watches the node's channels
   while the board is offline, as the VSS server holds the only copy of its
   state (Boundaries).
-- **Provisioning:** how the VSS URL, the Esplora URL and the RGS URL reach
-  the device; the seed is set up and the Wi-Fi credentials entered on its
+- **Provisioning:** how the VSS URL, the Esplora URL, the RGS URL, and the LSP
+  node id and address reach the device; the seed is set up and the Wi-Fi
+  credentials entered on its
   screen (specs 02 and 03). In NVS the seed sits in plain text while flash
   encryption is off, as the Wi-Fi password does, and anyone who reads the
   flash holds the node's keys and its VSS store.

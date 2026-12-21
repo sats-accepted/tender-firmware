@@ -94,16 +94,8 @@ pub struct AwaitingStart {
 }
 
 impl AwaitingStart {
-    pub const fn last_balance(&self) -> BalanceMsat {
-        self.initial_balance
-    }
-
     pub fn on_events_ended<E, B, S>(self, cause: E) -> StopReason<E, B, S> {
         StopReason::EventsEnded(cause)
-    }
-
-    pub fn on_halted<E, B, S>(self) -> StopReason<E, B, S> {
-        StopReason::Halted
     }
 
     /// Transitions to [`Running`] if `accepted`, returning the initial report; else halts.
@@ -145,10 +137,6 @@ impl Running {
 
     pub fn on_events_ended<E, B, S>(self, cause: E) -> StopReason<E, B, S> {
         StopReason::EventsEnded(cause)
-    }
-
-    pub fn on_halted<E, B, S>(self) -> StopReason<E, B, S> {
-        StopReason::Halted
     }
 
     pub fn on_status_failed<E, B, S>(self, error: S) -> StopReason<E, B, S> {
@@ -260,7 +248,6 @@ mod tests {
     #[test]
     fn late_start_halt_stops_without_reporting() {
         let state = awaiting_start(PENDING_40K);
-        assert_eq!(state.last_balance(), PENDING_40K);
         assert_eq!(
             state.on_started::<&str, &str, &str>(false, status(true, Some(10))),
             Err(StopReason::Halted)
@@ -336,19 +323,11 @@ mod tests {
     }
 
     #[test]
-    fn halted_stops_from_every_active_state() {
+    fn awaiting_initial_halted_stops() {
         assert_eq!(
             AwaitingInitial::new().on_halted::<&str, &str, &str>(),
             StopReason::Halted
         );
-
-        assert_eq!(
-            awaiting_start(ZERO_BALANCE).on_halted::<&str, &str, &str>(),
-            StopReason::Halted
-        );
-
-        let (run, _) = running(PENDING_40K, status(true, Some(50)));
-        assert_eq!(run.on_halted::<&str, &str, &str>(), StopReason::Halted);
     }
 
     #[test]

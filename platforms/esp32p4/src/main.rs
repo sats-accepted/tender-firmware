@@ -347,6 +347,10 @@ impl Boot {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn goes_on(&self) -> bool {
+        self.phase().goes_on()
+    }
+
     fn step(&self, step: Step) -> Result<(), Error> {
         let phase = self.phase();
         if !phase.goes_on() {
@@ -761,6 +765,7 @@ fn run(
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let (forward, addresses) = mpsc::sync_channel(ROOM);
     let ran = Arc::clone(boot);
+    let halted_boot = Arc::clone(boot);
     let reporter = boot.reporter.clone();
     let answerer = backer.answerer();
     let node = std::thread::Builder::new()
@@ -768,7 +773,14 @@ fn run(
         .spawn(move || {
             // Not `let _ =`, which drops it now: its drop as the thread ends tells main.
             let _done = done;
-            node::run(provision, &reporter, &addresses, &answerer, || ran.ran())
+            node::run(
+                provision,
+                &reporter,
+                &addresses,
+                &answerer,
+                || ran.ran(),
+                || !halted_boot.goes_on(),
+            )
         })
         .map_err(Error::Spawn)?;
     let mut checked = Instant::now();

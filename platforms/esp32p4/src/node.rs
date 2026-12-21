@@ -1,22 +1,33 @@
-//! Spec 00: the node, ldk-node on mutinynet with its state in VSS and its graph from RGS.
+//! Specs 00 and 01: the node, Tender over ldk-node on mutinynet with its state in VSS and its
+//! graph from RGS.
 
 use core::convert::Infallible;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use emlit_boot::node::{
+    AwaitingInitial, AwaitingStart, BalanceMsat, BalanceRead, Running, StatusSample, StopReason,
+};
 use emlit_seed::Entropy;
-use emlit_ui::{Answer, NoAddress, Readings, Report, Sats, Time};
+use emlit_ui::{Answer, Msat, NoAddress, Report, Time, chain};
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
-use ldk_node::bip39::{self, Mnemonic};
-use ldk_node::bitcoin::Network;
-use ldk_node::config::{Config, EsploraResponseLimits, EsploraSyncConfig, EsploraTxSource};
-use ldk_node::entropy::NodeEntropy;
-use ldk_node::{BuildError, Builder, Node, NodeError};
+use tender_node::bitcoin::secp256k1;
+use tender_node::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
+use tender_node::{
+    BalanceError, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, LogSink, Lsp,
+    MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
+    NetworkGraphCapacity, Settings, SettingsError, SocketAddressParseError, StartError,
+    StatusError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletStatus,
+    ldk_network,
+};
+use tokio::runtime::Runtime;
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use emlit_board::psram;
 use emlit_esp32p4::heap;
@@ -26,27 +37,20 @@ const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
 const ESPLORA_URL: Option<&str> = non_empty(option_env!("EMLIT_ESPLORA_URL"));
 /// ldk-node appends `/<timestamp>` (ldk-node 175cd67 `src/gossip.rs:130`).
 const RGS_URL: Option<&str> = non_empty(option_env!("EMLIT_RGS_URL"));
-const STORE_ID: &str = "emlit";
+const LSP_NODE_ID: Option<&str> = non_empty(option_env!("EMLIT_LSP_NODE_ID"));
+const LSP_ADDRESS: Option<&str> = non_empty(option_env!("EMLIT_LSP_ADDRESS"));
 
 /// Mutinynet shares signet's genesis block (spec 00, Evidence).
 const NETWORK: Network = Network::Signet;
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
-/// Blocks a peer waits after force-closing; an LSPS2 cap below it means no JIT channel (spec 00).
-const TO_SELF_DELAY: u16 = 1440;
 
 /// Requests the on-chain wallet's sync keeps in flight; each walk holds its own page's prevouts
 /// and the transactions it fetched (spec 00, Boundaries).
 const WALLET_SYNC_REQUESTS: u32 = 1;
-/// Bytes of a raw transaction or block, above the 4,000,000 consensus allows (spec 00).
-const MAX_RAW_RESPONSE: u32 = 4 * 1024 * 1024;
-/// Bytes of any other body read whole: JSON, hex or text (spec 00, Boundaries).
+/// Bytes of any non-raw body read whole: JSON, hex or text (spec 00, Boundaries).
 const MAX_RESPONSE: u32 = 1024 * 1024;
-/// Bytes of an error response's body kept in the error (spec 00, Boundaries).
-const MAX_ERROR_TEXT: u32 = 512;
-/// A redirect could lead to another host (spec 00, Boundaries).
-const MAX_REDIRECTS: u32 = 0;
 /// Bytes of prevouts one transaction may count; past it every on-chain sync fails (spec 00).
 const MAX_TX_PREVOUTS: u32 = 1024 * 1024;
 /// Bytes one history page's prevouts may hold; past it a transaction loses its fee (spec 00).
@@ -59,31 +63,42 @@ const WORKER_STACK: usize = 256 * 1024;
 /// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver needs (spec 00, Evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
+const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("building the node on VSS at {vss_url}")]
-    Build {
-        vss_url: &'static str,
-        #[source]
-        source: BuildError,
-    },
     #[error("registering ESP-IDF's eventfd VFS with {EVENTFDS} descriptors")]
     Eventfd(#[source] EspError),
+    #[error("Tender's event loop ended")]
+    EventsEnded(#[source] EventsEnded),
     #[error("the node started after the boot had halted, so it is stopped again")]
     Halted,
+    #[error("reading the initial balance from VSS store {store_id} at {vss_url}")]
+    InitialBalance {
+        #[source]
+        source: BalanceError,
+        store_id: VssStoreId,
+        vss_url: &'static str,
+    },
     #[error("building the tokio runtime, {WORKERS} worker and {BLOCKING_THREADS} blocking threads")]
     Runtime(#[source] std::io::Error),
-    #[error("handing ldk-node the tokio runtime")]
-    RuntimeHandle(#[source] BuildError),
     #[error("putting tokio's thread stacks in PSRAM")]
     StackConfig(#[source] EspError),
-    #[error("starting the node, chain from Esplora at {esplora_url}, state in VSS at {vss_url}")]
+    #[error("starting the node on VSS store {store_id} at {vss_url}")]
     Start {
-        esplora_url: &'static str,
         #[source]
-        source: NodeError,
+        source: StartError,
+        store_id: VssStoreId,
+        vss_url: &'static str,
+    },
+    #[error("reading the node's status")]
+    Status(#[source] StatusError),
+    #[error("building VSS store {store_id} at {vss_url}")]
+    VssBuild {
+        #[source]
+        source: VssStoreBuildError,
+        store_id: VssStoreId,
         vss_url: &'static str,
     },
 }
@@ -92,40 +107,106 @@ pub enum Error {
 pub enum ProvisionError {
     #[error("building a BIP 39 mnemonic from the stored seed's {words} words of entropy")]
     Entropy {
-        words: usize,
         #[source]
-        source: bip39::Error,
+        source: EntropyError,
+        words: usize,
     },
+    #[error("setting the Esplora response limits")]
+    EsploraLimits(#[source] SettingsError),
+    #[error("parsing EMLIT_ESPLORA_URL: not a valid http:// or https:// base URL")]
+    EsploraUrl,
+    #[error("parsing EMLIT_LSP_ADDRESS")]
+    LspAddress(#[source] SocketAddressParseError),
+    #[error("parsing EMLIT_LSP_NODE_ID")]
+    LspNodeId(#[source] secp256k1::Error),
     #[error("no EMLIT_ESPLORA_URL in the build environment")]
     NoEsploraUrl,
+    #[error("no EMLIT_LSP_ADDRESS in the build environment")]
+    NoLspAddress,
+    #[error("no EMLIT_LSP_NODE_ID in the build environment")]
+    NoLspNodeId,
     #[error("no EMLIT_RGS_URL in the build environment")]
     NoRgsUrl,
     #[error("no EMLIT_VSS_URL in the build environment")]
     NoVssUrl,
+    #[error("parsing EMLIT_RGS_URL: not a valid http:// or https:// base URL")]
+    RgsUrl,
+    #[error("deriving the VSS store id from the seed")]
+    StoreId(#[source] VssStoreIdError),
 }
 
 pub struct Provision {
-    esplora_url: &'static str,
-    keys: NodeEntropy,
-    rgs_url: &'static str,
+    mnemonic: Mnemonic,
+    settings: Settings,
+    store_id: VssStoreId,
     vss_url: &'static str,
 }
 
 impl Provision {
-    /// From the seed's entropy and the build's URLs.
+    /// From the seed's entropy and the build's configuration.
     pub fn new(entropy: &Entropy) -> Result<Self, ProvisionError> {
         let mnemonic =
             Mnemonic::from_entropy(entropy.reveal()).map_err(|source| ProvisionError::Entropy {
-                words: entropy.words(),
                 source,
+                words: entropy.words(),
             })?;
+        let store_id = mnemonic
+            .vss_store_id(NETWORK)
+            .map_err(ProvisionError::StoreId)?;
+        let esplora_url = ESPLORA_URL
+            .ok_or(ProvisionError::NoEsploraUrl)?
+            .parse()
+            .map_err(|_| ProvisionError::EsploraUrl)?;
+        let rgs_url = RGS_URL
+            .ok_or(ProvisionError::NoRgsUrl)?
+            .parse()
+            .map_err(|_| ProvisionError::RgsUrl)?;
+        let lsp = Lsp {
+            node_id: LSP_NODE_ID
+                .ok_or(ProvisionError::NoLspNodeId)?
+                .parse()
+                .map_err(ProvisionError::LspNodeId)?,
+            address: LSP_ADDRESS
+                .ok_or(ProvisionError::NoLspAddress)?
+                .parse()
+                .map_err(ProvisionError::LspAddress)?,
+        };
+        let settings = Settings {
+            network: NETWORK,
+            esplora_url,
+            esplora_limits: esplora_limits().map_err(ProvisionError::EsploraLimits)?,
+            onchain_sync_interval: None,
+            // Default is a file logger with no path, which start_with_store refuses.
+            log: LogSink::Facade,
+            lsp,
+            rgs_url,
+            rgs_timeout: None,
+            network_graph_capacity: Some(NetworkGraphCapacity {
+                nodes: GRAPH_NODES,
+                channels: GRAPH_CHANNELS,
+            }),
+            our_to_self_delay: ToSelfDelay::default(),
+            max_liquidity_fee: MaxLiquidityFee::default(),
+            max_routing_fee: None,
+            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+        };
         Ok(Self {
-            esplora_url: ESPLORA_URL.ok_or(ProvisionError::NoEsploraUrl)?,
-            keys: NodeEntropy::from_bip39_mnemonic(mnemonic, None),
-            rgs_url: RGS_URL.ok_or(ProvisionError::NoRgsUrl)?,
+            mnemonic,
+            settings,
+            store_id,
             vss_url: VSS_URL.ok_or(ProvisionError::NoVssUrl)?,
         })
     }
+}
+
+fn esplora_limits() -> Result<EsploraLimits, SettingsError> {
+    EsploraLimits::new(
+        EsploraSyncConcurrency::new(WALLET_SYNC_REQUESTS)?,
+        TxPrevoutBudget::new(MAX_TX_PREVOUTS)?,
+        MAX_PAGE_PREVOUTS,
+    )?
+    .with_max_response_bytes(MAX_RESPONSE)
 }
 
 /// An empty value in .env.local is unset.
@@ -136,57 +217,195 @@ const fn non_empty(value: Option<&'static str>) -> Option<&'static str> {
     }
 }
 
-fn log_status(node: &Node) {
-    let status = node.status();
-    let graph = node.network_graph();
-    let balances = node.list_balances();
+fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceMsat) {
     log::info!(
-        "node {}: running {}, {} peers connected, graph {} nodes and {} channels, RGS snapshot of {:?}, \
-         wallet synced at {:?}, on-chain {} sat of which {} spendable",
-        node.node_id(),
-        status.is_running,
-        connected(node),
-        graph.list_nodes().len(),
-        graph.list_channels().len(),
-        status.latest_rgs_snapshot_timestamp,
-        status.latest_onchain_wallet_sync_timestamp,
-        balances.total_onchain_balance_sats,
-        balances.spendable_onchain_balance_sats,
+        "node {}: running {}, lsp_connected {}, graph {} nodes and {} channels, \
+         RGS snapshot of {:?}, lightning synced at {:?}, onchain synced at {:?}, \
+         spendable {} pending {}",
+        wallet.node_id(),
+        status.running,
+        status.lsp_connected,
+        status.graph.nodes,
+        status.graph.channels,
+        status.synced.rgs_snapshot,
+        status.synced.lightning,
+        status.synced.onchain,
+        balance.spendable,
+        balance.pending,
     );
     heap::log();
 }
 
-/// The on-chain wallet takes transactions raw, and every body read whole is bounded (spec 00,
-/// Boundaries); retries, timeouts and the stop gap stay ldk-node's.
-fn esplora_sync_config() -> EsploraSyncConfig {
-    EsploraSyncConfig {
-        onchain_wallet_sync_concurrency: WALLET_SYNC_REQUESTS,
-        onchain_wallet_tx_source: EsploraTxSource::Raw,
-        response_limits: EsploraResponseLimits {
-            max_error_message_len: Some(MAX_ERROR_TEXT),
-            max_history_page_prevout_bytes: Some(MAX_PAGE_PREVOUTS),
-            max_history_prevout_bytes: Some(MAX_TX_PREVOUTS),
-            max_raw_response_size: Some(MAX_RAW_RESPONSE),
-            max_redirects: Some(MAX_REDIRECTS),
-            max_response_size: Some(MAX_RESPONSE),
-        },
-        ..EsploraSyncConfig::default()
+fn status_sample(status: &WalletStatus) -> StatusSample {
+    StatusSample {
+        lsp_connected: status.lsp_connected,
+        synced_onchain: status.synced.onchain.map(Time),
     }
 }
 
-/// Stops the node again, by dropping it (ldk-node 175cd67 `src/lib.rs:3341`), if `started` returns
-/// false once it has started.
+#[derive(Default)]
+struct BalanceSlot {
+    ready: Condvar,
+    value: Mutex<Option<Result<BalanceMsat, BalanceError>>>,
+}
+
+struct BalanceReader {
+    refresh: Arc<Notify>,
+    slot: Arc<BalanceSlot>,
+    task: JoinHandle<()>,
+}
+
+impl BalanceReader {
+    fn spawn(runtime: &Runtime, wallet: Arc<Wallet>) -> Self {
+        let refresh = Arc::new(Notify::new());
+        let slot = Arc::new(BalanceSlot::default());
+        let task_refresh = Arc::clone(&refresh);
+        let task_slot = Arc::clone(&slot);
+        let task = runtime.spawn(async move {
+            loop {
+                let read = wallet.balance().await.map(|report| BalanceMsat {
+                    pending: Msat(report.balance.pending.0),
+                    spendable: Msat(report.balance.spendable.0),
+                });
+                *task_slot
+                    .value
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(read);
+                task_slot.ready.notify_one();
+                let _ = tokio::time::timeout(BALANCE_BACKSTOP, task_refresh.notified()).await;
+            }
+        });
+        Self {
+            refresh,
+            slot,
+            task,
+        }
+    }
+
+    fn take(&self) -> Option<Result<BalanceMsat, BalanceError>> {
+        self.slot
+            .value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn trigger(&self) {
+        // notify_one stores a permit if a read is already in flight, unlike notify_waiters.
+        self.refresh.notify_one();
+    }
+
+    fn wait_initial(&self, timeout: Duration) -> Option<Result<BalanceMsat, BalanceError>> {
+        let (mut guard, _) = self
+            .slot
+            .ready
+            .wait_timeout_while(
+                self.slot
+                    .value
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+                timeout,
+                |slot| slot.is_none(),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.take()
+    }
+}
+
+fn stop_wallet(runtime: &Runtime, reader: BalanceReader, wallet: Arc<Wallet>) {
+    reader.task.abort();
+    let _ = runtime.block_on(reader.task);
+    match Arc::try_unwrap(wallet) {
+        Ok(wallet) => {
+            if let Err(error) = runtime.block_on(wallet.stop()) {
+                log::warn!("stopping Tender wallet: {}", chain(&error));
+            }
+        }
+        Err(wallet) => {
+            log::warn!(
+                "dropping Tender wallet with {} references remaining; shutdown runs in background",
+                Arc::strong_count(&wallet)
+            );
+            drop(wallet);
+        }
+    }
+}
+
+fn stop_and_error(
+    runtime: &Runtime,
+    reader: BalanceReader,
+    wallet: Arc<Wallet>,
+    reason: StopReason<EventsEnded, BalanceError, StatusError>,
+    store_id: VssStoreId,
+    vss_url: &'static str,
+) -> Error {
+    stop_wallet(runtime, reader, wallet);
+    match reason {
+        StopReason::EventsEnded(source) => Error::EventsEnded(source),
+        StopReason::Halted => Error::Halted,
+        StopReason::InitialBalanceFailed(source) => Error::InitialBalance {
+            source,
+            store_id,
+            vss_url,
+        },
+        StopReason::StatusFailed(source) => Error::Status(source),
+    }
+}
+
+fn wait_for_initial_balance(
+    wallet: &Wallet,
+    reader: &BalanceReader,
+    halted: &impl Fn() -> bool,
+) -> Result<AwaitingStart, StopReason<EventsEnded, BalanceError, StatusError>> {
+    let state = AwaitingInitial::new();
+    loop {
+        if let Some(ended) = wallet.events_ended() {
+            return Err(state.on_events_ended(ended));
+        }
+        if halted() {
+            return Err(state.on_halted());
+        }
+        if let Some(read) = reader.wait_initial(POLL) {
+            return state.on_initial_balance(read);
+        }
+    }
+}
+
+fn finish_start(
+    runtime: &Runtime,
+    wallet: &Wallet,
+    starting: AwaitingStart,
+    started: impl FnOnce() -> bool,
+) -> Result<
+    (Running, emlit_ui::Readings, WalletStatus),
+    StopReason<EventsEnded, BalanceError, StatusError>,
+> {
+    let status = match runtime.block_on(wallet.status()) {
+        Ok(status) => status,
+        Err(error) => return Err(starting.on_status_failed(error)),
+    };
+    if let Some(ended) = wallet.events_ended() {
+        return Err(starting.on_events_ended(ended));
+    }
+    starting
+        .on_started(started(), status_sample(&status))
+        .map(|(running, initial)| (running, initial, status))
+}
+
+/// Stops the wallet cleanly if `halted` becomes true while waiting for the first balance or
+/// `started` returns false once it arrives.
 pub fn run(
     Provision {
-        esplora_url,
-        keys,
-        rgs_url,
+        mnemonic,
+        settings,
+        store_id,
         vss_url,
     }: Provision,
     reporter: &Reporter,
     addresses: &Receiver<()>,
     answerer: &Answerer,
     started: impl FnOnce() -> bool,
+    halted: impl Fn() -> bool,
 ) -> Result<Infallible, Error> {
     let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
@@ -202,58 +421,110 @@ pub fn run(
         .map_err(Error::Runtime)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
 
-    let mut builder = Builder::from_config(Config {
-        our_to_self_delay: Some(TO_SELF_DELAY),
-        ..Config::default()
-    });
-    builder
-        .set_network(NETWORK)
-        .set_chain_source_esplora(esplora_url.to_owned(), Some(esplora_sync_config()))
-        .set_gossip_source_rgs(rgs_url.to_owned())
-        .set_network_graph_capacity(GRAPH_NODES, GRAPH_CHANNELS)
-        .set_log_facade_logger();
-    builder
-        .set_runtime(runtime.handle().clone())
-        .map_err(Error::RuntimeHandle)?;
-    let node = builder
-        .build_with_vss_store(
-            keys,
-            vss_url.to_owned(),
-            STORE_ID.to_owned(),
-            HashMap::new(),
-        )
-        .map_err(|source| Error::Build { vss_url, source })?;
-    node.start().map_err(|source| Error::Start {
-        esplora_url,
+    let vss_store = VssStoreBuilder::new(
+        mnemonic.entropy(),
+        vss_url.to_owned(),
+        store_id.as_str().to_owned(),
+        ldk_network(NETWORK),
+    )
+    .build_with_sigs_auth(HashMap::new())
+    .map_err(|source| Error::VssBuild {
         source,
+        store_id: store_id.clone(),
         vss_url,
     })?;
+    let wallet = runtime
+        .block_on(Wallet::start_with_store(
+            &settings,
+            mnemonic,
+            vss_store,
+            runtime.handle().clone(),
+        ))
+        .map_err(|source| Error::Start {
+            source,
+            store_id: store_id.clone(),
+            vss_url,
+        })?;
     log::info!(
-        "node {} started on mutinynet, state in VSS at {vss_url}, chain from Esplora at \
-         {esplora_url}, graph from RGS at {rgs_url}",
-        node.node_id()
+        "node {} started through Tender, store {store_id} in VSS at {vss_url}, \
+         chain from Esplora at {}, graph from RGS at {}, LSP {}",
+        wallet.node_id(),
+        settings.esplora_url,
+        settings.rgs_url,
+        settings.lsp,
     );
-    if !started() {
-        return Err(Error::Halted);
-    }
+
+    let wallet = Arc::new(wallet);
+    let reader = BalanceReader::spawn(&runtime, Arc::clone(&wallet));
+    let starting = match wait_for_initial_balance(&wallet, &reader, &halted) {
+        Ok(starting) => starting,
+        Err(reason) => {
+            return Err(stop_and_error(
+                &runtime, reader, wallet, reason, store_id, vss_url,
+            ));
+        }
+    };
+    let (running, initial, initial_status) =
+        match finish_start(&runtime, &wallet, starting, started) {
+            Ok(started) => started,
+            Err(reason) => {
+                return Err(stop_and_error(
+                    &runtime, reader, wallet, reason, store_id, vss_url,
+                ));
+            }
+        };
+
     node_started.set();
     share_core_with_idle();
+    reporter.report(Report::Running(initial));
+    log_status(&wallet, &initial_status, running.last_balance());
+    let reason = serve_loop(
+        &runtime, &wallet, &reader, running, reporter, addresses, answerer,
+    );
+    Err(stop_and_error(
+        &runtime, reader, wallet, reason, store_id, vss_url,
+    ))
+}
 
-    let mut last = None;
-    let mut logged: Option<Instant> = None;
+fn serve_loop(
+    runtime: &Runtime,
+    wallet: &Wallet,
+    reader: &BalanceReader,
+    mut running: Running,
+    reporter: &Reporter,
+    addresses: &Receiver<()>,
+    answerer: &Answerer,
+) -> StopReason<EventsEnded, BalanceError, StatusError> {
+    let mut logged = Instant::now();
     loop {
-        if logged.is_none_or(|at| at.elapsed() >= STATUS_INTERVAL) {
-            log_status(&node);
-            logged = Some(Instant::now());
+        if let Some(ended) = wallet.events_ended() {
+            return running.on_events_ended(ended);
         }
-        let now = readings(&node);
-        if last.as_ref() != Some(&now) {
-            reporter.report(Report::Running(now.clone()));
-            last = Some(now);
+        let status = match runtime.block_on(wallet.status()) {
+            Ok(status) => status,
+            Err(error) => return running.on_status_failed(error),
+        };
+        let balance_update = reader.take().map(|read| match read {
+            Ok(balance) => BalanceRead::Read(balance),
+            Err(error) => {
+                log::warn!("reading the balance from VSS: {}", chain(&error));
+                BalanceRead::Failed
+            }
+        });
+        let tick = running.on_tick(status_sample(&status), balance_update);
+        if tick.trigger_balance {
+            reader.trigger();
+        }
+        if let Some(readings) = tick.report {
+            reporter.report(Report::Running(readings));
+        }
+        if logged.elapsed() >= STATUS_INTERVAL {
+            log_status(wallet, &status, running.last_balance());
+            logged = Instant::now();
         }
         match addresses.recv_timeout(POLL) {
             Ok(()) => {
-                if let Err(error) = answerer.answer(Answer::Address(address(&node))) {
+                if let Err(error) = answerer.answer(Answer::Address(address(runtime, wallet))) {
                     log::warn!("answering the UI: {error}");
                 }
             }
@@ -261,19 +532,6 @@ pub fn run(
             // Only once main has unwound; that returns at once, so without the sleep this spins.
             Err(RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
         }
-    }
-}
-
-fn readings(node: &Node) -> Readings {
-    let balances = node.list_balances();
-    Readings {
-        peers: connected(node),
-        spendable: Sats(balances.spendable_onchain_balance_sats),
-        synced: node
-            .status()
-            .latest_onchain_wallet_sync_timestamp
-            .map(|seconds| Time(Duration::from_secs(seconds))),
-        total: Sats(balances.total_onchain_balance_sats),
     }
 }
 
@@ -307,19 +565,11 @@ fn share_core_with_idle() {
     }
 }
 
-fn connected(node: &Node) -> usize {
-    node.list_peers()
-        .iter()
-        .filter(|peer| peer.is_connected)
-        .count()
-}
-
-fn address(node: &Node) -> Result<emlit_ui::Address, NoAddress> {
-    let address = node
-        .onchain_payment()
-        .new_address()
+fn address(runtime: &Runtime, wallet: &Wallet) -> Result<emlit_ui::Address, NoAddress> {
+    let address = runtime
+        .block_on(wallet.new_address())
         .map_err(|error| NoAddress::Node {
-            reason: error.to_string(),
+            reason: chain(&error),
         })?;
     log::info!("handed out on-chain address {address}");
     emlit_ui::Address::new(&address.to_string(), SCREEN_NETWORK).map_err(NoAddress::Invalid)

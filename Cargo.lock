@@ -247,6 +247,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]
@@ -291,6 +292,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb5de036369d1ac59d3c1819ebc4d850f89466f5401c571a285b6ed564a4cb78"
 dependencies = [
  "bitcoin-consensus-encoding",
+]
+
+[[package]]
+name = "bitcoin-payment-instructions"
+version = "0.9.0-rc1"
+source = "git+https://github.com/amackillop/bitcoin-payment-instructions?rev=b8a0dc198bbc5e3fa7b6cb4cedb272db74d6a258#b8a0dc198bbc5e3fa7b6cb4cedb272db74d6a258"
+dependencies = [
+ "bitcoin",
+ "lightning",
+ "lightning-invoice",
 ]
 
 [[package]]
@@ -719,6 +730,9 @@ name = "dnssec-prover"
 version = "0.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9468f1a08c50bd1e5ad91b151e11ce8e806f8fa1c1eb9b07f66c7011de45a2e"
+dependencies = [
+ "bitcoin_hashes",
+]
 
 [[package]]
 name = "dunce"
@@ -909,11 +923,11 @@ dependencies = [
  "emlit-update",
  "emlit-wifi",
  "esp-idf-svc",
- "ldk-node",
  "lightning",
  "log",
  "ring",
  "secp256k1",
+ "tender-node",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -3040,6 +3054,41 @@ dependencies = [
  "rustix 1.1.6",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "tender-core"
+version = "0.0.1"
+source = "git+https://github.com/sats-accepted/tender?rev=8b1a9deb1d7c456269b947f82514108a4e34e230#8b1a9deb1d7c456269b947f82514108a4e34e230"
+dependencies = [
+ "bitcoin",
+ "bitcoin-payment-instructions",
+ "lightning",
+ "lightning-invoice",
+ "tender-workspace-hack",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-node"
+version = "0.0.1"
+source = "git+https://github.com/sats-accepted/tender?rev=8b1a9deb1d7c456269b947f82514108a4e34e230#8b1a9deb1d7c456269b947f82514108a4e34e230"
+dependencies = [
+ "bip39",
+ "getrandom 0.3.4",
+ "ldk-node",
+ "log",
+ "tender-core",
+ "tender-workspace-hack",
+ "thiserror 2.0.21",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
+name = "tender-workspace-hack"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c32e4c498a4a1bba22945e760a4653f54bd86133d81416e2c7c0cbe7a0351f9"
 
 [[package]]
 name = "thiserror"

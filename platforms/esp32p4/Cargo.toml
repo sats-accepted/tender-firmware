@@ -44,8 +44,7 @@ emlit-ui = { path = "../../crates/ui" }
 emlit-update = { path = "../../crates/update" }
 emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
-ldk-node = { git = "https://github.com/amackillop/ldk-node", rev = "1567da0e12a70739d7e6be0207fe72d195bd58d9", default-features = false, features = ["aws-lc-rs", "chain-esplora", "storage-vss"] }
-# Unused in code: its feature drops the graph's cache-line alignment (spec 00). The rev must be ldk-node's.
+# Unused in code: its feature drops the graph's cache-line alignment (spec 00). The rev must match tender-node's ldk-node pin.
 lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256", default-features = false, features = ["compact-graph"] }
 log = { version = "0.4", features = ["release_max_level_info"] }
 # ring still links, through rustls-webpki and the provider bitreq and reqwest turn on; it trusts
@@ -53,8 +52,9 @@ log = { version = "0.4", features = ["release_max_level_info"] }
 ring = { version = "0.17", features = ["less-safe-getrandom-espidf"] }
 # Unused in code: its feature builds secp256k1-sys's small tables (spec 00, Evidence).
 secp256k1 = { version = "0.29", default-features = false, features = ["lowmemory"] }
+tender-node = { git = "https://github.com/sats-accepted/tender", rev = "8b1a9deb1d7c456269b947f82514108a4e34e230", default-features = false, features = ["aws-lc-rs", "storage-vss"] }
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
 [build-dependencies]
 embuild = "0.33.7"

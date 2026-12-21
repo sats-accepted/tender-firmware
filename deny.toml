@@ -17,7 +17,9 @@ ignore = [
 [bans]
 multiple-versions = "allow"
 deny = [
+    { crate = "ldk-node", deny-multiple-versions = true },
     { crate = "lightning", deny-multiple-versions = true },
+    { crate = "lightning-invoice", deny-multiple-versions = true },
     # A second one would leave the one ldk-node links without the firmware's `lowmemory`
     { crate = "secp256k1", deny-multiple-versions = true },
     { crate = "secp256k1-sys", deny-multiple-versions = true },
@@ -74,8 +76,11 @@ allow-git = [
     "https://github.com/amackillop/aws-lc-rs",
     # bdk_chain, bdk_core and bdk_esplora, patched as ldk-node's Cargo.toml says.
     "https://github.com/amackillop/bdk",
+    # Transitive through tender-core.
+    "https://github.com/amackillop/bitcoin-payment-instructions",
     "https://github.com/amackillop/ldk-node",
     # Both esplora-clients, patched as ldk-node's Cargo.toml says.
     "https://github.com/amackillop/rust-esplora-client",
     "https://github.com/amackillop/rust-lightning",
+    "https://github.com/sats-accepted/tender",
 ]

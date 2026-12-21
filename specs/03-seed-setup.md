@@ -134,8 +134,9 @@ adds to the typed path and cannot replace it.
 - A halt on the seed shows the halted screen without its Wi-Fi button
   (spec 02): setup restarts into the same halt. It is a halt on
   initialising NVS, reading the seed, setting one up, or provisioning the
-  node from it and the build's URLs, a missing URL included, as all of
-  them come before Wi-Fi.
+  node from it and the build's configuration (URLs, LSP node id and address,
+  Esplora limits, and VSS store id derivation), a missing or unparseable
+  value included, as all of them come before Wi-Fi.
 - A board with neither a seed nor Wi-Fi credentials sets up the seed,
   restarts, opens Wi-Fi setup, and restarts again into the join.
 
@@ -358,9 +359,17 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
 - bip39 3.0.0's `Mnemonic` prints only its language through `Debug` and
   its words, space-separated, through `Display`. Checked 2026-12-03: bip39
   3.0.0 `src/lib.rs:791` and `:803`.
-- ldk-node's `NodeEntropy::from_bip39_mnemonic` takes the seed as
-  `mnemonic.to_seed("")` when given no passphrase, as the firmware gives
-  it. Checked 2026-12-03: ldk-node `src/entropy.rs:74` (fork 6c0cd1a).
+- Tender's `Mnemonic::entropy` converts the mnemonic with an empty passphrase
+  (`to_seed_normalized("")` -> `NodeEntropy::from_seed_bytes`, Tender
+  `8b1a9de` `crates/node/src/mnemonic.rs:346-358`, `:602-659`), matching BIP
+  39 (`From mnemonic to seed`): "If a passphrase is not present, an empty
+  string \"\" is used instead." and "To create a binary seed from the
+  mnemonic, we use the PBKDF2 function with a mnemonic sentence (in UTF-8
+  NFKD) used as the password and the string \"mnemonic\" + passphrase (again
+  in UTF-8 NFKD) used as the salt. The iteration count is set to 2048 and
+  HMAC-SHA512 is used as the pseudo-random function. The length of the
+  derived key is 512 bits (= 64 bytes)." Checked 2026-12-21 with `bkb` and
+  Tender `8b1a9de`.
 - A channel peer that publishes a revoked commitment can be punished only
   until its `to_local` output's `to_self_delay` passes, by a node that is
   running: BOLT 3, Commitment Transaction Outputs, `to_local` Output: "It
