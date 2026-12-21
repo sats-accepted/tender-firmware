@@ -1393,7 +1393,18 @@ rejoined without a restart.
   5,983,720 B of the node slot: 27,922 B more than on 175cd67 with the same
   firmware profile, mostly serde_json, esplora-client and bdk_esplora, and 104
   B of it setting the limits. Checked 2026-12-17: `just size`, alone and
-  against the ELFs of 976da8e and of the pin without the limits.
+  against the ELFs of 976da8e and of the pin without the limits. On ldk-node
+  1567da0e12a70739d7e6be0207fe72d195bd58d9 (32 commits past c3eb0b6 on
+  `wallet-0.3`: 27 to e8d139d3 and 5 claim-replay deduplication commits) and
+  rust-lightning 9eddac4ff361d0b4bf1a5316f7c106a3cb56d256 (3 commits past
+  8653ce2e1: 5db304c7b, dd6721a62, 9eddac4ff), the ELF's loaded sections are
+  8,756,560 B (7,705,674 B code, 1,050,886 B data), leaving 5,923,504 B of the
+  14,680,064 B node slot (59.6% used; 433,488 B over the 8,323,072 B dual-OTA
+  slot). That is 59,866 B more than master 876b90f's ELF (8,696,694 B:
+  7,648,016 B code, 1,048,678 B data), led by `ldk_node` (+45,968 B), `core`
+  (+5,250 B), unsymbolled data (+2,208 B), `[no source]` (+1,470 B), `alloc`
+  (+1,434 B), `lightning` (+1,038 B), and `tokio_util` (+1,010 B). Checked
+  2026-12-21: `just size`, alone and against the ELF of 876b90f.
 - secp256k1-sys's `lowmemory` feature takes ECMULT_WINDOW_SIZE from 15 to 4 and
   ECMULT_GEN_PREC_BITS from 4 to 2, and the image links one secp256k1, 0.29.100,
   which forwards it. Its tables `pre_g`, `pre_g_128` and `ecmult_gen_prec_table`
