@@ -297,7 +297,7 @@ dependencies = [
 [[package]]
 name = "bitcoin-payment-instructions"
 version = "0.9.0-rc1"
-source = "git+https://github.com/amackillop/bitcoin-payment-instructions?rev=b8a0dc198bbc5e3fa7b6cb4cedb272db74d6a258#b8a0dc198bbc5e3fa7b6cb4cedb272db74d6a258"
+source = "git+https://github.com/amackillop/bitcoin-payment-instructions?rev=50562a8abd5804140d8363972b1e0218eea042ca#50562a8abd5804140d8363972b1e0218eea042ca"
 dependencies = [
  "bitcoin",
  "lightning",
@@ -923,7 +923,6 @@ dependencies = [
  "emlit-update",
  "emlit-wifi",
  "esp-idf-svc",
- "lightning",
  "log",
  "ring",
  "secp256k1",
@@ -2493,7 +2492,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3058,7 +3057,7 @@ dependencies = [
 [[package]]
 name = "tender-core"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=8b1a9deb1d7c456269b947f82514108a4e34e230#8b1a9deb1d7c456269b947f82514108a4e34e230"
+source = "git+https://github.com/sats-accepted/tender?rev=7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a#7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a"
 dependencies = [
  "bitcoin",
  "bitcoin-payment-instructions",
@@ -3071,11 +3070,12 @@ dependencies = [
 [[package]]
 name = "tender-node"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=8b1a9deb1d7c456269b947f82514108a4e34e230#8b1a9deb1d7c456269b947f82514108a4e34e230"
+source = "git+https://github.com/sats-accepted/tender?rev=7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a#7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a"
 dependencies = [
  "bip39",
  "getrandom 0.3.4",
  "ldk-node",
+ "lightning",
  "log",
  "tender-core",
  "tender-workspace-hack",

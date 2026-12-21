@@ -44,15 +44,14 @@ emlit-ui = { path = "../../crates/ui" }
 emlit-update = { path = "../../crates/update" }
 emlit-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
-# Unused in code: its feature drops the graph's cache-line alignment (spec 00). The rev must match tender-node's ldk-node pin.
-lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256", default-features = false, features = ["compact-graph"] }
 log = { version = "0.4", features = ["release_max_level_info"] }
 # ring still links, through rustls-webpki and the provider bitreq and reqwest turn on; it trusts
 # ESP-IDF's RNG only behind this feature.
 ring = { version = "0.17", features = ["less-safe-getrandom-espidf"] }
 # Unused in code: its feature builds secp256k1-sys's small tables (spec 00, Evidence).
 secp256k1 = { version = "0.29", default-features = false, features = ["lowmemory"] }
-tender-node = { git = "https://github.com/sats-accepted/tender", rev = "8b1a9deb1d7c456269b947f82514108a4e34e230", default-features = false, features = ["aws-lc-rs", "storage-vss"] }
+# Its compact-graph feature drops the graph's cache-line alignment, ChannelInfo 384 to 208 B (spec 00).
+tender-node = { git = "https://github.com/sats-accepted/tender", rev = "7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a", default-features = false, features = ["aws-lc-rs", "compact-graph", "storage-vss"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 

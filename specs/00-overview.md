@@ -34,7 +34,8 @@ board aborted allocating 151 MB of it. Emlit builds LDK from a fork
 v0.3-rc5 with LSPS2 and splicing patches not yet upstream (Evidence)) that lets
 the caller size the graph, boxes those messages and the node announcement, and
 drops the x86-64 cache-line alignment of the graph's entries under a
-`compact-graph` feature, which the firmware turns on.
+`compact-graph` feature, which the firmware turns on through `tender-node`'s
+feature of that name.
 The graph is then 8 MB empty on the board. The fork also counts
 lightning-net-tokio's connections with a mutex on targets without 64-bit
 atomics, such as the board's.
@@ -579,6 +580,14 @@ rejoined without a restart.
   `[patch.crates-io]` entry for the fork removed.
 - With the fork at a9724a1, `ChannelInfo` is 208 B and `NodeInfo` 20 B on the
   board. Checked 2026-11-17: the boot log of `just run`.
+- With the feature turned on through `tender-node`'s `compact-graph` at Tender
+  7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a, which forwards it to the one
+  `lightning`, the fork's 9eddac4ff, `ChannelInfo` is 208 B with alignment 8 and
+  `NodeInfo` 20 B with alignment 4 on the device target; with the feature off,
+  `ChannelInfo` is 384 B with alignment 128 and `NodeInfo` unchanged. Checked
+  2026-12-22: rustc's const evaluation of `size_of` and `align_of` in a firmware
+  build, not committed; `cargo tree -e features -i lightning` for the firmware;
+  Tender 7fdd484 `crates/node/Cargo.toml:20`, `:33`.
 - On RGS snapshot sha256
   b2aa79a12bd1a797532d06ecdd133b79cfcad7d71b90e002b46ed322df6abbef (1,535,161
   B, 4,156 nodes, 24,391 channels), with the fork on v0.3-rc3, the board's
@@ -1292,6 +1301,17 @@ rejoined without a restart.
   `Wallet::status()` and `Wallet::new_address()` both hop through
   `spawn_blocking` on the runtime's blocking pool (`lib.rs:706-712`).
   Checked 2026-12-21: Tender `8b1a9de`, `ldk-node 1567da0`.
+- From Tender 8b1a9de to 7fdd484, of the code the firmware links, tender-node
+  changes `pay.rs` (sending and parsing a payment, with a
+  `PayError::SentToAnother` variant), re-exports `Payable` and `RetrySet` and
+  gains its `compact-graph` feature, and tender-core changes `scan.rs` and turns
+  on `lightning-invoice`'s `std`, its bitcoin-payment-instructions moving from
+  b8a0dc1 to 50562a8, nine BIP 321 URI parsing commits. `Settings`,
+  `Wallet::start_with_store`, `balance`, `status`, `new_address`, `stop` and
+  `events_ended`, and the `pay::Reason` that `wait.rs` reads, are unchanged, and
+  ldk-node stays at 1567da0. Checked 2026-12-22: `git diff 8b1a9de 7fdd484` in
+  Tender and `git log b8a0dc1..50562a8` in the bitcoin-payment-instructions
+  fork.
 - On the board, with the node started through Tender `8b1a9de` on signet,
   `Startup complete.` came 13.7 to 17.3 s after reset over four boots, 3.6 to
   6.5 s after the clock was set, and ldk-node's "Starting up" to "Startup
@@ -1547,8 +1567,13 @@ rejoined without a restart.
   `tender_node` (+89,606 B), `tokio` (+31,740 B), `emlit_esp32p4` (+30,568 B),
   `core` (+22,526 B) and `lightning` (+16,162 B), with `std` (-12,140 B) and
   `ldk_node` (-9,102 B) the largest falls, and data shrinks 83,072 B, 83,056 B
-  of it unsymbolled. Checked 2026-12-22: `just size`, alone and against the
-  ELFs of a75e3a3 and 876b90f.
+  of it unsymbolled. Checked 2026-12-22: `just size`, alone and against the ELFs
+  of a75e3a3 and 876b90f. At Tender 7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a,
+  with `compact-graph` through `tender-node` and no direct `lightning` entry,
+  the loaded sections are 8,862,246 B (7,894,432 B code, 967,814 B data),
+  leaving 5,817,818 B of the node slot (60.4% used): 234 B more than at 8b1a9de,
+  `alloc` +248 B and `tender_node` +144 B, `std` -130 B. Checked 2026-12-22:
+  `just size`, alone and against the ELF of e42a8b7.
 - secp256k1-sys's `lowmemory` feature takes ECMULT_WINDOW_SIZE from 15 to 4 and
   ECMULT_GEN_PREC_BITS from 4 to 2, and the image links one secp256k1, 0.29.100,
   which forwards it. Its tables `pre_g`, `pre_g_128` and `ecmult_gen_prec_table`
