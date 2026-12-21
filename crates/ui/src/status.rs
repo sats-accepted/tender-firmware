@@ -35,7 +35,7 @@ pub(crate) const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, i32::midpo
 
 /// The balance and the lines under it.
 fn figures(readings: &Readings, age: Synced, frame: &mut Frame) {
-    text("On-chain balance", BODY_FONT, MUTED, BODY + 48, frame);
+    text("Balance", BODY_FONT, MUTED, BODY + 48, frame);
     let font = figure(&readings.total.to_string(), TEXT, BALANCE_TOP, frame);
     details(readings, age)
         .iter()
