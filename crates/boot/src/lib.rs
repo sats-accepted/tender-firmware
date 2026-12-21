@@ -1,8 +1,9 @@
-//! Spec 00, Failure Modes: what a boot does when it fails to join Wi-Fi or to reach a running node
-//! in time, restarting the board a bounded number of times in a row; and spec 02, When setup
-//! opens: which failed joins wait for a person on the setup screen instead.
+//! Specs 00, 01 and 02: boot restarts, the running node's background-reader coordinator, and when
+//! Wi-Fi setup opens.
 
 use emlit_wifi::{Credentials, Proof, Setup, Stored};
+
+pub mod node;
 
 /// Restarts in a row that a failing boot may take before it halts instead.
 pub const LIMIT: u8 = 3;

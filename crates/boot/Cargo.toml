@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+emlit-ui = { path = "../ui" }
 emlit-wifi = { path = "../wifi" }
 
 [dev-dependencies]

@@ -1,6 +1,16 @@
-//! Spec 01, Screens: amounts in integer satoshis, digits grouped in threes.
+//! Spec 01, Screens: integer amounts in millisatoshis and satoshis (satoshis grouped in threes).
 
 use core::fmt::{self, Write};
+
+/// An amount in millisatoshis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Msat(pub u64);
+
+impl fmt::Display for Msat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} msat", self.0)
+    }
+}
 
 /// An amount in satoshis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +44,19 @@ mod tests {
                 "1,000 sat",
                 "1,234,567 sat",
                 "18,446,744,073,709,551,615 sat"
+            ]
+        );
+    }
+
+    #[test]
+    fn msat_displays_integer_millisatoshis() {
+        assert_eq!(
+            [0, 1, 40_000_000, u64::MAX].map(|msat| Msat(msat).to_string()),
+            [
+                "0 msat",
+                "1 msat",
+                "40000000 msat",
+                "18446744073709551615 msat"
             ]
         );
     }

@@ -28,7 +28,7 @@ mod update;
 mod updater;
 
 pub use address::{Address, ParseAddressError};
-pub use amount::Sats;
+pub use amount::{Msat, Sats};
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Readings,
     Report, Request, Unsent,
