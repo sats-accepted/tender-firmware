@@ -1292,6 +1292,29 @@ rejoined without a restart.
   `Wallet::status()` and `Wallet::new_address()` both hop through
   `spawn_blocking` on the runtime's blocking pool (`lib.rs:706-712`).
   Checked 2026-12-21: Tender `8b1a9de`, `ldk-node 1567da0`.
+- On the board, with the node started through Tender `8b1a9de` on signet,
+  `Startup complete.` came 13.7 to 17.3 s after reset over four boots, 3.6 to
+  6.5 s after the clock was set, and ldk-node's "Starting up" to "Startup
+  complete" took 310 to 340 ms. On the first boot the store held no on-chain
+  sync time, so the sync its interval runs at start was a full scan. That boot's
+  first status line, 0.3 s after `Startup complete.`, read `onchain synced at
+  None`, and its second, 120 s later, read a sync time 87 s after the clock was
+  set, about 80 s after `Startup complete.`: one 80 s interval after start, so
+  it may be the incremental sync that overwrote the full scan's time. When the
+  full scan finished is not known, as ldk-node logs a sync's duration at debug,
+  below the firmware's `log` static maximum. A later boot's first status line
+  already shows the sync time the store kept from the boot before. The first
+  boot ran 8.7 h (uptime 31,296,700 ms, 259 status lines) with no reset, panic
+  or watchdog; its internal heap's lowest free, 221,280 B, was reached by the
+  first heap reading after startup and never fell after, and its PSRAM's lowest
+  free was 28,300,560 B of 33,554,432 B. Over the four boots the internal heap's
+  lowest free at the first heap reading after startup was 206,944 to 239,228 B,
+  against 181,636 B on master's Esplora image above. Checked 2026-12-21 and
+  2026-12-22: `just run` and `just monitor`; ldk-node 1567da0
+  `src/config.rs:30`, `src/chain/mod.rs:405-409`, `:458`, `:490`,
+  `src/chain/esplora.rs:157-160`, `:182`, `:186-196`, `src/logger.rs:276`; tokio
+  1.54.1 `src/time/interval.rs:421`; `log`'s `release_max_level_info` in
+  `platforms/esp32p4/Cargo.toml`.
 - Protocol definitions behind Tender's LSP policy and key derivation, checked
   2026-12-21 with `bkb`:
   - BOLT 2 (`02-peer-protocol.md`): `open_channel` `#### Requirements`: a
@@ -1515,7 +1538,17 @@ rejoined without a restart.
   7,648,016 B code, 1,048,678 B data), led by `ldk_node` (+45,968 B), `core`
   (+5,250 B), unsymbolled data (+2,208 B), `[no source]` (+1,470 B), `alloc`
   (+1,434 B), `lightning` (+1,038 B), and `tokio_util` (+1,010 B). Checked
-  2026-12-21: `just size`, alone and against the ELF of 876b90f.
+  2026-12-21: `just size`, alone and against the ELF of 876b90f. With the node
+  started through Tender 8b1a9deb1d7c456269b947f82514108a4e34e230 on those
+  pins, the ELF's loaded sections are 8,862,012 B (7,894,198 B code, 967,814 B
+  data), leaving 5,818,052 B of the node slot (60.4% used; 538,940 B over the
+  dual-OTA slot): 105,452 B more than on the pins alone (a75e3a3) and 165,318
+  B more than master 876b90f. Against a75e3a3, code grows 188,524 B, led by
+  `tender_node` (+89,606 B), `tokio` (+31,740 B), `emlit_esp32p4` (+30,568 B),
+  `core` (+22,526 B) and `lightning` (+16,162 B), with `std` (-12,140 B) and
+  `ldk_node` (-9,102 B) the largest falls, and data shrinks 83,072 B, 83,056 B
+  of it unsymbolled. Checked 2026-12-22: `just size`, alone and against the
+  ELFs of a75e3a3 and 876b90f.
 - secp256k1-sys's `lowmemory` feature takes ECMULT_WINDOW_SIZE from 15 to 4 and
   ECMULT_GEN_PREC_BITS from 4 to 2, and the image links one secp256k1, 0.29.100,
   which forwards it. Its tables `pre_g`, `pre_g_128` and `ecmult_gen_prec_table`
