@@ -2,6 +2,7 @@
 //! graph from RGS.
 
 use core::convert::Infallible;
+use core::fmt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -22,9 +23,9 @@ use tender_node::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     BalanceError, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, LogSink, Lsp,
     MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
-    NetworkGraphCapacity, PendingPart, Settings, SettingsError, SocketAddressParseError,
-    StartError, StatusError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet,
-    WalletStatus, ldk_network,
+    NetworkGraphCapacity, Next, PaymentHash, PendingPart, Settings, SettingsError,
+    SocketAddressParseError, StartError, StatusError, Subscription, ToSelfDelay, TxPrevoutBudget,
+    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -260,6 +261,41 @@ fn status_sample(status: &WalletStatus) -> StatusSample {
     }
 }
 
+/// A wallet event that changes the balance: its variant's name, and its payment hash if any.
+struct Wake {
+    event: &'static str,
+    payment_hash: Option<PaymentHash>,
+}
+
+impl fmt::Display for Wake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.payment_hash {
+            None => f.write_str(self.event),
+            Some(payment_hash) => write!(f, "{} {payment_hash}", self.event),
+        }
+    }
+}
+
+/// `None` for an event that changes no balance (`FailedBack`, `InvoiceExpired`) or that the
+/// on-chain sync trigger already covers (`OnchainReceived`) (spec 01, Rendering).
+const fn wake(event: &WalletEvent) -> Option<Wake> {
+    let (event, payment_hash) = match *event {
+        WalletEvent::FailedBack { .. }
+        | WalletEvent::InvoiceExpired { .. }
+        | WalletEvent::OnchainReceived { .. } => return None,
+        WalletEvent::PaymentFailed { payment_hash, .. } => ("PaymentFailed", Some(payment_hash)),
+        WalletEvent::PaymentReceived { payment_hash } => ("PaymentReceived", Some(payment_hash)),
+        WalletEvent::PaymentSucceeded { payment_hash } => ("PaymentSucceeded", Some(payment_hash)),
+        WalletEvent::SpliceInConfirmed { .. } => ("SpliceInConfirmed", None),
+        WalletEvent::SpliceInFailed { .. } => ("SpliceInFailed", None),
+        WalletEvent::SpliceInStarted { .. } => ("SpliceInStarted", None),
+    };
+    Some(Wake {
+        event,
+        payment_hash,
+    })
+}
+
 #[derive(Default)]
 struct BalanceSlot {
     ready: Condvar,
@@ -270,12 +306,34 @@ struct BalanceReader {
     refresh: Arc<Notify>,
     slot: Arc<BalanceSlot>,
     task: JoinHandle<()>,
+    waker: JoinHandle<()>,
 }
 
 impl BalanceReader {
-    fn spawn(runtime: &Runtime, wallet: Arc<Wallet>) -> Self {
+    /// `subscription` must be taken before this call, so no balance event between it and the
+    /// first read is missed (Tender spec 01, The API).
+    fn spawn(runtime: &Runtime, wallet: Arc<Wallet>, mut subscription: Subscription) -> Self {
         let refresh = Arc::new(Notify::new());
         let slot = Arc::new(BalanceSlot::default());
+        let waker_refresh = Arc::clone(&refresh);
+        // Must not capture `wallet`: `stop_wallet`'s `try_unwrap` relies on `task` alone holding it.
+        let waker = runtime.spawn(async move {
+            loop {
+                match subscription.next().await {
+                    Next::Ended => return,
+                    Next::Event(event) => {
+                        if let Some(wake) = wake(&event) {
+                            log::info!("balance read woken by {wake}");
+                            waker_refresh.notify_one();
+                        }
+                    }
+                    Next::Lagged(missed) => {
+                        log::info!("balance read woken by lagged {missed}");
+                        waker_refresh.notify_one();
+                    }
+                }
+            }
+        });
         let task_refresh = Arc::clone(&refresh);
         let task_slot = Arc::clone(&slot);
         let task = runtime.spawn(async move {
@@ -310,6 +368,7 @@ impl BalanceReader {
             refresh,
             slot,
             task,
+            waker,
         }
     }
 
@@ -345,7 +404,9 @@ impl BalanceReader {
 
 fn stop_wallet(runtime: &Runtime, reader: BalanceReader, wallet: Arc<Wallet>) {
     reader.task.abort();
+    reader.waker.abort();
     let _ = runtime.block_on(reader.task);
+    let _ = runtime.block_on(reader.waker);
     match Arc::try_unwrap(wallet) {
         Ok(wallet) => {
             if let Err(error) = runtime.block_on(wallet.stop()) {
@@ -486,7 +547,8 @@ pub fn run(
     );
 
     let wallet = Arc::new(wallet);
-    let reader = BalanceReader::spawn(&runtime, Arc::clone(&wallet));
+    let subscription = wallet.subscribe();
+    let reader = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
     let starting = match wait_for_initial_balance(&wallet, &reader, &halted) {
         Ok(starting) => starting,
         Err(reason) => {
