@@ -303,6 +303,15 @@ struct BalanceSlot {
     value: Mutex<Option<Result<BalanceReading, BalanceError>>>,
 }
 
+impl BalanceSlot {
+    fn take(&self) -> Option<Result<BalanceReading, BalanceError>> {
+        self.value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
 struct BalanceReader {
     refresh: Arc<Notify>,
     slot: Arc<BalanceSlot>,
@@ -311,6 +320,7 @@ struct BalanceReader {
 /// Every task on the runtime that holds the wallet or wakes one that does.
 struct WalletTasks {
     reader: JoinHandle<()>,
+    slot: Arc<BalanceSlot>,
     waker: JoinHandle<()>,
 }
 
@@ -372,15 +382,16 @@ impl BalanceReader {
                 let _ = tokio::time::timeout(BALANCE_BACKSTOP, task_refresh.notified()).await;
             }
         });
-        (Self { refresh, slot }, WalletTasks { reader, waker })
+        let tasks = WalletTasks {
+            reader,
+            slot: Arc::clone(&slot),
+            waker,
+        };
+        (Self { refresh, slot }, tasks)
     }
 
     fn take(&self) -> Option<Result<BalanceReading, BalanceError>> {
-        self.slot
-            .value
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.slot.take()
     }
 
     fn trigger(&self) {
@@ -405,11 +416,25 @@ impl BalanceReader {
     }
 }
 
-fn stop_wallet(runtime: &Runtime, WalletTasks { reader, waker }: WalletTasks, wallet: Arc<Wallet>) {
+fn stop_wallet(
+    runtime: &Runtime,
+    WalletTasks {
+        reader,
+        slot,
+        waker,
+    }: WalletTasks,
+    wallet: Arc<Wallet>,
+) {
     reader.abort();
     waker.abort();
     let _ = runtime.block_on(reader);
     let _ = runtime.block_on(waker);
+    if let Some(Err(error)) = slot.take() {
+        log::warn!(
+            "reading the balance from VSS as the node stops: {}",
+            chain(&error)
+        );
+    }
     match Arc::try_unwrap(wallet) {
         Ok(wallet) => {
             if let Err(error) = runtime.block_on(wallet.stop()) {

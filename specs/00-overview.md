@@ -292,7 +292,9 @@ with that cause, then stops the wallet cleanly (`Wallet::stop()`).
 
 If the first balance read fails (once `VssStore`'s retries run out) or a local
 `status()` read fails (runtime shut down), the firmware halts with that cause,
-then stops the wallet cleanly (`Wallet::stop()`).
+then stops the wallet cleanly (`Wallet::stop()`). A balance read that fails
+and that the firmware has not taken when the node stops is logged once the
+reader has stopped.
 
 A running node halts in one order. The halt shows at once, reported once,
 and from then on main answers every request from the screen as halted, so
