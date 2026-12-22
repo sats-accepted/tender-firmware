@@ -66,8 +66,7 @@ const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
 const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
-/// What still runs on the runtime once the wallet has stopped gets this long, then is left
-/// running (spec 00, Failure Modes).
+/// How long dropping the runtime waits for its blocking work (spec 00, Failure Modes).
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]

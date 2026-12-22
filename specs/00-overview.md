@@ -302,15 +302,37 @@ between Tender's two writes leaves an open record without its invoice,
 which Tender removes at its next start, and an invoice never returned is
 never shown on the screen, though ldk-node has already logged it on the
 board's console (spec 01). The node then stops every task holding
-the wallet, stops the wallet (`Wallet::stop`), and drops its runtime,
-leaving at most 10 s for what is still running on it. Work that outlives
-that, a host name's lookup or Tender's detached half of an invoice, is left
-running and logged. From the halt to the node stopped takes at most 70 s
-beyond `Wallet::stop`, which is not bounded: Tender first lets its event
-loop finish the event it is on, VSS writes included, and ldk-node then
-waits without a limit for its cancellable tasks to wind down, then up to
-5 s for each other background task in turn and up to 30 s for LDK's
-background processor, its final writes included.
+the wallet, stops the wallet (`Wallet::stop`), and drops its runtime.
+tokio drops a task still spawned on it at the task's next yield, so
+Tender's detached half of an invoice is dropped, and gives what runs on
+its blocking threads at most 10 s (Evidence). A host name's lookup that
+outlives that is left running and logged. An invoice creation that
+outlives it while waiting on a tokio timer panics, as tokio panics a
+timer polled once its driver has shut down, and the panic resets the
+board (Evidence; inferred). Stopping the tasks and the wallet can wait
+for a blocking thread: Tender acknowledges each event with ldk-node's
+synchronous `event_handled`, whose `block_on` hands the node's one worker
+to a blocking thread, and `Wallet::stop` runs ldk-node's stop on one
+(Evidence). While lookups hold all four, the hand-off and the stop queue
+behind them in order, behind lookups queued earlier too, which a dropped
+request does not take off the queue. The wait then lasts until
+`event_handled` returns or enough threads free, each lookup within
+lwIP's give-up (below; inferred). From the halt to the node stopped takes
+at most 70 s beyond `Wallet::stop` and that wait. `Wallet::stop` is not
+bounded: Tender first lets its event loop finish the event it is on, VSS
+writes included, and ldk-node then waits without a limit for its
+cancellable tasks to wind down, then up to 5 s for each other background
+task in turn and up to 30 s for LDK's background processor, its final
+writes included. Tender's loop runs until `Wallet::stop` tells it to
+stop, so a Tender write that fails after the firmware's last read of
+`events_ended()`, on an event or on an invoice's expiry, ends the loop
+unseen: `Wallet::stop` does not return it, and the firmware neither
+shows nor logs it, though ldk-node logs a failure to mark an event
+handled. An event not marked handled replays at the next start
+(Evidence). The 10 s is timed with std's `Condvar` timed waits, which
+ESP-IDF measures on the board's wall clock, so a backward SNTP correction
+made as one of them begins lengthens it by the correction (Evidence;
+inferred).
 
 A node started on state older than a channel's latest learns it from an honest
 peer as they reconnect: the peer's `channel_reestablish` carries a revocation
@@ -341,8 +363,12 @@ arrive, a long script history on a slow link among them, fails however honest
 the server. Both clients run as tasks on the node's tokio runtime, so a
 timeout drops its request, connection and all, with one exception: a host
 name's lookup runs on one of tokio's four blocking threads, and a dropped
-request leaves it running until it returns, bounded by no timeout. Lookups
-stuck that way can fill the pool, and a `block_on` on the node's worker then
+request leaves it running until it returns, bounded by no timeout of the
+client's: lwIP's resolver gives a lookup up after four tries a server,
+about 7 s a server, over at most three servers, and twice that for a
+server that answers the IPv4 query with an error and the IPv6 one not at
+all (Evidence; computed from the code, not yet run on the board).
+Lookups stuck that way can fill the pool, and a `block_on` on the node's worker then
 waits behind them, stalling the node (Evidence; inferred from the code, not
 measured). A failed request's error keeps at most 512 B of the response's
 body, which ldk-node logs for the on-chain wallet's client. Once the node
@@ -372,9 +398,11 @@ the C6, at most 30 s for the clock, and `VssStore`'s first request to VSS
 Esplora server that accepts and then stalls takes about 10 s after the build,
 and one that answers each request just inside its deadline at most about 40 s,
 the fee update's timeout and the Lightning wallet sync's (inferred from the
-timeouts above). A host name's lookup that never returns does not hold the
-halt: a request's deadline drops the request and leaves its lookup on a
-blocking thread, which the halt leaves running after 10 s (inferred).
+timeouts above). A host name's lookup still running at its request's
+deadline does not hold the halt, which shows at once: the deadline drops
+the request and leaves its lookup on a blocking thread, which the halt
+leaves running after 10 s, though while such lookups hold every blocking
+thread the node's stop waits for threads to free (above; inferred).
 The node's
 build makes several requests in turn, so a VSS that stops answering partway
 through can outlast the deadline, and so can a slow build followed by a
@@ -1296,6 +1324,67 @@ rejoined without a restart.
   `src/runtime.rs:169-179`, `:316-324`; bitreq 0.3.8 `src/connection.rs:331`;
   hyper-util 0.1.22 `src/client/legacy/connect/dns.rs:122`; tokio 1.54.1
   `src/net/addr.rs:182`, `src/runtime/runtime.rs:466`.
+- lwIP's lookup waits on a semaphore with no timeout of its own until the
+  resolver calls back. The resolver sends to a server 4 times
+  (`DNS_MAX_RETRIES`), 1, 1 and 2 s apart on its 1 s timer, and 3 s after
+  the last moves to the next server it has an address for, or calls back
+  with an error. ESP-IDF keeps at most `CONFIG_LWIP_DNS_MAX_SERVERS`
+  servers, 3 by default, which emlit's sdkconfig leaves. std's
+  `getaddrinfo` asks for any family, which lwIP takes as IPv4 then IPv6,
+  and an error answer to the IPv4 query starts the IPv6 one afresh; IPv6
+  is on by default and emlit's sdkconfig leaves it. Checked 2026-12-22:
+  ESP-IDF v5.5.6 `components/lwip/lwip/src/api/api_lib.c:1374`,
+  `components/lwip/lwip/src/api/tcpip.c:461`,
+  `components/lwip/port/freertos/sys_arch.c:163-165`,
+  `components/lwip/lwip/src/api/netdb.c:482-483`, `:495`,
+  `components/lwip/lwip/src/core/dns.c:1164-1169`, `:1182-1210`,
+  `:1481-1494`, `components/lwip/lwip/src/include/lwip/opt.h:1171`,
+  `components/lwip/lwip/src/include/lwip/dns.h:54`,
+  `components/lwip/port/include/lwipopts.h:493`, `components/lwip/Kconfig`
+  (`LWIP_DNS_MAX_SERVERS`, `LWIP_IPV6`).
+- ldk-node's synchronous `event_handled` runs the queue's async one under
+  `Runtime::block_on`, which is `block_in_place`, and logs its failure.
+  `block_in_place` hands the worker's core to a new blocking thread, and
+  the blocking pool holds at most `max_blocking_threads` plus the workers,
+  5 for emlit, queuing work past that first in, first out. Tender's
+  `Wallet::stop` runs ldk-node's stop with `spawn_blocking`. A dropped
+  `tokio::net::lookup_host` drops its `JoinHandle`, which leaves its
+  closure queued or running. Checked 2026-12-22: ldk-node 1567da0
+  `src/lib.rs:1188-1197`, `src/runtime.rs:169-180`; tokio 1.54.1
+  `src/runtime/scheduler/multi_thread/worker.rs:474-506`,
+  `src/runtime/builder.rs:2195`, `src/runtime/blocking/pool.rs:119`,
+  `:471-474`, `:624`, `:657`, `src/net/addr.rs:182`; Tender 7fdd484
+  `crates/node/src/lib.rs:766-768`.
+- Shutting a tokio runtime down drops a task spawned on it at its next
+  yield, and leaves a `spawn_blocking` function running until it returns;
+  `shutdown_timeout` stops waiting for those at its timeout. It shuts the
+  time driver down first, firing every timer, and a timer polled after
+  that panics. ldk-node creates an invoice under `block_on`, and asks the
+  LSP under `tokio::time::timeout`. The firmware aborts on a panic.
+  Checked 2026-12-22: tokio 1.54.1 `src/runtime/runtime.rs:35-50`,
+  `:457-461`, `src/runtime/time/mod.rs:189-208`,
+  `src/runtime/time/entry.rs:530-538`; ldk-node 1567da0
+  `src/payment/bolt11.rs:125`, `src/liquidity/mod.rs:53`, `:576`;
+  `justfile:9`.
+- Tender's event loop takes its stop only between events, so an event
+  being recorded or marked handled runs to its end, and an error there
+  ends the loop as `End::Failed` in a `OnceLock`. Each pass first expires
+  overdue invoices, and an error there ends the loop the same way.
+  `Events::end` returns `()`, and `Wallet::stop` returns only its
+  shutdown's and the node's errors. ldk-node pops an event only after the
+  queue without it is persisted, so an event not marked handled replays
+  on the next start, as Tender's comment says. Checked 2026-12-22: Tender
+  7fdd484 `crates/node/src/wait.rs:455-463`, `:753-772`, `:795-797`,
+  `:804-815`, `crates/node/src/lib.rs:762-787`; ldk-node 1567da0
+  `src/event.rs:965-968`, `:974-992`, `:1010-1018`.
+- std's `Condvar` timed waits on ESP-IDF measure their deadline on
+  `CLOCK_REALTIME`, as `pthread_condattr_setclock` is unsupported there,
+  and ESP-IDF's `pthread_cond_timedwait` turns the deadline into ticks
+  against `gettimeofday`. tokio's `shutdown_timeout` parks in such waits
+  against its own `Instant`. Checked 2026-12-22: std of nightly 2026-10-19
+  `library/std/src/sys/pal/unix/sync/condvar.rs:195-206`; ESP-IDF v5.5.6
+  `components/pthread/pthread_cond_var.c:116-142`; tokio 1.54.1
+  `src/runtime/context/blocking.rs:87-101`, `src/runtime/park.rs:231`.
 - Tender configures ldk-node's `EsploraSyncConfig` in `tender-node`
   (`crates/node/src/lib.rs:211-238`) with floors enforced in
   `crates/node/src/settings.rs:229-381`, and the firmware supplies its limits
