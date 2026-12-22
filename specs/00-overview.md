@@ -293,6 +293,23 @@ If the first balance read fails (once `VssStore`'s retries run out) or a local
 `status()` read fails (runtime shut down), the firmware stops the wallet
 cleanly (`Wallet::stop()`) and halts with that cause.
 
+A running node halts in one order. The halt shows at once, reported once,
+and from then on main answers every request from the screen as halted, so
+none reaches the node. The node then waits for an invoice it is making, for
+at most 60 s; past that it abandons it and logs so. An invoice abandoned
+between Tender's two writes leaves an open record without its invoice,
+which Tender removes at its next start, and an invoice never returned is
+never shown, so no payer holds it. The node then stops every task holding
+the wallet, stops the wallet (`Wallet::stop`), and drops its runtime,
+leaving at most 10 s for what is still running on it. Work that outlives
+that, a host name's lookup or Tender's detached half of an invoice, is left
+running and logged. From the halt to the node stopped takes at most 70 s
+beyond `Wallet::stop`, which is not bounded: Tender first lets its event
+loop finish the event it is on, VSS writes included, and ldk-node then
+waits without a limit for its cancellable tasks to wind down, then up to
+5 s for each other background task in turn and up to 30 s for LDK's
+background processor, its final writes included.
+
 A node started on state older than a channel's latest learns it from an honest
 peer as they reconnect: the peer's `channel_reestablish` carries a revocation
 secret that proves the node's state old, and LDK logs that it has fallen behind
@@ -553,6 +570,27 @@ rejoined without a restart.
   `src/private/waitable.rs:87`; esp_hosted 1.4.7
   `host/drivers/rpc/wrap/rpc_wrap.c:58` and
   `host/drivers/rpc/core/rpc_core.c:782`.
+- ldk-node's `stop` waits with no timeout for its cancellable background
+  tasks once it has cancelled them, waits up to
+  `BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS` = 5 for each next background task
+  to finish, and up to `LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS` = 30 for
+  LDK's background processor, its final persists inside that wait. Tender's
+  `Wallet::stop` ends its event loop, awaiting the loop's current event,
+  before it stops the node, and does not wait for the detached task behind
+  a `receive`. tokio's runtime, dropped,
+  "blocks until all spawned work has been stopped. This can take an
+  indefinite amount of time"; `shutdown_timeout` leaks the work still
+  running when it expires. An LSPS2 receive first waits on its connections
+  to the LSP, whose host name's lookup has no timeout. Tender's start-up
+  repair removes an open-invoice record with no invoice record beside it,
+  logging nothing. Checked 2026-12-22: ldk-node 1567da0 `src/runtime.rs`
+  (`abort_cancellable_background_tasks`, `wait_on_background_tasks`,
+  `wait_on_background_processor_task`), `src/config.rs`,
+  `src/liquidity/client/lsps2/mod.rs`, `src/connection.rs`; Tender 7fdd484
+  `crates/node/src/lib.rs` (`Wallet::stop`), `crates/node/src/wait.rs`
+  (`end`), `crates/node/src/receive.rs`,
+  `crates/node/src/invoices.rs` (`repair_open_invoices_with`); tokio
+  1.54.1 `src/runtime/runtime.rs`.
 - A flash write, an NVS one among them, turns the caches off, and ESP-IDF first
   asserts that the calling task's stack is in internal DRAM, so a thread with
   its stack in PSRAM, as the node's, cannot write NVS. A draft that cleared the
