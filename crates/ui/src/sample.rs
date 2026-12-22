@@ -76,19 +76,19 @@ pub fn samples() -> Vec<Sample> {
         "status-never-synced",
         status(Readings {
             peers: 0,
+            pending: None,
             spendable: Sats(0),
             synced: None,
-            total: Sats(0),
         }),
     );
-    // The whole supply, as the widest balance the screen must fit.
+    // The whole supply, as the widest balance and pending amount the screen must fit.
     push(
         "status-supply",
         status(Readings {
             peers: 12,
+            pending: Some(Sats(2_100_000_000_000_000)),
             spendable: Sats(2_100_000_000_000_000),
             synced: Some(ago(1_440)),
-            total: Sats(2_100_000_000_000_000),
         }),
     );
     push("status-halted", halted());
@@ -395,9 +395,9 @@ fn ago(minutes: u64) -> Time {
 pub fn running() -> Readings {
     Readings {
         peers: 2,
+        pending: Some(Sats(9_567)),
         spendable: Sats(25_000),
         synced: Some(ago(3)),
-        total: Sats(1_234_567),
     }
 }
 

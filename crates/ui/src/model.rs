@@ -223,9 +223,9 @@ impl Model {
                     readings:
                         Readings {
                             peers: left_peers,
+                            pending: left_pending,
                             spendable: left_spendable,
                             synced: _,
-                            total: left_total,
                         },
                     screen: Screen::Status(_),
                 },
@@ -234,17 +234,17 @@ impl Model {
                     readings:
                         Readings {
                             peers: right_peers,
+                            pending: right_pending,
                             spendable: right_spendable,
                             synced: _,
-                            total: right_total,
                         },
                     screen: Screen::Status(_),
                 },
             ) => {
                 left_age == right_age
                     && left_peers == right_peers
+                    && left_pending == right_pending
                     && left_spendable == right_spendable
-                    && left_total == right_total
             }
             (left, right) => left == right,
         }
@@ -781,9 +781,9 @@ mod tests {
     fn readings(synced: Option<Time>) -> Readings {
         Readings {
             peers: 1,
+            pending: None,
             spendable: Sats(0),
             synced,
-            total: Sats(0),
         }
     }
 
@@ -1062,9 +1062,9 @@ mod tests {
         let later = at(120);
         let updated = Readings {
             peers: 9,
+            pending: Some(Sats(23_457)),
             spendable: Sats(99_999),
             synced: Some(later),
-            total: Sats(123_456),
         };
 
         for base in [receive.clone(), setup_hand.clone()] {
@@ -1104,5 +1104,22 @@ mod tests {
         assert!(!status_base.same_shown(&status_ticked));
         let status_reported = status_base.clone().reported(Report::Running(updated), NOW);
         assert!(!status_base.same_shown(&status_reported));
+    }
+
+    #[test]
+    fn readings_differing_only_in_pending_are_not_shown_the_same() {
+        let base = status();
+        let pending = |pending| {
+            base.clone().reported(
+                Report::Running(Readings {
+                    pending,
+                    ..crate::sample::running()
+                }),
+                NOW,
+            )
+        };
+        let [none, zero, some] = [None, Some(Sats(0)), Some(Sats(1))].map(pending);
+        assert!(!none.same_shown(&zero) && !zero.same_shown(&some) && !none.same_shown(&some));
+        assert!(some.same_shown(&pending(Some(Sats(1)))));
     }
 }

@@ -135,15 +135,15 @@ fn answer() -> BoxedStrategy<Answer> {
 fn report() -> BoxedStrategy<Report> {
     let readings = (
         any::<usize>(),
+        prop::option::of(any::<u64>()),
         any::<u64>(),
         prop::option::of(time()),
-        any::<u64>(),
     )
-        .prop_map(|(peers, spendable, synced, total)| Readings {
+        .prop_map(|(peers, pending, spendable, synced)| Readings {
             peers,
+            pending: pending.map(Sats),
             spendable: Sats(spendable),
             synced,
-            total: Sats(total),
         });
     let password = prop_oneof!["[ -~]{8,63}", "[0-9a-f]{64}"]
         .prop_filter_map("a password", |text| text.parse::<Password>().ok());

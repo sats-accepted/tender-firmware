@@ -1,7 +1,7 @@
 //! Spec 01, the iteration loop: a fake node for the UI-only image. A pure function of the time
 //! since boot and the UI's requests, giving the reports and answers the node would, with the
-//! node's measured delays and ldk-node's balance rules, but a shorter sync interval (spec 01,
-//! Evidence).
+//! node's measured delays and that section's simplified balance model, on a shorter sync interval
+//! (spec 01, Evidence).
 
 use core::time::Duration;
 
@@ -338,29 +338,27 @@ impl Fake {
         let Some(since) = running.checked_sub(FIRST_SYNC) else {
             return Readings {
                 peers: 0,
+                pending: None,
                 spendable: Sats(0),
                 synced: None,
-                total: Sats(0),
             };
         };
         let syncs = since.as_nanos() / SYNC_INTERVAL.as_nanos();
         let synced =
             started + FIRST_SYNC + SYNC_INTERVAL * u32::try_from(syncs).unwrap_or(u32::MAX);
         let seen = |after: Duration| self.handed.is_some_and(|handed| synced >= handed + after);
-        let with = |held: Sats, paid: bool| {
-            if paid {
-                Sats(held.0.saturating_add(PAYMENT.0))
-            } else {
-                held
-            }
-        };
+        let confirmed = seen(PAID + CONFIRMED);
         Readings {
             peers: PEERS,
-            // ldk-node counts a payment from another wallet in the total while unconfirmed,
-            // and in spendable only once confirmed (spec 01, Evidence).
-            spendable: with(HELD, seen(PAID + CONFIRMED)),
+            // Tender counts an unconfirmed payment as pending (spec 01, Evidence); the fake skips
+            // the splice-in and counts it spendable once confirmed.
+            pending: (seen(PAID) && !confirmed).then_some(PAYMENT),
+            spendable: if confirmed {
+                Sats(HELD.0.saturating_add(PAYMENT.0))
+            } else {
+                HELD
+            },
             synced: Some(Time(self.boot.0 + synced)),
-            total: with(HELD, seen(PAID)),
         }
     }
 }
@@ -420,9 +418,9 @@ mod tests {
                 Report::Starting(Step::Node),
                 Report::Running(Readings {
                     peers: 0,
+                    pending: None,
                     spendable: Sats(0),
                     synced: None,
-                    total: Sats(0),
                 }),
             ]
         );
@@ -461,22 +459,22 @@ mod tests {
     }
 
     #[test]
-    fn the_payment_shows_in_the_total_then_in_spendable_once_confirmed() {
+    fn the_payment_shows_as_pending_then_in_the_balance_once_confirmed() {
         let asked = STARTED + FIRST_SYNC;
         let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
             .asked(&Request::Address, asked)
             .at(asked + NEW_ADDRESS);
         let balances = |syncs: u32| {
             running(&fake, asked + SYNC_INTERVAL * syncs)
-                .map(|readings| (readings.total, readings.spendable))
+                .map(|readings| (readings.pending, readings.spendable))
         };
-        assert_eq!(balances(0), Some((HELD, HELD)));
-        assert_eq!(balances(1), Some((Sats(40_000), HELD)));
-        assert_eq!(balances(2), Some((Sats(40_000), Sats(40_000))));
+        assert_eq!(balances(0), Some((None, HELD)));
+        assert_eq!(balances(1), Some((Some(PAYMENT), HELD)));
+        assert_eq!(balances(2), Some((None, Sats(40_000))));
     }
 
     #[test]
-    fn the_payment_shows_in_the_total_within_15_s_and_in_spendable_within_25_s() {
+    fn the_payment_shows_within_15_s_and_in_the_balance_within_25_s() {
         let first = STARTED + FIRST_SYNC;
         assert!((0..100).all(|offset| {
             let asked = first + SYNC_INTERVAL / 100 * offset;
@@ -486,9 +484,25 @@ mod tests {
                 .at(shown);
             let paid = Some(Sats(HELD.0 + PAYMENT.0));
             let after = |seconds| running(&fake, shown + Duration::from_secs(seconds));
-            after(15).map(|readings| readings.total) == paid
-                && after(25).map(|readings| readings.spendable) == paid
+            after(15).is_some_and(|readings| {
+                readings.pending == Some(PAYMENT) || Some(readings.spendable) == paid
+            }) && after(25).map(|readings| readings.spendable) == paid
         }));
+    }
+
+    #[test]
+    fn the_payment_confirms_by_15_s_only_when_a_sync_lands_then() {
+        let first = STARTED + FIRST_SYNC;
+        let at_15_s = |offset| {
+            let shown = first + offset + NEW_ADDRESS;
+            let (fake, _, _) = Fake::new(Scenario::Boot, BOOT)
+                .asked(&Request::Address, first + offset)
+                .at(shown);
+            running(&fake, shown + Duration::from_secs(15))
+                .map(|readings| (readings.pending, readings.spendable))
+        };
+        assert_eq!(at_15_s(ms(4_730)), Some((None, Sats(40_000))));
+        assert_eq!(at_15_s(ms(4_731)), Some((Some(PAYMENT), HELD)));
     }
 
     #[test]
@@ -501,7 +515,7 @@ mod tests {
                 .at(asked + NEW_ADDRESS);
             (1..4).any(|syncs| {
                 running(&fake, first + SYNC_INTERVAL * syncs)
-                    .is_some_and(|readings| readings.total != readings.spendable)
+                    .is_some_and(|readings| readings.pending == Some(PAYMENT))
             })
         }));
     }
@@ -543,8 +557,8 @@ mod tests {
         );
         let paid = ms(40000) + VSS_DOWN + PAID + CONFIRMED + SYNC_INTERVAL;
         assert_eq!(
-            running(&fake, paid).map(|readings| readings.total),
-            Some(HELD)
+            running(&fake, paid).map(|readings| (readings.pending, readings.spendable)),
+            Some((None, HELD))
         );
     }
 

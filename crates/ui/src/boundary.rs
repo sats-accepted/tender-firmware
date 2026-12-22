@@ -54,10 +54,11 @@ pub struct Filled {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Readings {
     pub peers: usize,
+    /// On its way and never added to `spendable`, `None` only at zero millisatoshis.
+    pub pending: Option<Sats>,
     pub spendable: Sats,
     /// When the on-chain wallet last synced, if it ever has.
     pub synced: Option<Time>,
-    pub total: Sats,
 }
 
 /// What the UI asks the backer for.

@@ -36,7 +36,7 @@ pub(crate) const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, i32::midpo
 /// The balance and the lines under it.
 fn figures(readings: &Readings, age: Synced, frame: &mut Frame) {
     text("Balance", BODY_FONT, MUTED, BODY + 48, frame);
-    let font = figure(&readings.total.to_string(), TEXT, BALANCE_TOP, frame);
+    let font = figure(&readings.spendable.to_string(), TEXT, BALANCE_TOP, frame);
     details(readings, age)
         .iter()
         .zip(detail_rows(font))
@@ -55,12 +55,13 @@ fn detail_rows(font: &MonoFont<'_>) -> impl Iterator<Item = i32> {
 }
 
 /// The lines under the balance.
-fn details(readings: &Readings, age: Synced) -> [String; 3] {
-    [
-        format!("spendable {}", readings.spendable),
-        format!("peers {}", readings.peers),
-        age.to_string(),
-    ]
+fn details(readings: &Readings, age: Synced) -> Vec<String> {
+    readings
+        .pending
+        .map(|pending| format!("pending {pending}"))
+        .into_iter()
+        .chain([format!("peers {}", readings.peers), age.to_string()])
+        .collect()
 }
 
 #[cfg(test)]
@@ -76,9 +77,9 @@ mod tests {
     fn every_detail_fits_at_the_largest_values() {
         let readings = Readings {
             peers: usize::MAX,
+            pending: Some(Sats(u64::MAX)),
             spendable: Sats(u64::MAX),
             synced: None,
-            total: Sats(u64::MAX),
         };
         let oldest = Synced::Ago { minutes: u64::MAX };
         assert!(details(&readings, oldest).iter().all(|line| {
@@ -90,9 +91,9 @@ mod tests {
     fn the_figures_end_above_the_receive_button() {
         let readings = Readings {
             peers: 0,
+            pending: Some(Sats(0)),
             spendable: Sats(0),
             synced: None,
-            total: Sats(0),
         };
         let lines = details(&readings, Synced::Never).len();
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
@@ -130,10 +131,51 @@ mod tests {
 
     #[test]
     fn the_balance_fits_at_the_largest_value() {
-        let total = Sats(u64::MAX).to_string();
+        let balance = Sats(u64::MAX).to_string();
         assert!(
-            total.chars().count()
-                <= columns(fitting(&total, LINE, &FIGURE_FONTS, FIGURE_FALLBACK), LINE)
+            balance.chars().count()
+                <= columns(
+                    fitting(&balance, LINE, &FIGURE_FONTS, FIGURE_FALLBACK),
+                    LINE
+                )
+        );
+    }
+
+    #[test]
+    fn the_pending_line_shows_exactly_when_pending_is_some() {
+        let first = |pending| {
+            let readings = Readings {
+                peers: 1,
+                pending,
+                spendable: Sats(0),
+                synced: None,
+            };
+            details(&readings, Synced::Never).swap_remove(0)
+        };
+        assert_eq!(
+            [None, Some(Sats(0)), Some(Sats(40_000))].map(first),
+            ["peers 1", "pending 0 sat", "pending 40,000 sat"]
+        );
+    }
+
+    #[test]
+    fn the_pending_amount_changes_no_pixel_of_the_figure() {
+        let drawn = |pending| {
+            let readings = Readings {
+                peers: 1,
+                pending,
+                spendable: Sats(0),
+                synced: None,
+            };
+            let mut frame = Frame::new();
+            running(&readings, Synced::Never, &mut frame);
+            frame
+        };
+        let first_detail = detail_rows(FIGURE_FONTS[0]).next();
+        assert!(
+            drawn(Some(Sats(40_000)))
+                .changed(&drawn(None))
+                .is_some_and(|region| Some(i32::from(region.top())) >= first_detail)
         );
     }
 }

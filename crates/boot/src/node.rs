@@ -18,11 +18,13 @@ impl BalanceMsat {
         Sats(self.spendable.0 / MSAT_PER_SAT)
     }
 
-    /// Combined spendable and pending balance truncated to whole satoshis without overflowing `u64`.
-    pub const fn total_sats(self) -> Sats {
-        let carry =
-            ((self.spendable.0 % MSAT_PER_SAT) + (self.pending.0 % MSAT_PER_SAT)) / MSAT_PER_SAT;
-        Sats(self.spendable.0 / MSAT_PER_SAT + self.pending.0 / MSAT_PER_SAT + carry)
+    /// Pending balance truncated to whole satoshis, `None` only at zero millisatoshis.
+    pub const fn pending_sats(self) -> Option<Sats> {
+        if self.pending.0 == 0 {
+            None
+        } else {
+            Some(Sats(self.pending.0 / MSAT_PER_SAT))
+        }
     }
 }
 
@@ -175,9 +177,9 @@ impl Running {
 fn build_readings(balance: BalanceMsat, status: StatusSample) -> Readings {
     Readings {
         peers: usize::from(status.lsp_connected),
+        pending: balance.pending_sats(),
         spendable: balance.spendable_sats(),
         synced: status.synced_onchain,
-        total: balance.total_sats(),
     }
 }
 
@@ -218,23 +220,38 @@ mod tests {
     }
 
     #[test]
-    fn balance_conversion_carries_fractional_msat_without_overflow() {
-        let carry = BalanceMsat {
+    fn pending_sats_is_none_only_at_zero_msat() {
+        let pending = |msat| {
+            BalanceMsat {
+                pending: Msat(msat),
+                spendable: Msat(0),
+            }
+            .pending_sats()
+        };
+        assert_eq!(
+            [0, 1, 999, 1_000, u64::MAX].map(pending),
+            [
+                None,
+                Some(Sats(0)),
+                Some(Sats(0)),
+                Some(Sats(1)),
+                Some(Sats(18_446_744_073_709_551)),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_figure_is_spendable_and_never_adds_pending() {
+        let figures = |balance| {
+            let (_, readings) = running(balance, status(true, None));
+            (readings.spendable, readings.pending)
+        };
+        assert_eq!(figures(PENDING_40K), (Sats(0), Some(Sats(40_000))));
+        let fractions = BalanceMsat {
             pending: Msat(1),
             spendable: Msat(999),
         };
-        assert_eq!(carry.spendable_sats(), Sats(0));
-        assert_eq!(carry.total_sats(), Sats(1));
-
-        assert_eq!(PENDING_40K.spendable_sats(), Sats(0));
-        assert_eq!(PENDING_40K.total_sats(), Sats(40_000));
-
-        let max = BalanceMsat {
-            pending: Msat(u64::MAX),
-            spendable: Msat(u64::MAX),
-        };
-        assert_eq!(max.spendable_sats(), Sats(18_446_744_073_709_551));
-        assert_eq!(max.total_sats(), Sats(36_893_488_147_419_103));
+        assert_eq!(figures(fractions), (Sats(0), Some(Sats(0))));
     }
 
     #[test]
@@ -261,9 +278,9 @@ mod tests {
             initial,
             Readings {
                 peers: 0,
+                pending: Some(Sats(40_000)),
                 spendable: Sats(0),
                 synced: None,
-                total: Sats(40_000),
             }
         );
 
@@ -274,9 +291,9 @@ mod tests {
             Tick {
                 report: Some(Readings {
                     peers: 1,
+                    pending: Some(Sats(40_000)),
                     spendable: Sats(0),
                     synced: Some(Time(Duration::from_secs(100))),
-                    total: Sats(40_000),
                 }),
                 trigger_balance: true,
             }
@@ -293,9 +310,9 @@ mod tests {
             Tick {
                 report: Some(Readings {
                     peers: 1,
+                    pending: None,
                     spendable: Sats(50_000),
                     synced: Some(Time(Duration::from_secs(100))),
-                    total: Sats(50_000),
                 }),
                 trigger_balance: false,
             }
@@ -372,9 +389,9 @@ mod tests {
             none_sample.report,
             Some(Readings {
                 peers: 1,
+                pending: Some(Sats(40_000)),
                 spendable: Sats(0),
                 synced: None,
-                total: Sats(40_000),
             })
         );
 
@@ -384,9 +401,9 @@ mod tests {
             restored.report,
             Some(Readings {
                 peers: 1,
+                pending: Some(Sats(40_000)),
                 spendable: Sats(0),
                 synced: Some(Time(Duration::from_secs(100))),
-                total: Sats(40_000),
             })
         );
 
@@ -402,7 +419,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn balance_msat_matches_u128_division_for_all_inputs(
+        fn balance_msat_floors_to_sats_for_all_inputs(
             spendable in any::<u64>(),
             pending in any::<u64>(),
         ) {
@@ -410,10 +427,11 @@ mod tests {
                 pending: Msat(pending),
                 spendable: Msat(spendable),
             };
-            let expected_spendable = spendable / 1_000;
-            let expected_total = u64::try_from((u128::from(spendable) + u128::from(pending)) / 1_000);
-            prop_assert_eq!(balance.spendable_sats(), Sats(expected_spendable));
-            prop_assert_eq!(Ok(balance.total_sats().0), expected_total);
+            prop_assert_eq!(balance.spendable_sats(), Sats(spendable / 1_000));
+            prop_assert_eq!(
+                balance.pending_sats(),
+                (pending != 0).then_some(Sats(pending / 1_000))
+            );
         }
     }
 }
