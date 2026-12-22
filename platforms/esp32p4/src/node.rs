@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use emlit_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
 };
+use emlit_boot::pending::{PendingParts, PendingReason};
 use emlit_seed::Entropy;
 use emlit_ui::{Answer, Msat, NoAddress, Report, Time, chain};
 
@@ -21,9 +22,9 @@ use tender_node::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     BalanceError, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, LogSink, Lsp,
     MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
-    NetworkGraphCapacity, Settings, SettingsError, SocketAddressParseError, StartError,
-    StatusError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletStatus,
-    ldk_network,
+    NetworkGraphCapacity, PendingPart, Settings, SettingsError, SocketAddressParseError,
+    StartError, StatusError, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet,
+    WalletStatus, ldk_network,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -237,6 +238,20 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
     heap::log();
 }
 
+const fn pending_reason<Tx>(part: &PendingPart<Tx>) -> PendingReason {
+    match part {
+        PendingPart::BelowDust { .. } => PendingReason::BelowDust,
+        PendingPart::BelowFee { .. } => PendingReason::BelowFee,
+        PendingPart::FeeOverLimit { .. } => PendingReason::FeeOverLimit,
+        PendingPart::FeeOverShare { .. } => PendingReason::FeeOverShare,
+        PendingPart::IncomingPayment { .. } => PendingReason::IncomingPayment,
+        PendingPart::NoChannel { .. } => PendingReason::NoChannel,
+        PendingPart::Splicing { .. } => PendingReason::Splicing,
+        PendingPart::Unconfirmed { .. } => PendingReason::Unconfirmed,
+        PendingPart::Waiting { .. } => PendingReason::Waiting,
+    }
+}
+
 fn status_sample(status: &WalletStatus) -> StatusSample {
     StatusSample {
         lsp_connected: status.lsp_connected,
@@ -264,10 +279,22 @@ impl BalanceReader {
         let task_slot = Arc::clone(&slot);
         let task = runtime.spawn(async move {
             loop {
-                let read = wallet.balance().await.map(|report| BalanceReading {
-                    pending: Msat(report.balance.pending.0),
-                    spendable: Msat(report.balance.spendable.0),
-                    synced: report.synced_at.map(Time),
+                let read = wallet.balance().await.map(|report| {
+                    let parts: PendingParts = report
+                        .pending
+                        .iter()
+                        .map(|part| (pending_reason(part), Msat(part.amount().0)))
+                        .collect();
+                    log::info!(
+                        "balance read: pending {} in {} parts: {parts}",
+                        Msat(report.balance.pending.0),
+                        report.pending.len(),
+                    );
+                    BalanceReading {
+                        pending: Msat(report.balance.pending.0),
+                        spendable: Msat(report.balance.spendable.0),
+                        synced: report.synced_at.map(Time),
+                    }
                 });
                 *task_slot
                     .value

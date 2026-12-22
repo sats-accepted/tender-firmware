@@ -4,6 +4,7 @@
 use emlit_wifi::{Credentials, Proof, Setup, Stored};
 
 pub mod node;
+pub mod pending;
 
 /// Restarts in a row that a failing boot may take before it halts instead.
 pub const LIMIT: u8 = 3;
