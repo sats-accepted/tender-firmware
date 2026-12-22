@@ -5,14 +5,15 @@ use emlit_ui::{Msat, Readings, Sats, Time};
 
 const MSAT_PER_SAT: u64 = 1_000;
 
-/// Spendable and pending balances in millisatoshis.
+/// One balance read, in millisatoshis, with when its chain view last synced (Tender's `synced_at`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BalanceMsat {
+pub struct BalanceReading {
     pub pending: Msat,
     pub spendable: Msat,
+    pub synced: Option<Time>,
 }
 
-impl BalanceMsat {
+impl BalanceReading {
     /// Spendable balance truncated to whole satoshis.
     pub const fn spendable_sats(self) -> Sats {
         Sats(self.spendable.0 / MSAT_PER_SAT)
@@ -32,7 +33,7 @@ impl BalanceMsat {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BalanceRead {
     Failed,
-    Read(BalanceMsat),
+    Read(BalanceReading),
 }
 
 /// Local status snapshot read without hitting VSS.
@@ -80,7 +81,7 @@ impl AwaitingInitial {
     /// Accepts the first balance reading or halts with its error payload.
     pub fn on_initial_balance<E, B, S>(
         self,
-        result: Result<BalanceMsat, B>,
+        result: Result<BalanceReading, B>,
     ) -> Result<AwaitingStart, StopReason<E, B, S>> {
         match result {
             Err(error) => Err(StopReason::InitialBalanceFailed(error)),
@@ -92,7 +93,7 @@ impl AwaitingInitial {
 /// State after the first balance succeeded, waiting for the boot to accept the running node.
 #[derive(Debug, Eq, PartialEq)]
 pub struct AwaitingStart {
-    initial_balance: BalanceMsat,
+    initial_balance: BalanceReading,
 }
 
 impl AwaitingStart {
@@ -127,13 +128,13 @@ impl AwaitingStart {
 /// Active node state after the boot accepted the running node and initial report.
 #[derive(Debug, Eq, PartialEq)]
 pub struct Running {
-    balance: BalanceMsat,
+    balance: BalanceReading,
     onchain_sync: Option<Time>,
     reported: Readings,
 }
 
 impl Running {
-    pub const fn last_balance(&self) -> BalanceMsat {
+    pub const fn last_balance(&self) -> BalanceReading {
         self.balance
     }
 
@@ -174,12 +175,12 @@ impl Running {
     }
 }
 
-fn build_readings(balance: BalanceMsat, status: StatusSample) -> Readings {
+fn build_readings(balance: BalanceReading, status: StatusSample) -> Readings {
     Readings {
         peers: usize::from(status.lsp_connected),
         pending: balance.pending_sats(),
         spendable: balance.spendable_sats(),
-        synced: status.synced_onchain,
+        synced: balance.synced,
     }
 }
 
@@ -191,29 +192,42 @@ mod tests {
 
     use super::*;
 
-    const ZERO_BALANCE: BalanceMsat = BalanceMsat {
+    const ZERO_BALANCE: BalanceReading = BalanceReading {
         pending: Msat(0),
         spendable: Msat(0),
+        synced: None,
     };
-    const PENDING_40K: BalanceMsat = BalanceMsat {
+    const PENDING_40K: BalanceReading = BalanceReading {
         pending: Msat(40_000_000),
         spendable: Msat(0),
+        synced: None,
     };
+
+    const fn at(secs: u64) -> Time {
+        Time(Duration::from_secs(secs))
+    }
 
     fn status(lsp_connected: bool, secs: Option<u64>) -> StatusSample {
         StatusSample {
             lsp_connected,
-            synced_onchain: secs.map(|s| Time(Duration::from_secs(s))),
+            synced_onchain: secs.map(at),
         }
     }
 
-    fn awaiting_start(balance: BalanceMsat) -> AwaitingStart {
+    fn synced_at(balance: BalanceReading, secs: u64) -> BalanceReading {
+        BalanceReading {
+            synced: Some(at(secs)),
+            ..balance
+        }
+    }
+
+    fn awaiting_start(balance: BalanceReading) -> AwaitingStart {
         AwaitingInitial::new()
             .on_initial_balance::<&str, &str, &str>(Ok(balance))
             .expect("initial balance should succeed")
     }
 
-    fn running(balance: BalanceMsat, initial_status: StatusSample) -> (Running, Readings) {
+    fn running(balance: BalanceReading, initial_status: StatusSample) -> (Running, Readings) {
         awaiting_start(balance)
             .on_started::<&str, &str, &str>(true, initial_status)
             .expect("start should be accepted")
@@ -222,9 +236,9 @@ mod tests {
     #[test]
     fn pending_sats_is_none_only_at_zero_msat() {
         let pending = |msat| {
-            BalanceMsat {
+            BalanceReading {
                 pending: Msat(msat),
-                spendable: Msat(0),
+                ..ZERO_BALANCE
             }
             .pending_sats()
         };
@@ -247,9 +261,10 @@ mod tests {
             (readings.spendable, readings.pending)
         };
         assert_eq!(figures(PENDING_40K), (Sats(0), Some(Sats(40_000))));
-        let fractions = BalanceMsat {
+        let fractions = BalanceReading {
             pending: Msat(1),
             spendable: Msat(999),
+            synced: None,
         };
         assert_eq!(figures(fractions), (Sats(0), Some(Sats(0))));
     }
@@ -272,20 +287,21 @@ mod tests {
     }
 
     #[test]
-    fn running_balance_failure_keeps_last_balance_and_reports_status_changes() {
-        let (mut state, initial) = running(PENDING_40K, status(false, None));
+    fn a_failed_read_keeps_the_last_balance_and_its_sync_age() {
+        let first = synced_at(PENDING_40K, 60);
+        let (mut state, initial) = running(first, status(false, None));
         assert_eq!(
             initial,
             Readings {
                 peers: 0,
                 pending: Some(Sats(40_000)),
                 spendable: Sats(0),
-                synced: None,
+                synced: Some(at(60)),
             }
         );
 
         let tick = state.on_tick(status(true, Some(100)), Some(BalanceRead::Failed));
-        assert_eq!(state.last_balance(), PENDING_40K);
+        assert_eq!(state.last_balance(), first);
         assert_eq!(
             tick,
             Tick {
@@ -293,15 +309,16 @@ mod tests {
                     peers: 1,
                     pending: Some(Sats(40_000)),
                     spendable: Sats(0),
-                    synced: Some(Time(Duration::from_secs(100))),
+                    synced: Some(at(60)),
                 }),
                 trigger_balance: true,
             }
         );
 
-        let updated = BalanceMsat {
+        let updated = BalanceReading {
             pending: Msat(0),
             spendable: Msat(50_000_000),
+            synced: Some(at(100)),
         };
         let tick = state.on_tick(status(true, Some(100)), Some(BalanceRead::Read(updated)));
         assert_eq!(state.last_balance(), updated);
@@ -312,10 +329,44 @@ mod tests {
                     peers: 1,
                     pending: None,
                     spendable: Sats(50_000),
-                    synced: Some(Time(Duration::from_secs(100))),
+                    synced: Some(at(100)),
                 }),
                 trigger_balance: false,
             }
+        );
+    }
+
+    #[test]
+    fn the_sync_age_comes_from_the_balance_read_not_the_status() {
+        assert!([None, Some(at(40))].into_iter().all(|synced| {
+            let balance = BalanceReading {
+                synced,
+                ..PENDING_40K
+            };
+            let (mut state, initial) = running(balance, status(true, Some(90)));
+            initial.synced == synced
+                && state.on_tick(status(true, None), None).report.is_none()
+                && state.on_tick(status(true, Some(90)), None).report.is_none()
+        }));
+    }
+
+    #[test]
+    fn a_status_sync_change_triggers_a_read_and_leaves_the_age_until_it_lands() {
+        let (mut state, _) = running(synced_at(PENDING_40K, 40), status(true, Some(40)));
+        let _ = state.on_tick(status(true, Some(40)), None);
+        assert_eq!(
+            state.on_tick(status(true, Some(120)), None),
+            Tick {
+                report: None,
+                trigger_balance: true,
+            }
+        );
+        let landed = synced_at(PENDING_40K, 120);
+        let tick = state.on_tick(status(true, Some(120)), Some(BalanceRead::Read(landed)));
+        assert!(!tick.trigger_balance);
+        assert_eq!(
+            tick.report.map(|readings| readings.synced),
+            Some(Some(at(120)))
         );
     }
 
@@ -385,27 +436,9 @@ mod tests {
 
         let none_sample = state.on_tick(status(true, None), None);
         assert!(!none_sample.trigger_balance);
-        assert_eq!(
-            none_sample.report,
-            Some(Readings {
-                peers: 1,
-                pending: Some(Sats(40_000)),
-                spendable: Sats(0),
-                synced: None,
-            })
-        );
 
         let restored = state.on_tick(status(true, Some(100)), None);
         assert!(!restored.trigger_balance);
-        assert_eq!(
-            restored.report,
-            Some(Readings {
-                peers: 1,
-                pending: Some(Sats(40_000)),
-                spendable: Sats(0),
-                synced: Some(Time(Duration::from_secs(100))),
-            })
-        );
 
         let forward = state.on_tick(status(true, Some(200)), None);
         assert!(forward.trigger_balance);
@@ -419,13 +452,14 @@ mod tests {
 
     proptest! {
         #[test]
-        fn balance_msat_floors_to_sats_for_all_inputs(
+        fn balance_reading_floors_to_sats_for_all_inputs(
             spendable in any::<u64>(),
             pending in any::<u64>(),
         ) {
-            let balance = BalanceMsat {
+            let balance = BalanceReading {
                 pending: Msat(pending),
                 spendable: Msat(spendable),
+                synced: None,
             };
             prop_assert_eq!(balance.spendable_sats(), Sats(spendable / 1_000));
             prop_assert_eq!(

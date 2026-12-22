@@ -8,6 +8,8 @@ use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
 use crate::model::{Step, Synced};
 use crate::spinner::Spinner;
+use embedded_graphics::pixelcolor::Rgb565;
+
 use crate::style::{BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
 use crate::text::fitting;
 
@@ -40,9 +42,9 @@ fn figures(readings: &Readings, age: Synced, frame: &mut Frame) {
     details(readings, age)
         .iter()
         .zip(detail_rows(font))
-        .for_each(|(line, y)| {
+        .for_each(|((line, color), y)| {
             let font = fitting(line, LINE, &DETAIL, DETAIL_FALLBACK);
-            text(line, font, MUTED, y, frame);
+            text(line, font, *color, y, frame);
         });
 }
 
@@ -54,13 +56,15 @@ fn detail_rows(font: &MonoFont<'_>) -> impl Iterator<Item = i32> {
     (0..).map(move |row| below + row * LINE_HEIGHT)
 }
 
-/// The lines under the balance.
-fn details(readings: &Readings, age: Synced) -> Vec<String> {
+/// The lines under the balance, each with its colour.
+fn details(readings: &Readings, age: Synced) -> Vec<(String, Rgb565)> {
     readings
         .pending
         .map(|pending| format!("pending {pending}"))
         .into_iter()
-        .chain([format!("peers {}", readings.peers), age.to_string()])
+        .chain([format!("peers {}", readings.peers)])
+        .map(|line| (line, MUTED))
+        .chain([(age.to_string(), if age.warns() { WAIT } else { MUTED })])
         .collect()
 }
 
@@ -81,9 +85,11 @@ mod tests {
             spendable: Sats(u64::MAX),
             synced: None,
         };
-        let oldest = Synced::Ago { minutes: u64::MAX };
-        assert!(details(&readings, oldest).iter().all(|line| {
-            line.chars().count() <= columns(fitting(line, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
+        let ages = [Synced::Ago { minutes: u64::MAX }, Synced::Never];
+        assert!(ages.into_iter().all(|age| {
+            details(&readings, age).iter().all(|(line, _)| {
+                line.chars().count() <= columns(fitting(line, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
+            })
         }));
     }
 
@@ -142,6 +148,36 @@ mod tests {
     }
 
     #[test]
+    fn the_sync_line_is_a_warning_exactly_when_the_age_warns() {
+        let readings = Readings {
+            peers: 1,
+            pending: Some(Sats(1)),
+            spendable: Sats(0),
+            synced: None,
+        };
+        let colors = |age| {
+            details(&readings, age)
+                .into_iter()
+                .map(|(_, color)| color)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            [
+                Synced::Ago { minutes: 4 },
+                Synced::Ago { minutes: 5 },
+                Synced::Never
+            ]
+            .map(colors),
+            [
+                [MUTED, MUTED, MUTED],
+                [MUTED, MUTED, WAIT],
+                [MUTED, MUTED, WAIT]
+            ]
+            .map(Vec::from)
+        );
+    }
+
+    #[test]
     fn the_pending_line_shows_exactly_when_pending_is_some() {
         let first = |pending| {
             let readings = Readings {
@@ -150,7 +186,7 @@ mod tests {
                 spendable: Sats(0),
                 synced: None,
             };
-            details(&readings, Synced::Never).swap_remove(0)
+            details(&readings, Synced::Never).swap_remove(0).0
         };
         assert_eq!(
             [None, Some(Sats(0)), Some(Sats(40_000))].map(first),

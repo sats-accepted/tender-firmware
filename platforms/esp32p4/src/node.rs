@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use emlit_boot::node::{
-    AwaitingInitial, AwaitingStart, BalanceMsat, BalanceRead, Running, StatusSample, StopReason,
+    AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
 };
 use emlit_seed::Entropy;
 use emlit_ui::{Answer, Msat, NoAddress, Report, Time, chain};
@@ -217,11 +217,11 @@ const fn non_empty(value: Option<&'static str>) -> Option<&'static str> {
     }
 }
 
-fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceMsat) {
+fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
     log::info!(
         "node {}: running {}, lsp_connected {}, graph {} nodes and {} channels, \
          RGS snapshot of {:?}, lightning synced at {:?}, onchain synced at {:?}, \
-         spendable {} pending {}",
+         spendable {} pending {}, balance synced at {:?}",
         wallet.node_id(),
         status.running,
         status.lsp_connected,
@@ -232,6 +232,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceMsat) {
         status.synced.onchain,
         balance.spendable,
         balance.pending,
+        balance.synced.map(|synced| synced.0),
     );
     heap::log();
 }
@@ -246,7 +247,7 @@ fn status_sample(status: &WalletStatus) -> StatusSample {
 #[derive(Default)]
 struct BalanceSlot {
     ready: Condvar,
-    value: Mutex<Option<Result<BalanceMsat, BalanceError>>>,
+    value: Mutex<Option<Result<BalanceReading, BalanceError>>>,
 }
 
 struct BalanceReader {
@@ -263,9 +264,10 @@ impl BalanceReader {
         let task_slot = Arc::clone(&slot);
         let task = runtime.spawn(async move {
             loop {
-                let read = wallet.balance().await.map(|report| BalanceMsat {
+                let read = wallet.balance().await.map(|report| BalanceReading {
                     pending: Msat(report.balance.pending.0),
                     spendable: Msat(report.balance.spendable.0),
+                    synced: report.synced_at.map(Time),
                 });
                 *task_slot
                     .value
@@ -282,7 +284,7 @@ impl BalanceReader {
         }
     }
 
-    fn take(&self) -> Option<Result<BalanceMsat, BalanceError>> {
+    fn take(&self) -> Option<Result<BalanceReading, BalanceError>> {
         self.slot
             .value
             .lock()
@@ -295,7 +297,7 @@ impl BalanceReader {
         self.refresh.notify_one();
     }
 
-    fn wait_initial(&self, timeout: Duration) -> Option<Result<BalanceMsat, BalanceError>> {
+    fn wait_initial(&self, timeout: Duration) -> Option<Result<BalanceReading, BalanceError>> {
         let (mut guard, _) = self
             .slot
             .ready

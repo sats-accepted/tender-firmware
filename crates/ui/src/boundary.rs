@@ -57,7 +57,7 @@ pub struct Readings {
     /// On its way and never added to `spendable`, `None` only at zero millisatoshis.
     pub pending: Option<Sats>,
     pub spendable: Sats,
-    /// When the on-chain wallet last synced, if it ever has.
+    /// When the chain view behind the balance last synced, if both of the node's wallets have.
     pub synced: Option<Time>,
 }
 

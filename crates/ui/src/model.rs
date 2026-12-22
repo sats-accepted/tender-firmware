@@ -547,7 +547,7 @@ impl fmt::Display for Step {
     }
 }
 
-/// How long ago the on-chain wallet last synced.
+/// How long ago the chain view behind the balance last synced, the older wallet's sync.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Synced {
     Ago { minutes: u64 },
@@ -562,13 +562,28 @@ impl Synced {
             minutes: now.0.saturating_sub(synced.0).as_secs() / 60,
         })
     }
+
+    /// Whether the age is a warning: from 5 whole minutes, or until both wallets have synced.
+    #[must_use]
+    pub const fn warns(self) -> bool {
+        match self {
+            Self::Ago { minutes } => minutes >= STALE_MINUTES,
+            Self::Never => true,
+        }
+    }
 }
+
+/// Whole minutes from which a sync age is stale: Tender's 300 s default (spec 01, Evidence).
+const STALE_MINUTES: u64 = 5;
 
 impl fmt::Display for Synced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Ago { minutes } if self.warns() => {
+                write!(f, "stale: synced {minutes} min ago")
+            }
             Self::Ago { minutes } => write!(f, "wallet synced {minutes} min ago"),
-            Self::Never => f.write_str("wallet never synced"),
+            Self::Never => f.write_str("wallet not yet synced"),
         }
     }
 }
@@ -795,6 +810,24 @@ mod tests {
         assert_eq!(Synced::at(synced, at(3_599)), Synced::Ago { minutes: 59 });
         assert_eq!(Synced::at(Some(at(60)), NOW), Synced::Ago { minutes: 0 });
         assert_eq!(Synced::at(None, NOW), Synced::Never);
+    }
+
+    #[test]
+    fn the_sync_age_warns_from_5_whole_minutes() {
+        let synced = Some(NOW);
+        let shown = |seconds| {
+            let age = Synced::at(synced, at(seconds));
+            (age.warns(), age.to_string())
+        };
+        assert_eq!(
+            [299, 300].map(shown),
+            [
+                (false, "wallet synced 4 min ago".to_owned()),
+                (true, "stale: synced 5 min ago".to_owned()),
+            ]
+        );
+        assert!(Synced::Never.warns());
+        assert_eq!(Synced::Never.to_string(), "wallet not yet synced");
     }
 
     #[test]
