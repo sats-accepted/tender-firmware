@@ -222,7 +222,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
     log::info!(
         "node {}: running {}, lsp_connected {}, graph {} nodes and {} channels, \
          RGS snapshot of {:?}, lightning synced at {:?}, onchain synced at {:?}, \
-         spendable {} pending {}, balance synced at {:?}",
+         spendable {} pending {} uncounted {}, balance synced at {:?}",
         wallet.node_id(),
         status.running,
         status.lsp_connected,
@@ -233,6 +233,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
         status.synced.onchain,
         balance.spendable,
         balance.pending,
+        balance.uncounted,
         balance.synced.map(|synced| synced.0),
     );
     heap::log();
@@ -294,6 +295,7 @@ impl BalanceReader {
                         pending: Msat(report.balance.pending.0),
                         spendable: Msat(report.balance.spendable.0),
                         synced: report.synced_at.map(Time),
+                        uncounted: report.uncounted,
                     }
                 });
                 *task_slot

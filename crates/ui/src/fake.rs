@@ -341,6 +341,7 @@ impl Fake {
                 pending: None,
                 spendable: Sats(0),
                 synced: None,
+                uncounted: false,
             };
         };
         let syncs = since.as_nanos() / SYNC_INTERVAL.as_nanos();
@@ -359,6 +360,7 @@ impl Fake {
                 HELD
             },
             synced: Some(Time(self.boot.0 + synced)),
+            uncounted: false,
         }
     }
 }
@@ -421,6 +423,7 @@ mod tests {
                     pending: None,
                     spendable: Sats(0),
                     synced: None,
+                    uncounted: false,
                 }),
             ]
         );

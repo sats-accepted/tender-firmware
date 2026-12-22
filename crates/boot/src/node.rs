@@ -11,6 +11,7 @@ pub struct BalanceReading {
     pub pending: Msat,
     pub spendable: Msat,
     pub synced: Option<Time>,
+    pub uncounted: bool,
 }
 
 impl BalanceReading {
@@ -181,6 +182,7 @@ fn build_readings(balance: BalanceReading, status: StatusSample) -> Readings {
         pending: balance.pending_sats(),
         spendable: balance.spendable_sats(),
         synced: balance.synced,
+        uncounted: balance.uncounted,
     }
 }
 
@@ -196,11 +198,13 @@ mod tests {
         pending: Msat(0),
         spendable: Msat(0),
         synced: None,
+        uncounted: false,
     };
     const PENDING_40K: BalanceReading = BalanceReading {
         pending: Msat(40_000_000),
         spendable: Msat(0),
         synced: None,
+        uncounted: false,
     };
 
     const fn at(secs: u64) -> Time {
@@ -265,8 +269,21 @@ mod tests {
             pending: Msat(1),
             spendable: Msat(999),
             synced: None,
+            uncounted: false,
         };
         assert_eq!(figures(fractions), (Sats(0), Some(Sats(0))));
+    }
+
+    #[test]
+    fn the_readings_carry_the_reads_uncounted_flag() {
+        let uncounted = |uncounted| {
+            let balance = BalanceReading {
+                uncounted,
+                ..PENDING_40K
+            };
+            running(balance, status(true, None)).1.uncounted
+        };
+        assert_eq!([false, true].map(uncounted), [false, true]);
     }
 
     #[test]
@@ -297,6 +314,7 @@ mod tests {
                 pending: Some(Sats(40_000)),
                 spendable: Sats(0),
                 synced: Some(at(60)),
+                uncounted: false,
             }
         );
 
@@ -310,6 +328,7 @@ mod tests {
                     pending: Some(Sats(40_000)),
                     spendable: Sats(0),
                     synced: Some(at(60)),
+                    uncounted: false,
                 }),
                 trigger_balance: true,
             }
@@ -319,6 +338,7 @@ mod tests {
             pending: Msat(0),
             spendable: Msat(50_000_000),
             synced: Some(at(100)),
+            uncounted: false,
         };
         let tick = state.on_tick(status(true, Some(100)), Some(BalanceRead::Read(updated)));
         assert_eq!(state.last_balance(), updated);
@@ -330,6 +350,7 @@ mod tests {
                     pending: None,
                     spendable: Sats(50_000),
                     synced: Some(at(100)),
+                    uncounted: false,
                 }),
                 trigger_balance: false,
             }
@@ -460,6 +481,7 @@ mod tests {
                 pending: Msat(pending),
                 spendable: Msat(spendable),
                 synced: None,
+                uncounted: false,
             };
             prop_assert_eq!(balance.spendable_sats(), Sats(spendable / 1_000));
             prop_assert_eq!(

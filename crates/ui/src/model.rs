@@ -226,6 +226,7 @@ impl Model {
                             pending: left_pending,
                             spendable: left_spendable,
                             synced: _,
+                            uncounted: left_uncounted,
                         },
                     screen: Screen::Status(_),
                 },
@@ -237,6 +238,7 @@ impl Model {
                             pending: right_pending,
                             spendable: right_spendable,
                             synced: _,
+                            uncounted: right_uncounted,
                         },
                     screen: Screen::Status(_),
                 },
@@ -245,6 +247,7 @@ impl Model {
                     && left_peers == right_peers
                     && left_pending == right_pending
                     && left_spendable == right_spendable
+                    && left_uncounted == right_uncounted
             }
             (left, right) => left == right,
         }
@@ -799,6 +802,7 @@ mod tests {
             pending: None,
             spendable: Sats(0),
             synced,
+            uncounted: false,
         }
     }
 
@@ -1098,6 +1102,7 @@ mod tests {
             pending: Some(Sats(23_457)),
             spendable: Sats(99_999),
             synced: Some(later),
+            uncounted: false,
         };
 
         for base in [receive.clone(), setup_hand.clone()] {
@@ -1154,5 +1159,21 @@ mod tests {
         let [none, zero, some] = [None, Some(Sats(0)), Some(Sats(1))].map(pending);
         assert!(!none.same_shown(&zero) && !zero.same_shown(&some) && !none.same_shown(&some));
         assert!(some.same_shown(&pending(Some(Sats(1)))));
+    }
+
+    #[test]
+    fn readings_differing_only_in_uncounted_are_not_shown_the_same() {
+        let base = status();
+        let uncounted = |uncounted| {
+            base.clone().reported(
+                Report::Running(Readings {
+                    uncounted,
+                    ..crate::sample::running()
+                }),
+                NOW,
+            )
+        };
+        assert!(!uncounted(false).same_shown(&uncounted(true)));
+        assert!(uncounted(true).same_shown(&uncounted(true)));
     }
 }

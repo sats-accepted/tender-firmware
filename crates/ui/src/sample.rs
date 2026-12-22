@@ -79,9 +79,10 @@ pub fn samples() -> Vec<Sample> {
             pending: None,
             spendable: Sats(0),
             synced: None,
+            uncounted: false,
         }),
     );
-    // The whole supply, as the widest balance and pending amount the screen must fit.
+    // The whole supply, as the widest balance and pending amount, with every line under them.
     push(
         "status-supply",
         status(Readings {
@@ -89,6 +90,7 @@ pub fn samples() -> Vec<Sample> {
             pending: Some(Sats(2_100_000_000_000_000)),
             spendable: Sats(2_100_000_000_000_000),
             synced: Some(ago(1_440)),
+            uncounted: true,
         }),
     );
     push("status-halted", halted());
@@ -398,6 +400,7 @@ pub fn running() -> Readings {
         pending: Some(Sats(9_567)),
         spendable: Sats(25_000),
         synced: Some(ago(3)),
+        uncounted: false,
     }
 }
 

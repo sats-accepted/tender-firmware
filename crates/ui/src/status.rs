@@ -60,10 +60,14 @@ fn detail_rows(font: &MonoFont<'_>) -> impl Iterator<Item = i32> {
 fn details(readings: &Readings, age: Synced) -> Vec<(String, Rgb565)> {
     readings
         .pending
-        .map(|pending| format!("pending {pending}"))
+        .map(|pending| (format!("pending {pending}"), MUTED))
         .into_iter()
-        .chain([format!("peers {}", readings.peers)])
-        .map(|line| (line, MUTED))
+        .chain(
+            readings
+                .uncounted
+                .then(|| ("some funds not counted".to_owned(), WAIT)),
+        )
+        .chain([(format!("peers {}", readings.peers), MUTED)])
         .chain([(age.to_string(), if age.warns() { WAIT } else { MUTED })])
         .collect()
 }
@@ -84,6 +88,7 @@ mod tests {
             pending: Some(Sats(u64::MAX)),
             spendable: Sats(u64::MAX),
             synced: None,
+            uncounted: true,
         };
         let ages = [Synced::Ago { minutes: u64::MAX }, Synced::Never];
         assert!(ages.into_iter().all(|age| {
@@ -100,8 +105,10 @@ mod tests {
             pending: Some(Sats(0)),
             spendable: Sats(0),
             synced: None,
+            uncounted: true,
         };
         let lines = details(&readings, Synced::Never).len();
+        assert_eq!(lines, 4);
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
@@ -154,6 +161,7 @@ mod tests {
             pending: Some(Sats(1)),
             spendable: Sats(0),
             synced: None,
+            uncounted: false,
         };
         let colors = |age| {
             details(&readings, age)
@@ -185,6 +193,7 @@ mod tests {
                 pending,
                 spendable: Sats(0),
                 synced: None,
+                uncounted: false,
             };
             details(&readings, Synced::Never).swap_remove(0).0
         };
@@ -195,6 +204,40 @@ mod tests {
     }
 
     #[test]
+    fn the_uncounted_line_shows_exactly_when_tender_sets_it() {
+        let lines = |uncounted| {
+            let readings = Readings {
+                peers: 1,
+                pending: Some(Sats(1)),
+                spendable: Sats(0),
+                synced: None,
+                uncounted,
+            };
+            details(&readings, Synced::Never)
+        };
+        let text = |uncounted: bool| {
+            lines(uncounted)
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            [false, true].map(text),
+            [
+                vec!["pending 1 sat", "peers 1", "wallet not yet synced"],
+                vec![
+                    "pending 1 sat",
+                    "some funds not counted",
+                    "peers 1",
+                    "wallet not yet synced"
+                ],
+            ]
+            .map(|lines| lines.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        );
+        assert_eq!(lines(true).get(1).map(|(_, color)| *color), Some(WAIT));
+    }
+
+    #[test]
     fn the_pending_amount_changes_no_pixel_of_the_figure() {
         let drawn = |pending| {
             let readings = Readings {
@@ -202,6 +245,7 @@ mod tests {
                 pending,
                 spendable: Sats(0),
                 synced: None,
+                uncounted: false,
             };
             let mut frame = Frame::new();
             running(&readings, Synced::Never, &mut frame);

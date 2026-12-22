@@ -38,6 +38,7 @@ fn receiving(receive: Receive) -> Model {
                 pending: None,
                 spendable: Sats(0),
                 synced: None,
+                uncounted: false,
             },
             screen: Screen::Receive(receive),
         },

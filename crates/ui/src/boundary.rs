@@ -59,6 +59,8 @@ pub struct Readings {
     pub spendable: Sats,
     /// When the chain view behind the balance last synced, if both of the node's wallets have.
     pub synced: Option<Time>,
+    /// Tender found funds in neither `spendable` nor `pending` (spec 01, Screens).
+    pub uncounted: bool,
 }
 
 /// What the UI asks the backer for.
