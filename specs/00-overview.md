@@ -296,6 +296,39 @@ then stops the wallet cleanly (`Wallet::stop()`). A balance read that fails
 and that the firmware has not taken when the node stops is logged once the
 reader has stopped.
 
+If a write to the node's payment store fails or is abandoned, its outcome is
+unknown, and ldk-node fail-stops: it refuses every later send, stops itself,
+and calls the firmware's handler once, in the thread whose write failed,
+which may hold a payment lock or be in a `Drop` (Evidence). The handler only
+keeps the cause: it neither logs, blocks nor calls the wallet, as a log line
+there would hold that lock through the console's. The node's thread checks
+for it before its other checks, about once a second, and before and after it
+asks the wallet for an address, so it answers no request after it has seen
+one; a status read or an address's VSS write still running delays the check,
+the latter for as long as VSS's retries, and a status read can still report
+the node running in the turn before the halt (inferred). It halts with the
+fail-stop, the halt logging its cause, whatever else it sees stop, and logs
+the reason the fail-stop replaced. A start that fails after a fail-stop
+halts with the fail-stop too. `Wallet::stop` then lets Tender's event loop
+finish the event it is on, as for any stop, and answers that the node is not
+running, while ldk-node's own stop runs on a thread of its own, detached,
+and nothing reports its end (Evidence). That stop still needs the runtime:
+shutting it down would cancel LDK's background processor, and the stop
+panics on the cancelled task, which resets the board, so after a fail-stop
+the firmware leaves the runtime running instead of dropping it (Evidence). A
+fail-stop that the runtime's own shutdown raises comes too late for that,
+and finds ldk-node's stop sequence already run, so it waits on nothing
+(inferred). The firmware builds the node once a boot, so nothing builds
+again on that store before a reset. A reset builds afresh from the store,
+which recovers only if no write the stopped session sent commits after the
+new one starts: ldk-node requires the server to fence an old session's
+writes, and VSS writes are unconditional (Evidence), so this rests on the
+same unguarded rule as one board per seed (inferred). The halt does not
+restart the board, so a store that fail-stops at every start halts every
+boot and never loops. A fail-stop as the start nears the boot deadline can
+lose to it: the deadline sees no fail-stop, so it may restart the board, or
+halt with its own cause and leave the fail-stop only logged (inferred).
+
 A running node halts in one order. The halt shows at once, reported once,
 and from then on main answers every request from the screen as halted, so
 none reaches the node. The node then waits for an invoice it is making, for
@@ -304,11 +337,12 @@ between Tender's two writes leaves an open record without its invoice,
 which Tender removes at its next start, and an invoice never returned is
 never shown on the screen, though ldk-node has already logged it on the
 board's console (spec 01). The node then stops every task holding
-the wallet, stops the wallet (`Wallet::stop`), and drops its runtime.
-tokio drops a task still spawned on it at the task's next yield, so
-Tender's detached half of an invoice is dropped, and gives what runs on
-its blocking threads at most 10 s (Evidence). A host name's lookup that
-outlives that is left running and logged. An invoice creation that
+the wallet, stops the wallet (`Wallet::stop`), and drops its runtime,
+unless the node fail-stopped (above). tokio drops a task still spawned
+on it at the task's next yield, so Tender's detached half of an invoice
+is dropped, and gives what runs on its blocking threads at most 10 s
+(Evidence). A host name's lookup that outlives that is left running and
+logged. An invoice creation that
 outlives it while waiting on a tokio timer panics, as tokio panics a
 timer polled once its driver has shut down, and the panic resets the
 board (Evidence; inferred). Stopping the tasks and the wallet can wait
@@ -1441,6 +1475,45 @@ rejoined without a restart.
   `Wallet::status()` and `Wallet::new_address()` both hop through
   `spawn_blocking` on the runtime's blocking pool (`lib.rs:706-712`).
   Checked 2026-12-21: Tender `8b1a9de`, `ldk-node 1567da0`.
+- From Tender 7fdd484 to 8fa8f40, of the code the firmware links,
+  `Wallet::start_with_store` takes a required `fail_stop` handler,
+  `WalletEvent` gains `SpliceInHeld`, which reports coins that began a hold
+  over the fee-rate limit or the splice-in fee share, and `pay.rs`,
+  `follow.rs` and `splice_in.rs` change. ldk-node moves from 1567da0 to
+  c7cb3aa, which adds the fail-stop and guards on its payment store's
+  writes; its rust-lightning rev, 9eddac4, and its `[patch.crates-io]`
+  entries are unchanged, so the root's stand. `Settings`, `balance`,
+  `status`, `new_address`, `stop`'s signature and `events_ended` are
+  unchanged. Checked 2026-12-23: `git diff 7fdd484 8fa8f40` in Tender;
+  `git log 1567da0..c7cb3aa` and `Cargo.toml` at both revs in ldk-node.
+- ldk-node's fail-stop: "A write whose outcome the node cannot know may have
+  committed or not. The node does not guess: the first such write sets one
+  session-wide cause, every later payment-path call is refused, and the node
+  stops itself. Only a new build, which reads the store afresh, recovers."
+  `FailStop` carries the operation, the payment's ID and the cause, and its
+  `Display` names the first two and its `source` the third. Tender's
+  `start_with_store`: the handler "runs in the thread whose write failed,
+  before that thread logs, possibly under a payment lock or in a `Drop`
+  impl, so it must return or exit the process without blocking and must not
+  call into the wallet". Tender's `stop`: "Once the node has fail-stopped it
+  answers `StopError::Node(NodeError::NotRunning)` without waiting: the
+  node's own stop runs on, detached, and nothing reports when it ends"; its
+  code first awaits the event loop's end, which finishes the event it is on,
+  then calls ldk-node's `stop`, which answers `NotRunning` once the cause is
+  set. ldk-node runs that stop on a thread of its own, which waits on LDK's
+  background processor task under `block_on` and panics if the task's join
+  fails, as a cancelled task's does at a runtime shutdown. ldk-node's
+  builder: "a write a remote store accepted before the process exited can
+  still commit, so the server must fence the old session"; its VSS store
+  writes with `version` -1 and no global version, which asks VSS for no
+  version check (inferred: the server was not read). Checked 2026-12-23:
+  ldk-node c7cb3aa `src/fail_stop.rs:8-12`, `:26-74`, `:104-118`,
+  `src/lib.rs:1084-1093`, `:3620-3657`, `src/runtime.rs:242-270`,
+  `src/builder.rs:375-387`, `src/io/vss_store.rs:584-605`; Tender 8fa8f40
+  `crates/node/src/lib.rs:642-649`, `:794-822`,
+  `crates/node/src/wait.rs:460-468`, `:764-767`; tokio 1.54.1
+  `src/runtime/runtime.rs:457-460`, `src/runtime/task/harness.rs:240-250`,
+  `:502-517`.
 - From Tender 8b1a9de to 7fdd484, of the code the firmware links, tender-node
   changes `pay.rs` (sending and parsing a payment, with a
   `PayError::SentToAnother` variant), re-exports `Payable` and `RetrySet` and

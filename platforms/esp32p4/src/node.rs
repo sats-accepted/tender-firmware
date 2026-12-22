@@ -5,7 +5,7 @@ use core::fmt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use emlit_boot::node::{
@@ -20,8 +20,8 @@ use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use tender_node::bitcoin::secp256k1;
 use tender_node::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
-    BalanceError, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, LogSink, Lsp,
-    MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
+    BalanceError, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, FailStop,
+    LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
     NetworkGraphCapacity, Next, PaymentHash, PendingPart, Settings, SettingsError,
     SocketAddressParseError, StartError, StatusError, Subscription, ToSelfDelay, TxPrevoutBudget,
     VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network,
@@ -75,6 +75,8 @@ pub enum Error {
     Eventfd(#[source] EspError),
     #[error("Tender's event loop ended")]
     EventsEnded(#[source] EventsEnded),
+    #[error("fail-stop")]
+    FailStopped(#[source] FailStop),
     #[error("the node started after the boot had halted, so it is stopped again")]
     Halted,
     #[error("reading the initial balance from VSS store {store_id} at {vss_url}")]
@@ -289,12 +291,34 @@ const fn wake(event: &WalletEvent) -> Option<Wake> {
         WalletEvent::PaymentSucceeded { payment_hash } => ("PaymentSucceeded", Some(payment_hash)),
         WalletEvent::SpliceInConfirmed { .. } => ("SpliceInConfirmed", None),
         WalletEvent::SpliceInFailed { .. } => ("SpliceInFailed", None),
+        WalletEvent::SpliceInHeld { .. } => ("SpliceInHeld", None),
         WalletEvent::SpliceInStarted { .. } => ("SpliceInStarted", None),
     };
     Some(Wake {
         event,
         payment_hash,
     })
+}
+
+type Stop = StopReason<EventsEnded, BalanceError, StatusError, FailStop>;
+
+/// The node's fail-stop, kept by its handler for the node's thread to halt on.
+#[derive(Clone, Default)]
+struct FailStopCell(Arc<OnceLock<FailStop>>);
+
+impl FailStopCell {
+    /// Tender calls it once, maybe in a `Drop` or under a payment lock, so it only stores: a log
+    /// line there would hold that lock through the console's (Tender `Wallet::start_with_store`).
+    fn handler(&self) -> impl Fn(&FailStop) + Send + Sync + 'static {
+        let cell = Arc::clone(&self.0);
+        move |stop| {
+            let _ = cell.set(stop.clone());
+        }
+    }
+
+    fn get(&self) -> Option<FailStop> {
+        self.0.get().cloned()
+    }
 }
 
 #[derive(Default)]
@@ -451,32 +475,46 @@ fn stop_wallet(
     }
 }
 
-/// Halts on `reason` before the stop, so the halt shows while the wallet stops (spec 00, Failure
+/// Halts on `error` before the stop, so the halt shows while the wallet stops (spec 00, Failure
 /// Modes).
 fn stop(
     runtime: &Runtime,
     tasks: WalletTasks,
     wallet: Arc<Wallet>,
-    reason: StopReason<EventsEnded, BalanceError, StatusError>,
-    store_id: VssStoreId,
-    vss_url: &'static str,
+    error: Error,
     halting: impl FnOnce(Error),
 ) -> Reported {
-    let stopped = reported(
-        halting,
-        match reason {
-            StopReason::EventsEnded(source) => Error::EventsEnded(source),
-            StopReason::Halted => Error::Halted,
-            StopReason::InitialBalanceFailed(source) => Error::InitialBalance {
-                source,
-                store_id,
-                vss_url,
-            },
-            StopReason::StatusFailed(source) => Error::Status(source),
-        },
-    );
+    let stopped = reported(halting, error);
     stop_wallet(runtime, tasks, wallet);
     stopped
+}
+
+/// The error to halt on for `reason`, a fail-stop first, logging the reason it replaced.
+fn halt_error(
+    reason: Stop,
+    fail_stop: &FailStopCell,
+    store_id: &VssStoreId,
+    vss_url: &'static str,
+) -> Error {
+    let error = |reason| match reason {
+        StopReason::EventsEnded(source) => Error::EventsEnded(source),
+        StopReason::FailStopped(source) => Error::FailStopped(source),
+        StopReason::Halted => Error::Halted,
+        StopReason::InitialBalanceFailed(source) => Error::InitialBalance {
+            source,
+            store_id: store_id.clone(),
+            vss_url,
+        },
+        StopReason::StatusFailed(source) => Error::Status(source),
+    };
+    let (reason, replaced) = reason.outranked_by(fail_stop.get());
+    if let Some(replaced) = replaced {
+        log::warn!(
+            "halting on the fail-stop, not on: {}",
+            chain(&error(replaced))
+        );
+    }
+    error(reason)
 }
 
 /// Proof that the node's error went to `halting`: only [`reported`] makes one.
@@ -501,9 +539,13 @@ fn wait_for_initial_balance(
     wallet: &Wallet,
     reader: &BalanceReader,
     halted: &impl Fn() -> bool,
-) -> Result<AwaitingStart, StopReason<EventsEnded, BalanceError, StatusError>> {
+    fail_stop: &FailStopCell,
+) -> Result<AwaitingStart, Stop> {
     let state = AwaitingInitial::new();
     loop {
+        if let Some(cause) = fail_stop.get() {
+            return Err(state.on_fail_stopped(cause));
+        }
         if let Some(ended) = wallet.events_ended() {
             return Err(state.on_events_ended(ended));
         }
@@ -521,10 +563,11 @@ fn finish_start(
     wallet: &Wallet,
     starting: AwaitingStart,
     started: impl FnOnce() -> bool,
-) -> Result<
-    (Running, emlit_ui::Readings, WalletStatus),
-    StopReason<EventsEnded, BalanceError, StatusError>,
-> {
+    fail_stop: &FailStopCell,
+) -> Result<(Running, emlit_ui::Readings, WalletStatus), Stop> {
+    if let Some(cause) = fail_stop.get() {
+        return Err(starting.on_fail_stopped(cause));
+    }
     let status = match runtime.block_on(wallet.status()) {
         Ok(status) => status,
         Err(error) => return Err(starting.on_status_failed(error)),
@@ -552,25 +595,28 @@ pub fn run(
         Ok(prepared) => prepared,
         Err(error) => return reported(halting, error),
     };
+    let fail_stop = FailStopCell::default();
     let stopped = 'run: {
-        let (wallet, store_id, vss_url) = match start(&runtime, provision) {
+        let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
-            Err(error) => break 'run reported(halting, error),
+            Err(error) => break 'run reported(halting, start_error(error, &fail_stop)),
         };
         let wallet = Arc::new(wallet);
         let subscription = wallet.subscribe();
         let (reader, tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
-        let starting = match wait_for_initial_balance(&wallet, &reader, &halted) {
+        let starting = match wait_for_initial_balance(&wallet, &reader, &halted, &fail_stop) {
             Ok(starting) => starting,
             Err(reason) => {
-                break 'run stop(&runtime, tasks, wallet, reason, store_id, vss_url, halting);
+                let error = halt_error(reason, &fail_stop, &store_id, vss_url);
+                break 'run stop(&runtime, tasks, wallet, error, halting);
             }
         };
         let (running, initial, initial_status) =
-            match finish_start(&runtime, &wallet, starting, started) {
+            match finish_start(&runtime, &wallet, starting, started, &fail_stop) {
                 Ok(started) => started,
                 Err(reason) => {
-                    break 'run stop(&runtime, tasks, wallet, reason, store_id, vss_url, halting);
+                    let error = halt_error(reason, &fail_stop, &store_id, vss_url);
+                    break 'run stop(&runtime, tasks, wallet, error, halting);
                 }
             };
 
@@ -579,11 +625,18 @@ pub fn run(
         reporter.report(Report::Running(initial));
         log_status(&wallet, &initial_status, running.last_balance());
         let reason = serve_loop(
-            &runtime, &wallet, &reader, running, reporter, addresses, answerer,
+            &runtime, &wallet, &reader, running, reporter, addresses, answerer, &fail_stop,
         );
-        stop(&runtime, tasks, wallet, reason, store_id, vss_url, halting)
+        let error = halt_error(reason, &fail_stop, &store_id, vss_url);
+        stop(&runtime, tasks, wallet, error, halting)
     };
-    drop_runtime(runtime);
+    if fail_stop.get().is_some() {
+        // ldk-node's own stop still runs on it: a shutdown cancels its background processor, and
+        // that stop panics on the cancelled join (ldk-node c7cb3aa `src/runtime.rs:258-270`).
+        core::mem::forget(runtime);
+    } else {
+        drop_runtime(runtime);
+    }
     stopped
 }
 
@@ -605,6 +658,17 @@ fn prepare() -> Result<(NodeStarted, Runtime), Error> {
     Ok((node_started, runtime))
 }
 
+/// A start that fails after the node fail-stopped halts on the fail-stop, logging the start's error.
+fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
+    match fail_stop.get() {
+        None => error,
+        Some(cause) => {
+            log::warn!("halting on the fail-stop, not on: {}", chain(&error));
+            Error::FailStopped(cause)
+        }
+    }
+}
+
 fn start(
     runtime: &Runtime,
     Provision {
@@ -613,6 +677,7 @@ fn start(
         store_id,
         vss_url,
     }: Provision,
+    fail_stop: &FailStopCell,
 ) -> Result<(Wallet, VssStoreId, &'static str), Error> {
     let vss_store = VssStoreBuilder::new(
         mnemonic.entropy(),
@@ -632,6 +697,7 @@ fn start(
             mnemonic,
             vss_store,
             runtime.handle().clone(),
+            fail_stop.handler(),
         ))
         .map_err(|source| Error::Start {
             source,
@@ -649,6 +715,10 @@ fn start(
     Ok((wallet, store_id, vss_url))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the loop's state and seven inputs from `run`, each one it polls or answers through"
+)]
 fn serve_loop(
     runtime: &Runtime,
     wallet: &Wallet,
@@ -657,9 +727,13 @@ fn serve_loop(
     reporter: &Reporter,
     addresses: &Receiver<()>,
     answerer: &Answerer,
-) -> StopReason<EventsEnded, BalanceError, StatusError> {
+    fail_stop: &FailStopCell,
+) -> Stop {
     let mut logged = Instant::now();
     loop {
+        if let Some(cause) = fail_stop.get() {
+            return running.on_fail_stopped(cause);
+        }
         if let Some(ended) = wallet.events_ended() {
             return running.on_events_ended(ended);
         }
@@ -687,7 +761,14 @@ fn serve_loop(
         }
         match addresses.recv_timeout(POLL) {
             Ok(()) => {
-                if let Err(error) = answerer.answer(Answer::Address(address(runtime, wallet))) {
+                if let Some(cause) = fail_stop.get() {
+                    return running.on_fail_stopped(cause);
+                }
+                let address = address(runtime, wallet);
+                if let Some(cause) = fail_stop.get() {
+                    return running.on_fail_stopped(cause);
+                }
+                if let Err(error) = answerer.answer(Answer::Address(address)) {
                     log::warn!("answering the UI: {error}");
                 }
             }
@@ -734,6 +815,6 @@ fn address(runtime: &Runtime, wallet: &Wallet) -> Result<emlit_ui::Address, NoAd
         .map_err(|error| NoAddress::Node {
             reason: chain(&error),
         })?;
-    log::info!("handed out on-chain address {address}");
+    log::info!("new on-chain address {address}");
     emlit_ui::Address::new(&address.to_string(), SCREEN_NETWORK).map_err(NoAddress::Invalid)
 }

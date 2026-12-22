@@ -1886,7 +1886,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/amackillop/ldk-node?rev=1567da0e12a70739d7e6be0207fe72d195bd58d9#1567da0e12a70739d7e6be0207fe72d195bd58d9"
+source = "git+https://github.com/amackillop/ldk-node?rev=c7cb3aabc9d98f45fc730e44d55b4de1339225bd#c7cb3aabc9d98f45fc730e44d55b4de1339225bd"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3057,7 +3057,7 @@ dependencies = [
 [[package]]
 name = "tender-core"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a#7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a"
+source = "git+https://github.com/sats-accepted/tender?rev=8fa8f4046092f8ce54ad9ef4ecf6b433e1aa1f37#8fa8f4046092f8ce54ad9ef4ecf6b433e1aa1f37"
 dependencies = [
  "bitcoin",
  "bitcoin-payment-instructions",
@@ -3070,7 +3070,7 @@ dependencies = [
 [[package]]
 name = "tender-node"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a#7fdd4848e88dc9cc2318a64c3dc1f787f04bae0a"
+source = "git+https://github.com/sats-accepted/tender?rev=8fa8f4046092f8ce54ad9ef4ecf6b433e1aa1f37#8fa8f4046092f8ce54ad9ef4ecf6b433e1aa1f37"
 dependencies = [
  "bip39",
  "getrandom 0.3.4",

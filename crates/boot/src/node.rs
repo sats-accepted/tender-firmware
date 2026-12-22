@@ -46,11 +46,23 @@ pub struct StatusSample {
 
 /// Why the coordinator asked the shell to stop the wallet and halt.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StopReason<E, B, S> {
+pub enum StopReason<E, B, S, F> {
     EventsEnded(E),
+    FailStopped(F),
     Halted,
     InitialBalanceFailed(B),
     StatusFailed(S),
+}
+
+impl<E, B, S, F> StopReason<E, B, S, F> {
+    /// The reason to halt on, and the one it replaced: a fail-stop outranks every other reason,
+    /// which may come of the node stopping itself (spec 00, Failure Modes).
+    pub fn outranked_by(self, fail_stop: Option<F>) -> (Self, Option<Self>) {
+        match (fail_stop, self) {
+            (None, reason) | (Some(_), reason @ Self::FailStopped(_)) => (reason, None),
+            (Some(cause), replaced) => (Self::FailStopped(cause), Some(replaced)),
+        }
+    }
 }
 
 /// Result of one running-loop poll tick.
@@ -71,19 +83,23 @@ impl AwaitingInitial {
         Self
     }
 
-    pub fn on_events_ended<E, B, S>(self, cause: E) -> StopReason<E, B, S> {
+    pub fn on_events_ended<E, B, S, F>(self, cause: E) -> StopReason<E, B, S, F> {
         StopReason::EventsEnded(cause)
     }
 
-    pub fn on_halted<E, B, S>(self) -> StopReason<E, B, S> {
+    pub fn on_fail_stopped<E, B, S, F>(self, cause: F) -> StopReason<E, B, S, F> {
+        StopReason::FailStopped(cause)
+    }
+
+    pub fn on_halted<E, B, S, F>(self) -> StopReason<E, B, S, F> {
         StopReason::Halted
     }
 
     /// Accepts the first balance reading or halts with its error payload.
-    pub fn on_initial_balance<E, B, S>(
+    pub fn on_initial_balance<E, B, S, F>(
         self,
         result: Result<BalanceReading, B>,
-    ) -> Result<AwaitingStart, StopReason<E, B, S>> {
+    ) -> Result<AwaitingStart, StopReason<E, B, S, F>> {
         match result {
             Err(error) => Err(StopReason::InitialBalanceFailed(error)),
             Ok(initial_balance) => Ok(AwaitingStart { initial_balance }),
@@ -98,16 +114,20 @@ pub struct AwaitingStart {
 }
 
 impl AwaitingStart {
-    pub fn on_events_ended<E, B, S>(self, cause: E) -> StopReason<E, B, S> {
+    pub fn on_events_ended<E, B, S, F>(self, cause: E) -> StopReason<E, B, S, F> {
         StopReason::EventsEnded(cause)
     }
 
+    pub fn on_fail_stopped<E, B, S, F>(self, cause: F) -> StopReason<E, B, S, F> {
+        StopReason::FailStopped(cause)
+    }
+
     /// Transitions to [`Running`] if `accepted`, returning the initial report; else halts.
-    pub fn on_started<E, B, S>(
+    pub fn on_started<E, B, S, F>(
         self,
         accepted: bool,
         status: StatusSample,
-    ) -> Result<(Running, Readings), StopReason<E, B, S>> {
+    ) -> Result<(Running, Readings), StopReason<E, B, S, F>> {
         if !accepted {
             return Err(StopReason::Halted);
         }
@@ -121,7 +141,7 @@ impl AwaitingStart {
         Ok((running, readings))
     }
 
-    pub fn on_status_failed<E, B, S>(self, error: S) -> StopReason<E, B, S> {
+    pub fn on_status_failed<E, B, S, F>(self, error: S) -> StopReason<E, B, S, F> {
         StopReason::StatusFailed(error)
     }
 }
@@ -139,11 +159,15 @@ impl Running {
         self.balance
     }
 
-    pub fn on_events_ended<E, B, S>(self, cause: E) -> StopReason<E, B, S> {
+    pub fn on_events_ended<E, B, S, F>(self, cause: E) -> StopReason<E, B, S, F> {
         StopReason::EventsEnded(cause)
     }
 
-    pub fn on_status_failed<E, B, S>(self, error: S) -> StopReason<E, B, S> {
+    pub fn on_fail_stopped<E, B, S, F>(self, cause: F) -> StopReason<E, B, S, F> {
+        StopReason::FailStopped(cause)
+    }
+
+    pub fn on_status_failed<E, B, S, F>(self, error: S) -> StopReason<E, B, S, F> {
         StopReason::StatusFailed(error)
     }
 
@@ -227,13 +251,13 @@ mod tests {
 
     fn awaiting_start(balance: BalanceReading) -> AwaitingStart {
         AwaitingInitial::new()
-            .on_initial_balance::<&str, &str, &str>(Ok(balance))
+            .on_initial_balance::<&str, &str, &str, &str>(Ok(balance))
             .expect("initial balance should succeed")
     }
 
     fn running(balance: BalanceReading, initial_status: StatusSample) -> (Running, Readings) {
         awaiting_start(balance)
-            .on_started::<&str, &str, &str>(true, initial_status)
+            .on_started::<&str, &str, &str, &str>(true, initial_status)
             .expect("start should be accepted")
     }
 
@@ -289,7 +313,7 @@ mod tests {
     #[test]
     fn initial_balance_failure_stops_with_payload() {
         assert_eq!(
-            AwaitingInitial::new().on_initial_balance::<&str, &str, &str>(Err("vss timeout")),
+            AwaitingInitial::new().on_initial_balance::<&str, &str, &str, &str>(Err("vss timeout")),
             Err(StopReason::InitialBalanceFailed("vss timeout"))
         );
     }
@@ -298,7 +322,7 @@ mod tests {
     fn late_start_halt_stops_without_reporting() {
         let state = awaiting_start(PENDING_40K);
         assert_eq!(
-            state.on_started::<&str, &str, &str>(false, status(true, Some(10))),
+            state.on_started::<&str, &str, &str, &str>(false, status(true, Some(10))),
             Err(StopReason::Halted)
         );
     }
@@ -394,27 +418,78 @@ mod tests {
     #[test]
     fn events_ended_stops_from_every_active_state() {
         assert_eq!(
-            AwaitingInitial::new().on_events_ended::<&str, &str, &str>("ended-initial"),
+            AwaitingInitial::new().on_events_ended::<&str, &str, &str, &str>("ended-initial"),
             StopReason::EventsEnded("ended-initial")
         );
 
         assert_eq!(
-            awaiting_start(ZERO_BALANCE).on_events_ended::<&str, &str, &str>("ended-start"),
+            awaiting_start(ZERO_BALANCE).on_events_ended::<&str, &str, &str, &str>("ended-start"),
             StopReason::EventsEnded("ended-start")
         );
 
         let (mut run, _) = running(PENDING_40K, status(true, Some(50)));
         let _ = run.on_tick(status(true, Some(50)), Some(BalanceRead::Failed));
         assert_eq!(
-            run.on_events_ended::<&str, &str, &str>("ended-running"),
+            run.on_events_ended::<&str, &str, &str, &str>("ended-running"),
             StopReason::EventsEnded("ended-running")
+        );
+    }
+
+    #[test]
+    fn fail_stop_stops_from_every_active_state() {
+        assert_eq!(
+            AwaitingInitial::new().on_fail_stopped::<&str, &str, &str, &str>("fs-initial"),
+            StopReason::FailStopped("fs-initial")
+        );
+        assert_eq!(
+            awaiting_start(ZERO_BALANCE).on_fail_stopped::<&str, &str, &str, &str>("fs-start"),
+            StopReason::FailStopped("fs-start")
+        );
+        let (run, _) = running(PENDING_40K, status(true, Some(50)));
+        assert_eq!(
+            run.on_fail_stopped::<&str, &str, &str, &str>("fs-running"),
+            StopReason::FailStopped("fs-running")
+        );
+    }
+
+    #[test]
+    fn a_fail_stop_outranks_every_other_reason_and_names_the_one_it_replaced() {
+        let reasons: [StopReason<&str, &str, &str, &str>; 4] = [
+            StopReason::EventsEnded("ended"),
+            StopReason::Halted,
+            StopReason::InitialBalanceFailed("balance"),
+            StopReason::StatusFailed("status"),
+        ];
+        assert!(reasons.iter().cloned().all(|reason| {
+            reason.clone().outranked_by(Some("fs")) == (StopReason::FailStopped("fs"), Some(reason))
+        }));
+        assert_eq!(
+            StopReason::<&str, &str, &str, &str>::FailStopped("first").outranked_by(Some("cell")),
+            (StopReason::FailStopped("first"), None)
+        );
+    }
+
+    #[test]
+    fn without_a_fail_stop_the_reason_stands() {
+        let reasons: [StopReason<&str, &str, &str, &str>; 5] = [
+            StopReason::EventsEnded("ended"),
+            StopReason::FailStopped("fs"),
+            StopReason::Halted,
+            StopReason::InitialBalanceFailed("balance"),
+            StopReason::StatusFailed("status"),
+        ];
+        assert!(
+            reasons
+                .iter()
+                .cloned()
+                .all(|reason| { reason.clone().outranked_by(None) == (reason, None) })
         );
     }
 
     #[test]
     fn awaiting_initial_halted_stops() {
         assert_eq!(
-            AwaitingInitial::new().on_halted::<&str, &str, &str>(),
+            AwaitingInitial::new().on_halted::<&str, &str, &str, &str>(),
             StopReason::Halted
         );
     }
@@ -422,13 +497,13 @@ mod tests {
     #[test]
     fn status_failure_stops_with_payload_from_awaiting_start_and_running() {
         assert_eq!(
-            awaiting_start(PENDING_40K).on_status_failed::<&str, &str, &str>("status-start"),
+            awaiting_start(PENDING_40K).on_status_failed::<&str, &str, &str, &str>("status-start"),
             StopReason::StatusFailed("status-start")
         );
 
         let (run, _) = running(PENDING_40K, status(true, Some(50)));
         assert_eq!(
-            run.on_status_failed::<&str, &str, &str>("status-running"),
+            run.on_status_failed::<&str, &str, &str, &str>("status-running"),
             StopReason::StatusFailed("status-running")
         );
     }
