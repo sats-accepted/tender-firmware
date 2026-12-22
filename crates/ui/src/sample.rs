@@ -7,6 +7,7 @@ use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
 
 use crate::address::Address;
 use crate::amount::Sats;
+use crate::amount_entry::Typed;
 use emlit_seed::words::Letter;
 
 use crate::boundary::{
@@ -47,7 +48,24 @@ pub fn samples() -> Vec<Sample> {
         })
     };
     let status = |readings| running_on(readings, Screen::Status(Kept::Nothing));
-    let receive = |receive| running_on(running(), Screen::Receive(receive));
+    let receive = |receive| {
+        running_on(
+            running(),
+            Screen::Receive {
+                receive,
+                amount: None,
+            },
+        )
+    };
+    let amount = |amount: Option<Typed>| {
+        running_on(
+            running(),
+            Screen::Amount {
+                amount,
+                kept: Kept::Nothing,
+            },
+        )
+    };
     let setup = |networks| {
         model(Phase::Setup(Setup {
             networks,
@@ -61,8 +79,8 @@ pub fn samples() -> Vec<Sample> {
     };
     let found = || Found::from(access_points());
 
-    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 43]` is never built on the stack.
-    let mut list = Vec::with_capacity(43);
+    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 47]` is never built on the stack.
+    let mut list = Vec::with_capacity(47);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -111,6 +129,22 @@ pub fn samples() -> Vec<Sample> {
         }),
     );
     push("receive-unanswered", receive(Receive::Unanswered));
+    push("amount-empty", amount(None));
+    push("amount-typed", amount(Typed::try_from(Sats(20_000)).ok()));
+    push(
+        "amount-full",
+        amount(Typed::try_from(Sats(999_999_999)).ok()),
+    );
+    push(
+        "receive-address-amount",
+        running_on(
+            running(),
+            Screen::Receive {
+                receive: address().into(),
+                amount: Typed::try_from(Sats(20_000)).ok(),
+            },
+        ),
+    );
     push("setup-networks", setup(Networks::Found(found())));
     push(
         "setup-networks-more",
@@ -426,7 +460,10 @@ mod tests {
         assert!(samples().iter().any(|sample| matches!(
             sample.model.phase,
             Phase::Running {
-                screen: Screen::Receive(Receive::Address(_)),
+                screen: Screen::Receive {
+                    receive: Receive::Address(_),
+                    ..
+                },
                 ..
             }
         )));

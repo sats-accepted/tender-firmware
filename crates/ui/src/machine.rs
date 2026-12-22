@@ -8,6 +8,7 @@ use emlit_seed::Entropy;
 use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
 
+use crate::amount_entry;
 use crate::model::Restart;
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::setup::{Joining, Networks, Setup, View};
@@ -28,13 +29,17 @@ fn text() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Anywhere on the panel and a little past it, or on the bar's buttons, where the taps in
-/// crates/ui-png/tests/taps.rs land.
+/// Anywhere on the panel and a little past it, on the bar's buttons, where the taps in
+/// crates/ui-png/tests/taps.rs land, or on the amount screen's keys, so amounts get typed.
 fn point() -> impl Strategy<Value = Point> {
     let (width, height) = (WIDTH.cast_signed(), HEIGHT.cast_signed());
+    let keypad: Vec<_> = amount_entry::keys()
+        .map(|(_, area)| area.center())
+        .collect();
     prop_oneof![
         (-8..width + 8, -8..height + 8).prop_map(|(x, y)| Point::new(x, y)),
         (prop::sample::select(vec![80, 160, 237]), 430..460).prop_map(|(x, y)| Point::new(x, y)),
+        prop::sample::select(keypad),
     ]
 }
 
@@ -240,7 +245,7 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
         Request::Address => matches!(
             phase,
             Phase::Running {
-                screen: Screen::Status(_),
+                screen: Screen::Amount { .. },
                 ..
             }
         ),
@@ -330,12 +335,16 @@ fn waits_for_an_address(model: &Model) -> bool {
     matches!(
         &model.phase,
         Phase::Running {
-            screen: Screen::Receive(Receive::Asking { .. })
-                | Screen::Setup {
-                    kept: Kept::Asking { .. },
-                    ..
-                }
-                | Screen::Status(Kept::Asking { .. }),
+            screen: Screen::Amount {
+                kept: Kept::Asking { .. },
+                ..
+            } | Screen::Receive {
+                receive: Receive::Asking { .. },
+                ..
+            } | Screen::Setup {
+                kept: Kept::Asking { .. },
+                ..
+            } | Screen::Status(Kept::Asking { .. }),
             ..
         }
     )

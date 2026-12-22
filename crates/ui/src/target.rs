@@ -3,6 +3,7 @@
 use embedded_graphics::prelude::Point;
 use emlit_seed::words::Letter;
 
+use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
 use crate::model::{Model, Phase, Screen};
@@ -11,6 +12,7 @@ use crate::model::{Model, Phase, Screen};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
     Button(Button),
+    /// A key of the setup keyboard (spec 02) or of the amount screen's keypad.
     Key(Key),
     /// A letter key of the word screen's keyboard (spec 03).
     Letter(Letter),
@@ -37,6 +39,10 @@ impl Target {
             .at(point)
             .map(Self::Button)
             .or_else(|| match &model.phase {
+                Phase::Running {
+                    screen: Screen::Amount { amount, .. },
+                    ..
+                } => amount_entry::at(*amount, point).map(Self::Key),
                 Phase::Running {
                     screen: Screen::Setup { setup, .. },
                     ..

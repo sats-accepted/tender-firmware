@@ -17,6 +17,8 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 /// A button, named by what a tap on it does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
+    /// Shows the receive screen, with the amount typed.
+    Address,
     Back,
     /// Goes back to the node without installing (spec 04).
     Cancel,
@@ -110,7 +112,11 @@ impl Bar {
             | Phase::Starting { .. } => Self::Empty,
             Phase::Halted { .. } => Self::one(Button::Wifi),
             Phase::Running {
-                screen: Screen::Receive(_),
+                screen: Screen::Amount { .. },
+                ..
+            } => Self::two(Button::Back, Button::Address),
+            Phase::Running {
+                screen: Screen::Receive { .. },
                 ..
             } => Self::one(Button::Back),
             Phase::Running {
@@ -197,6 +203,7 @@ impl Button {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::Address => "Address",
             Self::Back => "Back",
             Self::Cancel => "Cancel",
             Self::Create => "Create",
@@ -230,6 +237,7 @@ mod tests {
             .collect();
         let status = Bar::two(Button::Wifi, Button::Receive);
         let back = Bar::one(Button::Back);
+        let amount = Bar::two(Button::Back, Button::Address);
         let scan = Bar::one(Button::Scan);
         let paged = Bar::two(Button::More, Button::Scan);
         let join = Bar::two(Button::Networks, Button::Join);
@@ -247,6 +255,10 @@ mod tests {
                 ("receive-failed", back),
                 ("receive-asking", back),
                 ("receive-unanswered", back),
+                ("amount-empty", amount),
+                ("amount-typed", amount),
+                ("amount-full", amount),
+                ("receive-address-amount", back),
                 ("setup-networks", paged),
                 ("setup-networks-more", paged),
                 ("setup-scanning", Bar::Empty),

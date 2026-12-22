@@ -50,13 +50,19 @@ mod tests {
     use crate::sample::{NOW, samples};
     use crate::spinner::Spinner;
 
-    /// Inside the status screen's Receive button, and the receive screen's Back.
+    /// Inside Receive on the status screen, Address on the amount screen and Back on receive.
     const ON: Point = Point::new(RIGHT.top_left.x + 1, RIGHT.top_left.y + 1);
     /// The row above the button.
     const OFF: Point = Point::new(ON.x, RIGHT.top_left.y - 1);
 
     fn status() -> Model {
         samples().swap_remove(1).model
+    }
+
+    /// The receive screen, after Receive and Address.
+    fn receiving() -> Model {
+        let (amount, _) = status().tapped(Button::Receive, NOW);
+        amount.tapped(Button::Address, NOW).0
     }
 
     /// What is tapped as the finger is read at each of `samples` in turn.
@@ -107,17 +113,24 @@ mod tests {
 
     #[test]
     fn the_receive_screen_takes_a_tap_on_back() {
-        let (receiving, _) = status().tapped(Button::Receive, NOW);
         assert_eq!(
-            tapped(&receiving, &[Some(ON), None]),
+            tapped(&receiving(), &[Some(ON), None]),
             [Target::from(Button::Back)]
+        );
+    }
+
+    #[test]
+    fn the_amount_screen_takes_a_tap_on_address() {
+        let (amount, _) = status().tapped(Button::Receive, NOW);
+        assert_eq!(
+            tapped(&amount, &[Some(ON), None]),
+            [Target::from(Button::Address)]
         );
     }
 
     #[test]
     fn a_release_taps_only_the_button_the_screen_still_shows() {
         let (down, _) = Touch::Up.sampled(&status(), Some(ON));
-        let (receiving, _) = status().tapped(Button::Receive, NOW);
-        assert_eq!(down.sampled(&receiving, None), (Touch::Up, None));
+        assert_eq!(down.sampled(&receiving(), None), (Touch::Up, None));
     }
 }

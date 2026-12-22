@@ -6,6 +6,7 @@ use core::time::Duration;
 use bech32::{Hrp, hrp};
 
 use crate::address::Address;
+use crate::amount_entry::{self, Typed};
 use crate::boundary::{Answer, Halt, NoAddress, Readings, Report, Request};
 use crate::button::Button;
 use crate::seed::{Backup, Seed};
@@ -34,9 +35,10 @@ impl Model {
     }
 
     /// The model after a tap on `target` at `now`, and the request it makes, if any: Back shows
-    /// the status screen, Receive the receive screen, asking for an address only if none is kept
-    /// or waited for, Wi-Fi opens setup or, halted, asks for it at the next boot, and setup takes
-    /// its own (spec 02). A target the screen does not show changes nothing.
+    /// the status screen, Receive the amount screen, a key there changes the amount, Address the
+    /// receive screen, asking for an address only if none is kept or waited for, Wi-Fi opens setup
+    /// or, halted, asks for it at the next boot, and setup takes its own (spec 02). A target the
+    /// screen does not show changes nothing.
     #[must_use]
     pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
         let Self { network, phase } = self;
@@ -189,14 +191,42 @@ impl Model {
                 Phase::Running {
                     age: _,
                     readings: _,
-                    screen: Screen::Receive(left),
+                    screen:
+                        Screen::Amount {
+                            amount: left,
+                            kept: _,
+                        },
                 },
                 Phase::Running {
                     age: _,
                     readings: _,
-                    screen: Screen::Receive(right),
+                    screen:
+                        Screen::Amount {
+                            amount: right,
+                            kept: _,
+                        },
                 },
             ) => left == right,
+            (
+                Phase::Running {
+                    age: _,
+                    readings: _,
+                    screen:
+                        Screen::Receive {
+                            amount: left_amount,
+                            receive: left,
+                        },
+                },
+                Phase::Running {
+                    age: _,
+                    readings: _,
+                    screen:
+                        Screen::Receive {
+                            amount: right_amount,
+                            receive: right,
+                        },
+                },
+            ) => left_amount == right_amount && left == right,
             (
                 Phase::Running {
                     age: _,
@@ -357,26 +387,44 @@ impl Phase {
 /// The running node's screen.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Screen {
-    Receive(Receive),
-    /// Setup a person opened, and what the status screen kept, for Back.
-    Setup {
-        setup: Setup,
-        kept: Kept,
+    /// The amount screen: the amount typed so far, and what the status screen kept.
+    Amount { amount: Option<Typed>, kept: Kept },
+    /// The receive screen, and the amount its visit's keypad typed, which Back drops.
+    Receive {
+        receive: Receive,
+        amount: Option<Typed>,
     },
+    /// Setup a person opened, and what the status screen kept, for Back.
+    Setup { setup: Setup, kept: Kept },
     /// The status screen, and what it keeps of the receive screen for the next visit.
     Status(Kept),
 }
 
 impl Screen {
     /// The screen once an address request is answered at `now`: shown if the receive screen
-    /// waits for it then, kept if the status screen does.
+    /// waits for it then, kept if the status, amount or setup screen does.
     fn answered(self, answer: Answer, now: Time) -> Self {
         match (answer, self) {
-            (Answer::Address(address), Self::Receive(Receive::Asking { since, .. }))
-                if waiting(since, now) =>
-            {
-                Self::Receive(address.into())
-            }
+            (
+                Answer::Address(address),
+                Self::Amount {
+                    amount,
+                    kept: Kept::Asking { since },
+                },
+            ) if waiting(since, now) => Self::Amount {
+                amount,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
+            (
+                Answer::Address(address),
+                Self::Receive {
+                    receive: Receive::Asking { since, .. },
+                    amount,
+                },
+            ) if waiting(since, now) => Self::Receive {
+                receive: address.into(),
+                amount,
+            },
             (
                 Answer::Address(address),
                 Self::Setup {
@@ -405,15 +453,19 @@ impl Screen {
     /// The screen after a tap on `target` at `now`, and the request it makes.
     fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
         match (target, self) {
-            (Target::Button(Button::Back), Self::Receive(receive)) => {
+            (Target::Button(Button::Address), Self::Amount { amount, kept }) => {
+                let (receive, request) = kept.visited(now);
+                (Self::Receive { receive, amount }, request)
+            }
+            (Target::Button(Button::Back), Self::Amount { kept, .. }) => (Self::Status(kept), None),
+            (Target::Button(Button::Back), Self::Receive { receive, .. }) => {
                 (Self::Status(receive.kept()), None)
             }
             (Target::Button(Button::Back), Self::Setup { setup, kept }) if setup.leaves() => {
                 (Self::Status(kept), None)
             }
             (Target::Button(Button::Receive), Self::Status(kept)) => {
-                let (receive, request) = kept.visited(now);
-                (Self::Receive(receive), request)
+                (Self::Amount { amount: None, kept }, None)
             }
             (Target::Button(Button::Wifi), Self::Status(kept)) => (
                 Self::Setup {
@@ -421,6 +473,13 @@ impl Screen {
                     kept,
                 },
                 Some(Request::Scan),
+            ),
+            (Target::Key(key), Self::Amount { amount, kept }) => (
+                Self::Amount {
+                    amount: amount_entry::pressed(amount, key),
+                    kept,
+                },
+                None,
             ),
             (target, Self::Setup { setup, kept }) => {
                 let (setup, request) = setup.tapped(target, now);
@@ -432,7 +491,14 @@ impl Screen {
 
     fn ticked(self, now: Time) -> Self {
         match self {
-            Self::Receive(receive) => Self::Receive(receive.ticked(now)),
+            Self::Amount { amount, kept } => Self::Amount {
+                amount,
+                kept: kept.ticked(now),
+            },
+            Self::Receive { receive, amount } => Self::Receive {
+                receive: receive.ticked(now),
+                amount,
+            },
             Self::Setup { setup, kept } => Self::Setup {
                 setup: setup.ticked(now),
                 kept: kept.ticked(now),
@@ -597,6 +663,7 @@ mod tests {
     use crate::amount::Sats;
     use crate::boundary::NoJoin;
     use crate::button::Bar;
+    use crate::keyboard::Key;
     use crate::sample::{NOW, address, samples};
     use crate::seed::{Stored, Storing};
     use crate::setup::{Joining, Networks, View};
@@ -617,27 +684,53 @@ mod tests {
         }))
     }
 
-    /// The model after tapping each of `buttons` in turn, and the requests the taps made.
-    fn taps(model: Model, buttons: &[Button]) -> (Model, Vec<Request>) {
-        buttons
-            .iter()
-            .fold((model, Vec::new()), |(model, mut requests), &button| {
-                let (model, request) = model.tapped(button, NOW);
+    /// The model after tapping each of `targets` in turn, and the requests the taps made.
+    fn targets(model: Model, targets: impl IntoIterator<Item = Target>) -> (Model, Vec<Request>) {
+        targets
+            .into_iter()
+            .fold((model, Vec::new()), |(model, mut requests), target| {
+                let (model, request) = model.tapped(target, NOW);
                 requests.extend(request);
                 (model, requests)
             })
     }
 
+    /// The model after tapping each of `buttons` in turn, and the requests the taps made.
+    fn taps(model: Model, buttons: &[Button]) -> (Model, Vec<Request>) {
+        targets(model, buttons.iter().copied().map(Target::from))
+    }
+
+    /// The keypad's keys for `digits`.
+    fn keyed(digits: &str) -> impl Iterator<Item = Target> {
+        digits.chars().map(|digit| Target::Key(Key::Char(digit)))
+    }
+
+    /// The receive screen from `model`'s status screen at `now`, no amount, and its request.
+    fn visit(model: Model, now: Time) -> (Model, Option<Request>) {
+        let (amount, _) = model.tapped(Button::Receive, now);
+        amount.tapped(Button::Address, now)
+    }
+
     #[test]
-    fn only_a_tap_on_the_shown_receive_button_asks_for_an_address() {
+    fn only_a_tap_on_the_amount_screens_address_button_asks_for_an_address() {
         let starting = sample("status-starting").unwrap();
         let running = sample("status-running").unwrap();
         let halted = sample("status-halted").unwrap();
         let receive = sample("receive").unwrap();
         let asking = sample("receive-asking").unwrap();
+        let amount = sample("amount-empty").unwrap();
         assert_eq!(
             running.clone().tapped(Button::Receive, NOW),
+            (amount.clone(), None)
+        );
+        assert_eq!(
+            amount.clone().tapped(Button::Address, NOW),
             (asking, Some(Request::Address))
+        );
+        assert_eq!(amount.tapped(Button::Back, NOW), (running.clone(), None));
+        assert_eq!(
+            running.clone().tapped(Button::Address, NOW),
+            (running.clone(), None)
         );
         assert_eq!(
             receive.clone().tapped(Button::Back, NOW),
@@ -668,13 +761,16 @@ mod tests {
     fn the_receive_screen_shows_the_answer_it_waits_for() {
         let receive = sample("receive").unwrap();
         let failed_screen = sample("receive-failed").unwrap();
-        let (asking, _) = status().tapped(Button::Receive, NOW);
+        let (asking, _) = visit(status(), NOW);
         assert_eq!(asking.clone().answered(answered(), NOW), receive);
         let failure = asking.answered(failed(), NOW);
         assert!(matches!(
             failure.phase,
             Phase::Running {
-                screen: Screen::Receive(Receive::Failed { .. }),
+                screen: Screen::Receive {
+                    receive: Receive::Failed { .. },
+                    ..
+                },
                 ..
             }
         ));
@@ -683,10 +779,10 @@ mod tests {
 
     #[test]
     fn a_later_visit_shows_the_handed_out_address_without_asking() {
-        let (shown, _) = status().tapped(Button::Receive, NOW);
+        let (shown, _) = visit(status(), NOW);
         let (revisited, requests) = taps(
             shown.answered(answered(), NOW),
-            &[Button::Back, Button::Receive],
+            &[Button::Back, Button::Receive, Button::Address],
         );
         assert_eq!(requests, []);
         assert_eq!(revisited, samples()[5].model);
@@ -694,12 +790,24 @@ mod tests {
 
     #[test]
     fn a_visit_while_the_node_has_not_answered_does_not_ask_again() {
-        let (waiting, requests) = taps(status(), &[Button::Receive, Button::Back, Button::Receive]);
+        let (waiting, requests) = taps(
+            status(),
+            &[
+                Button::Receive,
+                Button::Address,
+                Button::Back,
+                Button::Receive,
+                Button::Address,
+            ],
+        );
         assert_eq!(requests, [Request::Address]);
         assert!(matches!(
             waiting.phase,
             Phase::Running {
-                screen: Screen::Receive(Receive::Asking { .. }),
+                screen: Screen::Receive {
+                    receive: Receive::Asking { .. },
+                    ..
+                },
                 ..
             }
         ));
@@ -707,34 +815,37 @@ mod tests {
 
     #[test]
     fn an_answer_after_back_is_shown_on_the_next_visit() {
-        let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
-        let (back, requests) = away.answered(answered(), NOW).tapped(Button::Receive, NOW);
+        let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
+        let (back, requests) = visit(away.answered(answered(), NOW), NOW);
         assert_eq!(requests, None);
         assert_eq!(back, samples()[5].model);
     }
 
     #[test]
     fn after_a_failure_the_next_visit_asks_again() {
-        let (shown, _) = status().tapped(Button::Receive, NOW);
+        let (shown, _) = visit(status(), NOW);
         let (_, requests) = taps(
             shown.answered(failed(), NOW),
-            &[Button::Back, Button::Receive],
+            &[Button::Back, Button::Receive, Button::Address],
         );
         assert_eq!(requests, [Request::Address]);
-        let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
-        let (_, request) = away.answered(failed(), NOW).tapped(Button::Receive, NOW);
+        let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
+        let (_, request) = visit(away.answered(failed(), NOW), NOW);
         assert_eq!(request, Some(Request::Address));
     }
 
     #[test]
     fn a_request_unanswered_for_15_s_is_given_up_on() {
         let unanswered = sample("receive-unanswered").unwrap();
-        let (asking, _) = status().tapped(Button::Receive, NOW);
+        let (asking, _) = visit(status(), NOW);
         let before = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
         assert!(matches!(
             asking.clone().ticked(before).phase,
             Phase::Running {
-                screen: Screen::Receive(Receive::Asking { .. }),
+                screen: Screen::Receive {
+                    receive: Receive::Asking { .. },
+                    ..
+                },
                 ..
             }
         ));
@@ -745,7 +856,7 @@ mod tests {
     fn an_answer_15_s_after_its_request_is_dropped_with_no_tick_between() {
         let late = Time(NOW.0 + ANSWER_WITHIN);
         let in_time = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
-        let (asking, _) = status().tapped(Button::Receive, NOW);
+        let (asking, _) = visit(status(), NOW);
         assert_eq!(asking.clone().answered(answered(), late), asking);
         assert_eq!(asking.answered(answered(), in_time), samples()[5].model);
         let halted = sample("status-halted").unwrap();
@@ -766,12 +877,15 @@ mod tests {
     #[test]
     fn a_visit_after_giving_up_asks_again() {
         let given_up = Time(NOW.0 + ANSWER_WITHIN);
-        let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
+        let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
         assert_eq!(away.clone().ticked(given_up), status());
-        let (_, request) = away.tapped(Button::Receive, given_up);
+        let (_, request) = visit(away, given_up);
         assert_eq!(request, Some(Request::Address));
-        let (shown, _) = status().tapped(Button::Receive, NOW);
-        let (_, requests) = taps(shown.ticked(given_up), &[Button::Back, Button::Receive]);
+        let (shown, _) = visit(status(), NOW);
+        let (_, requests) = taps(
+            shown.ticked(given_up),
+            &[Button::Back, Button::Receive, Button::Address],
+        );
         assert_eq!(requests, [Request::Address]);
     }
 
@@ -784,7 +898,10 @@ mod tests {
                 .filter(|model| !matches!(
                     model.phase,
                     Phase::Running {
-                        screen: Screen::Receive(Receive::Asking { .. }),
+                        screen: Screen::Receive {
+                            receive: Receive::Asking { .. },
+                            ..
+                        },
                         ..
                     }
                 ))
@@ -848,7 +965,7 @@ mod tests {
 
     #[test]
     fn a_running_report_keeps_the_running_screen() {
-        let (asking, _) = status().tapped(Button::Receive, NOW);
+        let (asking, _) = visit(status(), NOW);
         let reported = asking
             .clone()
             .reported(Report::Running(readings(None)), NOW);
@@ -856,7 +973,10 @@ mod tests {
             reported.phase,
             Phase::Running {
                 age: Synced::Never,
-                screen: Screen::Receive(Receive::Asking { .. }),
+                screen: Screen::Receive {
+                    receive: Receive::Asking { .. },
+                    ..
+                },
                 ..
             }
         ));
@@ -864,7 +984,7 @@ mod tests {
 
     #[test]
     fn wi_fi_on_the_status_screen_opens_setup_and_back_returns_with_what_it_kept() {
-        let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
+        let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
         let (opened, request) = away.clone().tapped(Button::Wifi, NOW);
         assert_eq!(request, Some(Request::Scan));
         assert!(matches!(
@@ -1041,7 +1161,7 @@ mod tests {
                 matches!(restart, Restart::Asked(Joining::Asking { .. }))
             }
             Phase::Running {
-                screen: Screen::Receive(receive),
+                screen: Screen::Receive { receive, .. },
                 ..
             } => matches!(receive, Receive::Asking { .. }),
             Phase::Running {
@@ -1050,7 +1170,7 @@ mod tests {
             }
             | Phase::Setup(setup) => setup_waits(setup),
             Phase::Running {
-                screen: Screen::Status(_),
+                screen: Screen::Amount { .. } | Screen::Status(_),
                 ..
             } => false,
             Phase::Seed(seed) => matches!(
@@ -1063,12 +1183,13 @@ mod tests {
             ),
             Phase::Starting { .. } => true,
         };
-        let (away, _) = taps(status(), &[Button::Receive, Button::Back]);
+        let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
+        let (amount_asking, _) = taps(away.clone(), &[Button::Receive]);
         assert!(
             samples()
                 .into_iter()
                 .map(|sample| sample.model)
-                .chain([away])
+                .chain([away, amount_asking])
                 .all(|model| (model.clone().ticked(later) == model) != waiting(&model))
         );
     }
@@ -1121,6 +1242,34 @@ mod tests {
 
         assert!(!setup_hand.same_shown(&setup_boot));
 
+        let amount = sample("amount-typed").unwrap();
+        let (amount_asking, _) = taps(
+            status(),
+            &[
+                Button::Receive,
+                Button::Address,
+                Button::Back,
+                Button::Receive,
+            ],
+        );
+        let (amount_asking, _) = targets(amount_asking, keyed("20000"));
+        assert_ne!(amount_asking, amount);
+        assert!(amount.same_shown(&amount_asking));
+        assert_eq!(rendered(&amount), rendered(&amount_asking));
+        let amount_reported = amount
+            .clone()
+            .reported(Report::Running(updated.clone()), later);
+        assert!(amount.same_shown(&amount_reported));
+        assert_eq!(rendered(&amount), rendered(&amount_reported));
+        assert!(!amount.same_shown(&sample("amount-empty").unwrap()));
+        assert!(!amount.same_shown(&sample("amount-full").unwrap()));
+        let receive_amount = sample("receive-address-amount").unwrap();
+        assert!(!receive_amount.same_shown(&receive));
+        let receive_amount_reported = receive_amount
+            .clone()
+            .reported(Report::Running(updated.clone()), later);
+        assert!(receive_amount.same_shown(&receive_amount_reported));
+
         let status_base = status();
         let status_keeping = status_keeping();
         assert_ne!(status_base, status_keeping);
@@ -1142,6 +1291,71 @@ mod tests {
         assert!(!status_base.same_shown(&status_ticked));
         let status_reported = status_base.clone().reported(Report::Running(updated), NOW);
         assert!(!status_base.same_shown(&status_reported));
+    }
+
+    #[test]
+    fn the_kept_address_survives_the_amount_screen() {
+        let (shown, _) = visit(status(), NOW);
+        let (back, _) = taps(
+            shown.answered(answered(), NOW),
+            &[Button::Back, Button::Receive],
+        );
+        let (typed, requests) =
+            targets(back, keyed("20000").chain([Target::from(Button::Address)]));
+        assert_eq!(requests, []);
+        assert_eq!(Some(typed), sample("receive-address-amount"));
+    }
+
+    #[test]
+    fn an_address_answer_during_amount_entry_is_kept() {
+        let (amount, requests) = taps(
+            status(),
+            &[
+                Button::Receive,
+                Button::Address,
+                Button::Back,
+                Button::Receive,
+            ],
+        );
+        assert_eq!(requests, [Request::Address]);
+        let kept = amount.answered(answered(), NOW);
+        assert!(matches!(
+            &kept.phase,
+            Phase::Running {
+                screen: Screen::Amount {
+                    amount: None,
+                    kept: Kept::Address(_),
+                },
+                ..
+            }
+        ));
+        let (typed, requests) =
+            targets(kept, keyed("20000").chain([Target::from(Button::Address)]));
+        assert_eq!(requests, []);
+        assert_eq!(Some(typed), sample("receive-address-amount"));
+    }
+
+    #[test]
+    fn back_drops_the_amount_not_the_address() {
+        let shown = sample("receive-address-amount").unwrap();
+        let (keeping, requests) = taps(shown, &[Button::Back]);
+        assert_eq!(keeping, status_keeping());
+        let (amount, _) = taps(keeping, &[Button::Receive]);
+        assert!(matches!(
+            &amount.phase,
+            Phase::Running {
+                screen: Screen::Amount {
+                    amount: None,
+                    kept: Kept::Address(_),
+                },
+                ..
+            }
+        ));
+        let (revisited, more) = taps(amount, &[Button::Address]);
+        assert_eq!(requests.into_iter().chain(more).collect::<Vec<_>>(), []);
+        assert_eq!(Some(revisited), sample("receive"));
+        let (back, _) = taps(sample("amount-typed").unwrap(), &[Button::Back]);
+        assert_eq!(back, status());
     }
 
     #[test]

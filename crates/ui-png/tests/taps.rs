@@ -8,8 +8,9 @@ use emlit_ui::{Answer, Frame, Model, Point, Request, Time, Touch, draw, sample_a
 
 mod common;
 
-/// Each tap's point in panel coordinates, and the golden the frame after it matches.
-const SCRIPT: [(Point, &str); 3] = [
+/// Each tap's point in panel coordinates and the golden the frame after it matches.
+const SCRIPT: [(Point, &str); 4] = [
+    (Point::new(237, 444), "amount-empty"),
     (Point::new(237, 444), "receive"),
     (Point::new(160, 200), "receive"),
     (Point::new(160, 444), "status-running"),

@@ -1,9 +1,13 @@
-//! Spec 01, Screens: the receive screen's QR code scans back to the address's URI.
+//! Spec 01, Screens: the receive screen's QR code scans back to the address's URI, with its
+//! amount.
 
+use std::error::Error;
+
+use bech32::segwit::{self, VERSION_1};
 use embedded_graphics::pixelcolor::RgbColor;
 use emlit_ui::{
     Address, Frame, HEIGHT, Model, Network, NoAddress, ParseAddressError, Phase, Readings, Receive,
-    Sats, Screen, Synced, WIDTH, draw,
+    Sats, Screen, Synced, Typed, WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -28,7 +32,7 @@ fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> 
         .collect()
 }
 
-fn receiving(receive: Receive) -> Model {
+fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
     Model {
         network: Network::Mutinynet,
         phase: Phase::Running {
@@ -40,7 +44,7 @@ fn receiving(receive: Receive) -> Model {
                 synced: None,
                 uncounted: false,
             },
-            screen: Screen::Receive(receive),
+            screen: Screen::Receive { receive, amount },
         },
     }
 }
@@ -56,7 +60,7 @@ fn the_qr_code_scans_back_to_the_uppercase_uri_at_version_3_level_m()
         Network::Mutinynet,
     )?;
     let mut frame = Frame::new();
-    draw(&receiving(Receive::Address(address)), &mut frame);
+    draw(&receiving(Receive::Address(address), None), &mut frame);
     assert_eq!(
         scanned(&frame),
         [Ok((
@@ -72,12 +76,45 @@ fn the_qr_code_scans_back_to_the_uppercase_uri_at_version_3_level_m()
 fn a_failed_handout_draws_no_qr_code() {
     let mut frame = Frame::new();
     draw(
-        &receiving(Receive::Failed {
-            error: NoAddress::Node {
-                reason: "Failed to conduct wallet operation.".to_owned(),
+        &receiving(
+            Receive::Failed {
+                error: NoAddress::Node {
+                    reason: "Failed to conduct wallet operation.".to_owned(),
+                },
             },
-        }),
+            None,
+        ),
         &mut frame,
     );
     assert_eq!(scanned(&frame), []);
+}
+
+#[test]
+fn an_address_with_an_amount_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
+    // Segwit's longest program, 40 bytes (spec 01, Evidence).
+    let longest = segwit::encode(Network::Mutinynet.hrp(), VERSION_1, &[0; 40])?;
+    let addresses = [
+        ("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", 4),
+        (longest.as_str(), 5),
+    ];
+    let amounts = [(1, "0.00000001"), (999_999_999, "9.99999999")];
+    let scans = addresses
+        .iter()
+        .flat_map(|&address| amounts.iter().map(move |&amount| (address, amount)))
+        .map(|((address, version), (sats, btc))| {
+            let shown = Address::new(address, Network::Mutinynet)?;
+            let mut frame = Frame::new();
+            draw(
+                &receiving(Receive::Address(shown), Some(Typed::try_from(Sats(sats))?)),
+                &mut frame,
+            );
+            let uri = format!("BITCOIN:{}?AMOUNT={btc}", address.to_ascii_uppercase());
+            Ok((scanned(&frame), vec![Ok((version, LEVEL_M, uri))]))
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    assert!(
+        scans.iter().all(|(scanned, expected)| scanned == expected),
+        "{scans:#?}"
+    );
+    Ok(())
 }

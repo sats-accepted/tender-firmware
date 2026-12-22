@@ -3,6 +3,7 @@
 
 mod address;
 mod amount;
+mod amount_entry;
 mod boundary;
 mod button;
 mod causes;
@@ -29,6 +30,7 @@ mod updater;
 
 pub use address::{Address, ParseAddressError};
 pub use amount::{Msat, Sats};
+pub use amount_entry::{Typed, Untypable};
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Readings,
     Report, Request, Unsent,
@@ -77,9 +79,13 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             status::halted(&shown, body, frame);
         }
         Phase::Running {
-            screen: Screen::Receive(receive),
+            screen: Screen::Amount { amount, .. },
             ..
-        } => receive::draw(receive, body, frame),
+        } => amount_entry::draw(*amount, frame),
+        Phase::Running {
+            screen: Screen::Receive { receive, amount },
+            ..
+        } => receive::draw(receive, *amount, body, frame),
         Phase::Running {
             screen: Screen::Setup { setup, .. },
             ..

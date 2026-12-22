@@ -1,18 +1,24 @@
-//! Spec 01, Screens: the receive screen, an address as a QR code and as text.
+//! Spec 01, Screens: the receive screen, an address as a QR code and as text, with the amount
+//! typed for it.
 
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::{DrawTarget, Point, Size};
 use embedded_graphics::primitives::Rectangle;
 use qrcode::bits::Bits;
+use qrcode::types::QrError;
 use qrcode::{Color, EcLevel, QrCode, Version};
 
 use crate::address::Address;
+use crate::amount::Sats;
+use crate::amount_entry::Typed;
+use crate::button;
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
-use crate::layout::{Body, RULE};
+use crate::layout::{self, Body, LINE, LINE_HEIGHT, RULE, text};
 use crate::model::{ANSWER_WITHIN, Receive};
 use crate::spinner;
-use crate::style::{MUTED, TEXT};
+use crate::style::{BODY_FONT, MUTED, TEXT};
+use crate::text::{columns, wrap};
 
 /// A QR code's quiet zone, in modules on each side.
 const QUIET: u32 = 4;
@@ -20,13 +26,14 @@ const QUIET: u32 = 4;
 const TOP: i32 = RULE + 8;
 /// Characters between the spaces in the address as text.
 const GROUP: usize = 4;
-/// Pixels between the QR code and the address as text.
+/// Pixels between the QR code and the rows under it.
 const GAP: i32 = 12;
 /// The waiting spinner's centre: the middle of the widest square a code is drawn in.
 const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, TOP + WIDTH.cast_signed() / 2);
 /// A QR code's colours, whatever the screen's.
 const DARK: Rgb565 = Rgb565::BLACK;
 const LIGHT: Rgb565 = Rgb565::WHITE;
+const SATS_PER_BTC: u64 = 100_000_000;
 
 /// A QR code's modules, row by row, light or dark.
 struct Code {
@@ -35,17 +42,102 @@ struct Code {
     modules: u32,
 }
 
-pub fn draw(receive: &Receive, body: Body, frame: &mut Frame) {
+mod alphanumeric {
+    use super::Unencodable;
+
+    /// QR's alphanumeric set: qrcode 0.15.0 encodes any other byte as `0` without an error
+    /// (`src/bits.rs`, `alphanumeric_digit`; spec 01, Evidence).
+    const SET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
+
+    /// Text whose every byte is in QR's alphanumeric set: only [`checked`] makes one.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(super) struct Alphanumeric(String);
+
+    /// `text` if every byte of it is in the set.
+    pub(super) fn checked(text: String) -> Result<Alphanumeric, Unencodable> {
+        text.bytes()
+            .find(|byte| !SET.contains(byte))
+            .map_or(Ok(Alphanumeric(text)), |byte| {
+                Err(Unencodable::Outside { byte })
+            })
+    }
+
+    impl AsRef<[u8]> for Alphanumeric {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_bytes()
+        }
+    }
+}
+
+use alphanumeric::Alphanumeric;
+
+/// The URI a receive screen's QR code carries, in its two segments.
+#[derive(Debug, Eq, PartialEq)]
+struct Uri {
+    /// The scheme and the address.
+    address: Alphanumeric,
+    /// `?AMOUNT=` and the amount in decimal bitcoin, in byte mode, if one was typed.
+    query: Option<String>,
+}
+
+/// Why an address is not drawn as a QR code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+enum Unencodable {
+    #[error("does not fit in a QR code at level M")]
+    Long,
+    #[error("has the byte {byte:#04x}, outside a QR code's alphanumeric set")]
+    Outside { byte: u8 },
+    #[error("cannot be drawn as a QR code")]
+    Qr(#[source] QrError),
+    #[error("does not fit above the button with its {rows} rows of text")]
+    Tall { rows: usize },
+}
+
+impl Uri {
+    fn new(address: &Address, amount: Option<Typed>) -> Result<Self, Unencodable> {
+        Ok(Self {
+            address: alphanumeric::checked(address.uri())?,
+            query: amount.map(|typed| format!("?AMOUNT={}", btc_decimal(typed.into()))),
+        })
+    }
+}
+
+/// `sats` in decimal bitcoin, as BIP 321 requires: the whole bitcoins, then, if any satoshis
+/// remain, a period and the eight-digit remainder without its trailing zeros.
+fn btc_decimal(sats: Sats) -> String {
+    let (whole, remainder) = (sats.0 / SATS_PER_BTC, sats.0 % SATS_PER_BTC);
+    if remainder == 0 {
+        return whole.to_string();
+    }
+    let (remainder, places) = (0..8).fold((remainder, 8), |(digits, places), _| {
+        if digits % 10 == 0 {
+            (digits / 10, places - 1)
+        } else {
+            (digits, places)
+        }
+    });
+    format!("{whole}.{remainder:0places$}")
+}
+
+pub fn draw(receive: &Receive, amount: Option<Typed>, body: Body, frame: &mut Frame) {
     match receive {
-        Receive::Address(address) => match encode(address) {
-            None => body.failure(
-                "No address",
-                &format!("{address} does not fit in a QR code"),
-                frame,
-            ),
-            Some(code) => {
-                let below = code_drawn(&code, frame);
-                body.paragraph(&grouped(address), TEXT, below + GAP, frame);
+        Receive::Address(address) => match fitted(address, amount) {
+            Err(error) => {
+                body.failure("No address", &format!("{address} {}", chain(&error)), frame);
+            }
+            Ok((code, scale)) => {
+                let below = code_drawn(&code, scale, frame) + GAP;
+                let below = amount.map_or(below, |typed| {
+                    text(
+                        &Sats::from(typed).to_string(),
+                        BODY_FONT,
+                        TEXT,
+                        below,
+                        frame,
+                    );
+                    below + LINE_HEIGHT
+                });
+                body.paragraph(&grouped(address), TEXT, below, frame);
             }
         },
         Receive::Asking { spinner, .. } => {
@@ -63,40 +155,64 @@ pub fn draw(receive: &Receive, body: Body, frame: &mut Frame) {
     }
 }
 
-/// The address's URI in alphanumeric mode at level M, at the smallest version it fits.
-fn encode(address: &Address) -> Option<Code> {
-    let uri = address.uri();
-    let bits = (1..=40).find_map(|version| bits(&uri, version))?;
-    let code = QrCode::with_bits(bits, EcLevel::M).ok()?;
-    let modules = u32::try_from(code.width()).ok()?;
-    Some(Code {
+/// The code for `address` with `amount`, and the pixels per module it is drawn at.
+fn fitted(address: &Address, amount: Option<Typed>) -> Result<(Code, u32), Unencodable> {
+    let code = encode(&Uri::new(address, amount)?)?;
+    let rows = under(address, amount);
+    let scale = scale(code.modules, rows).ok_or(Unencodable::Tall { rows })?;
+    Ok((code, scale))
+}
+
+/// The rows of text under the code: the amount's, if any, and the address's lines.
+fn under(address: &Address, amount: Option<Typed>) -> usize {
+    let lines = wrap(&grouped(address), columns(BODY_FONT, LINE), usize::MAX).len();
+    lines + usize::from(amount.is_some())
+}
+
+/// `uri` at level M, at the smallest version it fits.
+fn encode(uri: &Uri) -> Result<Code, Unencodable> {
+    let (version, bits) = (1..=40)
+        .find_map(|version| bits(uri, version).map(|bits| (version, bits)))
+        .ok_or(Unencodable::Long)?;
+    let code = QrCode::with_bits(bits, EcLevel::M).map_err(Unencodable::Qr)?;
+    Ok(Code {
         colors: code.into_colors(),
-        modules,
+        modules: modules(version),
     })
 }
 
-/// `uri` as one alphanumeric segment at `version`, if it fits at level M.
-fn bits(uri: &str, version: i16) -> Option<Bits> {
+/// Modules on a side of a code at `version`, without the quiet zone.
+fn modules(version: i16) -> u32 {
+    u32::from(Version::Normal(version).width().unsigned_abs())
+}
+
+/// `uri` at `version`, alphanumeric then byte segment, if it fits at level M.
+fn bits(uri: &Uri, version: i16) -> Option<Bits> {
     let mut bits = Bits::new(Version::Normal(version));
-    bits.push_alphanumeric_data(uri.as_bytes()).ok()?;
+    bits.push_alphanumeric_data(uri.address.as_ref()).ok()?;
+    if let Some(query) = &uri.query {
+        bits.push_byte_data(query.as_bytes()).ok()?;
+    }
     bits.push_terminator(EcLevel::M).ok()?;
     Some(bits)
 }
 
-/// Pixels per module: the most that fit the code and its quiet zone across the screen.
-fn scale(modules: u32) -> u32 {
-    WIDTH / (modules + 2 * QUIET)
+/// Pixels per module: the most at which the code, its quiet zone and `rows` fit above the button.
+fn scale(modules: u32, rows: usize) -> Option<u32> {
+    (1..=WIDTH / (modules + 2 * QUIET)).rev().find(|&scale| {
+        let below = TOP + side(modules, scale).cast_signed() + GAP;
+        rows <= layout::rows(below, button::ABOVE)
+    })
 }
 
-/// Pixels on a side of the code with its quiet zone, at [`scale`].
-fn side(modules: u32) -> u32 {
-    (modules + 2 * QUIET) * scale(modules)
+/// Pixels on a side of the code with its quiet zone, at `scale` pixels a module.
+const fn side(modules: u32, scale: u32) -> u32 {
+    (modules + 2 * QUIET) * scale
 }
 
-/// Draws `code` centred across the screen, dark on light, and returns the row under it.
-fn code_drawn(code: &Code, frame: &mut Frame) -> i32 {
-    let scale = scale(code.modules);
-    let side = side(code.modules);
+/// Draws `code` at `scale`, centred and dark on light, and returns the row under it.
+fn code_drawn(code: &Code, scale: u32, frame: &mut Frame) -> i32 {
+    let side = side(code.modules, scale);
     let corner = Point::new(((WIDTH - side) / 2).cast_signed(), TOP);
     let Ok(()) = frame.fill_solid(&Rectangle::new(corner, Size::new_equal(side)), LIGHT);
     let origin = corner + Point::new_equal((QUIET * scale).cast_signed());
@@ -131,14 +247,12 @@ fn grouped(address: &Address) -> String {
 mod tests {
     use std::error::Error;
 
-    use bech32::segwit::{self, VERSION_1};
+    use bech32::Fe32;
+    use bech32::segwit::{self, VERSION_0, VERSION_1};
+    use proptest::prelude::*;
 
     use super::*;
-    use crate::button;
-    use crate::layout::{LINE, rows};
     use crate::model::Network;
-    use crate::style::BODY_FONT;
-    use crate::text::{columns, wrap};
 
     const P2WPKH: &str = "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg";
 
@@ -146,10 +260,43 @@ mod tests {
         Address::new(text, Network::Mutinynet).ok()
     }
 
+    fn typed(sats: u64) -> Option<Typed> {
+        Typed::try_from(Sats(sats)).ok()
+    }
+
+    fn segwit(version: Fe32, length: usize) -> Result<Address, Box<dyn Error>> {
+        let text = segwit::encode(Network::Mutinynet.hrp(), version, &vec![0; length])?;
+        Ok(Address::new(&text, Network::Mutinynet)?)
+    }
+
+    /// Segwit's longest program, 40 bytes (spec 01, Evidence).
+    fn longest() -> Result<Address, Box<dyn Error>> {
+        segwit(VERSION_1, 40)
+    }
+
+    /// Every program length segwit allows: 20 and 32 bytes at version 0, 2 to 40 at version 1.
+    fn every_address() -> Result<Vec<Address>, Box<dyn Error>> {
+        [(VERSION_0, 20), (VERSION_0, 32)]
+            .into_iter()
+            .chain((2..=40).map(|length| (VERSION_1, length)))
+            .map(|(version, length)| segwit(version, length))
+            .collect()
+    }
+
+    /// The largest amounts' query is as long as the smallest's: 10 characters after `=`.
+    const AMOUNTS: [Option<u64>; 5] = [
+        None,
+        Some(1),
+        Some(20_000),
+        Some(100_000_000),
+        Some(999_999_999),
+    ];
+
     #[test]
     fn the_drawn_code_is_the_uri_as_one_alphanumeric_segment() -> Result<(), Box<dyn Error>> {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
-        let segment = || bits(&address.uri(), 3).ok_or("the URI does not fit version 3");
+        let uri = Uri::new(&address, None)?;
+        let segment = || bits(&uri, 3).ok_or("the URI does not fit version 3");
         let bytes = segment()?.into_bytes();
         let [first, second, ..] = bytes.as_slice() else {
             return Err("fewer than two bytes".into());
@@ -162,44 +309,181 @@ mod tests {
         );
         assert_eq!(header, (0b0010, 50));
         let code = QrCode::with_bits(segment()?, EcLevel::M).map_err(|error| error.to_string())?;
-        assert_eq!(
-            encode(&address).map(|code| code.colors),
-            Some(code.into_colors())
-        );
+        assert_eq!(encode(&uri)?.colors, code.into_colors());
         Ok(())
     }
 
     #[test]
-    fn a_p2wpkh_address_is_version_3_at_8_pixels_a_module() {
-        let modules = address(P2WPKH)
-            .and_then(|a| encode(&a))
-            .map(|code| code.modules);
-        assert_eq!(modules, Some(29));
-        assert_eq!(modules.map(scale), Some(8));
+    fn no_amount_keeps_todays_uri_and_version() -> Result<(), Box<dyn Error>> {
+        let address = Address::new(P2WPKH, Network::Mutinynet)?;
+        let uri = Uri::new(&address, None)?;
+        assert_eq!(
+            uri.address.as_ref(),
+            b"BITCOIN:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG"
+        );
+        assert_eq!(uri.query, None);
+        assert_eq!(encode(&uri)?.modules, 29, "version 3");
+        Ok(())
     }
 
     #[test]
-    fn every_version_fits_above_the_button_at_a_whole_pixel_a_module() {
+    fn an_amount_goes_on_as_bip_321_decimal_bitcoin() -> Result<(), Box<dyn Error>> {
+        let address = Address::new(P2WPKH, Network::Mutinynet)?;
+        let uri = Uri::new(&address, typed(20_000))?;
+        assert_eq!(uri.query.as_deref(), Some("?AMOUNT=0.0002"));
+        let modules = |sats| {
+            Uri::new(&address, typed(sats))
+                .and_then(|uri| encode(&uri))
+                .map(|code| code.modules)
+                .ok()
+        };
+        assert_eq!([1, 999_999_999].map(modules), [Some(33); 2], "version 4");
+        Ok(())
+    }
+
+    #[test]
+    fn the_longest_address_with_9_digits_is_v5_at_6_px() -> Result<(), Box<dyn Error>> {
+        let longest = longest()?;
+        assert_eq!(longest.as_ref().len(), 74);
+        let (code, scale) = fitted(&longest, typed(999_999_999))?;
+        assert_eq!((code.modules, scale), (37, 6), "version 5");
+        Ok(())
+    }
+
+    #[test]
+    fn every_address_with_or_without_an_amount_fits_whole_above_the_button()
+    -> Result<(), Box<dyn Error>> {
+        let addresses = every_address()?;
+        assert!(addresses.iter().all(|address| {
+            AMOUNTS.iter().all(|&sats| {
+                let amount = sats.and_then(typed);
+                fitted(address, amount).is_ok_and(|(code, scale)| {
+                    let below = TOP + side(code.modules, scale).cast_signed() + GAP;
+                    side(code.modules, scale) <= WIDTH
+                        && under(address, amount) <= layout::rows(below, button::ABOVE)
+                })
+            })
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn the_amount_row_can_decide_the_scale() -> Result<(), Box<dyn Error>> {
+        // 62 characters, 3 lines: version 4 at 7 px leaves 3 rows, so the amount's takes it to 6.
+        let p2wsh = segwit(VERSION_0, 32)?;
+        assert_eq!(p2wsh.as_ref().len(), 62);
+        assert_eq!(under(&p2wsh, typed(100_000_000)), 4);
+        let (code, scale) = fitted(&p2wsh, typed(100_000_000))?;
+        assert_eq!((code.modules, scale), (33, 6));
+        assert_eq!(fitted(&p2wsh, None)?.1, 7);
+        // 31 characters, 2 lines: version 3 at 8 px leaves 3 rows, 1 px to spare (296 of 297).
+        let short = segwit(VERSION_1, 13)?;
+        assert_eq!(short.as_ref().len(), 31);
+        assert_eq!(under(&short, typed(100_000_000)), 3);
+        let (code, scale) = fitted(&short, typed(100_000_000))?;
+        assert_eq!((code.modules, scale), (29, 8));
+        Ok(())
+    }
+
+    #[test]
+    fn every_version_fits_across_the_screen_at_a_whole_pixel_a_module() {
         assert!((1..=40).all(|version| {
-            let modules = u32::from(Version::Normal(version).width().unsigned_abs());
-            scale(modules) >= 1
-                && side(modules) <= WIDTH
-                && TOP + side(modules).cast_signed() <= button::ABOVE
+            let modules = modules(version);
+            scale(modules, 0).is_some_and(|scale| {
+                side(modules, scale) <= WIDTH
+                    && TOP + side(modules, scale).cast_signed() <= button::ABOVE
+            })
         }));
     }
 
     #[test]
-    fn the_longest_address_fits_whole_between_its_code_and_the_button() -> Result<(), Box<dyn Error>>
-    {
-        // Segwit's longest program, 40 bytes (spec 01, Evidence).
-        let longest = segwit::encode(Network::Mutinynet.hrp(), VERSION_1, &[0; 40])?;
-        let longest = Address::new(&longest, Network::Mutinynet)?;
-        assert_eq!(longest.as_ref().len(), 74);
-        let code = encode(&longest).ok_or("no QR code")?;
-        let lines = wrap(&grouped(&longest), columns(BODY_FONT, LINE), usize::MAX).len();
-        assert_eq!(code.modules, 33, "version 4");
-        assert!(lines <= rows(TOP + side(code.modules).cast_signed() + GAP, button::ABOVE));
+    fn no_amount_keeps_todays_scale() -> Result<(), Box<dyn Error>> {
+        let today = |modules: u32| WIDTH / (modules + 2 * QUIET);
+        let scales = every_address()?
+            .iter()
+            .map(|address| fitted(address, None).map(|(code, scale)| (scale, today(code.modules))))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert!(scales.iter().all(|(scale, today)| scale == today));
+        let p2wpkh = Address::new(P2WPKH, Network::Mutinynet)?;
+        let modules_and_scale =
+            |address| fitted(address, None).map(|(code, scale)| (code.modules, scale));
+        assert_eq!(modules_and_scale(&p2wpkh)?, (29, 8), "version 3");
+        assert_eq!(modules_and_scale(&longest()?)?, (33, 7), "version 4");
         Ok(())
+    }
+
+    #[test]
+    fn a_non_alphanumeric_address_byte_is_refused_not_zeroed() {
+        let text = "BITCOIN:TB1Q?AMOUNT=1";
+        assert_eq!(
+            alphanumeric::checked(text.to_owned()),
+            Err(Unencodable::Outside { byte: b'?' })
+        );
+        assert_eq!(
+            alphanumeric::checked("BITCOIN:TB1QGHFH".to_owned()).map(|text| text.as_ref().to_vec()),
+            Ok(b"BITCOIN:TB1QGHFH".to_vec())
+        );
+        // What the check stands in front of: qrcode pushes `?` and `=` as `0`, without an error.
+        let pushed = |text: &str| {
+            let mut bits = Bits::new(Version::Normal(1));
+            bits.push_alphanumeric_data(text.as_bytes())
+                .map(|()| bits.into_bytes())
+        };
+        assert_eq!(pushed(text), pushed("BITCOIN:TB1Q0AMOUNT01"));
+        assert!(pushed(text).is_ok());
+    }
+
+    #[test]
+    fn btc_decimal_at_1_20000_100000000_and_999999999_sats() {
+        assert_eq!(
+            [
+                1,
+                10,
+                20_000,
+                100_000_000,
+                100_000_010,
+                150_000_000,
+                999_999_999,
+                2_100_000_000_000_000,
+                u64::MAX
+            ]
+            .map(|sats| btc_decimal(Sats(sats))),
+            [
+                "0.00000001",
+                "0.0000001",
+                "0.0002",
+                "1",
+                "1.0000001",
+                "1.5",
+                "9.99999999",
+                "21000000",
+                "184467440737.09551615"
+            ]
+        );
+    }
+
+    /// `sats` in decimal bitcoin by another path: through u128 and the digits as text.
+    fn reference(sats: u64) -> String {
+        let digits = format!("{:09}", u128::from(sats));
+        let (whole, remainder) = digits.split_at(digits.len() - 8);
+        let whole = whole.trim_start_matches('0');
+        let whole = if whole.is_empty() { "0" } else { whole };
+        match remainder.trim_end_matches('0') {
+            "" => whole.to_owned(),
+            remainder => format!("{whole}.{remainder}"),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn btc_decimal_matches_a_reference_over_every_u64(sats in any::<u64>()) {
+            prop_assert_eq!(btc_decimal(Sats(sats)), reference(sats));
+        }
+
+        #[test]
+        fn btc_decimal_matches_a_reference_over_every_typed_amount(sats in 1..1_000_000_000_u64) {
+            prop_assert_eq!(btc_decimal(Sats(sats)), reference(sats));
+        }
     }
 
     #[test]
