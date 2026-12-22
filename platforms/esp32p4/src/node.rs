@@ -1,7 +1,6 @@
 //! Specs 00 and 01: the node, Tender over ldk-node on mutinynet with its state in VSS and its
 //! graph from RGS.
 
-use core::convert::Infallible;
 use core::fmt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +66,9 @@ const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
 const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
+/// What still runs on the runtime once the wallet has stopped gets this long, then is left
+/// running (spec 00, Failure Modes).
+const RUNTIME_DROP: Duration = Duration::from_secs(10);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -305,18 +307,25 @@ struct BalanceSlot {
 struct BalanceReader {
     refresh: Arc<Notify>,
     slot: Arc<BalanceSlot>,
-    task: JoinHandle<()>,
+}
+
+/// Every task on the runtime that holds the wallet or wakes one that does.
+struct WalletTasks {
+    reader: JoinHandle<()>,
     waker: JoinHandle<()>,
 }
 
 impl BalanceReader {
     /// `subscription` must be taken before this call, so no balance event between it and the
     /// first read is missed (Tender spec 01, The API).
-    fn spawn(runtime: &Runtime, wallet: Arc<Wallet>, mut subscription: Subscription) -> Self {
+    fn spawn(
+        runtime: &Runtime,
+        wallet: Arc<Wallet>,
+        mut subscription: Subscription,
+    ) -> (Self, WalletTasks) {
         let refresh = Arc::new(Notify::new());
         let slot = Arc::new(BalanceSlot::default());
         let waker_refresh = Arc::clone(&refresh);
-        // Must not capture `wallet`: `stop_wallet`'s `try_unwrap` relies on `task` alone holding it.
         let waker = runtime.spawn(async move {
             loop {
                 match subscription.next().await {
@@ -336,7 +345,7 @@ impl BalanceReader {
         });
         let task_refresh = Arc::clone(&refresh);
         let task_slot = Arc::clone(&slot);
-        let task = runtime.spawn(async move {
+        let reader = runtime.spawn(async move {
             loop {
                 let read = wallet.balance().await.map(|report| {
                     let parts: PendingParts = report
@@ -364,12 +373,7 @@ impl BalanceReader {
                 let _ = tokio::time::timeout(BALANCE_BACKSTOP, task_refresh.notified()).await;
             }
         });
-        Self {
-            refresh,
-            slot,
-            task,
-            waker,
-        }
+        (Self { refresh, slot }, WalletTasks { reader, waker })
     }
 
     fn take(&self) -> Option<Result<BalanceReading, BalanceError>> {
@@ -402,11 +406,11 @@ impl BalanceReader {
     }
 }
 
-fn stop_wallet(runtime: &Runtime, reader: BalanceReader, wallet: Arc<Wallet>) {
-    reader.task.abort();
-    reader.waker.abort();
-    let _ = runtime.block_on(reader.task);
-    let _ = runtime.block_on(reader.waker);
+fn stop_wallet(runtime: &Runtime, WalletTasks { reader, waker }: WalletTasks, wallet: Arc<Wallet>) {
+    reader.abort();
+    waker.abort();
+    let _ = runtime.block_on(reader);
+    let _ = runtime.block_on(waker);
     match Arc::try_unwrap(wallet) {
         Ok(wallet) => {
             if let Err(error) = runtime.block_on(wallet.stop()) {
@@ -423,24 +427,49 @@ fn stop_wallet(runtime: &Runtime, reader: BalanceReader, wallet: Arc<Wallet>) {
     }
 }
 
-fn stop_and_error(
+/// Halts on `reason` before the stop, so the halt shows while the wallet stops (spec 00, Failure
+/// Modes).
+fn stop(
     runtime: &Runtime,
-    reader: BalanceReader,
+    tasks: WalletTasks,
     wallet: Arc<Wallet>,
     reason: StopReason<EventsEnded, BalanceError, StatusError>,
     store_id: VssStoreId,
     vss_url: &'static str,
-) -> Error {
-    stop_wallet(runtime, reader, wallet);
-    match reason {
-        StopReason::EventsEnded(source) => Error::EventsEnded(source),
-        StopReason::Halted => Error::Halted,
-        StopReason::InitialBalanceFailed(source) => Error::InitialBalance {
-            source,
-            store_id,
-            vss_url,
+    halting: impl FnOnce(Error),
+) -> Reported {
+    let stopped = reported(
+        halting,
+        match reason {
+            StopReason::EventsEnded(source) => Error::EventsEnded(source),
+            StopReason::Halted => Error::Halted,
+            StopReason::InitialBalanceFailed(source) => Error::InitialBalance {
+                source,
+                store_id,
+                vss_url,
+            },
+            StopReason::StatusFailed(source) => Error::Status(source),
         },
-        StopReason::StatusFailed(source) => Error::Status(source),
+    );
+    stop_wallet(runtime, tasks, wallet);
+    stopped
+}
+
+/// Proof that the node's error went to `halting`: only [`reported`] makes one.
+#[derive(Debug)]
+pub struct Reported(());
+
+fn reported(halting: impl FnOnce(Error), error: Error) -> Reported {
+    halting(error);
+    Reported(())
+}
+
+/// Leaves what outlasts [`RUNTIME_DROP`] running, so no halt waits on it (spec 00, Failure Modes).
+fn drop_runtime(runtime: Runtime) {
+    let dropping = Instant::now();
+    runtime.shutdown_timeout(RUNTIME_DROP);
+    if dropping.elapsed() >= RUNTIME_DROP {
+        log::warn!("work still ran on the node's runtime after {RUNTIME_DROP:?}, left running");
     }
 }
 
@@ -485,21 +514,58 @@ fn finish_start(
 }
 
 /// Stops the wallet cleanly if `halted` becomes true while waiting for the first balance or
-/// `started` returns false once it arrives.
+/// `started` returns false once it arrives. Every stop hands its error to `halting` first.
 pub fn run(
-    Provision {
-        mnemonic,
-        settings,
-        store_id,
-        vss_url,
-    }: Provision,
+    provision: Provision,
     reporter: &Reporter,
     addresses: &Receiver<()>,
     answerer: &Answerer,
     started: impl FnOnce() -> bool,
     halted: impl Fn() -> bool,
-) -> Result<Infallible, Error> {
-    let _eventfs = MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?;
+    halting: impl FnOnce(Error),
+) -> Reported {
+    let (node_started, runtime) = match prepare() {
+        Ok(prepared) => prepared,
+        Err(error) => return reported(halting, error),
+    };
+    let stopped = 'run: {
+        let (wallet, store_id, vss_url) = match start(&runtime, provision) {
+            Ok(begun) => begun,
+            Err(error) => break 'run reported(halting, error),
+        };
+        let wallet = Arc::new(wallet);
+        let subscription = wallet.subscribe();
+        let (reader, tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
+        let starting = match wait_for_initial_balance(&wallet, &reader, &halted) {
+            Ok(starting) => starting,
+            Err(reason) => {
+                break 'run stop(&runtime, tasks, wallet, reason, store_id, vss_url, halting);
+            }
+        };
+        let (running, initial, initial_status) =
+            match finish_start(&runtime, &wallet, starting, started) {
+                Ok(started) => started,
+                Err(reason) => {
+                    break 'run stop(&runtime, tasks, wallet, reason, store_id, vss_url, halting);
+                }
+            };
+
+        node_started.set();
+        share_core_with_idle();
+        reporter.report(Report::Running(initial));
+        log_status(&wallet, &initial_status, running.last_balance());
+        let reason = serve_loop(
+            &runtime, &wallet, &reader, running, reporter, addresses, answerer,
+        );
+        stop(&runtime, tasks, wallet, reason, store_id, vss_url, halting)
+    };
+    drop_runtime(runtime);
+    stopped
+}
+
+fn prepare() -> Result<(NodeStarted, Runtime), Error> {
+    // Never unregistered: VSS's runtime and work left running may still use it (spec 00, Evidence).
+    core::mem::forget(MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?);
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
     let node_started = NodeStarted::default();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -512,7 +578,18 @@ pub fn run(
         .build()
         .map_err(Error::Runtime)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
+    Ok((node_started, runtime))
+}
 
+fn start(
+    runtime: &Runtime,
+    Provision {
+        mnemonic,
+        settings,
+        store_id,
+        vss_url,
+    }: Provision,
+) -> Result<(Wallet, VssStoreId, &'static str), Error> {
     let vss_store = VssStoreBuilder::new(
         mnemonic.entropy(),
         vss_url.to_owned(),
@@ -545,38 +622,7 @@ pub fn run(
         settings.rgs_url,
         settings.lsp,
     );
-
-    let wallet = Arc::new(wallet);
-    let subscription = wallet.subscribe();
-    let reader = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
-    let starting = match wait_for_initial_balance(&wallet, &reader, &halted) {
-        Ok(starting) => starting,
-        Err(reason) => {
-            return Err(stop_and_error(
-                &runtime, reader, wallet, reason, store_id, vss_url,
-            ));
-        }
-    };
-    let (running, initial, initial_status) =
-        match finish_start(&runtime, &wallet, starting, started) {
-            Ok(started) => started,
-            Err(reason) => {
-                return Err(stop_and_error(
-                    &runtime, reader, wallet, reason, store_id, vss_url,
-                ));
-            }
-        };
-
-    node_started.set();
-    share_core_with_idle();
-    reporter.report(Report::Running(initial));
-    log_status(&wallet, &initial_status, running.last_balance());
-    let reason = serve_loop(
-        &runtime, &wallet, &reader, running, reporter, addresses, answerer,
-    );
-    Err(stop_and_error(
-        &runtime, reader, wallet, reason, store_id, vss_url,
-    ))
+    Ok((wallet, store_id, vss_url))
 }
 
 fn serve_loop(

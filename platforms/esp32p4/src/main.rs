@@ -104,6 +104,8 @@ enum Error {
     Peripherals(#[source] EspError),
     #[error("provisioning the node from its seed and the build")]
     Provision(#[source] node::ProvisionError),
+    #[error("the node halted the boot with its own error, before it stopped")]
+    Reported(node::Reported),
     #[error("reading the count of boot restarts from NVS key {RESTARTS_KEY:?}")]
     RestartsRead(#[source] EspError),
     #[error("still failing after {} restarts in a row", emlit_boot::LIMIT)]
@@ -389,8 +391,15 @@ impl Boot {
         }
     }
 
+    /// Nothing for [`Error::Reported`], which [`Boot::halt_node`] halted on first.
     fn halt(&self, error: &Error) {
-        self.halt_in(&mut self.phase(), error);
+        if !matches!(error, Error::Reported(_)) {
+            self.halt_in(&mut self.phase(), error);
+        }
+    }
+
+    fn halt_node(&self, error: node::Error) {
+        self.halt(&Error::Node(error));
     }
 
     fn halt_in(&self, phase: &mut Phase, error: &Error) {
@@ -766,6 +775,7 @@ fn run(
     let (forward, addresses) = mpsc::sync_channel(ROOM);
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
+    let halting = Arc::clone(boot);
     let reporter = boot.reporter.clone();
     let answerer = backer.answerer();
     let node = std::thread::Builder::new()
@@ -780,6 +790,7 @@ fn run(
                 &answerer,
                 || ran.ran(),
                 || !halted_boot.goes_on(),
+                |error| halting.halt_node(error),
             )
         })
         .map_err(Error::Spawn)?;
@@ -791,13 +802,15 @@ fn run(
         }
         serve(wifi, backer, &forward, namespace, kept.as_ref(), boot);
     }
-    node.join()
-        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        .map_err(Error::Node)
+    let token = node
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    Err(Error::Reported(token))
 }
 
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
-/// address from the node, and the rest from main, which owns Wi-Fi and NVS (spec 02).
+/// address from the node, and the rest from main, which owns Wi-Fi and NVS (spec 02). Once the
+/// boot has halted, as [`halted_answer`] does, so none reaches a node that is stopping.
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
@@ -814,6 +827,13 @@ fn serve(
             return;
         }
     };
+    if !boot.goes_on() {
+        if let Err(error) = backer.answer(halted_answer(&request, Some((namespace, stored)), boot))
+        {
+            log::warn!("answering the UI: {error}");
+        }
+        return;
+    }
     let answer = match request {
         Request::Acknowledge(_) => {
             Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
@@ -847,6 +867,7 @@ fn serve(
 
 /// Answers the UI after a halt: the halted screen's Wi-Fi button, and nothing else (spec 02).
 fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
+    let held = held.map(|held| (&held.namespace, held.stored.as_ref()));
     loop {
         let request = match backer.request(POLL) {
             Ok(Some(request)) => request,
@@ -855,25 +876,34 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
                 std::thread::park();
             },
         };
-        let answer = match request {
-            Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
-            Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
-            Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
-            Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::Halted)),
-            Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
-            Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
-            Request::Setup => held.map_or_else(
-                || {
-                    Answer::Setup(NoJoin::Store {
-                        reason: "the boot halted before it read the stored credentials".to_owned(),
-                    })
-                },
-                |held| setup::ask(&held.namespace, held.stored.as_ref(), || boot.zero()),
-            ),
-        };
-        if let Err(error) = backer.answer(answer) {
+        if let Err(error) = backer.answer(halted_answer(&request, held, boot)) {
             log::warn!("answering the UI: {error}");
         }
+    }
+}
+
+/// The halted screen's Wi-Fi button gets the stored credentials, if `held`, and every other
+/// request the halt (spec 02).
+fn halted_answer(
+    request: &Request,
+    held: Option<(&EspNvs<NvsDefault>, Option<&Stored>)>,
+    boot: &Boot,
+) -> Answer {
+    match request {
+        Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
+        Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
+        Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
+        Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::Halted)),
+        Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
+        Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
+        Request::Setup => held.map_or_else(
+            || {
+                Answer::Setup(NoJoin::Store {
+                    reason: "the boot halted before it read the stored credentials".to_owned(),
+                })
+            },
+            |(namespace, stored)| setup::ask(namespace, stored, || boot.zero()),
+        ),
     }
 }
 

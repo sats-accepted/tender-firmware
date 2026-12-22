@@ -282,16 +282,17 @@ and reboots the board. Any other graph or scorer write is only logged.
 `VssStore` reads `vss_schema_version` from VSS first, then Tender reads its
 `tender` schema key and builds ldk-node; while the server is down, `VssStore`
 setup (or a later read) fails once the client's retries run out, and the
-firmware logs the error, shows it as the halt (spec 01), drops Wi-Fi, as
-nothing uses it once the node has halted, and waits for a reset or for a
-person to ask for setup (spec 02).
+firmware logs the error, shows it as the halt (spec 01), drops Wi-Fi, which
+the node no longer needs, and waits for a reset or for a person to ask for
+setup (spec 02). Work the halt left running (below) then fails on its sockets
+(inferred).
 
-If Tender's event loop ends (`Wallet::events_ended()`), the firmware stops the
-wallet cleanly (`Wallet::stop()`) and halts with that cause.
+If Tender's event loop ends (`Wallet::events_ended()`), the firmware halts
+with that cause, then stops the wallet cleanly (`Wallet::stop()`).
 
 If the first balance read fails (once `VssStore`'s retries run out) or a local
-`status()` read fails (runtime shut down), the firmware stops the wallet
-cleanly (`Wallet::stop()`) and halts with that cause.
+`status()` read fails (runtime shut down), the firmware halts with that cause,
+then stops the wallet cleanly (`Wallet::stop()`).
 
 A running node halts in one order. The halt shows at once, reported once,
 and from then on main answers every request from the screen as halted, so
@@ -299,7 +300,8 @@ none reaches the node. The node then waits for an invoice it is making, for
 at most 60 s; past that it abandons it and logs so. An invoice abandoned
 between Tender's two writes leaves an open record without its invoice,
 which Tender removes at its next start, and an invoice never returned is
-never shown, so no payer holds it. The node then stops every task holding
+never shown on the screen, though ldk-node has already logged it on the
+board's console (spec 01). The node then stops every task holding
 the wallet, stops the wallet (`Wallet::stop`), and drops its runtime,
 leaving at most 10 s for what is still running on it. Work that outlives
 that, a host name's lookup or Tender's detached half of an invoice, is left
@@ -370,8 +372,9 @@ the C6, at most 30 s for the clock, and `VssStore`'s first request to VSS
 Esplora server that accepts and then stalls takes about 10 s after the build,
 and one that answers each request just inside its deadline at most about 40 s,
 the fee update's timeout and the Lightning wallet sync's (inferred from the
-timeouts above). A host name's lookup holds the boot without bound, as the
-halt drops the node's runtime, which waits for its blocking threads (inferred).
+timeouts above). A host name's lookup that never returns does not hold the
+halt: a request's deadline drops the request and leaves its lookup on a
+blocking thread, which the halt leaves running after 10 s (inferred).
 The node's
 build makes several requests in turn, so a VSS that stops answering partway
 through can outlast the deadline, and so can a slow build followed by a
@@ -769,6 +772,14 @@ rejoined without a restart.
   tokio's I/O driver needs ESP-IDF's eventfd VFS, which esp-idf-svc registers
   with `MountedEventfs::mount`. Checked 2026-11-17: mio 1.2.5
   `src/sys/unix/waker/eventfd.rs`; esp-idf-svc 0.53.0 `src/io.rs`.
+  Unregistering it frees its table without checking for open descriptors.
+  `VssStore`'s runtime is only shut down in the background and never joined,
+  and each blocking thread the halt leaves running on the node's runtime
+  holds that runtime's handle, and with it the waker, until it ends, so the
+  firmware never unregisters it. Checked 2026-12-22: ESP-IDF v5.5.6
+  `components/vfs/vfs_eventfd.c:383-397`; ldk-node 1567da0
+  `src/io/vss_store.rs:360-368`, `src/runtime.rs:363-376`; tokio 1.54.1
+  `src/runtime/blocking/pool.rs:520-526`, `src/runtime/io/driver.rs:55`.
 - The P4's RNG mixes thermal noise from the SAR ADC, the RC_FAST_CLK
   oscillator's jitter and a BUF_CHAIN count. "When using the random number
   generator, make sure at least either the SAR ADC or RC_FAST_CLK is enabled.
