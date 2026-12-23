@@ -27,8 +27,8 @@ use tender_node::{
     EventsEnded, FailStop, LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare,
     Mnemonic, Network, NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable,
     ReceiveError, Settings, SettingsError, SocketAddressParseError, StartError, StatusError,
-    Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
-    WalletStatus, ldk_network, receive_qr,
+    StopError, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet,
+    WalletEvent, WalletStatus, ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -548,11 +548,16 @@ fn stop_wallet(
         );
     }
     match Arc::try_unwrap(wallet) {
-        Ok(wallet) => {
-            if let Err(error) = runtime.block_on(wallet.stop()) {
+        Ok(wallet) => match runtime.block_on(wallet.stop()) {
+            Err(StopError::Events(unhandled)) => log::warn!(
+                "Tender wallet stopped, but its event loop had failed: {}",
+                chain(&*unhandled)
+            ),
+            Err(error @ (StopError::Node { .. } | StopError::Shutdown { .. })) => {
                 log::warn!("stopping Tender wallet: {}", chain(&error));
             }
-        }
+            Ok(()) => {}
+        },
         Err(wallet) => {
             log::warn!(
                 "dropping Tender wallet with {} references remaining; shutdown runs in background",

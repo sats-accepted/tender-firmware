@@ -173,11 +173,13 @@ Tender trusts the configured LSP for zero-confirmation opens and inbound
 splices (`trusted_peers_0conf`, `inbound_splice_min_depth = 0`) and keeps no
 on-chain anchor fee reserve for it (`trusted_peers_no_reserve`) with zero-fee
 commitments (requiring `submitpackage`), risking a double-spent unconfirmed
-funding transaction or a force-close that never confirms if the LSP refuses
-to bump it (Evidence). Outbound splices wait for one confirmation
-(`outbound_splice_min_depth = 1`) and the wallet contributes only to its own
-splices (`contribute_only_to_own_splices = true`). Separately, emlit assumes
-the LSP imposes no channel reserve on the node (`disable_client_reserve`).
+funding transaction. That setting also keeps the node from broadcasting a
+force-close of its own, so one reaches the chain only if the LSP publishes its
+own commitment (Failure Modes; Evidence). Outbound splices wait for one
+confirmation (`outbound_splice_min_depth = 1`) and the wallet contributes only
+to its own splices (`contribute_only_to_own_splices = true`). Separately,
+emlit assumes the LSP imposes no channel reserve on the node
+(`disable_client_reserve`).
 
 On every network the node trusts the VSS server with its state, for
 availability and for freshness. Without the server the node cannot start, and
@@ -348,6 +350,30 @@ not decode: ldk-node never replaces one, so deposits stay on-chain, and the
 locked coins locked, across every restart, until a firmware that can read or
 replace the record (Evidence; inferred).
 
+A store that a firmware recording who holds each locked coin has written must
+not go back to a firmware that does not record it. Nothing on the board
+prevents it: spec 04's floor compares versions, and the last firmware without
+the record has the same version as the first with it, so flashing an earlier
+build over USB is enough. The older ldk-node never reads the record. As it
+starts it unlocks each locked coin that no splice LDK still lists refers to,
+and as it runs, the coins of a splice LDK discards and those with a confirmed
+spend. So it can unlock a coin that a splice this node signed still spends,
+count it as spendable and spend it again (Evidence; inferred).
+
+A firmware that records owners again reads the record as it was left. It drops
+the owners whose coins are spent for good or whose transaction can no longer
+confirm, adds each splice LDK lists with its transaction, locks every coin an
+owner still lists and unlocks the rest. An out-of-date record of a splice can
+therefore keep a coin locked too long but frees none. If a channel closed and
+LDK archived its monitor in between, nothing shows that a splice of it can no
+longer confirm, and a coin of that splice that nothing spends stays locked for
+good. A splice the older firmware signed that LDK no longer lists gets no
+owner, and its coins are unlocked (Evidence; inferred). This and the paragraph
+above are for a wallet that opens no channel itself, as Tender's does not.
+emlit must never delete the record, not even one that does not decode: a start
+without it has only the splices LDK lists to tell it which coins to keep
+locked.
+
 A running node halts in one order. The halt shows at once, reported once,
 and from then on main answers every request from the screen as halted, so
 none reaches the node. The node then waits for an invoice it is making, for
@@ -383,15 +409,16 @@ writes included, and ldk-node then waits without a limit for its
 cancellable tasks to wind down, then up to 5 s for each other background
 task in turn and up to 30 s for LDK's background processor, its final
 writes included. Tender's loop runs until `Wallet::stop` tells it to
-stop, so a Tender write that fails after the firmware's last read of
-`events_ended()`, on an event or on an invoice's expiry, ends the loop
-unseen: `Wallet::stop` does not return it, and the firmware neither
-shows nor logs it, though ldk-node logs a failure to mark an event
-handled. An event not marked handled replays at the next start
-(Evidence). The 10 s is timed with std's `Condvar` timed waits, which
-ESP-IDF measures on the board's wall clock, so a backward SNTP correction
-made as one of them begins lengthens it by the correction (Evidence;
-inferred).
+stop, so a Tender write can still fail after the firmware's last read of
+`events_ended()`, on an event or on an invoice's expiry. `Wallet::stop`
+returns the error the loop ended on, alone if the node itself stopped,
+else with the node's own failure. The firmware logs it, saying in the
+first case that the wallet stopped, and does not show it; a loop whose
+end halted the node is logged that way too, after the halt. An event not
+marked handled replays at the next start (Evidence). The 10 s is timed
+with std's `Condvar` timed waits, which ESP-IDF measures on the board's
+wall clock, so a backward SNTP correction made as one of them begins
+lengthens it by the correction (Evidence; inferred).
 
 A node started on state older than a channel's latest learns it from an honest
 peer as they reconnect: the peer's `channel_reestablish` carries a revocation
@@ -404,6 +431,35 @@ from shortly after every boot. LDK sends the peer no `error`, which BOLT 2 says
 it SHOULD, so an honest peer does not fail the channel, and the channel's funds
 stay locked until the peer force-closes; LDK's panic message says how to
 recover (Evidence; inferred).
+
+LDK force-closes the channel by itself when a received payment the node has
+claimed is still open in it 36 blocks before it expires, as after a long
+silence from the LSP. It also does when a payment the node sent is still open
+3 blocks past its expiry, when a start finds the stored ChannelManager behind
+the channel's monitor, and when the LSP breaks the protocol or sends an
+`error`. Such a close never reaches the chain, whatever coins the on-chain
+wallet holds. The commitment pays no fee, so LDK hands it to ldk-node in an
+event asking for a child transaction that does, and broadcasts it no other
+way. ldk-node drops that event for the LSP, whom Tender lists as a peer
+trusted to get closes confirmed, and logs so only at debug level, which the
+firmware's log leaves out (Evidence).
+
+The channel's balance then stays locked until the LSP publishes a commitment
+of its own. An LSP that follows BOLT 1 does so on the `error` LDK sends it as
+the channel closes, or when they next reconnect. If it does not, nothing the
+node can do moves the funds, and a received payment the node claimed but the
+LSP did not settle is at risk as well: once it expires, the LSP can publish
+its commitment and try to take the payment back, which the node can only race
+with its own claim. The status screen says only that some funds are not
+counted (spec 01). emlit cannot change this, as Tender sets the list itself
+and has no setting for it (Evidence; inferred).
+
+While fees are too high to claim a closed channel's outputs (spec 01), LDK can
+write its whole sweeper state to VSS about every 30 s, for as long as they
+stay so. It does when a new batch of outputs cannot pay its fee, or when an
+output left from a partly confirmed sweep is not worth its own, but not when
+every waiting output is new and worth no more than the fee of its own input. A
+write that fails is logged, and a later run writes the state again (Evidence).
 
 Building the node does not contact the Esplora server. Starting it updates the
 fee estimates, then syncs the Lightning wallet, and fails if either fails or
@@ -1425,17 +1481,20 @@ rejoined without a restart.
   `src/runtime/time/entry.rs:530-538`; ldk-node 1567da0
   `src/payment/bolt11.rs:125`, `src/liquidity/mod.rs:53`, `:576`;
   `justfile:9`.
-- Tender's event loop takes its stop only between events, so an event
-  being recorded or marked handled runs to its end, and an error there
-  ends the loop as `End::Failed` in a `OnceLock`. Each pass first expires
-  overdue invoices, and an error there ends the loop the same way.
-  `Events::end` returns `()`, and `Wallet::stop` returns only its
-  shutdown's and the node's errors. ldk-node pops an event only after the
-  queue without it is persisted, so an event not marked handled replays
-  on the next start, as Tender's comment says. Checked 2026-12-22: Tender
-  7fdd484 `crates/node/src/wait.rs:455-463`, `:753-772`, `:795-797`,
-  `:804-815`, `crates/node/src/lib.rs:762-787`; ldk-node 1567da0
-  `src/event.rs:965-968`, `:974-992`, `:1010-1018`.
+- Tender's event loop takes its stop only between events, so an event being
+  recorded or marked handled runs to its end, and an error there ends the loop
+  as `End::Failed` in a `OnceLock`. Each pass first expires overdue invoices,
+  and an error there ends the loop the same way. `Wallet::stop` reads that end
+  once the loop has ended and the node's stop has returned:
+  `StopError::Events` carries the loop's error if the node stopped, and
+  `StopError::Node` and `StopError::Shutdown` carry it as `unhandled` and
+  print it with its causes in their `Display`. ldk-node pops an event only
+  after the queue without it is persisted, so an event not marked handled
+  replays on the next start, as Tender's comment says. Checked 2026-12-23:
+  Tender 2ffcbb1 `crates/node/src/wait.rs:451-459`, `:472-480`, `:806-821`,
+  `:850-852`, `:858-870`, `crates/node/src/lib.rs:173-220`, `:879-910`;
+  checked 2026-12-22: ldk-node 1567da0 `src/event.rs:965-968`, `:974-992`,
+  `:1010-1018`.
 - std's `Condvar` timed waits on ESP-IDF measure their deadline on
   `CLOCK_REALTIME`, as `pthread_condattr_setclock` is unsupported there,
   and ESP-IDF's `pthread_cond_timedwait` turns the deadline into ticks
@@ -1546,7 +1605,7 @@ rejoined without a restart.
   wallet's lock records, or in a `Drop` impl, so it must return or exit the
   process without blocking and must not call into the wallet". Tender's
   `stop`: "Once the node has fail-stopped it
-  answers `StopError::Node(NodeError::NotRunning)` without waiting: the
+  answers [`StopError::Node`] with `NotRunning` without waiting: the
   node's own stop runs on, detached, and nothing reports when it ends"; its
   code first awaits the event loop's end, which finishes the event it is on,
   then calls ldk-node's `stop`, which answers `NotRunning` once the cause is
@@ -1567,8 +1626,8 @@ rejoined without a restart.
   `src/wallet/persist.rs:79-85`; rust-lightning 9eddac4
   `lightning-background-processor/src/lib.rs:975-1011`, `:1033-1038`,
   `lightning/src/ln/channelmanager.rs:3647-3713`, `:16613-16621`; Tender
-  45444c5 `crates/node/src/lib.rs:686-692`, `:837-868`,
-  `crates/node/src/wait.rs:461-469`, `:815-818`; tokio 1.54.1
+  2ffcbb1 `crates/node/src/lib.rs:728-734`, `:879-910`,
+  `crates/node/src/wait.rs:451-459`, `:811-813`; tokio 1.54.1
   `src/runtime/runtime.rs:457-460`, `src/runtime/task/harness.rs:240-250`,
   `:502-517`.
 - ldk-node reads the record of who holds each locked coin as it builds, and
@@ -1591,6 +1650,84 @@ rejoined without a restart.
   `:3675-3689`, `:3959-3986`, `:4196-4205`; Tender 45444c5
   `crates/node/src/splice_in.rs:395-424`, `:731-790`,
   `crates/node/src/wait.rs:805-810`.
+- LDK's monitor closes a channel when a received HTLC whose preimage it has
+  expires within `CLTV_CLAIM_BUFFER` = 36 blocks, or a sent one is
+  `LATENCY_GRACE_PERIOD_BLOCKS` = 3 blocks past its expiry. For a zero-fee
+  commitment, which LDK builds with a shared anchor output, it does not
+  broadcast the commitment: it yields `BumpTransactionEvent::ChannelClose`,
+  again about every 30 s, and `BumpTransactionEventHandler` broadcasts the
+  commitment with the child that pays for it. ldk-node returns before that
+  handler when the peer is in `trusted_peers_no_reserve`, logging "Ignoring
+  BumpTransactionEvent::ChannelClose for channel {} due to trusted
+  counterparty {}" at debug level; its docs say "we won't take any action to
+  get the required channel closing transactions confirmed ourselves". Tender's
+  `config` sets the list to the LSP's node ID and takes no setting for it. The
+  image is built with `CONFIG_LOG_MAXIMUM_LEVEL=3`, info. LDK sends a
+  connected peer an `error` as it closes, and again when the peer
+  reestablishes a channel LDK no longer has, and BOLT 1 says of its receiver:
+  "MUST fail the channel referred to by `channel_id`". BOLT 5, Failing a
+  Channel, has a node that cannot close otherwise and whose state is current:
+  "MUST broadcast the *last commitment transaction*, for which it has a
+  signature", which this node does not do. BOLT 5, HTLC Output Handling: Local
+  Commitment, Local Offers: "Each HTLC output can only be spent by either the
+  *local offerer*, by using the HTLC-timeout transaction after it's timed out,
+  or the *remote recipient*, if it has the payment preimage." No force-close
+  was tried on the board or against an LSP. Checked 2026-12-23: rust-lightning
+  b050555cf `lightning/src/chain/channelmonitor.rs:319-339`, `:4849-4875`,
+  `:6481-6535`, `lightning/src/chain/onchaintx.rs:655-735`, `:930-960`,
+  `lightning/src/chain/package.rs:1626-1638`,
+  `lightning/src/ln/chan_utils.rs:1953-1961`,
+  `lightning/src/ln/channelmanager.rs:1165-1196`, `:5056-5123`,
+  `:14241-14271`, `:14738-14770`, `:20391`,
+  `lightning/src/events/bump_transaction/mod.rs:539-545`,
+  `lightning-background-processor/src/lib.rs:169`, `:1378-1381`; ldk-node
+  5bad9b7 `src/event.rs:3736-3757`, `src/config.rs:560-568`; Tender 2ffcbb1
+  `crates/node/src/lib.rs:231-260`; the image's generated sdkconfig; bkb, BOLT
+  1 and BOLT 5.
+- ldk-node c7cb3aa, the last rev emlit pinned without the record of who holds
+  each locked coin, has no code that names it. Its start keeps the locks of
+  the inputs of each splice candidate LDK lists and of its outbound channels'
+  recorded fundings, and unlocks the others, unless an unconfirmed outbound
+  funding has no record. A sync unlocks a coin with a confirmed spend at one
+  confirmation, and a `DiscardFunding` event the coins it names. From 45974b5
+  the start's sweep drops from each reservation the inputs LDK no longer
+  lists, adds a round for each candidate with a transaction, retires owners,
+  then locks what the owners left list and unlocks what no owner, candidate or
+  recorded funding holds. A signed round retires once it or another spend of
+  one of its inputs is 6 blocks deep, or once LDK's channel or monitor shows
+  it cannot confirm: "A missing monitor keeps the round." A record that is not
+  found reads as no owners. LDK archives a closed channel's monitor 4,032
+  blocks after its balances are resolved. emlit's version is 0.0.1 both at
+  89a64c2, which pins c7cb3aa, and at e4e99ad, which pins 45974b5. Tender's
+  wallet "opens none" (Tender spec 03, Failure Modes). What a node does that
+  goes from one to the other and back is inferred from this code, not run.
+  Checked 2026-12-23: ldk-node c7cb3aa `src/lib.rs:438-464`,
+  `src/wallet/mod.rs:850-855`, `:953-976`, `:994-1014`, `:2687-2694`,
+  `src/event.rs:3595-3626`, and `git grep input_owners` there, empty; ldk-node
+  5bad9b7 `src/wallet/input_owners.rs:9-37`, `:232-247`, `:373-424`,
+  `:441-533`, `:627-655`, `:777-780`, `src/wallet/owned_locks.rs:654-709`;
+  rust-lightning b050555cf `lightning/src/chain/channelmonitor.rs:355`,
+  `lightning-background-processor/src/lib.rs:1191`; Tender 2ffcbb1
+  `specs/03-balance.md:584`.
+- From Tender 45444c5 to 2ffcbb1, of the public API the firmware uses, only
+  `StopError` changes: `Events` is new, and `Node` and `Shutdown` have fields.
+  ldk-node moves from 45974b5 to 5bad9b7, which changes only its `Cargo.toml`
+  and a saved test case, and rust-lightning from 9eddac4 to b050555cf, so the
+  root's `[patch.crates-io]` entries move with it. Outside tests, those
+  rust-lightning commits change the output sweeper and add a method to
+  `OutputSpender`. The sweeper's stored state is the same:
+  `TrackedSpendableOutput` and `OutputSpendStatus` are unchanged, and the one
+  field `SweeperState` gains is a `static_value`, which is not written. So a
+  store either rev wrote loads in the other (inferred). While a new batch of a
+  closed channel's outputs cannot pay its fee, or an output left from a partly
+  confirmed sweep is not worth its own, the sweeper rewrites its state on
+  every run, each 30 s; a failed write is logged and the state written again
+  on a later run. Checked 2026-12-23: `git diff 45444c5 2ffcbb1 -- crates` in
+  Tender; `git diff 45974b5 5bad9b7` in ldk-node; `git diff 9eddac4 b050555cf`
+  in rust-lightning, and there `lightning/src/util/sweep.rs:105-110`,
+  `:317-334`, `:519-590`, `:696-738`, `:1029-1041`,
+  `lightning-background-processor/src/lib.rs:174`, `:1294-1299`; Tender
+  2ffcbb1 `specs/03-balance.md:587`.
 - From Tender 8b1a9de to 7fdd484, of the code the firmware links, tender-node
   changes `pay.rs` (sending and parsing a payment, with a
   `PayError::SentToAnother` variant), re-exports `Payable` and `RetrySet` and

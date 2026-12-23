@@ -82,5 +82,5 @@ bdk_esplora = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5
 esplora-client = { git = "https://github.com/amackillop/rust-esplora-client", rev = "1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" }
 esplora-client-0-13 = { package = "esplora-client", git = "https://github.com/amackillop/rust-esplora-client", rev = "6ad227829479b675c4cbdb3e21909e2858da2a65" }
 # The rev must be tender-node's ldk-node pin's, or lightning-invoice links twice.
-lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256" }
-lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "9eddac4ff361d0b4bf1a5316f7c106a3cb56d256" }
+lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "b050555cf4d77fe598d6d642e1b11ba5c7ccc348" }
+lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "b050555cf4d77fe598d6d642e1b11ba5c7ccc348" }
