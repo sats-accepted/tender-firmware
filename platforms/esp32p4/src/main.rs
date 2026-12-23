@@ -5,6 +5,7 @@ mod floor;
 mod node;
 mod seed;
 mod setup;
+mod stacks;
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -34,6 +35,7 @@ use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_board::nvs::{self, NAMESPACE};
 use emlit_board::psram;
+use emlit_boot::stacks::Thread;
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, trial};
 
@@ -513,7 +515,17 @@ fn start_ui(
             let first_shown = || {
                 first_shown.send(()).ok();
             };
-            let Err(error) = ui::run(panel, controller, &ui, node::SCREEN_NETWORK, first_shown);
+            let measured = |_| {
+                stacks::measure(Thread::Ui);
+            };
+            let Err(error) = ui::run_observed(
+                panel,
+                controller,
+                &ui,
+                node::SCREEN_NETWORK,
+                first_shown,
+                measured,
+            );
             log::warn!("the screen stopped: {}", chain(&error));
         });
     match spawned {
@@ -796,6 +808,7 @@ fn run(
         .map_err(Error::Spawn)?;
     let mut checked = Instant::now();
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
+        stacks::measure(Thread::Main);
         if checked.elapsed() >= LINK_CHECK {
             keep_up(wifi);
             checked = Instant::now();

@@ -154,6 +154,10 @@ nothing and would make desktop and device measurements incomparable.
   app that rewrites it from the microSD card (spec 04).
 - Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
   own placement, which prefers internal RAM for small allocations.
+- With each status line, every 2 minutes while the node runs, it logs the
+  heap counters and, on one line, the least free stack and the stack's size
+  of the main task, the node's thread, tokio's threads (one figure, the least
+  among them) and the UI's thread.
 
 ## Boundaries
 
@@ -657,6 +661,20 @@ rejoined without a restart.
   flash operation has its stack in internal RAM.
 - ldk-node needs ESP-IDF's eventfd VFS registered, for tokio's I/O driver, and
   ring's C code needs `-D__ILP32__` for the device.
+- The main task, the node's thread, tokio's threads and the UI's thread each
+  measure their own stack, with no lock held: the measure reads the whole
+  unused part a byte at a time, milliseconds for an unused 256 KiB
+  (Evidence). tokio's threads have one figure between them, as
+  `block_in_place` hands the worker's role from one thread of the pool to
+  another. One is measured as it unparks as the worker, at most once a minute
+  across them all, and as it exits. The figure can therefore miss depth
+  reached since a thread's last measure: a blocking thread is not counted
+  until it exits, which one that is reused within 10 s each time does not,
+  and a thread that was the worker for less than that minute may not have
+  been measured as one. ESP-IDF's tasks, the deadline's thread, the runtime
+  ldk-node starts for VSS and the threads dependencies start themselves are
+  not covered, VssStore's schema setup thread among them, which has
+  overflowed once (Evidence).
 
 ## Evidence
 
@@ -2186,6 +2204,26 @@ rejoined without a restart.
   2026-12-07: `just size`, `riscv32-esp-elf-nm`, `cargo tree -e features -i
   secp256k1-sys`; secp256k1-sys 0.10.1 `build.rs:34`; `just run` and `just
   monitor` of a harness, not committed, built as above.
+
+- `uxTaskGetStackHighWaterMark` gives a task's least free stack since it
+  started, in bytes. It takes no lock and reads the stack from its low end
+  to the first byte that is not the fill value: 5 instructions a byte in
+  this build, so at the P4's 360 MHz at least 3.6 ms for 256 KiB, and more
+  with PSRAM's cache misses. Reading every task at once instead, with
+  `uxTaskGetSystemState`, holds the kernel lock over every such walk, with
+  interrupts masked. tokio runs its workers on threads of its blocking pool,
+  `block_in_place` hands a worker's core to another of them, an idle one
+  exits after 10 s, and `on_thread_stop` runs on the thread that is exiting.
+  ldk-node builds VSS's runtime with no thread hooks. The measure's time on the board is not measured. Checked
+  2026-12-23: ESP-IDF v5.5.6
+  `components/freertos/FreeRTOS-Kernel/tasks.c`
+  (`uxTaskGetStackHighWaterMark`, `prvTaskCheckFreeStackSpace`,
+  `uxTaskGetSystemState`), `components/esp_system/include/esp_task.h`
+  (`ESP_TASK_MAIN_STACK`); `objdump -d` of the node image; tokio 1.54.1
+  `src/runtime/blocking/pool.rs` (`Inner::run`, `KEEP_ALIVE`),
+  `src/runtime/scheduler/multi_thread/worker.rs` (`Launch::launch`,
+  `block_in_place`); ldk-node 5bad9b7
+  `src/runtime.rs` (`StoreRuntime::new`).
 
 ## Open Questions
 

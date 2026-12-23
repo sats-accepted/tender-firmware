@@ -14,6 +14,7 @@ use emlit_boot::node::{
 };
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
+use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
     Answer, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoPayment, Paid, Report,
@@ -40,6 +41,8 @@ use tokio::task::{JoinError, JoinHandle};
 use emlit_board::psram;
 use emlit_esp32p4::heap;
 use emlit_esp32p4::ui::{Answerer, Reporter};
+
+use crate::stacks;
 
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
 const ESPLORA_URL: Option<&str> = non_empty(option_env!("EMLIT_ESPLORA_URL"));
@@ -68,7 +71,7 @@ const WORKERS: usize = 1;
 /// Fewer lets lookups stopped followers leave, one an invoice, fill the pool and stall the node.
 const BLOCKING_THREADS: usize = 4 + INVOICES_PER_BOOT as usize;
 /// LDK's peer handler overflowed 96 KiB handling gossip (spec 00, Evidence).
-const WORKER_STACK: usize = 256 * 1024;
+pub const WORKER_STACK: usize = 256 * 1024;
 /// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver needs (spec 00, Evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
@@ -266,6 +269,8 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
         balance.synced.map(|synced| synced.0),
     );
     heap::log();
+    stacks::measure(Thread::Node);
+    stacks::log();
 }
 
 const fn pending_reason<Tx, Ch>(part: &PendingPart<Tx, Ch>) -> PendingReason {
@@ -770,12 +775,20 @@ fn prepare() -> Result<(NodeStarted, Runtime), Error> {
     core::mem::forget(MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?);
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
     let node_started = NodeStarted::default();
+    let lower = node_started.hook();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
         .max_blocking_threads(BLOCKING_THREADS)
         .thread_stack_size(WORKER_STACK)
         .on_thread_start(node_started.hook())
-        .on_thread_unpark(node_started.hook())
+        .on_thread_unpark(move || {
+            lower();
+            stacks::measure_worker();
+        })
+        // Runs on the exiting thread, so its figure outlives it.
+        .on_thread_stop(|| {
+            stacks::measure(Thread::Tokio);
+        })
         .enable_all()
         .build()
         .map_err(Error::Runtime)?;
