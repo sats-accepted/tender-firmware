@@ -30,9 +30,9 @@ use tender_node::{
     EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LogSink, Lsp,
     MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
     NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable, ReceiveError, Settings,
-    SettingsError, SocketAddressParseError, StartError, StatusError, StopError, Subscription,
-    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus,
-    ldk_network, receive_qr,
+    SettingsError, SocketAddressParseError, StartError, StatusError, StopError, StuckSendAfter,
+    Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
+    WalletStatus, ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -229,6 +229,7 @@ impl Provision {
             max_routing_fee: None,
             max_onchain_fee_rate: MaxOnchainFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            stuck_send_after: StuckSendAfter::default(),
         };
         Ok(Self {
             mnemonic,
@@ -279,7 +280,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
     stacks::log();
 }
 
-const fn pending_reason<Tx, Ch>(part: &PendingPart<Tx, Ch>) -> PendingReason {
+const fn pending_reason<Tx, Ch, Ph>(part: &PendingPart<Tx, Ch, Ph>) -> PendingReason {
     match part {
         PendingPart::BelowDust { .. } => PendingReason::BelowDust,
         PendingPart::BelowFee { .. } => PendingReason::BelowFee,
@@ -288,6 +289,7 @@ const fn pending_reason<Tx, Ch>(part: &PendingPart<Tx, Ch>) -> PendingReason {
         PendingPart::FeeOverShare { .. } => PendingReason::FeeOverShare,
         PendingPart::IncomingPayment { .. } => PendingReason::IncomingPayment,
         PendingPart::NoChannel { .. } => PendingReason::NoChannel,
+        PendingPart::Outgoing { .. } => PendingReason::Outgoing,
         PendingPart::Splicing { .. } => PendingReason::Splicing,
         PendingPart::Unconfirmed { .. } => PendingReason::Unconfirmed,
         PendingPart::Waiting { .. } => PendingReason::Waiting,

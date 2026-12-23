@@ -351,13 +351,21 @@ boot and never loops. A fail-stop as the start nears the boot deadline can
 lose to it: the deadline sees no fail-stop, so it may restart the board, or
 halt with its own cause and leave the fail-stop only logged (inferred).
 
-If ldk-node cannot read who holds each locked coin as it starts, it logs so,
-keeps every lock and refuses to write a new one, so no deposit is spliced in,
-each try being logged, until a start reads the record. A reset recovers from
-a read that failed on its way. It does not recover from a record that does
-not decode: ldk-node never replaces one, so deposits stay on-chain, and the
-locked coins locked, across every restart, until a firmware that can read or
-replace the record (Evidence; inferred).
+If a read of the record of who holds each locked coin, or of the mark that it
+was ever written, still fails after `VssStore`'s retries as the node starts,
+the start fails and the firmware halts, as for the reads above. The halt says
+that the store could not be read; only ldk-node's log line names the record. A
+reset tries again.
+
+A record that was deleted, or that does not decode, does not stop the start.
+ldk-node rebuilds it from the wallet's locks: every locked coin stays locked,
+and deposits are spliced in again from that start. A coin that no splice LDK
+lists accounts for is then held, as why it was locked is lost: no deposit uses
+it, though a force-close can still spend it for its fees. It is freed only
+once a transaction spending it is 6 blocks deep, which for some never comes. A
+coin that a listed splice does account for becomes held too if that splice
+ends without spending it. The status screen says only that some funds may be
+left out, as for any `uncounted` balance (Evidence; inferred).
 
 A store that a firmware recording who holds each locked coin has written must
 not go back to a firmware that does not record it. Nothing on the board
@@ -379,9 +387,14 @@ longer confirm, and a coin of that splice that nothing spends stays locked for
 good. A splice the older firmware signed that LDK no longer lists gets no
 owner, and its coins are unlocked (Evidence; inferred). This and the paragraph
 above are for a wallet that opens no channel itself, as Tender's does not.
-emlit must never delete the record, not even one that does not decode: a start
-without it has only the splices LDK lists to tell it which coins to keep
-locked.
+emlit must never delete the record or its mark. Without the record alone, a
+start holds coins it could have used, some for good. Without both, it takes
+the store for one that never had a record, and has only the splices LDK lists
+to tell it which coins to keep locked.
+
+A firmware that records owners but on an ldk-node before 0624eff cannot decode
+a record with a held coin. It keeps every lock and splices no deposit in, and
+leaves the record for a newer firmware to read (Evidence; inferred).
 
 The open record of an invoice says whether it needed bought capacity. A
 firmware that does not know that mark skips a record that has it, so Tender
@@ -1778,27 +1791,34 @@ rejoined without a restart.
   `crates/node/src/wait.rs:451-459`, `:811-813`; tokio 1.54.1
   `src/runtime/runtime.rs:457-460`, `src/runtime/task/harness.rs:240-250`,
   `:502-517`.
-- ldk-node reads the record of who holds each locked coin as it builds, and
-  again in the start's sweep. It logs a failed read, a record that does not
-  decode failing as a store error does, and the sweep then keeps every lock
-  and lets the start go on. Each later change of owner in that session
-  answers `Unreadable` and writes nothing, so a splice-in returns
-  `PersistenceFailed` and raises no fail-stop. No code there replaces or
-  deletes a record that does not decode, and an owner of an unknown kind
-  fails the whole record. Tender logs the refusal, removes its own record of
-  the splice-in and goes on with its event loop, which tries again as it
-  starts and at later on-chain syncs and splice or channel events. ldk-node
-  logs an LDK event whose change of owner it could not write, cancelling a
-  splice that waits for this node's signature, and replays the event only
-  after a fail-stop (inferred: the callers found by search were read).
-  Checked 2026-12-23: ldk-node 45974b5 `src/builder.rs:2258-2262`,
-  `src/wallet/input_owners.rs:79-99`, `:767-783`,
-  `src/wallet/owned_locks.rs:111-117`, `:270-282`, `:653-668`,
-  `src/lib.rs:2711-2726`, `src/event.rs:3351-3361`, `:3496-3505`,
-  `:3675-3689`, `:3959-3986`, `:4196-4205`; Tender 45444c5
-  `crates/node/src/splice_in.rs:395-424`, `:731-790`,
-  `crates/node/src/wait.rs:805-810`; Tender 1efadb0
-  `specs/03-balance.md:665` says the same of a splice-in.
+- ldk-node reads the record of who holds each locked coin, and then the mark
+  that it was written, as it builds. A key that is missing and a value the
+  store cannot decrypt or decode, which `VssStore` answers with `InvalidData`,
+  are answers; any other error fails the build with `BuildError::ReadFailed`,
+  "Failed to read from store.", which has no source, after a log line with the
+  key and the store's error. A record that is missing beside its mark, or that
+  the store or ldk-node cannot decode, is rebuilt with an owner of its own,
+  `Unattributed`, for each coin the wallet has locked. Such an owner retires
+  only once a transaction spending its coin is 6 blocks deep. A record that is
+  missing without its mark reads as one with no owners. The start's sweep then
+  writes the record if it changed, and record and mark if the store did not
+  hold both, so once on any store the first time. The write of the mark raises
+  the fail-stop as the owners' does. `Node::input_owners_report` gives why
+  this build rebuilt the record, if it did, and the coins whose only owner is
+  `Unattributed`, in every session. Tender's `Wallet::lock_report` keeps those
+  of them still unspent, with their values, and its `uncounted` is true while
+  there is one. "A force-close can still spend one for its fees." An owner of
+  an unknown kind still fails the whole record, and `Unattributed` is unknown
+  to ldk-node 5bad9b7, which on a record that does not decode logs so, keeps
+  every lock, and refuses each change of owner without writing. No test here
+  damages a record; ldk-node's own tests do. Checked 2026-12-24: ldk-node
+  0624eff `src/builder.rs:2262-2268`, `:300`,
+  `src/wallet/input_owners.rs:91-97`, `:181-191`, `:489-500`, `:816-830`,
+  `:885-946`, `src/wallet/owned_locks.rs:246-257`, `:637-683`,
+  `src/io/vss_store.rs:575-583`, `src/lib.rs:1115-1120`; ldk-node 5bad9b7
+  `src/builder.rs:2259-2262`, `src/wallet/owned_locks.rs:270-282`, `:653-668`;
+  Tender f8eb4b5 `crates/node/src/locks.rs`,
+  `crates/node/src/balance.rs:463-504`, `specs/03-balance.md:696-698`.
 - LDK's monitor closes a channel when a received HTLC whose preimage it has
   expires within `CLTV_CLAIM_BUFFER` = 36 blocks, or a sent one is
   `LATENCY_GRACE_PERIOD_BLOCKS` = 3 blocks past its expiry. For a zero-fee
@@ -1865,8 +1885,8 @@ rejoined without a restart.
   then locks what the owners left list and unlocks what no owner, candidate or
   recorded funding holds. A signed round retires once it or another spend of
   one of its inputs is 6 blocks deep, or once LDK's channel or monitor shows
-  it cannot confirm: "A missing monitor keeps the round." A record that is not
-  found reads as no owners. LDK archives a closed channel's monitor 4,032
+  it cannot confirm: "A missing monitor keeps the round." A record that was
+  never written reads as no owners. LDK archives a closed channel's monitor 4,032
   blocks after its balances are resolved. emlit's version is 0.0.1 both at
   89a64c2, which pins c7cb3aa, and at e4e99ad, which pins 45974b5. Tender's
   wallet "opens none" (Tender spec 03, Failure Modes). What a node does that
@@ -1917,6 +1937,43 @@ rejoined without a restart.
   `crates/node/src/splice_in.rs:127-129`, `:423-446`, `:575-642`,
   `crates/node/src/receive.rs:300-331`, `:368-409`,
   `specs/03-balance.md:682`.
+- From Tender 1efadb0 to f8eb4b5, ldk-node moves from 5bad9b7 to 0624eff,
+  whose `Cargo.toml` is the same, so rust-lightning stays at b050555cf and the
+  root's `[patch.crates-io]` entries stand. Of the public API the firmware
+  uses, `Settings` gains `stuck_send_after`, which only changes what a balance
+  shows, `PendingPart` gains `Outgoing` and a type for its payment hash,
+  `Wallet::lock_report` is new, and `follow_invoice` ends on the wallet's
+  `InvoiceExpired` event (spec 01, Evidence). Tender's own records are the
+  same. In ldk-node's store, the mark `input_owners/input_owners_written` and
+  the owner kind `Unattributed` are new (above), and a splice-out's watch
+  record gains an odd field, which a wallet that makes none does not write.
+  `VssStore` now sends lazy removals, which LDK asks for 101 at a time as
+  every 100th update writes a full monitor, one at a time through a client,
+  and so a connection, of their own; before, all went out at once on the
+  connection the writes use. One is tried three times, about 0.5 and 1.5 s
+  apart, and then given up with an error in the log. Its key then stays in the
+  store, as do those still waiting when the node stops, and LDK passes over
+  such an update when it loads the monitor, as the monitor already contains
+  it. For the first `PaymentClaimable` of a payment ldk-node looks its two
+  possible IDs up together, and an insert under LDK's ID no longer reads the
+  store first. Checked 2026-12-24: `git diff 1efadb0 f8eb4b5` in Tender; `git
+  diff 5bad9b7 0624eff` in ldk-node, and there at 0624eff
+  `src/io/vss_store.rs:266-309`, `:831-838`, `src/event.rs:1137-1157`,
+  `:1490-1531`, `src/splice_watch.rs:178`, and the messages of 0624eff and
+  bf49087; rust-lightning b050555cf `lightning/src/util/persist.rs:1479-1493`,
+  `:1802-1838`, `:1917-1932`.
+- Lazy removals one at a time on the board do not cure the stall of a payment
+  that crosses a 100th update, which is the LSP's. With ldk-node 0624eff on
+  the board, the payment that crossed update 300 waited 30.2 s for the LSP's
+  `revoke_and_ack`, and then settled. The board had no store call running in
+  the 4.5 s its log kept before the message came. The LSP runs ldk-node
+  8902f23 on SQLite, whose `remove` ignores `lazy` and returns only once the
+  removal is made, and LDK waits for each of the 101 in turn before the write
+  counts as done. The LSP's machine had a busy disk. Checked 2026-12-24: the
+  LSP's log, 20:05:31.6 to 20:06:01.8 UTC; the board's console, on mutinynet,
+  one run of a throwaway build, not committed; ldk-node 8902f23
+  `src/io/sqlite_store/mod.rs:158-186`; rust-lightning b050555cf
+  `lightning/src/util/persist.rs:1822-1842`, `:1917-1932`.
 - From Tender 8b1a9de to 7fdd484, of the code the firmware links, tender-node
   changes `pay.rs` (sending and parsing a payment, with a
   `PayError::SentToAnother` variant), re-exports `Payable` and `RetrySet` and
