@@ -9,6 +9,7 @@ use emlit_ui::Msat;
 pub enum PendingReason {
     BelowDust,
     BelowFee,
+    Closing,
     FeeOverLimit,
     FeeOverShare,
     IncomingPayment,
@@ -20,9 +21,10 @@ pub enum PendingReason {
 
 impl PendingReason {
     /// Every reason, in logging order; a reason left out folds into no sum.
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::BelowDust,
         Self::BelowFee,
+        Self::Closing,
         Self::FeeOverLimit,
         Self::FeeOverShare,
         Self::IncomingPayment,
@@ -38,6 +40,7 @@ impl fmt::Display for PendingReason {
         f.write_str(match self {
             Self::BelowDust => "below_dust",
             Self::BelowFee => "below_fee",
+            Self::Closing => "closing",
             Self::FeeOverLimit => "fee_over_limit",
             Self::FeeOverShare => "fee_over_share",
             Self::IncomingPayment => "incoming_payment",
@@ -49,16 +52,16 @@ impl fmt::Display for PendingReason {
     }
 }
 
-/// Pending parts summed per reason, saturating, so any number of parts displays as at most nine
+/// Pending parts summed per reason, saturating, so any number of parts displays as at most ten
 /// sums; a reason at 0 msat displays nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PendingParts([Msat; 9]);
+pub struct PendingParts([Msat; 10]);
 
 impl FromIterator<(PendingReason, Msat)> for PendingParts {
     fn from_iter<I: IntoIterator<Item = (PendingReason, Msat)>>(parts: I) -> Self {
         parts
             .into_iter()
-            .fold(Self([Msat(0); 9]), |Self(mut sums), (reason, amount)| {
+            .fold(Self([Msat(0); 10]), |Self(mut sums), (reason, amount)| {
                 sums.iter_mut()
                     .zip(PendingReason::ALL)
                     .filter(|(_, slot)| *slot == reason)
@@ -103,9 +106,9 @@ mod tests {
             .collect();
         assert_eq!(
             parts.to_string(),
-            "below_dust 1 msat, below_fee 1 msat, fee_over_limit 1 msat, fee_over_share 1 msat, \
-             incoming_payment 1 msat, no_channel 1 msat, splicing 1 msat, unconfirmed 1 msat, \
-             waiting 1 msat"
+            "below_dust 1 msat, below_fee 1 msat, closing 1 msat, fee_over_limit 1 msat, \
+             fee_over_share 1 msat, incoming_payment 1 msat, no_channel 1 msat, splicing 1 msat, \
+             unconfirmed 1 msat, waiting 1 msat"
         );
     }
 

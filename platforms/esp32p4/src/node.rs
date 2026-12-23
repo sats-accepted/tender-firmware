@@ -268,10 +268,11 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
     heap::log();
 }
 
-const fn pending_reason<Tx>(part: &PendingPart<Tx>) -> PendingReason {
+const fn pending_reason<Tx, Ch>(part: &PendingPart<Tx, Ch>) -> PendingReason {
     match part {
         PendingPart::BelowDust { .. } => PendingReason::BelowDust,
         PendingPart::BelowFee { .. } => PendingReason::BelowFee,
+        PendingPart::Closing { .. } => PendingReason::Closing,
         PendingPart::FeeOverLimit { .. } => PendingReason::FeeOverLimit,
         PendingPart::FeeOverShare { .. } => PendingReason::FeeOverShare,
         PendingPart::IncomingPayment { .. } => PendingReason::IncomingPayment,

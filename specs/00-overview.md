@@ -108,7 +108,11 @@ nothing and would make desktop and device measurements incomparable.
   `max_splice_in_fee_share` at 30%, and `max_routing_fee` unset (defaulting to
   1% + 50 sat). Once a channel exists, Tender automatically splices confirmed
   on-chain deposits into it, so `max_onchain_fee_rate` and
-  `max_splice_in_fee_share` spend funds without a tap.
+  `max_splice_in_fee_share` spend funds without a tap. While an invoice
+  recorded as needing bought capacity is unpaid and unexpired, a deposit waits,
+  at most until its newest coin has about 6 confirmations. None of these limits
+  applies to the fee of a force-close the node makes itself, or of its claims
+  on that close's payments (Failure Modes).
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - The node keeps all its state, graph and scorer included, in a VSS server, and
@@ -171,11 +175,11 @@ the same.
 
 Tender trusts the configured LSP for zero-confirmation opens and inbound
 splices (`trusted_peers_0conf`, `inbound_splice_min_depth = 0`) and keeps no
-on-chain anchor fee reserve for it (`trusted_peers_no_reserve`) with zero-fee
+on-chain anchor fee reserve (`per_channel_reserve_sats = 0`) with zero-fee
 commitments (requiring `submitpackage`), risking a double-spent unconfirmed
-funding transaction. That setting also keeps the node from broadcasting a
-force-close of its own, so one reaches the chain only if the LSP publishes its
-own commitment (Failure Modes; Evidence). Outbound splices wait for one
+funding transaction. Without a reserve the node can have too few coins to
+send a force-close of its own, and then relies on the LSP to publish its
+commitment (Failure Modes; Evidence). Outbound splices wait for one
 confirmation (`outbound_splice_min_depth = 1`) and the wallet contributes only
 to its own splices (`contribute_only_to_own_splices = true`). Separately,
 emlit assumes the LSP imposes no channel reserve on the node
@@ -194,7 +198,8 @@ tell it from the current one (Evidence). The oldest such set is an empty store,
 from which the node starts as a new one with no channels (inferred). A channel
 monitor served back older is a revoked state, and the peer can take the whole
 channel for it being broadcast. An honest peer proves the node stale as they
-reconnect, and LDK then panics rather than broadcast (Failure Modes); a server
+reconnect, and LDK then panics rather than broadcast, unless the node closes
+the channel first (Failure Modes); a server
 colluding with the peer can withhold that proof, and the peer can then take the
 channel once the node broadcasts the revoked commitment (inferred). During
 development the network between the node and the server is trusted as much as
@@ -374,12 +379,24 @@ emlit must never delete the record, not even one that does not decode: a start
 without it has only the splices LDK lists to tell it which coins to keep
 locked.
 
+The open record of an invoice says whether it needed bought capacity. A
+firmware that does not know that mark skips a record that has it, so Tender
+raises no expiry for the invoice there, and the record stays until the
+invoice is paid or a newer firmware ends it. An invoice made by such a
+firmware has no mark, so after an update no deposit waits for it, and a
+payment to it can fail while a splice is on its way. Neither changes whether
+the node can claim a payment that arrives (Evidence).
+
 A running node halts in one order. The halt shows at once, reported once,
 and from then on main answers every request from the screen as halted, so
 none reaches the node. The node then waits for an invoice it is making, for
 at most 60 s, and logs one recorded by then as any other; past that it
 abandons it and logs so. The half Tender detached may still record an
-abandoned invoice after that, which the firmware does not log. An invoice
+abandoned invoice after that, which the firmware does not log. A receive can
+take about 70 s with no write failing, so a halt soon after the request can
+abandon one. If it was still waiting for a splice-in to start, nothing is
+bought. An abandoned invoice that is still recorded, and that needed bought
+capacity, makes a deposit wait like any other. An invoice
 recorded just as it gives up is logged as recorded. If only the first of
 Tender's two writes lands, the open record is left without its invoice and Tender
 removes it at its next start. No invoice is shown on the screen once the
@@ -435,27 +452,56 @@ it SHOULD, so an honest peer does not fail the channel, and the channel's funds
 stay locked until the peer force-closes; LDK's panic message says how to
 recover (Evidence; inferred).
 
+That proof can come too late, or not at all. If the old state holds a payment
+close enough to its expiry, or past it, LDK can close the channel over it
+(below) before the peer proves the state old. A peer that has already closed
+the channel does not send the proof: an LDK one answers with an invalid
+`channel_reestablish` and an `error`, and the node then closes too, unless it
+has seen the peer's close confirm. If the commitment it closes on was revoked
+and confirms, the peer can take the whole channel balance. With too few coins
+to send it, the close waits, and a later deposit can still send it. An honest
+peer that learns of the close publishes its own latest commitment, and once
+that confirms the old one cannot (Evidence; inferred).
+
 LDK force-closes the channel by itself when a received payment the node has
 claimed is still open in it 36 blocks before it expires, as after a long
 silence from the LSP. It also does when a payment the node sent is still open
 3 blocks past its expiry, when a start finds the stored ChannelManager behind
 the channel's monitor, and when the LSP breaks the protocol or sends an
-`error`. Such a close never reaches the chain, whatever coins the on-chain
-wallet holds. The commitment pays no fee, so LDK hands it to ldk-node in an
+`error`. The commitment pays no fee, so LDK hands it to ldk-node in an
 event asking for a child transaction that does, and broadcasts it no other
-way. ldk-node drops that event for the LSP, whom Tender lists as a peer
-trusted to get closes confirmed, and logs so only at debug level, which the
-firmware's log leaves out (Evidence).
+way. ldk-node pays for the child from the on-chain wallet's confirmed,
+unspent coins, ones locked for a splice included, and sends both to the
+Esplora server together. If those coins cannot pay LDK's target fee rate
+within the child's 1,000 vB, it sends neither. LDK asks again about every
+30 s and after a restart, so a later deposit can get the close out
+(Evidence). Sending it does not mean that it is relayed or confirms.
 
-The channel's balance then stays locked until the LSP publishes a commitment
-of its own. An LSP that follows BOLT 1 does so on the `error` LDK sends it as
-the channel closes, or when they next reconnect. If it does not, nothing the
-node can do moves the funds, and a received payment the node claimed but the
-LSP did not settle is at risk as well: once it expires, the LSP can publish
-its commitment and try to take the payment back, which the node can only race
-with its own claim. The status screen says only that some funds are not
-counted (spec 01). emlit cannot change this, as Tender sets the list itself
-and has no setting for it (Evidence; inferred).
+None of Tender's fee limits applies to that fee. LDK's target starts at the
+fee estimate. While the close is unconfirmed LDK can raise the target, each
+time to no more than 5 times the estimate of that moment, and it does not
+lower it when the estimate falls. The fee can take every coin the on-chain
+wallet has. Once the wallet sees the child spend its only coin, it cannot
+raise the fee (Evidence; inferred).
+
+While no commitment confirms, the channel's balance stays locked. If the node
+cannot send its own, that lasts until the LSP publishes one. An LSP that
+follows BOLT 1 does so on the `error` LDK sends it as the channel closes, or
+when they next reconnect. A received payment the node claimed but the LSP did
+not settle is at risk as well: once it expires, the LSP can publish its
+commitment and try to take the payment back, which the node can only race
+with its own claim. An Esplora server that does not relay the node's close
+leaves it in the same place. The status screen says only that some funds may
+be left out (spec 01). Once the node's own commitment confirms, LDK releases
+its output after 6 blocks or the delay the LSP set, whichever is longer, and
+then sweeps it to the on-chain wallet, or waits to while fees are too high
+(below) (Evidence; inferred).
+
+A confirmed commitment does not yet secure a received payment the node claimed.
+Claiming it takes another transaction, whose fee also comes from confirmed
+on-chain coins at LDK's target rate. If the close's child took those coins, or
+there are too few, LDK does not send that claim, and once the payment expires
+the LSP can take it back (Evidence).
 
 While fees are too high to claim a closed channel's outputs (spec 01), LDK can
 write its whole sweeper state to VSS about every 30 s, for as long as they
@@ -1596,7 +1642,9 @@ rejoined without a restart.
   (`ldk-node 1567da0` `src/lib.rs:367-369`, `src/chain/mod.rs:355-362`,
   `src/chain/esplora.rs:104-126`). `trusted_peers_no_reserve` warns that a
   force-close may not confirm if the peer refuses to bump it (`ldk-node
-  1567da0` `src/config.rs:558-568`). `Mnemonic::vss_store_id` derives the
+  1567da0` `src/config.rs:558-568`). Tender 1efadb0 leaves that list empty
+  and sets `per_channel_reserve_sats` to 0 (`crates/node/src/lib.rs:257-263`,
+  checked 2026-12-23). `Mnemonic::vss_store_id` derives the
   64-character lowercase hex store id from `m/877'` (`mnemonic.rs:373-391`),
   and `ensure_fresh_store` refuses stores with LDK keys and no `tender`
   namespace (`kv.rs:1134-1143, 1174-1177, 1227-1274`) after
@@ -1710,7 +1758,8 @@ rejoined without a restart.
   `src/lib.rs:2711-2726`, `src/event.rs:3351-3361`, `:3496-3505`,
   `:3675-3689`, `:3959-3986`, `:4196-4205`; Tender 45444c5
   `crates/node/src/splice_in.rs:395-424`, `:731-790`,
-  `crates/node/src/wait.rs:805-810`.
+  `crates/node/src/wait.rs:805-810`; Tender 1efadb0
+  `specs/03-balance.md:665` says the same of a splice-in.
 - LDK's monitor closes a channel when a received HTLC whose preimage it has
   expires within `CLTV_CLAIM_BUFFER` = 36 blocks, or a sent one is
   `LATENCY_GRACE_PERIOD_BLOCKS` = 3 blocks past its expiry. For a zero-fee
@@ -1718,33 +1767,54 @@ rejoined without a restart.
   broadcast the commitment: it yields `BumpTransactionEvent::ChannelClose`,
   again about every 30 s, and `BumpTransactionEventHandler` broadcasts the
   commitment with the child that pays for it. ldk-node returns before that
-  handler when the peer is in `trusted_peers_no_reserve`, logging "Ignoring
-  BumpTransactionEvent::ChannelClose for channel {} due to trusted
-  counterparty {}" at debug level; its docs say "we won't take any action to
-  get the required channel closing transactions confirmed ourselves". Tender's
-  `config` sets the list to the LSP's node ID and takes no setting for it. The
-  image is built with `CONFIG_LOG_MAXIMUM_LEVEL=3`, info. LDK sends a
+  handler only for a peer in `trusted_peers_no_reserve`, which Tender leaves
+  empty. The handler selects from confirmed, unspent coins, locked ones
+  included, at the package's target rate, for a child of at most
+  `TRUC_CHILD_MAX_WEIGHT`, 1,000 vB. If it finds too few it broadcasts nothing
+  for a zero-fee commitment. A forced bump takes the estimate if it is higher
+  than the last target, else adds 25%, held to 5 times the estimate but never
+  below the last target. The fee can exceed the target when the child has no
+  change. ldk-node holds each estimate to 2,000 sat/vB. The monitor compares a
+  payment's expiry with its own best block, and closes nothing once a spend of
+  the funding has confirmed. ldk-node syncs and reconnects to peers in
+  separate tasks, so either can come first (inferred). A coin the wallet sees
+  spent is no longer offered, even to replace its spender (inferred). LDK
+  releases the node's output of its own commitment after the longer of
+  `ANTI_REORG_DELAY`, 6 blocks, and the output's delay. LDK sends a
   connected peer an `error` as it closes, and again when the peer
   reestablishes a channel LDK no longer has, and BOLT 1 says of its receiver:
   "MUST fail the channel referred to by `channel_id`". BOLT 5, Failing a
   Channel, has a node that cannot close otherwise and whose state is current:
   "MUST broadcast the *last commitment transaction*, for which it has a
-  signature", which this node does not do. BOLT 5, HTLC Output Handling: Local
+  signature", which this node does once it has the coins. BOLT 5, HTLC
+  Output Handling: Local
   Commitment, Local Offers: "Each HTLC output can only be spent by either the
   *local offerer*, by using the HTLC-timeout transaction after it's timed out,
-  or the *remote recipient*, if it has the payment preimage." No force-close
-  was tried on the board or against an LSP. Checked 2026-12-23: rust-lightning
-  b050555cf `lightning/src/chain/channelmonitor.rs:319-339`, `:4849-4875`,
-  `:6481-6535`, `lightning/src/chain/onchaintx.rs:655-735`, `:930-960`,
-  `lightning/src/chain/package.rs:1626-1638`,
+  or the *remote recipient*, if it has the payment preimage."
+  `handle_htlc_resolution` pays for a claim on the node's own zero-fee
+  commitment from the same coins, and broadcasts nothing if it finds too few.
+  An LDK peer without the channel answers `channel_reestablish` with one whose
+  commitment numbers are 0, and with an `error`; LDK closes on an `error` and
+  publishes its commitment unless it has seen a spend of the funding confirm.
+  No force-close was tried on the board. Tender's end-to-end tests run the
+  wallet's own on regtest, once with coins at the close and once with none
+  until a deposit confirms. Checked 2026-12-23: rust-lightning
+  b050555cf `lightning/src/chain/channelmonitor.rs:319-339`, `:4445-4460`,
+  `:4849-4875`, `:6481-6535`, `lightning/src/chain/onchaintx.rs:655-735`,
+  `:930-960`, `lightning/src/chain/package.rs:1626-1638`,
   `lightning/src/ln/chan_utils.rs:1953-1961`,
-  `lightning/src/ln/channelmanager.rs:1165-1196`, `:5056-5123`,
-  `:14241-14271`, `:14738-14770`, `:20391`,
-  `lightning/src/events/bump_transaction/mod.rs:539-545`,
+  `lightning/src/ln/channel.rs:11160-11169`,
+  `lightning/src/ln/channelmanager.rs:1165-1196`, `:5056-5123`, `:14241-14271`,
+  `:14738-14770`, `:18034-18144`, `:20391`,
+  `lightning/src/events/bump_transaction/mod.rs:384-417`, `:515-545`,
+  `:552-705`, `lightning/src/ln/chan_utils.rs:103`,
+  `lightning/src/chain/package.rs:1592-1621`,
+  `lightning/src/chain/channelmonitor.rs:530-549`,
   `lightning-background-processor/src/lib.rs:169`, `:1378-1381`; ldk-node
-  5bad9b7 `src/event.rs:3736-3757`, `src/config.rs:560-568`; Tender 2ffcbb1
-  `crates/node/src/lib.rs:231-260`; the image's generated sdkconfig; bkb, BOLT
-  1 and BOLT 5.
+  5bad9b7 `src/event.rs:3736-3757`, `src/wallet/mod.rs:3499-3511`,
+  `src/fee_estimator.rs:17-22`, `src/lib.rs:482-501`, `:649-680`; Tender
+  1efadb0 `crates/node/src/lib.rs:257-263`,
+  `crates/cli/tests/e2e.rs:1235-1302`; bkb, BOLT 1 and BOLT 5.
 - ldk-node c7cb3aa, the last rev emlit pinned without the record of who holds
   each locked coin, has no code that names it. Its start keeps the locks of
   the inputs of each splice candidate LDK lists and of its outbound channels'
@@ -1789,6 +1859,25 @@ rejoined without a restart.
   `:317-334`, `:519-590`, `:696-738`, `:1029-1041`,
   `lightning-background-processor/src/lib.rs:174`, `:1294-1299`; Tender
   2ffcbb1 `specs/03-balance.md:587`.
+- From Tender 2ffcbb1 to 1efadb0, ldk-node and rust-lightning stay at 5bad9b7
+  and b050555cf. Of the public API the firmware uses, `PendingPart` gains
+  `Closing` and a type for the channel's ID, `ReceiveError` gains
+  `SpliceStarting` and `SpliceUnlocked`, and `SpliceInError` gains `Clock`.
+  Tender records an open invoice as version 2 if it bought capacity for it,
+  else as version 1. 2ffcbb1 records both as version 1, and passes over a
+  version 2 record with a warning; 1efadb0 reads every version 1 record as one
+  that bought nothing. Before it starts a splice-in, 1efadb0 reads the open
+  invoices until it finds a bought, unexpired one, and does so again once no
+  buy is under way. A read that fails there ends its event loop, as a failed
+  read of the splice-in records does at both revs. A receive waits at most 10 s
+  for a splice-in to start, before it hands the buy to a task of its own.
+  Checked 2026-12-23: `git diff 2ffcbb1 1efadb0` in Tender; there at 2ffcbb1
+  `crates/node/src/kv.rs:914-935`, `crates/node/src/invoices.rs:319-332`,
+  `crates/node/src/wait.rs:802`, `:846`; at 1efadb0
+  `crates/node/src/kv.rs:943-974`, `crates/node/src/invoices.rs:149-172`,
+  `crates/node/src/splice_in.rs:127-129`, `:423-446`, `:575-642`,
+  `crates/node/src/receive.rs:300-331`, `:368-409`,
+  `specs/03-balance.md:682`.
 - From Tender 8b1a9de to 7fdd484, of the code the firmware links, tender-node
   changes `pay.rs` (sending and parsing a payment, with a
   `PayError::SentToAnother` variant), re-exports `Payable` and `RetrySet` and
