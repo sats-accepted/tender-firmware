@@ -65,7 +65,7 @@ fn details(readings: &Readings, age: Synced) -> Vec<(String, Rgb565)> {
         .chain(
             readings
                 .uncounted
-                .then(|| ("some funds not counted".to_owned(), WAIT)),
+                .then(|| ("some funds may be left out".to_owned(), WAIT)),
         )
         .chain([(format!("peers {}", readings.peers), MUTED)])
         .chain([(age.to_string(), if age.warns() { WAIT } else { MUTED })])
@@ -228,7 +228,7 @@ mod tests {
                 vec!["pending 1 sat", "peers 1", "wallet not yet synced"],
                 vec![
                     "pending 1 sat",
-                    "some funds not counted",
+                    "some funds may be left out",
                     "peers 1",
                     "wallet not yet synced"
                 ],
