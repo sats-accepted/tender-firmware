@@ -120,9 +120,10 @@ only USB. It changes only by `just flash-updater`.
   it tries the node's slot next (Evidence).
 - `just flash` writes the node into the slot named `node`, and
   `just flash-updater` the updater into `updater`, which espflash would
-  otherwise write over the node, the first app in the table. Both pin the
-  table at `0x8000`. Neither
-  erases `nvs` or `otadata` (Evidence).
+  otherwise write over the node, the first app in the table. The recipe for
+  an image built for remote control (spec 05) writes the node's slot as
+  `just flash` does. All pin the table at `0x8000`, and none erases `nvs` or
+  `otadata` (Evidence).
 
 ### Images
 
@@ -131,8 +132,8 @@ only USB. It changes only by `just flash-updater`.
   precedes it, with the app's 256-byte description at the start of the
   first segment (Evidence).
 - Every image names itself in its description: the node `emlit-node`, the
-  UI-only image `emlit-ui`, the updater `emlit-updater`, each with the
-  workspace's version.
+  UI-only image `emlit-ui`, the updater `emlit-updater`, the image built for
+  remote control `emlit-remote` (spec 05), each with the workspace's version.
 - An update file is a 7,872-byte header followed by the image. The header
   is the ASCII magic `EMLITUPD`, a format byte of 1, seven zero bytes, and
   a 7,856-byte SLH-DSA-SHA2-128s signature (FIPS 205, the pure variant with
@@ -145,6 +146,7 @@ only USB. It changes only by `just flash-updater`.
   half is committed as DER and compiled into the updater.
   `just sign-update` signs, with a key file the maintainer names, an
   image: the app image file it is given, or the node it builds with cargo.
+  It refuses an image built for remote control (spec 05).
   A node it builds with cargo is for tests, samples and board checks,
   signed with a key generated for them and installed by an updater built
   with that key's `EMLIT_UPDATE_KEY`.

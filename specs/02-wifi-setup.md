@@ -82,7 +82,8 @@ well.
 - No log, panic message or `Debug` impl carries the password, and only the
   password screen draws it, while Show is on. A password type prints as
   redacted through `Debug`. The console logs the SSID of the network being
-  joined, and of the scan only how many networks it found.
+  joined or stored, but in an image built for remote control names none
+  (spec 05), and of the scan only how many networks it found.
 - The station is configured with the stored SSID and password, accepting
   WPA2-Personal or stronger. A WPA/WPA2, WPA2/WPA3 or WPA3 access point
   joins under that threshold; an open, WEP or WPA-only one does not. The

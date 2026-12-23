@@ -1,0 +1,250 @@
+# Spec 05: Remote control
+
+## Motivation
+
+Some behaviour only the board shows: an invoice from the real LSP, its code
+on the panel's own frame, a payment arriving, a halt with an invoice on the
+screen. Testing the receive path means tapping through it, and each run
+needed a person at the board to tap and to say what the screen showed. With
+this, a computer on the board's USB port does both, so the receive tests run
+without hands, a script can repeat them, and an agent can run them.
+
+A node image built for it, the remote image, reads taps and requests for the
+screen from the console, and a host program sends them. It is a tool for
+tests, and builds only for mutinynet.
+
+**Rejected: the UI-only image.** Its node is a fake (spec 01), and these
+tests are of the real one.
+
+**Rejected: listing the secret screens.** A screen added later would be open
+until someone remembered to list it. The permissions list what is open.
+
+**Rejected: a binary of its own.** The tests are of the node's image, so the
+remote image is that binary with a Cargo feature on. Spec 01 rejects a
+feature for the fake node, as one can end up in the node's image unseen. That
+holds here too, and the image rules below are there to catch it.
+
+**Rejected: a long press, and a daemon many clients share.** No screen acts on
+how long a press lasts, and one test runs at a time.
+
+## Behavior
+
+### Protocol
+
+- The host sends one command per line, at most 48 bytes with its line feed:
+  `<id> tap <x> <y> <crc>` or `<id> shot <crc>`. The id is a decimal number
+  of 64 bits, the point is in panel coordinates, and the CRC-32, eight
+  lowercase hex digits, covers the line up to the space before it. A digit
+  lost on the way fails the checksum and never taps somewhere else.
+- The board answers each command with one line, `EMLIT-REMOTE <id>` and:
+  - `ok`: the press and the release were taken as a finger's would be, and
+    the redraw they caused, if any, was shown; or the whole shot was sent.
+    A press that lands on nothing is `ok` too: a shot or the console says
+    what a tap did.
+  - `withheld`: the permissions refuse it.
+  - `busy`: a finger is on the panel, or landed during the press.
+  - `no-frame`: nothing has been shown yet.
+  - `stopped`: the UI is not running.
+- A line that is no command is answered `EMLIT-REMOTE - error <cause>
+  <length>`, the cause one of `checksum`, `length`, `point` and `syntax`.
+  The answer never repeats the line. An overlong line is dropped up to its
+  line feed and answered once. An empty line is passed over.
+- A shot is spec 01's dump of the frame, named `shot-<id>`, then `ok`.
+- One command is out at a time: the host sends the next only once the last
+  is answered or its deadline has passed.
+- Every line of the board's is one write, so it is never cut, but it can land
+  inside a log line. The host finds `EMLIT-REMOTE` and `EMLIT-FRAME` at any
+  column, takes that line out and joins the log line around it.
+
+### Permissions
+
+- **Capture**, by the screen last shown: the running status, amount, receive
+  and invoice screens, and a halt.
+- **Act**, by the current screen and what the point lands on: Receive on the
+  running status screen; the keypad, Address, Invoice and Back on the amount
+  screen; Back on the receive and invoice screens. A point that lands on
+  nothing is allowed on those four screens.
+- Everything else is withheld: every Wi-Fi button, setup and seed setup
+  whole, a boot step, and a halt's buttons. Seed setup shows the words and a
+  tap there can store a seed; setup shows network names and the password;
+  a halt's Wi-Fi button stores a request for setup at the next boot.
+- Both are matches that name every phase, screen, button and kind of key, so
+  a new one does not compile until someone decides.
+- The remote image's console names no Wi-Fi network (spec 02), as the host
+  keeps the console in a file.
+
+### Order
+
+- The UI's thread decides and copies; the remote thread reads, parses,
+  encodes and writes. The UI's thread never writes to the port, as a write
+  waits for the wire. Each of its passes takes at most one command.
+- A shot is authorised on the model last shown and copies the frame last
+  sent, together and only after the panel took that frame. The current model
+  can already be open while the panel still holds a password, and the frame
+  being drawn holds stale pixels.
+- A tap is one sample down and one up, through the same touch rules as a
+  finger's. It is authorised against the current model at both, so an answer
+  that arrives in between and changes the screen withholds it.
+- A finger wins. One that lands during a remote press cancels it, and the
+  finger's own press starts afresh. Cancelling resets the touch and never
+  feeds a release, which could tap.
+- `withheld` is answered before `busy`.
+
+### The host program
+
+- One process a run owns the port. It reads all the time, into a log file,
+  and takes its commands from a script or stdin: tap, shot to a PNG, wait
+  for a console line, reset the board.
+- Ids start from the clock in milliseconds and count up, so none repeats,
+  across runs either. A run starts with an empty line, which ends whatever an
+  earlier one left half-sent.
+- Every command has a deadline. When it passes, or the board resets, the id
+  is retired, what was read of its answer is dropped, an empty line is sent,
+  and the command is never sent again: the tap may have been taken.
+- A shot counts only if its frame decodes, its checksum matches, its name is
+  the command's, and its `ok` follows.
+- A reset, asked for or not, is seen by the boot ROM's `rst:` line.
+- The port is raw and without echo, and is held by one at a time: the host
+  program and every recipe that opens the port, `just console` included,
+  take the same lock first, and one that finds it held fails, saying so.
+
+### Image
+
+- The remote image is the node's binary with the firmware's `remote` feature,
+  off by default. The thread, the channels, the commands and their crate are
+  all behind it.
+- With the feature, any network but mutinynet, for the node or for the
+  screen, does not compile.
+- It has recipes and a target directory of its own, and is flashed with the
+  bootloader from that directory. Its builds and lints set
+  `CARGO_WORKSPACE_DIR`, without which the build drops the sdkconfig defaults
+  unsaid (spec 04, Evidence). Before a flash, the recipe checks the
+  resulting sdkconfig for the chip revision, PSRAM and rollback.
+- Its description names it `emlit-remote`. The updater installs only
+  `emlit-node` (spec 04, Images), so it refuses a remote image even if one is
+  signed.
+- `just guard` fails if the firmware's default dependencies for the device
+  hold the remote crate.
+- The bytes `EMLIT-REMOTE` mark the remote image. `just flash` and
+  `just sign-update` fail if the very file they are about to use holds them,
+  an image handed to `just sign-update` included. The remote build fails if
+  its image does not, which shows that the check can find them. A check that
+  cannot read the file fails.
+
+### The receive test
+
+- The script taps to an invoice, reads the code off a shot, and pays only if
+  its text is `bitcoin:?lightning=` and the invoice ldk-node logged since the
+  tap, in uppercase, and the console has the node's line that this invoice is
+  recorded (spec 01).
+- It writes the payment hash to a file before it asks the faucet to pay, and
+  never asks for a hash already there.
+- An unclear answer from the faucet stops the run. A person settles it.
+
+## Boundaries
+
+Owns: the protocol, both permissions, the remote thread, the host program and
+the remote image's recipes and checks.
+
+Does not own: the frame's encoding, the touch rules and the UI loop (spec
+01), the screens (specs 01 to 03), or signing (spec 04).
+
+Assumes: whoever holds the USB port may do what the act permission allows.
+They can already flash any image and read NVS (spec 04). The permissions keep
+secrets out of a log and a script off the settings; they are no defence
+against that person. Looked at again before any screen can send.
+
+It does not test the touch controller, the panel, or whether a phone reads
+the code: a shot is what was sent to the panel. Nor does it test the normal
+image, which has one thread and one frame less.
+
+## Failure Modes
+
+- **A command is damaged or cut:** `error`, and nothing is tapped. If its
+  line feed is lost too, no answer comes; the deadline passes and the host's
+  empty line ends it.
+- **An answer is lost:** the host cannot tell whether the tap was taken. The
+  command fails and the script looks at the screen before going on.
+- **A shot is cut or garbled:** the decoder names why (spec 01), nothing is
+  saved, and the script may ask for another under a new id.
+- **The board resets:** the command under way fails and the host says that
+  the board reset. The node comes back as after any reset (spec 00).
+- **The panel fails, or never started:** every command is answered
+  `stopped`, and the node runs on.
+- **The host dies:** the board reads nothing and the node runs on. A press is
+  both its samples, so none is left down.
+- **The port is opened with echo on:** each answer comes back as a bad line
+  and is answered again until echo is off. No line of the board's is a
+  command, so nothing is tapped.
+- **The faucet's answer is lost:** the faucet still holds the money or the
+  node has received it, and the console and the balance say which. Nothing
+  is owed either way. The hash is on file, so no run pays it again.
+- **The board resets with an invoice paid:** as spec 01 for any invoice.
+
+## Constraints
+
+- The UART holds 128 bytes and nothing reads it during a dump, so at most one
+  command, of at most 48 bytes, may be on its way.
+- The remote thread starts with the UI's, so a halt early in the boot can be
+  captured. It has an explicit stack size, as without one it would take
+  256 KiB (spec 00), its stack in PSRAM, as it calls no flash API, and a
+  priority below the UI's. It sleeps at least a tick when there is
+  nothing to read, after each line it writes, and after at most 128 bytes
+  read, so neither a dump nor a flood of input keeps an idle task from
+  running for the task watchdog's 5 s (spec 00).
+- A shot is copied into one buffer of 307,200 B in PSRAM, allocated at the
+  start. The remote thread owns it until the dump is written, so no shot is
+  copied over one being sent.
+- An invoice screen takes about 6.4 s to send, an amount screen 2.6 s and the
+  running status screen 1.4 s (Evidence), or up to twice that if each line's
+  sleep takes a second tick.
+
+## Evidence
+
+- stdin is the console UART, and with no UART driver installed a read takes
+  what the FIFO holds and returns `EWOULDBLOCK` when it is empty, `O_NONBLOCK`
+  or not, so `std::io::stdin` is enough. A write spins until each byte is in
+  the FIFO, under a lock held for that one write. The FIFO holds 128 bytes.
+  Checked 2026-12-23: ESP-IDF v5.5.6 `components/newlib/src/newlib_init.c`
+  (`esp_libc_init_global_stdio`), `components/esp_vfs_console/vfs_console.c`
+  (`console_read`), `components/esp_driver_uart/src/uart_vfs.c`
+  (`uart_rx_char`, `uart_read`, `uart_tx_char`, `uart_write`),
+  `components/soc/esp32p4/include/soc/soc_caps.h:738`.
+- stdin turns a carriage return into a line feed, so a line ended with both
+  is followed by an empty one. Checked 2026-12-23: the node build's sdkconfig
+  (`CONFIG_NEWLIB_STDIN_LINE_ENDING_CR`).
+- The logger writes one log line in several `fwrite` calls under its stream's
+  lock, not the UART's, so another write can land inside it. Checked
+  2026-12-23: esp-idf-svc 0.53.0 `src/log.rs` (`EspStdout`, `EspLogger::log`).
+- A tick is 10 ms, and a sleep of one can take two. Checked 2026-12-23: the
+  node build's sdkconfig (`CONFIG_FREERTOS_HZ`); ESP-IDF v5.5.6
+  `components/newlib/src/time.c` (`usleep`).
+- Nothing but the firmware's own two lines names a network at the info level
+  the image is built for: ESP-Hosted's host side logs an SSID only at debug
+  and verbose, esp-idf-svc a configuration only at debug. Checked 2026-12-23:
+  ESP-Hosted 1.4 `host/drivers/rpc/wrap/rpc_wrap.c:430`,
+  `host/drivers/rpc/core/rpc_rsp.c:77`; esp-idf-svc 0.53.0 `src/wifi.rs:791`;
+  the sdkconfig (`CONFIG_LOG_MAXIMUM_LEVEL`); `platforms/esp32p4/Cargo.toml`.
+- The dump times are computed, not measured, from the golden PNGs in the
+  dump's format at 11,520 characters a second. The same sum gives 3.2 s for
+  the receive screen, which took 3.0 s on the board (spec 01). Computed
+  2026-12-23.
+- ldk-node logs an invoice as "Invoice created:" or "JIT-channel invoice
+  created:", and the code's text is `bitcoin:?lightning=` and the invoice in
+  uppercase. Checked 2026-12-23: ldk-node 5bad9b7 `src/payment/bolt11.rs:125`,
+  `src/liquidity/client/lsps2/mod.rs:472` and `:587`; Tender 1efadb0
+  `crates/core/src/invoice.rs` (`receive_qr`).
+
+## Open Questions
+
+- **The receive pin:** whether a byte sent to the console reaches stdin.
+  Flashing uses the same pin (inferred to be set up for the app too). Settled
+  by the first command on the board.
+- **Dump time under load:** how long an invoice's shot takes while the node
+  starts and runs, and what it costs the node. Settled by timing one on the
+  board, with the watchdog, the stack's headroom and internal RAM watched.
+- **Opening the port:** whether the host's serial library resets the board
+  through DTR or RTS when it opens or closes the port. `just console` does
+  not (spec 01, Evidence). Settled on the board.
+- **The reset sequence:** which levels on DTR and RTS reset this board into
+  its app. Settled from espflash 4.4.0's source, then on the board.
