@@ -48,6 +48,7 @@ pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, S
 pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
+pub use target::Target;
 pub use touch::Touch;
 pub use update::{Frames, Update};
 pub use updater::{

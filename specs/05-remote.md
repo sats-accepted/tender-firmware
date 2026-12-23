@@ -87,11 +87,13 @@ how long a press lasts, and one test runs at a time.
   can already be open while the panel still holds a password, and the frame
   being drawn holds stale pixels.
 - A tap is one sample down and one up, through the same touch rules as a
-  finger's. It is authorised against the current model at both, so an answer
-  that arrives in between and changes the screen withholds it.
+  finger's. It is authorised against the current model at both, so a change
+  in between that leaves the point on a withheld screen or target withholds
+  it.
 - A finger wins. One that lands during a remote press cancels it, and the
   finger's own press starts afresh. Cancelling resets the touch and never
-  feeds a release, which could tap.
+  feeds a release, which could tap. No tap is taken on the sample that lifts
+  the finger; it waits for the next one.
 - `withheld` is answered before `busy`.
 
 ### The host program
