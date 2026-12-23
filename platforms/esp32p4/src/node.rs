@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use emlit_boot::asks::take_ended;
 use emlit_boot::follow::{FollowStep, Followed, follow_step};
+use emlit_boot::locks::lock_warning;
 use emlit_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
 };
@@ -736,6 +737,8 @@ pub fn run(
             }
         };
         let wallet = Arc::new(wallet);
+        // Called from `start`, it takes this function past its frame limit (`just frames`).
+        warn_of_locks(&runtime, &wallet);
         let subscription = wallet.subscribe();
         let (reader, mut tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
         let starting = match wait_for_initial_balance(&wallet, &reader, &halted, &fail_stop) {
@@ -859,6 +862,22 @@ fn start(
         settings.lsp,
     );
     Ok((wallet, store_id, vss_url))
+}
+
+/// Warns of a lock record rebuilt at this start, and of coins held since this or an earlier one
+/// (spec 00, Failure Modes).
+fn warn_of_locks(runtime: &Runtime, wallet: &Wallet) {
+    let warning = match runtime.block_on(wallet.lock_report()) {
+        Err(error) => Some(chain(&error)),
+        Ok(report) => lock_warning(
+            report.rebuilt.as_ref(),
+            report.held.len(),
+            emlit_ui::Sats(report.held_total().0),
+        ),
+    };
+    if let Some(warning) = warning {
+        log::warn!("{warning}");
+    }
 }
 
 #[expect(

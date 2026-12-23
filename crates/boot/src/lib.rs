@@ -1,11 +1,12 @@
 //! Specs 00, 01 and 02: boot restarts, the running node's background-reader coordinator, what its
-//! loop waits on, its invoice outbox and how it follows an invoice, how little stack its threads
-//! have had free, and when Wi-Fi setup opens.
+//! loop waits on, its invoice outbox and how it follows an invoice, what a start logs of coins held
+//! locked, how little stack its threads have had free, and when Wi-Fi setup opens.
 
 use emlit_wifi::{Credentials, Proof, Setup, Stored};
 
 pub mod asks;
 pub mod follow;
+pub mod locks;
 pub mod node;
 pub mod outbox;
 pub mod pending;
