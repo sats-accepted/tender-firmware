@@ -8,9 +8,11 @@ use core::time::Duration;
 use emlit_seed::Entropy;
 use emlit_seed::words::Count;
 
-use crate::amount::Sats;
-use crate::boundary::{Answer, Halt, NoAddress, Readings, Report, Request};
-use crate::model::{Step, Time};
+use crate::amount::{Msat, Sats};
+use crate::amount_entry::Typed;
+use crate::boundary::{Answer, Halt, NoAddress, NoInvoice, Readings, Report, Request, Ticket};
+use crate::invoice::{Invoice, PaymentHash};
+use crate::model::{Network, Step, Time};
 use crate::sample;
 
 /// Joining Wi-Fi, from the image's start.
@@ -50,6 +52,62 @@ const BUILD_FAILED: &str =
     "building the node with its state in VSS at http://192.0.2.1:8080: KVStoreSetupFailed";
 /// ldk-node's error when writing the address's record fails (spec 01, Evidence).
 const PERSIST_FAILED: &str = "Failed to persist data.";
+/// Making and recording an invoice with VSS up: not measured on the board.
+const INVOICED: Duration = Duration::from_secs(4);
+/// The fake LSP's fee, in millionths of the amount: not any LSP's terms.
+const FEE_PPM: u64 = 10_000;
+/// Characters of a JIT invoice from ldk-node but its amount's: `lntbs` and the separator, the
+/// timestamp, `p`, `s`, an empty `d`, `9`, `c`, `x`, one `r` hop, `m`, the signature and the
+/// checksum (spec 01, Evidence).
+const JIT: usize = 6 + 7 + 55 + 55 + 3 + 13 + 5 + 6 + 85 + 42 + 104 + 6;
+/// A channel invoice's with one `r` hop, as over an unannounced channel to the LSP: no `m`, so a
+/// shorter `9`, and an `n`.
+const CHANNEL: usize = 6 + 7 + 55 + 55 + 3 + 56 + 7 + 5 + 6 + 85 + 104 + 6;
+/// bech32's data characters, which the synthetic invoice cycles through.
+const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+/// How an invoice is paid: over a JIT channel the LSP opens, or over the channel there is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    Channel,
+    Jit,
+}
+
+/// The amount in an invoice's prefix, as lightning-invoice writes it: with the largest multiplier
+/// that divides it, milli at most (spec 01, Evidence).
+fn prefix_amount(sats: u64) -> String {
+    match sats {
+        _ if sats % 100_000 == 0 => format!("{}m", sats / 100_000),
+        _ if sats % 100 == 0 => format!("{}u", sats / 100),
+        _ => format!("{}n", sats * 10),
+    }
+}
+
+/// A synthetic invoice for `amount`, of the length ldk-node's would have on `route`, made at
+/// `now` with Tender's stated expiry: bech32's characters, but no invoice anyone can pay.
+pub(crate) fn made(amount: Typed, route: Route, now: Time) -> Result<Invoice, NoInvoice> {
+    let sats = Sats::from(amount).0;
+    let (length, lsp_fee) = match route {
+        Route::Channel => (CHANNEL, Msat(0)),
+        Route::Jit => (JIT, Msat(Msat::from(amount).0 * FEE_PPM / 1_000_000)),
+    };
+    let head = format!("lntbs{}1", prefix_amount(sats));
+    let data = BECH32
+        .iter()
+        .cycle()
+        .take(length - 6)
+        .map(|&c| char::from(c));
+    let bolt11: String = head.chars().chain(data).collect();
+    Invoice::new(
+        &bolt11,
+        Some(Msat::from(amount)),
+        amount,
+        lsp_fee,
+        Time(now.0 + Duration::from_secs(3_600)),
+        PaymentHash([0x5a; 32]),
+        Network::Mutinynet,
+    )
+}
 
 /// How the fake node behaves, named when the UI-only image is built.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,6 +205,10 @@ pub struct Fake {
     creating: Option<(Duration, Count)>,
     /// When the address request not yet answered came.
     pending: Option<Duration>,
+    /// When the invoice request being made came, its ticket and its amount.
+    invoicing: Option<(Duration, Ticket, Typed)>,
+    /// The ticket of a request that came while one was being made, to answer as busy.
+    busy: Option<Ticket>,
     scenario: Scenario,
     /// When the scan not yet answered was asked for.
     scanning: Option<Duration>,
@@ -158,8 +220,10 @@ impl Fake {
         Self {
             asked: false,
             boot,
+            busy: None,
             creating: None,
             handed: None,
+            invoicing: None,
             origin: Duration::ZERO,
             pending: None,
             restart: None,
@@ -169,7 +233,8 @@ impl Fake {
     }
 
     /// The fake once the UI asks for `request` at `elapsed` since the image first started. A
-    /// request while one of its kind is out is the same request. An address goes unanswered
+    /// request while one of its kind is out is the same request, but an invoice's, which is busy.
+    /// An address or an invoice goes unanswered
     /// before the node runs, a scan or a join unless setup or the node shows, and a request for
     /// setup unless halted.
     #[must_use]
@@ -194,6 +259,19 @@ impl Fake {
                 creating: self.creating.or(seed.then_some((elapsed, *count))),
                 ..self
             },
+            Request::Invoice { ticket, amount } if matches!(report, Report::Running(_)) => {
+                match self.invoicing {
+                    None => Self {
+                        invoicing: Some((elapsed, *ticket, *amount)),
+                        ..self
+                    },
+                    Some(_) => Self {
+                        busy: Some(*ticket),
+                        ..self
+                    },
+                }
+            }
+            Request::Invoice { .. } => self,
             Request::Join(_) => Self {
                 restart: self.restart.or(setup.then_some((elapsed, Scenario::Boot))),
                 ..self
@@ -242,6 +320,35 @@ impl Fake {
             let report = fake.report(elapsed);
             return (fake, report, Some(Answer::Create(Ok(created(count)))));
         }
+        if let Some(ticket) = self.busy {
+            let fake = Self { busy: None, ..self };
+            let report = fake.report(elapsed);
+            let answer = Answer::Invoice {
+                ticket,
+                invoice: Err(NoInvoice::Busy),
+            };
+            return (fake, report, Some(answer));
+        }
+        if let Some((asked, ticket, amount)) = self
+            .invoicing
+            .filter(|&(asked, _, _)| elapsed >= asked + self.invoicing_takes())
+        {
+            let fake = Self {
+                invoicing: None,
+                ..self
+            };
+            let report = fake.report(elapsed);
+            let now = Time(self.boot.0 + asked + self.invoicing_takes());
+            let invoice = match self.scenario {
+                Scenario::AddressFails => Err(NoInvoice::Node {
+                    reason: PERSIST_FAILED.into(),
+                }),
+                Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => {
+                    made(amount, Route::Jit, now)
+                }
+            };
+            return (fake, report, Some(Answer::Invoice { ticket, invoice }));
+        }
         if self.scanning.is_some_and(|asked| elapsed >= asked + SCAN) {
             let fake = Self {
                 scanning: None,
@@ -274,6 +381,14 @@ impl Fake {
         (fake, report, answer)
     }
 
+    /// How long an invoice request takes.
+    const fn invoicing_takes(&self) -> Duration {
+        match self.scenario {
+            Scenario::AddressFails => VSS_DOWN,
+            Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => INVOICED,
+        }
+    }
+
     /// How long an address request takes.
     const fn answering(&self) -> Duration {
         match self.scenario {
@@ -285,7 +400,7 @@ impl Fake {
     fn address(&self) -> Result<crate::address::Address, NoAddress> {
         match self.scenario {
             Scenario::AddressFails => Err(NoAddress::Node {
-                reason: PERSIST_FAILED.to_owned(),
+                reason: PERSIST_FAILED.into(),
             }),
             Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => {
                 sample::address()
@@ -461,6 +576,96 @@ mod tests {
         assert_eq!(fake.at(ms(60000)).2, None);
     }
 
+    fn invoice_request(ticket: u32) -> Request {
+        Request::Invoice {
+            ticket: Ticket(ticket),
+            amount: Typed::try_from(Sats(20_000)).unwrap_or_else(|_| unreachable!()),
+        }
+    }
+
+    #[test]
+    fn the_fake_answers_an_invoice_in_the_boot_scenario() {
+        let asked = ms(40_000);
+        let fake = Fake::new(Scenario::Boot, BOOT).asked(&invoice_request(7), asked);
+        let (fake, _, early) = fake.at(just_before(asked + INVOICED));
+        assert_eq!(early, None);
+        let (fake, _, answer) = fake.at(asked + INVOICED);
+        let Some(Answer::Invoice {
+            ticket: Ticket(7),
+            invoice: Ok(invoice),
+        }) = answer
+        else {
+            panic!("no invoice: {answer:?}");
+        };
+        assert_eq!(invoice.as_ref().len(), 391, "a JIT invoice for 200u");
+        assert!(invoice.as_ref().starts_with("lntbs200u1"));
+        assert_eq!(invoice.at_least(), Some(Sats(19_800)));
+        assert_eq!(
+            invoice.expires(),
+            Time(BOOT.0 + asked + INVOICED + Duration::from_secs(3_600))
+        );
+        assert_eq!(fake.at(ms(60_000)).2, None);
+    }
+
+    #[test]
+    fn a_second_invoice_request_while_one_is_made_is_busy() {
+        let asked = ms(40_000);
+        let fake = Fake::new(Scenario::Boot, BOOT)
+            .asked(&invoice_request(0), asked)
+            .asked(&invoice_request(1), asked + ms(100));
+        let (fake, _, busy) = fake.at(asked + ms(200));
+        assert_eq!(
+            busy,
+            Some(Answer::Invoice {
+                ticket: Ticket(1),
+                invoice: Err(NoInvoice::Busy)
+            })
+        );
+        let (_, _, first) = fake.at(asked + INVOICED);
+        assert!(matches!(
+            first,
+            Some(Answer::Invoice {
+                ticket: Ticket(0),
+                invoice: Ok(_)
+            })
+        ));
+    }
+
+    #[test]
+    fn the_fee_is_a_hundredth_of_any_amount() -> Result<(), Box<dyn std::error::Error>> {
+        [(50, 49), (1_500, 1_485), (999_999_999, 989_999_999)]
+            .into_iter()
+            .try_for_each(|(sats, left)| {
+                let invoice = made(Typed::try_from(Sats(sats))?, Route::Jit, BOOT)?;
+                assert_eq!(invoice.at_least(), Some(Sats(left)), "of {sats}");
+                Ok(())
+            })
+    }
+
+    #[test]
+    fn a_channel_invoice_has_no_fee_and_its_own_length() -> Result<(), Box<dyn std::error::Error>> {
+        let invoice = made(Typed::try_from(Sats(20_000))?, Route::Channel, BOOT)?;
+        assert_eq!(invoice.at_least(), None);
+        assert_eq!(invoice.as_ref().len(), 399, "one hint, for 200u");
+        Ok(())
+    }
+
+    #[test]
+    fn an_invoice_prefix_writes_the_amount_with_the_largest_multiplier() {
+        assert_eq!(
+            [1, 100, 20_000, 129_999, 100_000, 100_000_000, 999_999_999].map(prefix_amount),
+            [
+                "10n",
+                "1u",
+                "200u",
+                "1299990n",
+                "1m",
+                "1000m",
+                "9999999990n"
+            ]
+        );
+    }
+
     #[test]
     fn the_payment_shows_as_pending_then_in_the_balance_once_confirmed() {
         let asked = STARTED + FIRST_SYNC;
@@ -555,7 +760,7 @@ mod tests {
         assert_eq!(
             answer,
             Some(Answer::Address(Err(NoAddress::Node {
-                reason: PERSIST_FAILED.to_owned()
+                reason: PERSIST_FAILED.into()
             })))
         );
         let paid = ms(40000) + VSS_DOWN + PAID + CONFIRMED + SYNC_INTERVAL;

@@ -4,9 +4,14 @@ use emlit_seed::Entropy;
 use emlit_seed::words::Count;
 use emlit_wifi::{Credentials, Scan};
 
+use core::fmt;
+
 use crate::address::{Address, ParseAddressError};
-use crate::amount::Sats;
-use crate::model::{Step, Time};
+use crate::amount::{Msat, Sats};
+use crate::amount_entry::Typed;
+use crate::invoice::{INVOICE_MAX, Invoice};
+use crate::model::{Network, Step, Time};
+use crate::text;
 
 /// What the backer last reported: each report replaces the one before.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,6 +82,8 @@ pub enum Request {
     /// Store this seed, its backup acknowledged, and restart the board (spec 03); answered only
     /// if it cannot.
     Import(Entropy),
+    /// A Lightning invoice for `amount`, answered with `ticket`.
+    Invoice { ticket: Ticket, amount: Typed },
     /// Store these credentials and restart the board (spec 02); answered only if it cannot.
     Join(Credentials),
     /// The access points in range (spec 02).
@@ -93,9 +100,58 @@ pub enum Answer {
     Address(Result<Address, NoAddress>),
     Create(Result<Entropy, NoCreate>),
     Import(NoStore),
+    /// The answer to the invoice request that carried `ticket`.
+    Invoice {
+        ticket: Ticket,
+        invoice: Result<Invoice, NoInvoice>,
+    },
     Join(NoJoin),
     Scan(Result<Scan, NoScan>),
     Setup(NoJoin),
+}
+
+/// The number an invoice request and every answer to it carry. The screen takes a new one for
+/// each request, wrapping from `u32::MAX` to 0 (spec 01, Screens).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Ticket(pub u32);
+
+impl Ticket {
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// The most characters of the node's error an answer keeps (spec 01, Failure Modes).
+pub const REASON_MAX: usize = 160;
+
+/// The node's error as text, at most [`REASON_MAX`] characters, cut with an ellipsis when
+/// longer, as an LSP's reply can make it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Reason(String);
+
+impl From<&str> for Reason {
+    fn from(reason: &str) -> Self {
+        Self(text::cut(reason, REASON_MAX))
+    }
+}
+
+impl From<String> for Reason {
+    fn from(reason: String) -> Self {
+        Self::from(reason.as_str())
+    }
+}
+
+impl AsRef<str> for Reason {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 /// Where the boot is when a request comes that it answers only in another phase.
@@ -119,9 +175,46 @@ pub enum NoAddress {
     #[error("an address the screen will not show")]
     Invalid(#[source] ParseAddressError),
     #[error("asking the node for an address: {reason}")]
-    Node { reason: String },
+    Node { reason: Reason },
     #[error("asking for an address")]
     Unsent(#[source] Unsent),
+}
+
+/// The most invoices the node makes in a boot; refusals do not count (spec 01, Screens).
+pub const INVOICES_PER_BOOT: u8 = 16;
+
+/// Why an invoice request got no invoice.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoInvoice {
+    #[error("the node is still making another invoice")]
+    Busy,
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    #[error("an invoice the screen will not show")]
+    Invalid(#[source] InvalidInvoice),
+    #[error("asking the node for an invoice: {reason}")]
+    Node { reason: Reason },
+    #[error("an invoice of {length} characters, more than the {INVOICE_MAX} the screen shows")]
+    TooLong { length: usize },
+    #[error("{INVOICES_PER_BOOT} invoices made this boot, the most there can be")]
+    TooMany,
+    #[error("asking for an invoice")]
+    Unsent(#[source] Unsent),
+}
+
+/// Why the node's invoice is not one the screen shows.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum InvalidInvoice {
+    #[error("an invoice for {}, not the {asked} asked for", amount_of(.invoice.as_ref()))]
+    Amount { asked: Sats, invoice: Option<Msat> },
+    #[error("an invoice with {character:?} at character {at}, not bech32 in one case")]
+    Characters { at: usize, character: char },
+    #[error("an invoice starting {prefix:?}, not {network}'s \"{}\"", network.invoice_prefix())]
+    Network { network: Network, prefix: String },
+}
+
+fn amount_of(invoice: Option<&Msat>) -> String {
+    invoice.map_or_else(|| "no amount".to_owned(), ToString::to_string)
 }
 
 /// Why Create drew or stored no seed.

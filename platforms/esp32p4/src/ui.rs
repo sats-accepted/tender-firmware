@@ -9,8 +9,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use emlit_board::display::{self, Panel};
 use emlit_board::touch::Controller;
 use emlit_ui::{
-    Answer, Frames, Model, Network, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Region,
-    Report, Request, Time, Touch, Unsent, chain, draw,
+    Answer, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, ROOM,
+    Region, Report, Request, Time, Touch, Unsent, chain, draw,
 };
 
 /// In internal RAM (spec 00, Constraints).
@@ -133,6 +133,10 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(error))),
         Request::Import(_) => Answer::Import(NoStore::Unsent(error)),
+        Request::Invoice { ticket, .. } => Answer::Invoice {
+            ticket: *ticket,
+            invoice: Err(NoInvoice::Unsent(error)),
+        },
         Request::Join(_) => Answer::Join(NoJoin::Unsent(error)),
         Request::Scan => Answer::Scan(Err(NoScan::Unsent(error))),
         Request::Setup => Answer::Setup(NoJoin::Unsent(error)),

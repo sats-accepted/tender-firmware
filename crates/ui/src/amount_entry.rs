@@ -10,7 +10,7 @@ use embedded_graphics::primitives::{
 };
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 
-use crate::amount::Sats;
+use crate::amount::{Msat, Sats};
 use crate::button;
 use crate::frame::Frame;
 use crate::keyboard::Key;
@@ -48,6 +48,13 @@ impl TryFrom<Sats> for Typed {
 impl From<Typed> for Sats {
     fn from(typed: Typed) -> Self {
         Self(u64::from(typed.0.get()))
+    }
+}
+
+impl From<Typed> for Msat {
+    /// At most 999,999,999,000, so the product never overflows.
+    fn from(typed: Typed) -> Self {
+        Self(u64::from(typed.0.get()) * 1000)
     }
 }
 

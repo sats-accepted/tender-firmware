@@ -16,8 +16,8 @@ use emlit_boot::{Deadline, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
-    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Report,
-    Request, Step, chain,
+    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, ROOM,
+    Report, Request, Step, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -772,7 +772,7 @@ fn run(
     boot.step(Step::Node)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
-    let (forward, addresses) = mpsc::sync_channel(ROOM);
+    let (forward, asks) = mpsc::sync_channel(ROOM);
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
     let halting = Arc::clone(boot);
@@ -786,7 +786,7 @@ fn run(
             node::run(
                 provision,
                 &reporter,
-                &addresses,
+                &asks,
                 &answerer,
                 || ran.ran(),
                 || !halted_boot.goes_on(),
@@ -809,12 +809,12 @@ fn run(
 }
 
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
-/// address from the node, and the rest from main, which owns Wi-Fi and NVS (spec 02). Once the
-/// boot has halted, as [`halted_answer`] does, so none reaches a node that is stopping.
+/// address or invoice from the node, the rest from main, which owns Wi-Fi and NVS (spec 02). Once
+/// the boot has halted, as [`halted_answer`] does, so none reaches a node that is stopping.
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
-    forward: &SyncSender<()>,
+    forward: &SyncSender<node::NodeAsk>,
     namespace: &EspNvs<NvsDefault>,
     stored: Option<&Stored>,
     boot: &Boot,
@@ -839,11 +839,18 @@ fn serve(
             Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
         }
         Request::Address => forward
-            .try_send(())
+            .try_send(node::NodeAsk::Address)
             .err()
             .map(|error| Answer::Address(Err(NoAddress::Unsent(ui::unsent(&error))))),
         Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running)))),
         Request::Import(_) => Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Running))),
+        Request::Invoice { ticket, amount } => forward
+            .try_send(node::NodeAsk::Invoice { ticket, amount })
+            .err()
+            .map(|error| Answer::Invoice {
+                ticket,
+                invoice: Err(NoInvoice::Unsent(ui::unsent(&error))),
+            }),
         Request::Join(credentials) => {
             Some(setup::join(namespace, credentials, stored, || boot.zero()))
         }
@@ -894,6 +901,10 @@ fn halted_answer(
         Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
         Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::Halted)),
+        Request::Invoice { ticket, .. } => Answer::Invoice {
+            ticket: *ticket,
+            invoice: Err(NoInvoice::Elsewhere(Elsewhere::Halted)),
+        },
         Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
         Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
         Request::Setup => held.map_or_else(

@@ -7,7 +7,9 @@ use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_seed::slot::{self, Create, Refusal, Store, Storing};
 use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
-use emlit_ui::{Answer, Elsewhere, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request, chain};
+use emlit_ui::{
+    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Request, chain,
+};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
@@ -69,6 +71,10 @@ pub fn wait(
             Request::Import(entropy) => {
                 Answer::Import(store(namespace, &Store::Import(entropy), &zero))
             }
+            Request::Invoice { ticket, .. } => Answer::Invoice {
+                ticket,
+                invoice: Err(NoInvoice::Elsewhere(Elsewhere::SeedSetup)),
+            },
             Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
             Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
             Request::Setup => Answer::Setup(NoJoin::Elsewhere(Elsewhere::SeedSetup)),

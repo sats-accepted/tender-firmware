@@ -11,24 +11,26 @@ use std::time::{Duration, Instant};
 use emlit_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
 };
+use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
 use emlit_seed::Entropy;
-use emlit_ui::{Answer, Msat, NoAddress, Report, Time, chain};
+use emlit_ui::{Answer, Msat, NoAddress, NoInvoice, Report, Ticket, Time, Typed, chain};
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use tender_node::bitcoin::secp256k1;
 use tender_node::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
-    BalanceError, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, FailStop,
-    LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
-    NetworkGraphCapacity, Next, PaymentHash, PendingPart, Settings, SettingsError,
-    SocketAddressParseError, StartError, StatusError, Subscription, ToSelfDelay, TxPrevoutBudget,
-    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network,
+    BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits, EsploraSyncConcurrency,
+    EventsEnded, FailStop, LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare,
+    Mnemonic, Network, NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable,
+    ReceiveError, Settings, SettingsError, SocketAddressParseError, StartError, StatusError,
+    Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
+    WalletStatus, ldk_network,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle};
 
 use emlit_board::psram;
 use emlit_esp32p4::heap;
@@ -68,6 +70,23 @@ const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 /// How long dropping the runtime waits for its blocking work (spec 00, Failure Modes).
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
+/// How long a halt waits for an invoice being made (spec 00, Failure Modes).
+const HALT_DRAIN: Duration = Duration::from_secs(60);
+
+/// What main forwards from the UI to the node.
+pub enum NodeAsk {
+    Address,
+    Invoice { ticket: Ticket, amount: Typed },
+}
+
+/// Why a receive gave no invoice.
+#[derive(Debug, thiserror::Error)]
+enum ReceiveFailed {
+    #[error("the receive's task ended without its result")]
+    Joined(#[source] JoinError),
+    #[error(transparent)]
+    Receive(ReceiveError),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -344,8 +363,23 @@ struct BalanceReader {
 /// Every task on the runtime that holds the wallet or wakes one that does.
 struct WalletTasks {
     reader: JoinHandle<()>,
+    receive: Option<Receiving>,
     slot: Arc<BalanceSlot>,
     waker: JoinHandle<()>,
+}
+
+/// The one receive under way, for the request that took `ticket`.
+struct Receiving {
+    amount: Typed,
+    handle: JoinHandle<Result<Receivable, ReceiveError>>,
+    ticket: Ticket,
+}
+
+/// Whether a halt's wait for the receive under way ran out.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Drained {
+    Abandoned,
+    Clear,
 }
 
 impl BalanceReader {
@@ -408,6 +442,7 @@ impl BalanceReader {
         });
         let tasks = WalletTasks {
             reader,
+            receive: None,
             slot: Arc::clone(&slot),
             waker,
         };
@@ -440,15 +475,66 @@ impl BalanceReader {
     }
 }
 
+/// The task's result if it ends `within`, else what its abort leaves: a result still, if it ended
+/// first.
+fn waited<T>(
+    runtime: &Runtime,
+    mut handle: JoinHandle<T>,
+    within: Duration,
+) -> (Result<T, JoinError>, Drained) {
+    // In an `async` block, as a timer built outside the runtime panics (tokio 1.54.1
+    // `src/time/timeout.rs:73-79`).
+    if let Ok(joined) = runtime.block_on(async { tokio::time::timeout(within, &mut handle).await })
+    {
+        return (joined, Drained::Clear);
+    }
+    handle.abort();
+    (runtime.block_on(handle), Drained::Abandoned)
+}
+
+/// Waits at most [`HALT_DRAIN`] for the receive under way and logs its result, abandoning it past
+/// that.
+fn drain(runtime: &Runtime, receive: Option<Receiving>) -> Drained {
+    let Some(Receiving {
+        amount,
+        handle,
+        ticket,
+    }) = receive
+    else {
+        return Drained::Clear;
+    };
+    let (joined, drained) = waited(runtime, handle, HALT_DRAIN);
+    match (flattened(joined), drained) {
+        (Err(error @ ReceiveFailed::Joined(_)), Drained::Abandoned) => log::warn!(
+            "abandoned the receive of {} for ticket {} after {HALT_DRAIN:?}, which Tender may \
+             still record: {}",
+            emlit_ui::Sats::from(amount),
+            ticket.0,
+            chain(&error)
+        ),
+        (Err(error), Drained::Abandoned | Drained::Clear) => log::warn!(
+            "receive for ticket {} as the node stops: {}",
+            ticket.0,
+            chain(&error)
+        ),
+        (Ok(made), Drained::Abandoned | Drained::Clear) => log_recorded(&made, amount),
+    }
+    drained
+}
+
+/// Drains the receive, then stops the other tasks and the wallet, in that order (spec 00, Failure
+/// Modes).
 fn stop_wallet(
     runtime: &Runtime,
     WalletTasks {
         reader,
+        receive,
         slot,
         waker,
     }: WalletTasks,
     wallet: Arc<Wallet>,
-) {
+) -> Drained {
+    let drained = drain(runtime, receive);
     reader.abort();
     waker.abort();
     let _ = runtime.block_on(reader);
@@ -473,6 +559,7 @@ fn stop_wallet(
             drop(wallet);
         }
     }
+    drained
 }
 
 /// Halts on `error` before the stop, so the halt shows while the wallet stops (spec 00, Failure
@@ -483,10 +570,10 @@ fn stop(
     wallet: Arc<Wallet>,
     error: Error,
     halting: impl FnOnce(Error),
-) -> Reported {
+) -> (Reported, Drained) {
     let stopped = reported(halting, error);
-    stop_wallet(runtime, tasks, wallet);
-    stopped
+    let drained = stop_wallet(runtime, tasks, wallet);
+    (stopped, drained)
 }
 
 /// The error to halt on for `reason`, a fail-stop first, logging the reason it replaced.
@@ -585,7 +672,7 @@ fn finish_start(
 pub fn run(
     provision: Provision,
     reporter: &Reporter,
-    addresses: &Receiver<()>,
+    asks: &Receiver<NodeAsk>,
     answerer: &Answerer,
     started: impl FnOnce() -> bool,
     halted: impl Fn() -> bool,
@@ -596,14 +683,17 @@ pub fn run(
         Err(error) => return reported(halting, error),
     };
     let fail_stop = FailStopCell::default();
-    let stopped = 'run: {
+    let (stopped, drained) = 'run: {
         let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
-            Err(error) => break 'run reported(halting, start_error(error, &fail_stop)),
+            Err(error) => {
+                let error = start_error(error, &fail_stop);
+                break 'run (reported(halting, error), Drained::Clear);
+            }
         };
         let wallet = Arc::new(wallet);
         let subscription = wallet.subscribe();
-        let (reader, tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
+        let (reader, mut tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
         let starting = match wait_for_initial_balance(&wallet, &reader, &halted, &fail_stop) {
             Ok(starting) => starting,
             Err(reason) => {
@@ -625,14 +715,18 @@ pub fn run(
         reporter.report(Report::Running(initial));
         log_status(&wallet, &initial_status, running.last_balance());
         let reason = serve_loop(
-            &runtime, &wallet, &reader, running, reporter, addresses, answerer, &fail_stop,
+            &runtime, &wallet, &reader, &mut tasks, running, reporter, asks, answerer, &fail_stop,
         );
         let error = halt_error(reason, &fail_stop, &store_id, vss_url);
         stop(&runtime, tasks, wallet, error, halting)
     };
-    if fail_stop.get().is_some() {
-        // ldk-node's own stop still runs on it: a shutdown cancels its background processor, and
-        // that stop panics on the cancelled join (ldk-node c7cb3aa `src/runtime.rs:258-270`).
+    // ldk-node's own stop still runs on it: a shutdown cancels its background processor, and that
+    // stop panics on the cancelled join (ldk-node c7cb3aa `src/runtime.rs:258-270`).
+    let stopping = fail_stop.get().is_some();
+    // The receive's ldk-node half still runs on it: a shutdown stops the time driver, and the
+    // half's next timer panics (tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
+    let receiving = drained == Drained::Abandoned;
+    if stopping || receiving {
         core::mem::forget(runtime);
     } else {
         drop_runtime(runtime);
@@ -717,22 +811,49 @@ fn start(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the loop's state and seven inputs from `run`, each one it polls or answers through"
+    reason = "the loop's state and eight inputs from `run`, each one it polls or answers through"
 )]
 fn serve_loop(
     runtime: &Runtime,
-    wallet: &Wallet,
+    wallet: &Arc<Wallet>,
     reader: &BalanceReader,
+    tasks: &mut WalletTasks,
     mut running: Running,
     reporter: &Reporter,
-    addresses: &Receiver<()>,
+    asks: &Receiver<NodeAsk>,
     answerer: &Answerer,
     fail_stop: &FailStopCell,
 ) -> Stop {
     let mut logged = Instant::now();
+    let mut outbox = Outbox::default();
+    let mut issued = Issued::default();
     loop {
         if let Some(cause) = fail_stop.get() {
             return running.on_fail_stopped(cause);
+        }
+        if tasks
+            .receive
+            .as_ref()
+            .is_some_and(|receiving| receiving.handle.is_finished())
+            && let Some(receiving) = tasks.receive.take()
+        {
+            let made = flattened(runtime.block_on(receiving.handle));
+            issued = issued.after(&made);
+            let invoice = invoice(made, receiving.amount, receiving.ticket);
+            let answer = Answer::Invoice {
+                ticket: receiving.ticket,
+                invoice,
+            };
+            match outbox.offer(receiving.ticket, answer) {
+                Ok(Offered::Held) => {}
+                Ok(Offered::Superseded) => {
+                    log::info!("receive for ticket {} superseded", receiving.ticket.0);
+                }
+                Err(error) => log::warn!("holding the invoice's answer: {error}"),
+            }
+        }
+        if let Some(answer) = outbox.head() {
+            outbox.sent(Sent::from(answerer.answer(answer.clone())));
         }
         if let Some(ended) = wallet.events_ended() {
             return running.on_events_ended(ended);
@@ -759,8 +880,8 @@ fn serve_loop(
             log_status(wallet, &status, running.last_balance());
             logged = Instant::now();
         }
-        match addresses.recv_timeout(POLL) {
-            Ok(()) => {
+        match asks.recv_timeout(POLL) {
+            Ok(NodeAsk::Address) => {
                 if let Some(cause) = fail_stop.get() {
                     return running.on_fail_stopped(cause);
                 }
@@ -770,6 +891,29 @@ fn serve_loop(
                 }
                 if let Err(error) = answerer.answer(Answer::Address(address)) {
                     log::warn!("answering the UI: {error}");
+                }
+            }
+            Ok(NodeAsk::Invoice { ticket, amount }) => {
+                if let Some(cause) = fail_stop.get() {
+                    return running.on_fail_stopped(cause);
+                }
+                outbox.supersede(ticket);
+                let refusal = if tasks.receive.is_some() {
+                    Some(NoInvoice::Busy)
+                } else {
+                    issued.refusal()
+                };
+                match refusal {
+                    Some(refusal) => {
+                        let answer = Answer::Invoice {
+                            ticket,
+                            invoice: Err(refusal),
+                        };
+                        if let Err(error) = answerer.answer(answer) {
+                            log::warn!("answering the UI: {error}");
+                        }
+                    }
+                    None => tasks.receive = Some(receive(runtime, wallet, ticket, amount)),
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -809,11 +953,69 @@ fn share_core_with_idle() {
     }
 }
 
+/// Starts making an invoice for `amount`, with no description and Tender's expiry.
+fn receive(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, amount: Typed) -> Receiving {
+    let wallet = Arc::clone(wallet);
+    let msat = tender_node::Msat(Msat::from(amount).0);
+    let handle = runtime.spawn(async move { wallet.receive(msat, "", DEFAULT_EXPIRY_SECS).await });
+    Receiving {
+        amount,
+        handle,
+        ticket,
+    }
+}
+
+fn flattened(
+    joined: Result<Result<Receivable, ReceiveError>, JoinError>,
+) -> Result<Receivable, ReceiveFailed> {
+    joined
+        .map_err(ReceiveFailed::Joined)
+        .and_then(|made| made.map_err(ReceiveFailed::Receive))
+}
+
+/// Logs what Tender recorded, without the invoice itself (spec 01, Screens).
+fn log_recorded(Receivable { invoice, lsp_fee }: &Receivable, amount: Typed) {
+    log::info!(
+        "invoice {} recorded: {}, LSP fee {}, {} characters",
+        invoice.payment_hash(),
+        emlit_ui::Sats::from(amount),
+        Msat(lsp_fee.0),
+        invoice.to_string().len()
+    );
+}
+
+/// The screen's invoice from what the receive for `ticket` returned, logged once recorded.
+fn invoice(
+    made: Result<Receivable, ReceiveFailed>,
+    amount: Typed,
+    ticket: Ticket,
+) -> Result<emlit_ui::Invoice, NoInvoice> {
+    let made = made.map_err(|error| {
+        let reason = chain(&error);
+        log::warn!("receive for ticket {}: {reason}", ticket.0);
+        NoInvoice::Node {
+            reason: reason.into(),
+        }
+    })?;
+    log_recorded(&made, amount);
+    let Receivable { invoice, lsp_fee } = made;
+    let expires = invoice.expires_at().unwrap_or(Duration::MAX);
+    emlit_ui::Invoice::new(
+        &invoice.to_string(),
+        invoice.amount_milli_satoshis().map(Msat),
+        amount,
+        Msat(lsp_fee.0),
+        Time(expires),
+        emlit_ui::PaymentHash(invoice.payment_hash().0),
+        SCREEN_NETWORK,
+    )
+}
+
 fn address(runtime: &Runtime, wallet: &Wallet) -> Result<emlit_ui::Address, NoAddress> {
     let address = runtime
         .block_on(wallet.new_address())
         .map_err(|error| NoAddress::Node {
-            reason: chain(&error),
+            reason: chain(&error).into(),
         })?;
     log::info!("new on-chain address {address}");
     emlit_ui::Address::new(&address.to_string(), SCREEN_NETWORK).map_err(NoAddress::Invalid)

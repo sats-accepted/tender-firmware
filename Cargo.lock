@@ -909,6 +909,7 @@ dependencies = [
  "emlit-ui",
  "emlit-wifi",
  "proptest",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

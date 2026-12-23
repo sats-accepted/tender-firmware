@@ -1,5 +1,5 @@
 //! Spec 01, Screens: the receive screen, an address as a QR code and as text, with the amount
-//! typed for it.
+//! typed for it, and the invoice screen, an invoice as a QR code with its amount.
 
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::{DrawTarget, Point, Size};
@@ -14,8 +14,9 @@ use crate::amount_entry::Typed;
 use crate::button;
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
+use crate::invoice::Invoice;
 use crate::layout::{self, Body, LINE, LINE_HEIGHT, RULE, text};
-use crate::model::{ANSWER_WITHIN, Receive};
+use crate::model::{ANSWER_WITHIN, INVOICE_WITHIN, Invoicing, Receive};
 use crate::spinner;
 use crate::style::{BODY_FONT, MUTED, TEXT};
 use crate::text::{columns, wrap};
@@ -71,16 +72,16 @@ mod alphanumeric {
 
 use alphanumeric::Alphanumeric;
 
-/// The URI a receive screen's QR code carries, in its two segments.
+/// The URI a QR code carries, in its two segments.
 #[derive(Debug, Eq, PartialEq)]
 struct Uri {
-    /// The scheme and the address.
-    address: Alphanumeric,
+    /// The scheme and the address or the invoice.
+    head: Alphanumeric,
     /// `?AMOUNT=` and the amount in decimal bitcoin, in byte mode, if one was typed.
     query: Option<String>,
 }
 
-/// Why an address is not drawn as a QR code.
+/// Why an address or an invoice is not drawn as a QR code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 enum Unencodable {
     #[error("does not fit in a QR code at level M")]
@@ -96,8 +97,15 @@ enum Unencodable {
 impl Uri {
     fn new(address: &Address, amount: Option<Typed>) -> Result<Self, Unencodable> {
         Ok(Self {
-            address: alphanumeric::checked(address.uri())?,
+            head: alphanumeric::checked(address.uri())?,
             query: amount.map(|typed| format!("?AMOUNT={}", btc_decimal(typed.into()))),
+        })
+    }
+
+    fn invoice(invoice: &Invoice) -> Result<Self, Unencodable> {
+        Ok(Self {
+            head: alphanumeric::checked(invoice.uri())?,
+            query: None,
         })
     }
 }
@@ -155,6 +163,60 @@ pub fn draw(receive: &Receive, amount: Option<Typed>, body: Body, frame: &mut Fr
     }
 }
 
+/// The invoice screen: the invoice's code and its rows, the wait for it, or why there is none.
+pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
+    match invoicing {
+        Invoicing::Asking { spinner, .. } => {
+            spinner.draw(SPINNER, frame);
+            let square = spinner::area(SPINNER);
+            let below = square.top_left.y + square.size.height.cast_signed();
+            body.paragraph("Asking the node for an invoice", MUTED, below + GAP, frame);
+        }
+        Invoicing::Failed { error } => body.failure("No invoice", &chain(error), frame),
+        Invoicing::Shown { invoice, .. } => match fitted_invoice(invoice) {
+            Err(error) => body.failure("No invoice", &chain(&error), frame),
+            Ok((code, scale)) => {
+                let top = code_drawn(&code, scale, frame) + GAP;
+                invoice_rows(invoice).iter().fold(top, |top, row| {
+                    body.paragraph(row, TEXT, top, frame);
+                    let lines = i32::try_from(lines(row)).unwrap_or(i32::MAX);
+                    top.saturating_add(LINE_HEIGHT.saturating_mul(lines))
+                });
+            }
+        },
+        Invoicing::Unanswered => body.failure(
+            "No invoice",
+            &format!("no answer from the node in {} s", INVOICE_WITHIN.as_secs()),
+            frame,
+        ),
+    }
+}
+
+/// The rows under an invoice's code: its amount, and what the payment leaves after the LSP's
+/// fee, if it may take one.
+fn invoice_rows(invoice: &Invoice) -> Vec<String> {
+    core::iter::once(Sats::from(invoice.amount()).to_string())
+        .chain(
+            invoice
+                .at_least()
+                .map(|left| format!("you receive at least {left}")),
+        )
+        .collect()
+}
+
+/// Lines `row` takes, wrapped across the line.
+fn lines(row: &str) -> usize {
+    wrap(row, columns(BODY_FONT, LINE), usize::MAX).len()
+}
+
+/// The code for `invoice`, and the pixels per module it is drawn at.
+fn fitted_invoice(invoice: &Invoice) -> Result<(Code, u32), Unencodable> {
+    let code = encode(&Uri::invoice(invoice)?)?;
+    let rows = invoice_rows(invoice).iter().map(|row| lines(row)).sum();
+    let scale = scale(code.modules, rows).ok_or(Unencodable::Tall { rows })?;
+    Ok((code, scale))
+}
+
 /// The code for `address` with `amount`, and the pixels per module it is drawn at.
 fn fitted(address: &Address, amount: Option<Typed>) -> Result<(Code, u32), Unencodable> {
     let code = encode(&Uri::new(address, amount)?)?;
@@ -189,7 +251,7 @@ fn modules(version: i16) -> u32 {
 /// `uri` at `version`, alphanumeric then byte segment, if it fits at level M.
 fn bits(uri: &Uri, version: i16) -> Option<Bits> {
     let mut bits = Bits::new(Version::Normal(version));
-    bits.push_alphanumeric_data(uri.address.as_ref()).ok()?;
+    bits.push_alphanumeric_data(uri.head.as_ref()).ok()?;
     if let Some(query) = &uri.query {
         bits.push_byte_data(query.as_bytes()).ok()?;
     }
@@ -252,7 +314,10 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::model::Network;
+    use crate::amount::Msat;
+    use crate::boundary::NoInvoice;
+    use crate::invoice::{INVOICE_MAX, PaymentHash};
+    use crate::model::{Network, Time};
 
     const P2WPKH: &str = "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg";
 
@@ -318,7 +383,7 @@ mod tests {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
         let uri = Uri::new(&address, None)?;
         assert_eq!(
-            uri.address.as_ref(),
+            uri.head.as_ref(),
             b"BITCOIN:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG"
         );
         assert_eq!(uri.query, None);
@@ -484,6 +549,84 @@ mod tests {
         fn btc_decimal_matches_a_reference_over_every_typed_amount(sats in 1..1_000_000_000_u64) {
             prop_assert_eq!(btc_decimal(Sats(sats)), reference(sats));
         }
+    }
+
+    /// A `LIGHTNING:` URI of `length` characters in all.
+    fn lightning(length: usize) -> Result<Uri, Unencodable> {
+        Ok(Uri {
+            head: alphanumeric::checked(format!("LIGHTNING:{}", "Q".repeat(length - 10)))?,
+            query: None,
+        })
+    }
+
+    #[test]
+    fn uris_of_419_and_420_characters_are_v12_and_v13() -> Result<(), Box<dyn Error>> {
+        assert_eq!(encode(&lightning(419)?)?.modules, 65, "version 12");
+        assert_eq!(encode(&lightning(420)?)?.modules, 69, "version 13");
+        Ok(())
+    }
+
+    #[test]
+    fn uris_of_483_and_484_characters_are_v13_and_refused() -> Result<(), Box<dyn Error>> {
+        assert_eq!(encode(&lightning(483)?)?.modules, 69, "version 13");
+        // 484 would need version 14, which draws at 3 px; the invoice's cap refuses it first.
+        assert_eq!(encode(&lightning(484)?)?.modules, 73, "version 14");
+        let longer = format!("lntbs200u1{}", "q".repeat(INVOICE_MAX - 9));
+        assert_eq!(
+            made_from(&longer, 20_000, Msat(0)),
+            Err(NoInvoice::TooLong { length: 474 })
+        );
+        Ok(())
+    }
+
+    fn made_from(bolt11: &str, sats: u64, lsp_fee: Msat) -> Result<Invoice, NoInvoice> {
+        let asked = typed(sats).ok_or(NoInvoice::TooMany)?;
+        Invoice::new(
+            bolt11,
+            Some(Msat::from(asked)),
+            asked,
+            lsp_fee,
+            Time(core::time::Duration::ZERO),
+            PaymentHash([0; 32]),
+            Network::Mutinynet,
+        )
+    }
+
+    #[test]
+    fn the_longest_invoice_and_its_rows_end_above_the_button() -> Result<(), Box<dyn Error>> {
+        let head = "lntbs9999999990n1";
+        let longest = format!("{head}{}", "q".repeat(INVOICE_MAX - head.len()));
+        let invoice = made_from(&longest, 999_999_999, Msat(1))?;
+        assert_eq!(
+            invoice_rows(&invoice)
+                .iter()
+                .map(|row| lines(row))
+                .sum::<usize>(),
+            2
+        );
+        let (code, scale) = fitted_invoice(&invoice)?;
+        assert_eq!((code.modules, scale), (69, 4), "version 13");
+        let below = TOP + side(code.modules, scale).cast_signed() + GAP;
+        assert!(2 <= layout::rows(below, button::ABOVE));
+        Ok(())
+    }
+
+    #[test]
+    fn a_jit_invoice_is_v12_at_4_px_for_every_amount() -> Result<(), Box<dyn Error>> {
+        [1, 999, 20_000, 129_999, 100_000_000, 999_999_999]
+            .into_iter()
+            .try_for_each(|sats| {
+                let amount = typed(sats).ok_or("untypable")?;
+                let invoice = crate::fake::made(
+                    amount,
+                    crate::fake::Route::Jit,
+                    Time(core::time::Duration::ZERO),
+                )?;
+                assert!(invoice.as_ref().len() <= 398, "{sats}");
+                let (code, scale) = fitted_invoice(&invoice)?;
+                assert_eq!((code.modules, scale), (65, 4), "{sats}: version 12");
+                Ok::<_, Box<dyn Error>>(())
+            })
     }
 
     #[test]

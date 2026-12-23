@@ -332,20 +332,24 @@ halt with its own cause and leave the fail-stop only logged (inferred).
 A running node halts in one order. The halt shows at once, reported once,
 and from then on main answers every request from the screen as halted, so
 none reaches the node. The node then waits for an invoice it is making, for
-at most 60 s; past that it abandons it and logs so. An invoice abandoned
-between Tender's two writes leaves an open record without its invoice,
-which Tender removes at its next start, and an invoice never returned is
-never shown on the screen, though ldk-node has already logged it on the
-board's console (spec 01). The node then stops every task holding
+at most 60 s, and logs one recorded by then as any other; past that it
+abandons it and logs so. The half Tender detached may still record an
+abandoned invoice after that, which the firmware does not log. An invoice
+recorded just as it gives up is logged as recorded. If only the first of
+Tender's two writes lands, the open record is left without its invoice and Tender
+removes it at its next start. No invoice is shown on the screen once the
+node halts, though ldk-node logs each it makes on the board's console
+(spec 01). The node then stops every task holding
 the wallet, stops the wallet (`Wallet::stop`), and drops its runtime,
-unless the node fail-stopped (above). tokio drops a task still spawned
-on it at the task's next yield, so Tender's detached half of an invoice
-is dropped, and gives what runs on its blocking threads at most 10 s
-(Evidence). A host name's lookup that outlives that is left running and
-logged. An invoice creation that
-outlives it while waiting on a tokio timer panics, as tokio panics a
-timer polled once its driver has shut down, and the panic resets the
-board (Evidence; inferred). Stopping the tasks and the wallet can wait
+unless the node fail-stopped (above) or abandoned an invoice. The half
+of an abandoned invoice that Tender detached keeps running on the
+runtime, so the runtime stays in memory with its threads until the next
+reset: dropping it would shut its time driver down, and ldk-node's half,
+polling a tokio timer after that, would panic and reset the board
+(Evidence; inferred). tokio drops a task still spawned on a dropped
+runtime at the task's next yield, and gives what runs on its blocking
+threads at most 10 s (Evidence). A host name's lookup that outlives
+that is left running and logged. Stopping the tasks and the wallet can wait
 for a blocking thread: Tender acknowledges each event with ldk-node's
 synchronous `event_handled`, whose `block_on` hands the node's one worker
 to a blocking thread, and `Wallet::stop` runs ldk-node's stop on one

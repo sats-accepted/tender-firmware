@@ -11,11 +11,15 @@ use crate::amount_entry::Typed;
 use emlit_seed::words::Letter;
 
 use crate::boundary::{
-    Answer, Filled, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Readings, Report,
+    Answer, Filled, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Readings, Report,
+    Ticket,
 };
 use crate::button::Button;
+use crate::fake::{Route, made};
 use crate::keyboard::Key;
-use crate::model::{Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time};
+use crate::model::{
+    Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time,
+};
 use crate::seed::Seed;
 use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
@@ -39,6 +43,7 @@ pub fn samples() -> Vec<Sample> {
     let model = |phase| Model {
         network: NETWORK,
         phase,
+        tickets: Ticket::default(),
     };
     let running_on = |readings: Readings, screen| {
         model(Phase::Running {
@@ -79,8 +84,8 @@ pub fn samples() -> Vec<Sample> {
     };
     let found = || Found::from(access_points());
 
-    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 47]` is never built on the stack.
-    let mut list = Vec::with_capacity(47);
+    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 52]` is never built on the stack.
+    let mut list = Vec::with_capacity(52);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -117,7 +122,7 @@ pub fn samples() -> Vec<Sample> {
         "receive-failed",
         receive(Receive::Failed {
             error: NoAddress::Node {
-                reason: "Failed to conduct wallet operation.".to_owned(),
+                reason: "Failed to conduct wallet operation.".into(),
             },
         }),
     );
@@ -144,6 +149,53 @@ pub fn samples() -> Vec<Sample> {
                 amount: Typed::try_from(Sats(20_000)).ok(),
             },
         ),
+    );
+    let invoice = |invoicing| {
+        running_on(
+            running(),
+            Screen::Invoice {
+                invoicing,
+                kept: Kept::Nothing,
+            },
+        )
+    };
+    push(
+        "invoice-asking",
+        invoice(Invoicing::Asking {
+            ticket: Ticket::default(),
+            since: NOW,
+            spinner: Spinner::at(NOW),
+        }),
+    );
+    let shown = |route| {
+        Typed::try_from(Sats(20_000))
+            .map_err(|_| NoInvoice::TooMany)
+            .and_then(|amount| made(amount, route, NOW))
+            .map_or_else(
+                |error| Invoicing::Failed { error },
+                |invoice| Invoicing::Shown {
+                    ticket: Ticket::default(),
+                    invoice,
+                },
+            )
+    };
+    push("invoice-jit", invoice(shown(Route::Jit)));
+    push("invoice-channel", invoice(shown(Route::Channel)));
+    push(
+        "invoice-failed",
+        invoice(Invoicing::Failed {
+            error: NoInvoice::Node {
+                reason: "buying inbound liquidity for 20000000 msat from the LSP: the LSP is \
+                         unreachable"
+                    .into(),
+            },
+        }),
+    );
+    push(
+        "invoice-too-many",
+        invoice(Invoicing::Failed {
+            error: NoInvoice::TooMany,
+        }),
     );
     push("setup-networks", setup(Networks::Found(found())));
     push(
@@ -292,6 +344,7 @@ fn backup(entropy: Entropy) -> Model {
 /// The seed screens as the boot opens them, after taps on `buttons` and then `then`.
 fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
+        tickets: Ticket::default(),
         network: NETWORK,
         phase: Phase::Seed(Seed::Start(None)),
     };
@@ -325,6 +378,7 @@ fn words(words: &[&str]) -> Vec<Target> {
 /// The halted screen, after a build with VSS at an address from RFC 5737's documentation range.
 fn halted() -> Model {
     Model {
+        tickets: Ticket::default(),
         network: NETWORK,
         phase: Phase::Halted {
             error: "building the node with its state in VSS at http://192.0.2.1:8080: \
@@ -338,6 +392,7 @@ fn halted() -> Model {
 /// The running status sample after a tap on Wi-Fi and the sample scan's answer.
 fn by_hand() -> Model {
     let status = Model {
+        tickets: Ticket::default(),
         network: NETWORK,
         phase: Phase::Running {
             age: Synced::at(running().synced, NOW),

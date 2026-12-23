@@ -3,7 +3,9 @@
 use core::ffi::CStr;
 
 use emlit_esp32p4::ui::{Backer, Stopped};
-use emlit_ui::{Answer, Elsewhere, NoAddress, NoCreate, NoJoin, NoScan, NoStore, Request};
+use emlit_ui::{
+    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Request,
+};
 use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
@@ -121,6 +123,10 @@ pub fn wait(
             Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
             Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup))),
             Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::WifiSetup)),
+            Request::Invoice { ticket, .. } => Answer::Invoice {
+                ticket,
+                invoice: Err(NoInvoice::Elsewhere(Elsewhere::WifiSetup)),
+            },
             Request::Join(credentials) => join(nvs, credentials, stored, &zero),
             Request::Scan => Answer::Scan(scan(wifi)),
             Request::Setup => Answer::Setup(NoJoin::Showing),

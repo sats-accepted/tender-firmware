@@ -28,6 +28,8 @@ pub enum Button {
     Import,
     /// Installs the update shown (spec 04).
     Install,
+    /// Shows the invoice screen and asks for an invoice for the amount typed.
+    Invoice,
     Join,
     More,
     /// Back to the networks screen.
@@ -112,11 +114,19 @@ impl Bar {
             | Phase::Starting { .. } => Self::Empty,
             Phase::Halted { .. } => Self::one(Button::Wifi),
             Phase::Running {
-                screen: Screen::Amount { .. },
+                screen: Screen::Amount { amount, .. },
                 ..
-            } => Self::two(Button::Back, Button::Address),
+            } => Self::Three(
+                Shown::Live(Button::Back),
+                Shown::Live(Button::Address),
+                if amount.is_some() {
+                    Shown::Live(Button::Invoice)
+                } else {
+                    Shown::Muted(Button::Invoice)
+                },
+            ),
             Phase::Running {
-                screen: Screen::Receive { .. },
+                screen: Screen::Invoice { .. } | Screen::Receive { .. },
                 ..
             } => Self::one(Button::Back),
             Phase::Running {
@@ -209,6 +219,7 @@ impl Button {
             Self::Create => "Create",
             Self::Import => "Import",
             Self::Install => "Install",
+            Self::Invoice => "Invoice",
             Self::Join => "Join",
             Self::More => "More",
             Self::Networks => "Networks",
@@ -237,7 +248,12 @@ mod tests {
             .collect();
         let status = Bar::two(Button::Wifi, Button::Receive);
         let back = Bar::one(Button::Back);
-        let amount = Bar::two(Button::Back, Button::Address);
+        let amount = Bar::three(Button::Back, Button::Address, Button::Invoice);
+        let empty = Bar::Three(
+            Shown::Live(Button::Back),
+            Shown::Live(Button::Address),
+            Shown::Muted(Button::Invoice),
+        );
         let scan = Bar::one(Button::Scan);
         let paged = Bar::two(Button::More, Button::Scan);
         let join = Bar::two(Button::Networks, Button::Join);
@@ -255,10 +271,15 @@ mod tests {
                 ("receive-failed", back),
                 ("receive-asking", back),
                 ("receive-unanswered", back),
-                ("amount-empty", amount),
+                ("amount-empty", empty),
                 ("amount-typed", amount),
                 ("amount-full", amount),
                 ("receive-address-amount", back),
+                ("invoice-asking", back),
+                ("invoice-jit", back),
+                ("invoice-channel", back),
+                ("invoice-failed", back),
+                ("invoice-too-many", back),
                 ("setup-networks", paged),
                 ("setup-networks-more", paged),
                 ("setup-scanning", Bar::Empty),

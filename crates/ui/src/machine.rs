@@ -9,17 +9,21 @@ use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
 
 use crate::amount_entry;
-use crate::model::Restart;
+use crate::fake::{Route, made};
+use crate::invoice::Invoice;
+use crate::model::{Invoicing, Restart};
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::setup::{Joining, Networks, Setup, View};
 use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Network, NoAddress,
-    NoCreate, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request, Sats,
-    Scenario, Screen, Step, Time, Touch, Unsent, WIDTH, draw, sample_address,
+    NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request,
+    Sats, Scenario, Screen, Step, Ticket, Time, Touch, Typed, Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+/// Spec 01: "Without an answer in 90 s the invoice screen gives up".
+const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 const BOOT: Time = Time(Duration::from_secs(1_765_000_000));
 
 fn text() -> impl Strategy<Value = String> {
@@ -118,11 +122,33 @@ fn no_create() -> impl Strategy<Value = NoCreate> {
     ]
 }
 
+fn invoice_answer() -> impl Strategy<Value = Answer> {
+    let invoice = prop_oneof![
+        (1..1_000_000_000_u64, any::<bool>(), time()).prop_map(|(sats, jit, now)| {
+            let route = if jit { Route::Jit } else { Route::Channel };
+            Typed::try_from(Sats(sats))
+                .map_err(|_| NoInvoice::TooMany)
+                .and_then(|amount| made(amount, route, now))
+        }),
+        Just(Err(NoInvoice::Busy)),
+        elsewhere().prop_map(|elsewhere| Err(NoInvoice::Elsewhere(elsewhere))),
+        text().prop_map(|reason| Err(NoInvoice::Node {
+            reason: reason.into()
+        })),
+        Just(Err(NoInvoice::TooMany)),
+        unsent().prop_map(|unsent| Err(NoInvoice::Unsent(unsent))),
+    ];
+    let ticket = prop_oneof![0..4_u32, Just(u32::MAX), any::<u32>()].prop_map(Ticket);
+    (ticket, invoice).prop_map(|(ticket, invoice)| Answer::Invoice { ticket, invoice })
+}
+
 fn answer() -> BoxedStrategy<Answer> {
     let address = prop_oneof![
         Just(sample_address()),
         elsewhere().prop_map(|elsewhere| Err(NoAddress::Elsewhere(elsewhere))),
-        text().prop_map(|reason| Err(NoAddress::Node { reason })),
+        text().prop_map(|reason| Err(NoAddress::Node {
+            reason: reason.into()
+        })),
         unsent().prop_map(|unsent| Err(NoAddress::Unsent(unsent))),
     ];
     prop_oneof![
@@ -130,6 +156,7 @@ fn answer() -> BoxedStrategy<Answer> {
         address.prop_map(Answer::Address),
         prop_oneof![entropy().prop_map(Ok), no_create().prop_map(Err)].prop_map(Answer::Create),
         no_store().prop_map(Answer::Import),
+        invoice_answer(),
         no_join().prop_map(Answer::Join),
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
         no_join().prop_map(Answer::Setup),
@@ -215,6 +242,9 @@ fn gap() -> impl Strategy<Value = Duration> {
         ANSWER_WITHIN.saturating_sub(ms),
         ANSWER_WITHIN,
         ANSWER_WITHIN + ms,
+        INVOICE_WITHIN.saturating_sub(ms),
+        INVOICE_WITHIN,
+        INVOICE_WITHIN + ms,
     ];
     prop_oneof![
         3 => (0..500_u64).prop_map(Duration::from_millis),
@@ -234,6 +264,8 @@ struct Ui {
     /// When a request for setup went out that no setup answer, nor any report but a halt off the
     /// seed, has followed.
     setup: Option<Time>,
+    /// The ticket and time of the latest invoice request.
+    invoice: Option<(Ticket, Time)>,
 }
 
 /// The phases each request comes from (specs 01, 02 and 03, Screens).
@@ -246,6 +278,16 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             phase,
             Phase::Running {
                 screen: Screen::Amount { .. },
+                ..
+            }
+        ),
+        Request::Invoice { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Amount {
+                    amount: Some(_),
+                    ..
+                },
                 ..
             }
         ),
@@ -279,6 +321,17 @@ fn takes(answer: &Answer, model: &Model) -> bool {
     match (answer, &model.phase) {
         (Answer::Address(_), _) => waits_for_an_address(model),
         (
+            Answer::Invoice { ticket, .. },
+            Phase::Running {
+                screen:
+                    Screen::Invoice {
+                        invoicing: Invoicing::Asking { ticket: asked, .. },
+                        ..
+                    },
+                ..
+            },
+        ) => ticket == asked,
+        (
             Answer::Setup(_),
             Phase::Halted {
                 restart: Restart::Asked(Joining::Asking { .. }),
@@ -307,6 +360,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Address(_)
         | Answer::Create(_)
         | Answer::Import(_)
+        | Answer::Invoice { .. }
         | Answer::Setup(_) => false,
     }
 }
@@ -341,6 +395,9 @@ fn waits_for_an_address(model: &Model) -> bool {
             } | Screen::Receive {
                 receive: Receive::Asking { .. },
                 ..
+            } | Screen::Invoice {
+                kept: Kept::Asking { .. },
+                ..
             } | Screen::Setup {
                 kept: Kept::Asking { .. },
                 ..
@@ -348,6 +405,40 @@ fn waits_for_an_address(model: &Model) -> bool {
             ..
         }
     )
+}
+
+/// The ticket and invoice whose code the screen shows, if any.
+fn shown(model: &Model) -> Option<(Ticket, &Invoice)> {
+    match &model.phase {
+        Phase::Running {
+            screen:
+                Screen::Invoice {
+                    invoicing: Invoicing::Shown { ticket, invoice },
+                    ..
+                },
+            ..
+        } => Some((*ticket, invoice)),
+        _ => None,
+    }
+}
+
+/// Spec 01, Screens: a code the step newly shows is the invoice in `taken`, the answer the screen
+/// waited for and took in it, if any.
+fn code_shown_only_from(
+    taken: Option<&Answer>,
+    before: &Model,
+    after: &Model,
+) -> Result<(), TestCaseError> {
+    let answered = match taken {
+        Some(Answer::Invoice {
+            ticket,
+            invoice: Ok(invoice),
+        }) => Some((*ticket, invoice)),
+        _ => None,
+    };
+    let new = shown(after).filter(|&code| shown(before) != Some(code));
+    prop_assert_eq!(new, answered, "codes newly shown and answered");
+    Ok(())
 }
 
 fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestCaseError> {
@@ -359,36 +450,48 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
     let Some(target) = tapped else {
         return Ok((Ui { touch, ..ui }, None));
     };
+    let previous = ui.model.clone();
     let before = ui.model.phase.clone();
     let (model, request) = ui.model.tapped(target, ui.now);
     let ended = |since| given_up(since, ui.now);
-    let (asked, setup) = match &request {
-        None => (ui.asked, ui.setup),
+    let (asked, setup, invoice) = match &request {
+        None => (ui.asked, ui.setup, ui.invoice),
         Some(request) => {
             prop_assert!(asks_from(request, &before), "{request:?} from {before:?}");
             match request {
                 Request::Address => {
                     prop_assert!(ui.asked.is_none_or(ended), "asked again at {:?}", ui.now);
-                    (Some(ui.now), ui.setup)
+                    (Some(ui.now), ui.setup, ui.invoice)
+                }
+                Request::Invoice { ticket, .. } => {
+                    prop_assert_eq!(*ticket, previous.tickets);
+                    (ui.asked, ui.setup, Some((*ticket, ui.now)))
                 }
                 Request::Setup => {
                     prop_assert!(ui.setup.is_none_or(ended), "setup again at {:?}", ui.now);
-                    (ui.asked, Some(ui.now))
+                    (ui.asked, Some(ui.now), ui.invoice)
                 }
                 Request::Acknowledge(_)
                 | Request::Create(_)
                 | Request::Import(_)
                 | Request::Join(_)
-                | Request::Scan => (ui.asked, ui.setup),
+                | Request::Scan => (ui.asked, ui.setup, ui.invoice),
             }
         }
     };
+    let tickets = match request {
+        Some(Request::Invoice { .. }) => previous.tickets.next(),
+        _ => previous.tickets,
+    };
+    prop_assert_eq!(model.tickets, tickets);
+    code_shown_only_from(None, &previous, &model)?;
     Ok((
         Ui {
             model,
             touch,
             asked,
             setup,
+            invoice,
             ..ui
         },
         request,
@@ -400,10 +503,13 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     let setup = ui.setup.filter(|_| !matches!(answer, Answer::Setup(_)));
     let before = ui.model.clone();
     let takes = takes(&answer, &before.clone().ticked(ui.now));
+    let waited_on = takes.then(|| answer.clone());
     let model = ui.model.answered(answer, ui.now);
     if !takes {
         prop_assert_eq!(&model, &before, "an answer nothing waits for is dropped");
     }
+    code_shown_only_from(waited_on.as_ref(), &before, &model)?;
+    prop_assert_eq!(model.tickets, before.tickets);
     let asked = ui.asked.filter(|_| !address);
     Ok(Ui {
         model,
@@ -413,7 +519,7 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     })
 }
 
-fn reported(ui: Ui, report: Report) -> Ui {
+fn reported(ui: Ui, report: Report) -> Result<Ui, TestCaseError> {
     let setup = ui.setup.filter(|_| {
         matches!(
             report,
@@ -423,20 +529,39 @@ fn reported(ui: Ui, report: Report) -> Ui {
             }
         )
     });
+    let before = ui.model.clone();
     let model = ui.model.reported(report, ui.now);
+    code_shown_only_from(None, &before, &model)?;
+    prop_assert_eq!(model.tickets, before.tickets);
     let asked = ui
         .asked
         .filter(|_| matches!(model.phase, Phase::Running { .. }));
-    Ui {
+    Ok(Ui {
         model,
         asked,
         setup,
         ..ui
-    }
+    })
 }
 
 fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
+    let before = ui.model.clone();
     let model = ui.model.ticked(ui.now);
+    code_shown_only_from(None, &before, &model)?;
+    prop_assert_eq!(model.tickets, before.tickets);
+    if let Phase::Running {
+        screen:
+            Screen::Invoice {
+                invoicing: Invoicing::Asking { ticket, since, .. },
+                ..
+            },
+        ..
+    } = model.phase
+    {
+        // Spec 01, Screens: the invoice screen waits only on its latest request, for 90 s.
+        prop_assert_eq!(ui.invoice, Some((ticket, since)));
+        prop_assert!(ui.now.0.saturating_sub(since.0) < INVOICE_WITHIN);
+    }
     prop_assert_eq!(&model.clone().ticked(ui.now), &model);
     let waiting = |since: Option<Time>| since.is_some_and(|since| !given_up(since, ui.now));
     prop_assert_eq!(waits_for_an_address(&model), waiting(ui.asked));
@@ -472,7 +597,7 @@ fn step(ui: Ui, input: Input) -> Result<(Ui, Vec<Request>), TestCaseError> {
             let (ui, request) = sampled(ui, None)?;
             (ui, request.into_iter().collect())
         }
-        Input::Report(report) => (reported(ui, report), vec![]),
+        Input::Report(report) => (reported(ui, report)?, vec![]),
         Input::Tap(at) => {
             let (ui, pressed) = sampled(ui, Some(at))?;
             let (ui, released) = sampled(ticked(ui)?, None)?;
@@ -490,6 +615,7 @@ fn first(report: Report) -> Ui {
         now: BOOT,
         asked: None,
         setup: None,
+        invoice: None,
     }
 }
 
@@ -511,7 +637,7 @@ fn turned(backed: Backed, (gap, input): (Duration, Input)) -> Result<Backed, Tes
     let ui = if report == backed.last {
         ui
     } else {
-        reported(ui, report.clone())
+        reported(ui, report.clone())?
     };
     let ui = match answer {
         None => ui,
@@ -540,6 +666,29 @@ proptest! {
         inputs in prop::collection::vec((gap(), input()), 1..120),
     ) {
         inputs.into_iter().try_fold(first(report), |ui, (gap, input)| {
+            step(later(ui, gap), input).map(|(ui, _)| ui)
+        })?;
+    }
+
+    /// The first invoice request's ticket is one the answers often carry, which few sequences
+    /// from the boot get to.
+    #[test]
+    fn once_an_invoice_is_asked_for_every_step_keeps_the_screens_rules(
+        inputs in prop::collection::vec(
+            (gap(), prop_oneof![3 => invoice_answer().prop_map(Input::Answer), 1 => input()]),
+            1..40,
+        ),
+    ) {
+        let readings = Readings {
+            peers: 1, pending: None, spendable: Sats(0), synced: None, uncounted: false,
+        };
+        let (key, invoice) = (Point::new(160, 216), Point::new(237, 444));
+        let asked = [invoice, key, invoice].into_iter().try_fold(
+            first(Report::Running(readings)),
+            |ui, at| step(ui, Input::Tap(at)).map(|(ui, _)| ui),
+        )?;
+        prop_assert_eq!(asked.invoice, Some((Ticket(0), BOOT)));
+        inputs.into_iter().try_fold(asked, |ui, (gap, input)| {
             step(later(ui, gap), input).map(|(ui, _)| ui)
         })?;
     }

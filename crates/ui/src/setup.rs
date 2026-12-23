@@ -369,6 +369,7 @@ impl Setup {
             | Answer::Address(_)
             | Answer::Create(_)
             | Answer::Import(_)
+            | Answer::Invoice { .. }
             | Answer::Setup(_) => self,
         }
     }

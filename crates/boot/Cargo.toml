@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 emlit-ui = { path = "../ui" }
 emlit-wifi = { path = "../wifi" }
+thiserror = "2"
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }

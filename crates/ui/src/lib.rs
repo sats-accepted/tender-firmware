@@ -10,6 +10,7 @@ mod causes;
 pub mod dump;
 mod fake;
 mod frame;
+mod invoice;
 mod keyboard;
 mod layout;
 #[cfg(test)]
@@ -32,15 +33,17 @@ pub use address::{Address, ParseAddressError};
 pub use amount::{Msat, Sats};
 pub use amount_entry::{Typed, Untypable};
 pub use boundary::{
-    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoJoin, NoScan, NoStore, ROOM, Readings,
-    Report, Request, Unsent,
+    Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoAddress, NoCreate,
+    NoInvoice, NoJoin, NoScan, NoStore, REASON_MAX, ROOM, Readings, Reason, Report, Request,
+    Ticket, Unsent,
 };
 pub use button::{Bar, Button};
 pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
-pub use model::{Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+pub use invoice::{INVOICE_MAX, Invoice, PaymentHash};
+pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
 pub use touch::Touch;
@@ -82,6 +85,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             screen: Screen::Amount { amount, .. },
             ..
         } => amount_entry::draw(*amount, frame),
+        Phase::Running {
+            screen: Screen::Invoice { invoicing, .. },
+            ..
+        } => receive::draw_invoice(invoicing, body, frame),
         Phase::Running {
             screen: Screen::Receive { receive, amount },
             ..

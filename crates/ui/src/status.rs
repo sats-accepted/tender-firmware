@@ -122,6 +122,7 @@ mod tests {
         let drawn = |step| {
             let model = Model {
                 network: Network::Mutinynet,
+                tickets: crate::Ticket::default(),
                 phase: Phase::Starting {
                     spinner: Spinner::at(Time(STEP * step)),
                     step: Step::Wifi,

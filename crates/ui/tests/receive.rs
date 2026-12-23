@@ -1,13 +1,15 @@
 //! Spec 01, Screens: the receive screen's QR code scans back to the address's URI, with its
-//! amount.
+//! amount, and the invoice screen's to the invoice's.
 
+use core::time::Duration;
 use std::error::Error;
 
 use bech32::segwit::{self, VERSION_1};
 use embedded_graphics::pixelcolor::RgbColor;
 use emlit_ui::{
-    Address, Frame, HEIGHT, Model, Network, NoAddress, ParseAddressError, Phase, Readings, Receive,
-    Sats, Screen, Synced, Typed, WIDTH, draw,
+    Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, Invoicing, Kept, Model, Msat, Network,
+    NoAddress, NoInvoice, ParseAddressError, PaymentHash, Phase, Readings, Receive, Request, Sats,
+    Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -35,6 +37,7 @@ fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> 
 fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
     Model {
         network: Network::Mutinynet,
+        tickets: Ticket::default(),
         phase: Phase::Running {
             age: Synced::Never,
             readings: Readings {
@@ -79,7 +82,7 @@ fn a_failed_handout_draws_no_qr_code() {
         &receiving(
             Receive::Failed {
                 error: NoAddress::Node {
-                    reason: "Failed to conduct wallet operation.".to_owned(),
+                    reason: "Failed to conduct wallet operation.".into(),
                 },
             },
             None,
@@ -117,4 +120,91 @@ fn an_address_with_an_amount_decodes_to_its_uri() -> Result<(), Box<dyn Error>> 
         "{scans:#?}"
     );
     Ok(())
+}
+
+fn invoicing(invoicing: Invoicing) -> Model {
+    let mut model = receiving(Receive::Unanswered, None);
+    if let Phase::Running { screen, .. } = &mut model.phase {
+        *screen = Screen::Invoice {
+            invoicing,
+            kept: Kept::Nothing,
+        };
+    }
+    model
+}
+
+#[test]
+fn an_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
+    let amount = Typed::try_from(Sats(999_999_999))?;
+    let head = "lntbs9999999990n1";
+    let scans = [(409, 12), (INVOICE_MAX, 13)]
+        .into_iter()
+        .map(|(length, version)| {
+            let bolt11 = format!(
+                "{head}{}",
+                "qpzry9x8"
+                    .repeat(60)
+                    .get(..length - head.len())
+                    .unwrap_or("")
+            );
+            let invoice = Invoice::new(
+                &bolt11,
+                Some(Msat(999_999_999_000)),
+                amount,
+                Msat(10_000_000),
+                Time(Duration::ZERO),
+                PaymentHash([0; 32]),
+                Network::Mutinynet,
+            )?;
+            let mut frame = Frame::new();
+            draw(
+                &invoicing(Invoicing::Shown {
+                    ticket: Ticket(0),
+                    invoice,
+                }),
+                &mut frame,
+            );
+            let uri = format!("LIGHTNING:{}", bolt11.to_ascii_uppercase());
+            Ok((scanned(&frame), vec![Ok((version, LEVEL_M, uri))]))
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    assert!(
+        scans.iter().all(|(scanned, expected)| scanned == expected),
+        "{scans:#?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_invoice_asked_for_draws_no_qr_code() -> Result<(), Box<dyn Error>> {
+    let mut typed = receiving(Receive::Unanswered, None);
+    if let Phase::Running { screen, .. } = &mut typed.phase {
+        *screen = Screen::Amount {
+            amount: Some(Typed::try_from(Sats(20_000))?),
+            kept: Kept::Nothing,
+        };
+    }
+    let (asked, request) = typed.tapped(Button::Invoice, Time(Duration::ZERO));
+    assert!(matches!(request, Some(Request::Invoice { .. })));
+    for seconds in [0, 1, 89, 90] {
+        let mut frame = Frame::new();
+        draw(
+            &asked.clone().ticked(Time(Duration::from_secs(seconds))),
+            &mut frame,
+        );
+        assert_eq!(scanned(&frame), [], "{seconds} s");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_invoice_draws_no_qr_code() {
+    let mut frame = Frame::new();
+    draw(
+        &invoicing(Invoicing::Failed {
+            error: NoInvoice::TooMany,
+        }),
+        &mut frame,
+    );
+    assert_eq!(scanned(&frame), []);
 }

@@ -7,8 +7,9 @@ use bech32::{Hrp, hrp};
 
 use crate::address::Address;
 use crate::amount_entry::{self, Typed};
-use crate::boundary::{Answer, Halt, NoAddress, Readings, Report, Request};
+use crate::boundary::{Answer, Halt, NoAddress, NoInvoice, Readings, Report, Request, Ticket};
 use crate::button::Button;
+use crate::invoice::Invoice;
 use crate::seed::{Backup, Seed};
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
@@ -16,12 +17,16 @@ use crate::target::Target;
 
 /// How long the receive screen waits for an address before giving up on it.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+/// How long the invoice screen waits for an invoice before giving up on it.
+pub const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 
 /// What the screens show.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Model {
     pub network: Network,
     pub phase: Phase,
+    /// The ticket the next invoice request takes, beside the phase so reports keep it.
+    pub tickets: Ticket,
 }
 
 impl Model {
@@ -31,17 +36,23 @@ impl Model {
         Self {
             network,
             phase: Phase::after(report, now, None),
+            tickets: Ticket::default(),
         }
     }
 
     /// The model after a tap on `target` at `now`, and the request it makes, if any: Back shows
     /// the status screen, Receive the amount screen, a key there changes the amount, Address the
-    /// receive screen, asking for an address only if none is kept or waited for, Wi-Fi opens setup
-    /// or, halted, asks for it at the next boot, and setup takes its own (spec 02). A target the
-    /// screen does not show changes nothing.
+    /// receive screen, asking for an address only if none is kept or waited for, Invoice the
+    /// invoice screen, asking with the next ticket, Wi-Fi opens setup or, halted, asks for it at
+    /// the next boot, and setup takes its own (spec 02). A target the screen does not show changes
+    /// nothing.
     #[must_use]
     pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
-        let Self { network, phase } = self;
+        let Self {
+            network,
+            phase,
+            tickets,
+        } = self;
         let (phase, request) = match (target.into(), phase) {
             (
                 Target::Button(Button::Wifi),
@@ -65,7 +76,7 @@ impl Model {
                     screen,
                 },
             ) => {
-                let (screen, request) = screen.tapped(target, now);
+                let (screen, request) = screen.tapped(target, now, tickets);
                 let phase = Phase::Running {
                     age,
                     readings,
@@ -83,13 +94,23 @@ impl Model {
             }
             (_, phase) => (phase, None),
         };
-        (Self { network, phase }, request)
+        let tickets = match request {
+            Some(Request::Invoice { .. }) => tickets.next(),
+            _ => tickets,
+        };
+        let model = Self {
+            network,
+            phase,
+            tickets,
+        };
+        (model, request)
     }
 
     /// The model once the backer answers at `now`: an address shown if the receive screen is
-    /// waiting for it, else kept for its next visit; setup's and seed setup's answers shown where
-    /// they wait, until [`ANSWER_WITHIN`] after the request. Any other answer changes nothing, but
-    /// a seed or a refusal to create still shows after the give-up (spec 03, Generating).
+    /// waiting for it, else kept for its next visit; an invoice's shown where its ticket waits,
+    /// until [`INVOICE_WITHIN`] after the request; setup's and seed setup's where they wait, until
+    /// [`ANSWER_WITHIN`]. Any other answer changes nothing, but a seed or a refusal to create still
+    /// shows after the give-up (spec 03, Generating).
     #[must_use]
     pub fn answered(self, answer: Answer, now: Time) -> Self {
         let phase = match (answer, self.phase) {
@@ -144,7 +165,8 @@ impl Model {
     }
 
     /// The model at `now`: the sync age in whole minutes then, a waiting screen's spinner on its
-    /// step then, and an address request unanswered for [`ANSWER_WITHIN`] given up on.
+    /// step then, and an address request unanswered for [`ANSWER_WITHIN`], or an invoice request
+    /// for [`INVOICE_WITHIN`], given up on.
     #[must_use]
     pub fn ticked(self, now: Time) -> Self {
         let phase = match self.phase {
@@ -189,66 +211,6 @@ impl Model {
         match (&self.phase, &other.phase) {
             (
                 Phase::Running {
-                    age: _,
-                    readings: _,
-                    screen:
-                        Screen::Amount {
-                            amount: left,
-                            kept: _,
-                        },
-                },
-                Phase::Running {
-                    age: _,
-                    readings: _,
-                    screen:
-                        Screen::Amount {
-                            amount: right,
-                            kept: _,
-                        },
-                },
-            ) => left == right,
-            (
-                Phase::Running {
-                    age: _,
-                    readings: _,
-                    screen:
-                        Screen::Receive {
-                            amount: left_amount,
-                            receive: left,
-                        },
-                },
-                Phase::Running {
-                    age: _,
-                    readings: _,
-                    screen:
-                        Screen::Receive {
-                            amount: right_amount,
-                            receive: right,
-                        },
-                },
-            ) => left_amount == right_amount && left == right,
-            (
-                Phase::Running {
-                    age: _,
-                    readings: _,
-                    screen:
-                        Screen::Setup {
-                            kept: _,
-                            setup: left,
-                        },
-                },
-                Phase::Running {
-                    age: _,
-                    readings: _,
-                    screen:
-                        Screen::Setup {
-                            kept: _,
-                            setup: right,
-                        },
-                },
-            ) => left == right,
-            (
-                Phase::Running {
                     age: left_age,
                     readings:
                         Readings {
@@ -279,6 +241,9 @@ impl Model {
                     && left_spendable == right_spendable
                     && left_uncounted == right_uncounted
             }
+            (Phase::Running { screen: left, .. }, Phase::Running { screen: right, .. }) => {
+                left.same_shown(right)
+            }
             (left, right) => left == right,
         }
     }
@@ -298,6 +263,14 @@ impl Network {
     pub const fn hrp(self) -> Hrp {
         match self {
             Self::Mutinynet => hrp::TB,
+        }
+    }
+
+    /// Its invoices' prefix: BOLT 11's for a signet (spec 01, Evidence).
+    #[must_use]
+    pub const fn invoice_prefix(self) -> &'static str {
+        match self {
+            Self::Mutinynet => "lntbs",
         }
     }
 }
@@ -389,6 +362,8 @@ impl Phase {
 pub enum Screen {
     /// The amount screen: the amount typed so far, and what the status screen kept.
     Amount { amount: Option<Typed>, kept: Kept },
+    /// The invoice screen, and what the status screen kept, for Back.
+    Invoice { invoicing: Invoicing, kept: Kept },
     /// The receive screen, and the amount its visit's keypad typed, which Back drops.
     Receive {
         receive: Receive,
@@ -401,10 +376,69 @@ pub enum Screen {
 }
 
 impl Screen {
+    /// Whether `self` and `other` draw the same pixels, but for the status screen, whose readings
+    /// the model compares.
+    fn same_shown(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Amount { amount: left, .. }, Self::Amount { amount: right, .. }) => {
+                left == right
+            }
+            (
+                Self::Invoice {
+                    invoicing: left, ..
+                },
+                Self::Invoice {
+                    invoicing: right, ..
+                },
+            ) => left == right,
+            (
+                Self::Receive {
+                    amount: left_amount,
+                    receive: left,
+                },
+                Self::Receive {
+                    amount: right_amount,
+                    receive: right,
+                },
+            ) => left_amount == right_amount && left == right,
+            (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
+            (left, right) => left == right,
+        }
+    }
+
     /// The screen once an address request is answered at `now`: shown if the receive screen
-    /// waits for it then, kept if the status, amount or setup screen does.
+    /// waits for it then, kept if the status, amount, invoice or setup screen does. An invoice
+    /// answer is shown only by the invoice screen waiting for its ticket then.
     fn answered(self, answer: Answer, now: Time) -> Self {
         match (answer, self) {
+            (
+                Answer::Invoice { ticket, invoice },
+                Self::Invoice {
+                    invoicing:
+                        Invoicing::Asking {
+                            ticket: asked,
+                            since,
+                            ..
+                        },
+                    kept,
+                },
+            ) if ticket == asked && invoice_waiting(since, now) => Self::Invoice {
+                invoicing: invoice.map_or_else(
+                    |error| Invoicing::Failed { error },
+                    |invoice| Invoicing::Shown { ticket, invoice },
+                ),
+                kept,
+            },
+            (
+                Answer::Address(address),
+                Self::Invoice {
+                    invoicing,
+                    kept: Kept::Asking { since },
+                },
+            ) if waiting(since, now) => Self::Invoice {
+                invoicing,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
             (
                 Answer::Address(address),
                 Self::Amount {
@@ -450,19 +484,38 @@ impl Screen {
         }
     }
 
-    /// The screen after a tap on `target` at `now`, and the request it makes.
-    fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
+    /// The screen after a tap on `target` at `now`, and the request it makes, an invoice request
+    /// taking `ticket`.
+    fn tapped(self, target: Target, now: Time, ticket: Ticket) -> (Self, Option<Request>) {
         match (target, self) {
             (Target::Button(Button::Address), Self::Amount { amount, kept }) => {
                 let (receive, request) = kept.visited(now);
                 (Self::Receive { receive, amount }, request)
             }
-            (Target::Button(Button::Back), Self::Amount { kept, .. }) => (Self::Status(kept), None),
+            (
+                Target::Button(Button::Back),
+                Self::Amount { kept, .. } | Self::Invoice { kept, .. },
+            ) => (Self::Status(kept), None),
             (Target::Button(Button::Back), Self::Receive { receive, .. }) => {
                 (Self::Status(receive.kept()), None)
             }
             (Target::Button(Button::Back), Self::Setup { setup, kept }) if setup.leaves() => {
                 (Self::Status(kept), None)
+            }
+            (
+                Target::Button(Button::Invoice),
+                Self::Amount {
+                    amount: Some(amount),
+                    kept,
+                },
+            ) => {
+                let invoicing = Invoicing::Asking {
+                    ticket,
+                    since: now,
+                    spinner: Spinner::at(now),
+                };
+                let request = Request::Invoice { ticket, amount };
+                (Self::Invoice { invoicing, kept }, Some(request))
             }
             (Target::Button(Button::Receive), Self::Status(kept)) => {
                 (Self::Amount { amount: None, kept }, None)
@@ -493,6 +546,10 @@ impl Screen {
         match self {
             Self::Amount { amount, kept } => Self::Amount {
                 amount,
+                kept: kept.ticked(now),
+            },
+            Self::Invoice { invoicing, kept } => Self::Invoice {
+                invoicing: invoicing.ticked(now),
                 kept: kept.ticked(now),
             },
             Self::Receive { receive, amount } => Self::Receive {
@@ -598,6 +655,47 @@ impl From<Result<Address, NoAddress>> for Receive {
     }
 }
 
+/// Whether an invoice request made at `since` is still waited for at `now`; a clock that reads
+/// earlier than the request waits on.
+fn invoice_waiting(since: Time, now: Time) -> bool {
+    now.0.saturating_sub(since.0) < INVOICE_WITHIN
+}
+
+/// The invoice the node made for the invoice screen, the wait for it, or why it did not.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Invoicing {
+    /// Waiting for the answer to the request that took `ticket` at `since`.
+    Asking {
+        ticket: Ticket,
+        since: Time,
+        spinner: Spinner,
+    },
+    Failed {
+        error: NoInvoice,
+    },
+    Shown {
+        ticket: Ticket,
+        invoice: Invoice,
+    },
+    /// The node gave no answer within [`INVOICE_WITHIN`].
+    Unanswered,
+}
+
+impl Invoicing {
+    /// The screen at `now`: a wait on its spinner's step then, or given up on.
+    fn ticked(self, now: Time) -> Self {
+        match self {
+            Self::Asking { ticket, since, .. } if invoice_waiting(since, now) => Self::Asking {
+                ticket,
+                since,
+                spinner: Spinner::at(now),
+            },
+            Self::Asking { .. } => Self::Unanswered,
+            Self::Failed { .. } | Self::Shown { .. } | Self::Unanswered => self,
+        }
+    }
+}
+
 /// The boot step under way.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
@@ -668,6 +766,7 @@ mod tests {
     use crate::seed::{Stored, Storing};
     use crate::setup::{Joining, Networks, View};
     use crate::spinner::STEP;
+    use embedded_graphics::prelude::Point;
     use emlit_wifi::Scan;
 
     fn status() -> Model {
@@ -680,7 +779,7 @@ mod tests {
 
     fn failed() -> Answer {
         Answer::Address(Err(NoAddress::Node {
-            reason: "offline".to_owned(),
+            reason: "offline".into(),
         }))
     }
 
@@ -1161,6 +1260,10 @@ mod tests {
                 matches!(restart, Restart::Asked(Joining::Asking { .. }))
             }
             Phase::Running {
+                screen: Screen::Invoice { invoicing, .. },
+                ..
+            } => matches!(invoicing, Invoicing::Asking { .. }),
+            Phase::Running {
                 screen: Screen::Receive { receive, .. },
                 ..
             } => matches!(receive, Receive::Asking { .. }),
@@ -1389,5 +1492,289 @@ mod tests {
         };
         assert!(!uncounted(false).same_shown(&uncounted(true)));
         assert!(uncounted(true).same_shown(&uncounted(true)));
+    }
+
+    fn typed(sats: u64) -> Typed {
+        Typed::try_from(Sats(sats)).unwrap()
+    }
+
+    fn invoice(sats: u64) -> Invoice {
+        crate::fake::made(typed(sats), crate::fake::Route::Jit, NOW).unwrap()
+    }
+
+    fn invoiced(ticket: Ticket, sats: u64) -> Answer {
+        Answer::Invoice {
+            ticket,
+            invoice: Ok(invoice(sats)),
+        }
+    }
+
+    /// From the status screen at `now`: Receive, `digits`, then Invoice.
+    fn ask(model: Model, digits: &str, now: Time) -> (Model, Option<Request>) {
+        let (model, _) = model.tapped(Button::Receive, now);
+        let model = keyed(digits).fold(model, |model, key| model.tapped(key, now).0);
+        model.tapped(Button::Invoice, now)
+    }
+
+    fn invoicing(model: &Model) -> Option<&Invoicing> {
+        match &model.phase {
+            Phase::Running {
+                screen: Screen::Invoice { invoicing, .. },
+                ..
+            } => Some(invoicing),
+            _ => None,
+        }
+    }
+
+    fn shown(ticket: Ticket, sats: u64) -> Invoicing {
+        Invoicing::Shown {
+            ticket,
+            invoice: invoice(sats),
+        }
+    }
+
+    #[test]
+    fn invoice_asks_with_the_next_ticket_and_shows_its_answer() {
+        let (model, request) = ask(status(), "20000", NOW);
+        assert_eq!(
+            request,
+            Some(Request::Invoice {
+                ticket: Ticket(0),
+                amount: typed(20_000)
+            })
+        );
+        assert_eq!(model.tickets, Ticket(1));
+        assert!(matches!(
+            invoicing(&model),
+            Some(Invoicing::Asking {
+                ticket: Ticket(0),
+                ..
+            })
+        ));
+        let answered = model.answered(invoiced(Ticket(0), 20_000), NOW);
+        assert_eq!(invoicing(&answered), Some(&shown(Ticket(0), 20_000)));
+    }
+
+    #[test]
+    fn a_late_answer_never_fills_a_newer_request() {
+        let give_up = Time(NOW.0 + INVOICE_WITHIN);
+        for (first, second) in [(20_000, 20_000), (20_000, 3_000)] {
+            for gave_up in [false, true] {
+                let (asked, _) = ask(status(), &first.to_string(), NOW);
+                let now = if gave_up { give_up } else { NOW };
+                let left = asked.ticked(now);
+                assert_eq!(
+                    matches!(invoicing(&left), Some(Invoicing::Unanswered)),
+                    gave_up
+                );
+                let (back, _) = left.tapped(Button::Back, now);
+                let (again, request) = ask(back, &second.to_string(), now);
+                assert!(matches!(
+                    request,
+                    Some(Request::Invoice {
+                        ticket: Ticket(1),
+                        ..
+                    })
+                ));
+                let old = invoiced(Ticket(0), first);
+                let new = invoiced(Ticket(1), second);
+                let old_first = again.clone().answered(old.clone(), now);
+                assert_eq!(
+                    old_first, again,
+                    "{first} then {second}, gave up: {gave_up}"
+                );
+                let old_first = old_first.answered(new.clone(), now);
+                let new_first = again.answered(new, now).answered(old, now);
+                assert_eq!(invoicing(&old_first), Some(&shown(Ticket(1), second)));
+                assert_eq!(new_first, old_first);
+            }
+        }
+    }
+
+    #[test]
+    fn the_ticket_counter_survives_reports() {
+        let (asked, _) = ask(status(), "20000", NOW);
+        let halted = Report::Halted {
+            error: "stopped".to_owned(),
+            on: Halt::Other,
+        };
+        let reported = asked
+            .reported(Report::Running(crate::sample::running()), NOW)
+            .reported(halted, NOW)
+            .reported(Report::Starting(Step::Node), NOW)
+            .reported(Report::Running(crate::sample::running()), NOW)
+            .ticked(Time(NOW.0 + INVOICE_WITHIN));
+        assert_eq!(reported.tickets, Ticket(1));
+        let (_, request) = ask(reported, "3000", NOW);
+        assert!(matches!(
+            request,
+            Some(Request::Invoice {
+                ticket: Ticket(1),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn the_ticket_wraps_from_max_to_zero() {
+        let last = Model {
+            tickets: Ticket(u32::MAX),
+            ..status()
+        };
+        let (asked, request) = ask(last, "20000", NOW);
+        assert!(matches!(
+            request,
+            Some(Request::Invoice {
+                ticket: Ticket(u32::MAX),
+                ..
+            })
+        ));
+        assert_eq!(asked.tickets, Ticket(0));
+        assert_eq!(
+            asked.clone().answered(invoiced(Ticket(0), 20_000), NOW),
+            asked
+        );
+        let answered = asked.answered(invoiced(Ticket(u32::MAX), 20_000), NOW);
+        assert_eq!(invoicing(&answered), Some(&shown(Ticket(u32::MAX), 20_000)));
+    }
+
+    #[test]
+    fn a_duplicate_invoice_answer_changes_nothing() {
+        let (asked, _) = ask(status(), "20000", NOW);
+        let answered = asked.answered(invoiced(Ticket(0), 20_000), NOW);
+        let refused = Answer::Invoice {
+            ticket: Ticket(0),
+            invoice: Err(NoInvoice::Busy),
+        };
+        assert_eq!(
+            answered.clone().answered(invoiced(Ticket(0), 20_000), NOW),
+            answered
+        );
+        assert_eq!(answered.clone().answered(refused, NOW), answered);
+        assert_eq!(
+            answered.clone().answered(invoiced(Ticket(0), 3_000), NOW),
+            answered
+        );
+    }
+
+    #[test]
+    fn a_refusal_shows_why() {
+        let (asked, _) = ask(status(), "20000", NOW);
+        let busy = Answer::Invoice {
+            ticket: Ticket(0),
+            invoice: Err(NoInvoice::Busy),
+        };
+        let answered = asked.answered(busy, NOW);
+        assert_eq!(
+            invoicing(&answered),
+            Some(&Invoicing::Failed {
+                error: NoInvoice::Busy
+            })
+        );
+    }
+
+    #[test]
+    fn invoice_is_disabled_while_the_keypad_is_empty() {
+        let (empty, _) = status().tapped(Button::Receive, NOW);
+        assert_eq!(
+            empty.clone().tapped(Button::Invoice, NOW),
+            (empty.clone(), None)
+        );
+        let invoice_button = Point::new(237, 444);
+        assert_eq!(Target::at(&empty, invoice_button), None);
+        let (typed, _) = targets(empty, keyed("5"));
+        assert_eq!(
+            Target::at(&typed, invoice_button),
+            Some(Target::Button(Button::Invoice))
+        );
+    }
+
+    #[test]
+    fn the_kept_address_survives_the_invoice_screen() {
+        let (asking, requests) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
+        assert_eq!(requests, [Request::Address]);
+        let (invoicing, _) = ask(asking, "20000", NOW);
+        let kept = invoicing.answered(answered(), NOW);
+        let (back, _) = kept.tapped(Button::Back, NOW);
+        let (receive, requests) = taps(back, &[Button::Receive, Button::Address]);
+        assert_eq!(requests, []);
+        assert!(matches!(
+            receive.phase,
+            Phase::Running {
+                screen: Screen::Receive {
+                    receive: Receive::Address(_),
+                    ..
+                },
+                ..
+            }
+        ));
+        let (invoicing, _) = ask(receive.tapped(Button::Back, NOW).0, "3000", NOW);
+        let (back, _) = invoicing.tapped(Button::Back, NOW);
+        assert!(matches!(
+            back.phase,
+            Phase::Running {
+                screen: Screen::Status(Kept::Address(_)),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_answer_after_the_deadline_without_a_tick_is_dropped() {
+        let (asked, _) = ask(status(), "20000", NOW);
+        let deadline = Time(NOW.0 + INVOICE_WITHIN);
+        let just_before = Time(NOW.0 + INVOICE_WITHIN.saturating_sub(Duration::from_millis(1)));
+        assert_eq!(
+            asked
+                .clone()
+                .answered(invoiced(Ticket(0), 20_000), deadline),
+            asked
+        );
+        let answered = asked.answered(invoiced(Ticket(0), 20_000), just_before);
+        assert_eq!(invoicing(&answered), Some(&shown(Ticket(0), 20_000)));
+    }
+
+    #[test]
+    fn invoice_screens_are_shown_the_same_only_when_drawn_the_same() {
+        let jit = sample("invoice-jit").unwrap();
+        let later = at(120);
+        let reported = jit
+            .clone()
+            .reported(Report::Running(readings(Some(later))), later)
+            .ticked(later);
+        assert_ne!(reported, jit);
+        assert!(jit.same_shown(&reported));
+        assert_eq!(rendered(&jit), rendered(&reported));
+        let kept = match jit.clone().phase {
+            Phase::Running {
+                age,
+                readings,
+                screen: Screen::Invoice { invoicing, .. },
+            } => Some(Model {
+                phase: Phase::Running {
+                    age,
+                    readings,
+                    screen: Screen::Invoice {
+                        invoicing,
+                        kept: Kept::Asking { since: NOW },
+                    },
+                },
+                ..jit.clone()
+            }),
+            _ => None,
+        };
+        assert!(kept.is_some_and(|kept| jit.same_shown(&kept)));
+        [
+            "invoice-channel",
+            "invoice-asking",
+            "invoice-failed",
+            "invoice-too-many",
+        ]
+        .iter()
+        .filter_map(|name| sample(name))
+        .for_each(|other| assert!(!jit.same_shown(&other)));
+        let asking = sample("invoice-asking").unwrap();
+        let stepped = asking.clone().ticked(Time(NOW.0 + STEP));
+        assert!(!asking.same_shown(&stepped));
     }
 }
