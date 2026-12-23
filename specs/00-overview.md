@@ -653,8 +653,14 @@ rejoined without a restart.
   slots in 16 MiB can hold. secp256k1's precomputed tables are built small,
   1 MB less flash for signing about 1.6 to 1.7 times and verifying about 1.25
   to 1.3 times slower when they are in cache; when they are not, and come from
-  flash, signing is about 12% faster and verifying 1.15 times slower. From
-  PSRAM that is not measured.
+  flash, signing is about 12% faster and verifying 1.15 times slower. With the
+  code in PSRAM the full tables take about 64 ms off a payment the node
+  receives, which is not worth the 1 MB of flash and the 1 MB of PSRAM they
+  take.
+- The image is built for size, except the crates that encrypt and hash what the
+  node stores: `chacha20-poly1305`, `bitcoin_hashes` and `bitcoin-io` are built
+  for speed. That takes about 50 ms off a payment the node receives, for 8 KB
+  of image. Built for speed whole, the image does not fit its flash slot.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
   the graph and routing over it take under 9.5 MB.
@@ -963,6 +969,41 @@ rejoined without a restart.
   of a start, on an image 0.1 MB larger. Checked 2026-12-24: the board's
   console, on mutinynet, one run each of throwaway builds, not committed, that
   hold 0.5 MB more for their timings.
+- A received payment makes 12 encryptions for the store before `paid`, 35,836 B
+  in all, which take 59 ms at `opt-level = "z"` with the code in flash, and 9.0
+  to 9.3 ms with it in PSRAM and `chacha20-poly1305`, `bitcoin_hashes` and
+  `bitcoin-io` at 3, in an image that also had `secp256k1` and `secp256k1-sys`
+  at 3. In PSRAM at "z", 13 to 14 encryptions of 42.0 KB take 64 to 66 ms.
+  Payments 2 to 4 after a start, as above, then take 2,132, 2,254 and 2,162 ms
+  from `update_add_htlc` to `paid`, of which the board runs code for 1,067,
+  1,171 and 1,146 ms, the console's 46 to 62 included. Payments 5 to 7 of the
+  same start take 2,663, 2,603 and 2,236 ms, running for 1,137, 1,140 and
+  1,144. Payment 8 takes 8,675 ms, running for 6,643, and waits 6.8 s of it for
+  the LSP's `revoke_and_ack`: the board has sent its own messages by 0.6 s, and
+  the LSP's comes at 7.4 s. The payment brings the channel to update 200. At
+  every 100th update LDK writes the full monitor and then removes the last 101
+  updates, and the write counts as done only once each removal has returned.
+  The LSP's SQLite store does not return from a removal until it is made, which
+  took 7.6 s by the LSP's log. The board removes its own 101 in the same
+  payment, most of the code it runs, but its VssStore returns from them at
+  once: its monitor counts as stored at 0.5 s, and the removals end at 6.4 s
+  without holding the payment up. The 50 ms is the encryptions' alone: the
+  running time varies by more than that between payments. secp256k1 at 3 did
+  not change signing. With its full tables, secp256k1 itself at "z" and the
+  three crates at 3, signing and checking take 112, 152 and 136 ms of payments
+  2 to 4, against 200, 190 and 242 in the image above, with the small tables
+  and secp256k1 at 3. So the 64 ms the full tables take off is the difference
+  of the medians, 200 and 136, over a change of tables and level both; the
+  means differ by 77 ms. The PSRAM heap is 1,011,072 B smaller. The three
+  crates at 3 add 7,584 B to the loaded sections, 9,141,522 to 9,149,106 B.
+  Every crate at 3 makes an image of 18.8 MB, for a slot of 14.7 MB. Every
+  crate at "s", with secp256k1's full tables, makes one of 13.9 MB, and two
+  functions pass their stack frame limits. Checked 2026-12-24: the board's
+  console, on mutinynet, with throwaway builds, not committed; `just size` for
+  the three crates' cost; for payment 8, the LSP's log, rust-lightning
+  b050555cf `lightning/src/util/persist.rs:1795-1843` and `:1917-1932`, and
+  ldk-node 5bad9b7 `src/io/sqlite_store/mod.rs:280` and
+  `src/io/vss_store.rs:284`.
 - During the sync the workload holds about 10.2 MB of PSRAM above what was in
   use before the download: the snapshot as downloaded (free PSRAM fell
   1,540,396 B across the download), the empty graph, and the sync's peak above

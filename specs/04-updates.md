@@ -434,7 +434,7 @@ point a reset can come at:
   3.5 MB at their upper bounds, 1.1 MB of it those tables. Checked
   2026-12-04 to 2026-12-07: `just size` on ELFs `just build` makes.
   `opt-level = "z"` and immediate abort then took it from 12,205,734 to
-  8,668,884 B (2eeffe3); it has grown since, and loads 9,141,522 B, 818,450 B
+  8,668,884 B (2eeffe3); it has grown since, and loads 9,149,106 B, 826,034 B
   over. Checked 2026-12-24: `just size`.
 - Boot selection: with no `otadata` partition the bootloader boots factory;
   with both copies erased or invalid and a factory slot, it boots factory;
