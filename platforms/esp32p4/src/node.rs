@@ -1118,8 +1118,13 @@ fn invoice(
     let made = made.map_err(|error| {
         let reason = chain(&error);
         log::warn!("receive for ticket {}: {reason}", ticket.0);
-        NoInvoice::Node {
-            reason: reason.into(),
+        match error {
+            ReceiveFailed::Receive(
+                ReceiveError::SpliceStarting { .. } | ReceiveError::SpliceUnlocked { .. },
+            ) => NoInvoice::DepositJoining,
+            ReceiveFailed::Joined(_) | ReceiveFailed::Receive(_) => NoInvoice::Node {
+                reason: reason.into(),
+            },
         }
     })?;
     log_recorded(&made, amount);

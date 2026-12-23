@@ -136,6 +136,7 @@ fn invoice_answer() -> impl Strategy<Value = Answer> {
                 .and_then(|amount| made(amount, route, now))
         }),
         Just(Err(NoInvoice::Busy)),
+        Just(Err(NoInvoice::DepositJoining)),
         elsewhere().prop_map(|elsewhere| Err(NoInvoice::Elsewhere(elsewhere))),
         text().prop_map(|reason| Err(NoInvoice::Node {
             reason: reason.into()

@@ -1987,7 +1987,7 @@ mod tests {
             .filter(|sample| sample.name.starts_with("invoice-"))
             .map(|sample| (sample.name, rendered(&sample.model), sample.model))
             .collect();
-        assert_eq!(ends.len(), 11);
+        assert_eq!(ends.len(), 12);
         for (name, frame, model) in &ends {
             for (other, other_frame, other_model) in &ends {
                 let same = name == other;

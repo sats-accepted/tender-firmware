@@ -194,6 +194,8 @@ pub const INVOICES_PER_BOOT: u8 = 16;
 pub enum NoInvoice {
     #[error("the node is still making another invoice")]
     Busy,
+    #[error("a deposit may be joining the channel: try again later, or ask for less")]
+    DepositJoining,
     #[error("the board does not take it now")]
     Elsewhere(#[source] Elsewhere),
     #[error("an invoice the screen will not show")]

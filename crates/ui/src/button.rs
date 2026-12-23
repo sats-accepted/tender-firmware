@@ -279,6 +279,7 @@ mod tests {
                 ("invoice-jit", back),
                 ("invoice-channel", back),
                 ("invoice-failed", back),
+                ("invoice-deposit-joining", back),
                 ("invoice-too-many", back),
                 ("invoice-received", back),
                 ("invoice-received-under-1-sat", back),

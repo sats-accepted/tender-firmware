@@ -408,6 +408,14 @@ mod tests {
         assert_eq!(Reason::from(wide.as_str()).as_ref(), wide);
     }
 
+    #[test]
+    fn a_joining_deposit_says_to_try_later_or_ask_for_less() {
+        assert_eq!(
+            NoInvoice::DepositJoining.to_string(),
+            "a deposit may be joining the channel: try again later, or ask for less"
+        );
+    }
+
     /// The floor by another path: through u128.
     fn oracle(msat: u64, fee: u64) -> Option<u64> {
         (fee > 0).then(|| {

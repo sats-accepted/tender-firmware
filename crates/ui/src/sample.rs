@@ -193,6 +193,12 @@ pub fn samples() -> Vec<Sample> {
         }),
     );
     push(
+        "invoice-deposit-joining",
+        invoice(Invoicing::Failed {
+            error: NoInvoice::DepositJoining,
+        }),
+    );
+    push(
         "invoice-too-many",
         invoice(Invoicing::Failed {
             error: NoInvoice::TooMany,
