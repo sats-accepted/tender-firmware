@@ -11,12 +11,13 @@ use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::{
     EspError, esp, esp_wifi_clear_ap_list, esp_wifi_scan_get_ap_num, esp_wifi_scan_get_ap_records,
-    wifi_ap_record_t, wifi_auth_mode_t, wifi_auth_mode_t_WIFI_AUTH_ENTERPRISE,
-    wifi_auth_mode_t_WIFI_AUTH_OPEN, wifi_auth_mode_t_WIFI_AUTH_WAPI_PSK,
-    wifi_auth_mode_t_WIFI_AUTH_WEP, wifi_auth_mode_t_WIFI_AUTH_WPA_PSK,
-    wifi_auth_mode_t_WIFI_AUTH_WPA_WPA2_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA2_PSK,
-    wifi_auth_mode_t_WIFI_AUTH_WPA2_WPA3_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK,
-    wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE, wifi_auth_mode_t_WIFI_AUTH_WPA3_PSK,
+    uxTaskGetStackHighWaterMark, wifi_ap_record_t, wifi_auth_mode_t,
+    wifi_auth_mode_t_WIFI_AUTH_ENTERPRISE, wifi_auth_mode_t_WIFI_AUTH_OPEN,
+    wifi_auth_mode_t_WIFI_AUTH_WAPI_PSK, wifi_auth_mode_t_WIFI_AUTH_WEP,
+    wifi_auth_mode_t_WIFI_AUTH_WPA_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA_WPA2_PSK,
+    wifi_auth_mode_t_WIFI_AUTH_WPA2_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA2_WPA3_PSK,
+    wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK, wifi_auth_mode_t_WIFI_AUTH_WPA3_EXT_PSK_MIXED_MODE,
+    wifi_auth_mode_t_WIFI_AUTH_WPA3_PSK,
 };
 use esp_idf_svc::wifi::EspWifi;
 use esp_idf_svc::wifi::config::ScanConfig;
@@ -32,8 +33,18 @@ pub fn put(nvs: &EspNvs<NvsDefault>, stored: &Stored) -> Result<(), EspError> {
 }
 
 /// The access points in range, from at most [`SCAN_MAX`] of the driver's records, read onto the
-/// heap; the console learns how many there were, never their names.
+/// heap; the console learns how many there were, never their names, and the calling task's stack
+/// margin.
 pub fn scan(wifi: &mut EspWifi<'static>) -> Result<Scan, NoScan> {
+    let scanned = sweep(wifi);
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
+    // SAFETY: a null handle names the calling task, whose stack the call only reads.
+    let spare = unsafe { uxTaskGetStackHighWaterMark(core::ptr::null_mut()) };
+    log::info!("main task's stack: at least {spare} B free since boot");
+    scanned
+}
+
+fn sweep(wifi: &mut EspWifi<'static>) -> Result<Scan, NoScan> {
     let driver = |error: EspError| NoScan::Driver {
         reason: error.to_string(),
     };

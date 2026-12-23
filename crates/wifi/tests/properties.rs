@@ -233,7 +233,7 @@ proptest! {
     }
 
     #[test]
-    fn a_scan_keeps_the_strongest_20_strongest_first(
+    fn a_scan_keeps_the_strongest_20_strongest_first_ties_as_found(
         points in prop_oneof![
             prop::collection::vec(access_point(), 0..64),
             prop::collection::vec(access_point(), 1..8)
@@ -241,14 +241,10 @@ proptest! {
         ],
     ) {
         let kept = Vec::from(Scan::kept(points.clone()));
-        let mut strongest = points.iter().map(|point| point.rssi).collect::<Vec<_>>();
-        strongest.sort_unstable_by_key(|&rssi| core::cmp::Reverse(rssi));
-        strongest.truncate(SCAN_MAX);
-        prop_assert_eq!(kept.iter().map(|point| point.rssi).collect::<Vec<_>>(), strongest);
-        let count = |among: &[AccessPoint], point| {
-            among.iter().filter(|&other| other == point).count()
-        };
-        prop_assert!(kept.iter().all(|point| count(&kept, point) <= count(&points, point)));
+        let mut strongest = points.iter().enumerate().collect::<Vec<_>>();
+        strongest.sort_unstable_by_key(|&(at, point)| (core::cmp::Reverse(point.rssi), at));
+        let strongest = strongest.into_iter().take(SCAN_MAX).map(|(_, point)| point.clone());
+        prop_assert_eq!(kept, strongest.collect::<Vec<_>>());
     }
 
     #[test]

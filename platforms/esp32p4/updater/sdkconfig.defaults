@@ -1,2 +1,2 @@
-# Checking a signature (emlit-update's `Key::check`) overflows the 8 KiB that the node's main has
+# Checking a signature (emlit-update's `Key::check`) overflows an 8 KiB main task stack
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536

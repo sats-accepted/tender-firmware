@@ -159,10 +159,12 @@ impl TryFrom<Vec<AccessPoint>> for Scan {
 }
 
 impl Scan {
-    /// The strongest [`SCAN_MAX`] of `points`, strongest first.
+    /// The strongest [`SCAN_MAX`] of `points`, strongest first, equals in the order given.
     #[must_use]
     pub fn kept(mut points: Vec<AccessPoint>) -> Self {
-        points.sort_by_key(|point| core::cmp::Reverse(point.rssi));
+        // Not `sort_by_key`: with std's `optimize_for_size`, as the firmware builds it, that puts a
+        // 4 KiB buffer on the caller's stack (`core/src/slice/sort/stable/mod.rs`).
+        points.sort_by_cached_key(|point| core::cmp::Reverse(point.rssi));
         points.truncate(SCAN_MAX);
         Self(points)
     }

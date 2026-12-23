@@ -262,6 +262,10 @@ must already survive (spec 00).
   ESP-IDF states no order for them, though they came strongest first on
   this board (Evidence), so a strong network can be among those dropped;
   Other network still reaches it. The console logs how many there were.
+- The main task's stack is 16 KiB of internal RAM (Evidence). A scan runs on
+  it, so it sorts its records without std's stable sort, which as the
+  firmware builds std takes 4 KiB of stack. After each scan the console logs
+  the least the stack has had free since boot.
 - A thread whose stack is in PSRAM cannot write NVS (spec 00, Evidence).
 - Each call to the C6 waits at most 5 s for its answer, so a scan fails
   past about 5 s and holds main at most about 15 s, 20 s while the link is
@@ -321,7 +325,7 @@ must already survive (spec 00).
   first scan of each boot ended 9.50 and 9.72 s after the boot began, by
   the console's clock, and the bootloader loaded the app 2.66 s after each
   reset. The main task's stack never had less than 3,048 B
-  of its 8 KiB free through the boot with the scans, whose records
+  of the 8,704 B it then had free through the boot with the scans, whose records
   esp-idf-svc's `scan` keeps on the heap. The first boot's connect, right
   after two scans, failed with 202 and the restart joined; one case, not a
   pattern. Checked 2026-12-02: a
@@ -386,10 +390,29 @@ must already survive (spec 00).
   access to the flash chip" can alter, erase or add pairs. Checked
   2026-12-02: ESP-IDF v5.5.2 `components/nvs_flash/include/nvs.h:61`,
   `docs/en/api-reference/storage/nvs_flash.rst`.
-- The main task's stack is 8 KiB (`CONFIG_ESP_MAIN_TASK_STACK_SIZE`), and
-  it already writes the restart count to NVS before each restart, which the
-  board recorded (spec 00, Evidence); main owns Wi-Fi. Checked 2026-12-02:
-  `platforms/esp32p4/sdkconfig.defaults`; `platforms/esp32p4/src/main.rs`.
+- The main task already writes the restart count to NVS before each restart,
+  which the board recorded (spec 00, Evidence); main owns Wi-Fi. Checked
+  2026-12-02: `platforms/esp32p4/src/main.rs`.
+- `setup::scan`'s frame was 4,192 B while the scan sorted with
+  `slice::sort_by_key`, whose 4,096 B scratch buffer std built with
+  `optimize_for_size` puts on the stack; sorting by a cached key, the frame is
+  176 B. With it, the deepest chain of direct calls from Rust's `main` was
+  9,248 B; without it, 5,712 B, the chain through marking an updated image
+  valid. `main_task`, `app_main` and C's `main` add 384 B. Calls through
+  `dyn` or a function pointer, a log line's among them, and interrupts'
+  register frames are not counted. ESP-IDF adds 512 B
+  (`TASK_EXTRA_STACK_SIZE`) to `CONFIG_ESP_MAIN_TASK_STACK_SIZE`, so the main
+  task had 8,704 B until 2026-12-23 and has 16,896 B since, about 10 KiB over
+  that chain, for 8 KiB more of internal RAM, whose lowest free was
+  181,636 B (spec 00, Evidence). The UI's thread sorts a scan's answer with
+  the same stable sort, a 4,160 B frame on its 16 KiB stack. Checked
+  2026-12-23: `objdump -d` of the node image before and after; `justfile`
+  (`build_std`); std of the pinned nightly,
+  `core/src/slice/sort/stable/mod.rs` and `alloc/src/slice.rs`
+  (`sort_by_cached_key`); ESP-IDF v5.5.6
+  `components/esp_system/include/esp_task.h`,
+  `components/freertos/FreeRTOS-Kernel/include/freertos/task.h`
+  (`uxTaskGetStackHighWaterMark`, in bytes).
 - `just flash` writes the bootloader, the partition table and the app, the
   app at 0x10000; NVS sits at 0x9000, 0x6000 long, and the recipe passes no
   erase flag. Checked 2026-12-02: `justfile` (`espflash_flash`),

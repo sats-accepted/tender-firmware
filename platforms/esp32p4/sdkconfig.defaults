@@ -1,5 +1,5 @@
-# Rust's main task needs more than ESP-IDF's 3 KiB default
-CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+# Rust's main task needs more than ESP-IDF's 3 KiB default (spec 02, Evidence)
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # The board's P4 is v1.3; a v3 image does not boot on it
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
