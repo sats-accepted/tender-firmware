@@ -1,8 +1,9 @@
-//! Specs 00, 01 and 02: boot restarts, the running node's background-reader coordinator and its
-//! invoice outbox, and when Wi-Fi setup opens.
+//! Specs 00, 01 and 02: boot restarts, the running node's background-reader coordinator, its
+//! invoice outbox and how it follows an invoice, and when Wi-Fi setup opens.
 
 use emlit_wifi::{Credentials, Proof, Setup, Stored};
 
+pub mod follow;
 pub mod node;
 pub mod outbox;
 pub mod pending;

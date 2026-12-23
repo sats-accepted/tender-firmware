@@ -7,9 +7,9 @@ use emlit_wifi::{Credentials, Scan};
 use core::fmt;
 
 use crate::address::{Address, ParseAddressError};
-use crate::amount::{Msat, Sats};
+use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
-use crate::invoice::{INVOICE_MAX, Invoice, QR_PREFIX_MAX};
+use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::model::{Network, Step, Time};
 use crate::text;
 
@@ -104,6 +104,12 @@ pub enum Answer {
     Invoice {
         ticket: Ticket,
         invoice: Result<Invoice, NoInvoice>,
+    },
+    /// How the invoice for `payment_hash`, made for the request that carried `ticket`, ended.
+    Invoiced {
+        ticket: Ticket,
+        payment_hash: PaymentHash,
+        end: Result<Paid, NoPayment>,
     },
     Join(NoJoin),
     Scan(Result<Scan, NoScan>),
@@ -200,6 +206,52 @@ pub enum NoInvoice {
     TooMany,
     #[error("asking for an invoice")]
     Unsent(#[source] Unsent),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Paid {
+    /// What reached the balance, in whole satoshis rounded down.
+    pub received: Sats,
+    pub withheld: Withheld,
+}
+
+impl Paid {
+    /// `received` is what is left once the LSP has kept `withheld`.
+    #[must_use]
+    pub fn new(received: Msat, withheld: Msat) -> Self {
+        Self {
+            received: received.floored(),
+            withheld: withheld.into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Withheld {
+    None,
+    /// Whole satoshis, rounded down.
+    Sats(PositiveSats),
+    UnderOneSat,
+}
+
+impl From<Msat> for Withheld {
+    fn from(withheld: Msat) -> Self {
+        match (withheld, PositiveSats::new(withheld.floored())) {
+            (Msat(0), _) => Self::None,
+            (_, None) => Self::UnderOneSat,
+            (_, Some(sats)) => Self::Sats(sats),
+        }
+    }
+}
+
+/// Why the node stopped following an invoice without a payment.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoPayment {
+    /// None was received by the time Tender ended the invoice.
+    #[error("the invoice expired unpaid")]
+    Expired,
+    #[error("following the invoice: {reason}")]
+    Node { reason: Reason },
 }
 
 /// Why the node's invoice is not one the screen shows.
@@ -307,4 +359,36 @@ pub enum Unsent {
     Closed,
     #[error("{ROOM} already waiting, the most there can be")]
     Full,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn withheld_from_msat_at_0_1_999_1000_1999() {
+        let one = PositiveSats::new(Sats(1)).map(Withheld::Sats);
+        assert_eq!(
+            [0, 1, 999, 1_000, 1_999].map(|msat| Some(Withheld::from(Msat(msat)))),
+            [
+                Some(Withheld::None),
+                Some(Withheld::UnderOneSat),
+                Some(Withheld::UnderOneSat),
+                one,
+                one
+            ]
+        );
+        assert_eq!(PositiveSats::new(Sats(0)), None);
+    }
+
+    #[test]
+    fn a_payment_received_is_floored_and_not_reduced_again() {
+        assert_eq!(
+            Paid::new(Msat(19_800_999), Msat(200_000)),
+            Paid {
+                received: Sats(19_800),
+                withheld: Withheld::from(Msat(200_000)),
+            }
+        );
+    }
 }

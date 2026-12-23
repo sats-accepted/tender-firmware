@@ -11,14 +11,15 @@ use qrcode::{Color, EcLevel, QrCode, Version};
 use crate::address::Address;
 use crate::amount::Sats;
 use crate::amount_entry::Typed;
+use crate::boundary::{Paid, Reason, Withheld};
 use crate::button;
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::invoice::Invoice;
-use crate::layout::{self, Body, LINE, LINE_HEIGHT, RULE, text};
+use crate::layout::{self, Body, LINE, LINE_HEIGHT, RULE, SUBTITLE, figure, text, title};
 use crate::model::{ANSWER_WITHIN, INVOICE_WITHIN, Invoicing, Receive};
 use crate::spinner;
-use crate::style::{BODY_FONT, MUTED, TEXT};
+use crate::style::{BODY_FONT, GOOD, MUTED, TEXT};
 use crate::text::{columns, wrap};
 
 /// A QR code's quiet zone, in modules on each side.
@@ -171,7 +172,8 @@ pub fn draw(receive: &Receive, amount: Option<Typed>, body: Body, frame: &mut Fr
     }
 }
 
-/// The invoice screen: the invoice's code and its rows, the wait for it, or why there is none.
+/// The invoice screen: the invoice's code and its rows, the wait for it, why there is none, or how
+/// it ended.
 pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
     match invoicing {
         Invoicing::Asking { spinner, .. } => {
@@ -180,7 +182,20 @@ pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
             let below = square.top_left.y + square.size.height.cast_signed();
             body.paragraph("Asking the node for an invoice", MUTED, below + GAP, frame);
         }
+        Invoicing::Expired => {
+            body.failure(
+                "Invoice expired",
+                "No payment was received, and it is no longer watched.",
+                frame,
+            );
+        }
         Invoicing::Failed { error } => body.failure("No invoice", &chain(error), frame),
+        Invoicing::Lapsed { .. } => body.failure(
+            "Invoice expired",
+            "A payment already on its way may still arrive, and shows here if it does.",
+            frame,
+        ),
+        Invoicing::Received(paid) => received(paid, body, frame),
         Invoicing::Shown { invoice, .. } => match fitted_invoice(invoice) {
             Err(error) => body.failure("No invoice", &chain(&error), frame),
             Ok((code, scale)) => {
@@ -197,6 +212,30 @@ pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
             &format!("no answer from the node in {} s", INVOICE_WITHIN.as_secs()),
             frame,
         ),
+        Invoicing::Unwatched { reason } => {
+            body.failure("No longer watched", &unwatched(reason), frame);
+        }
+    }
+}
+
+fn unwatched(reason: &Reason) -> String {
+    format!("A payment to the invoice still reaches the balance. Cause: {reason}")
+}
+
+fn received(paid: &Paid, body: Body, frame: &mut Frame) {
+    title("Received", GOOD, frame);
+    let font = figure(&paid.received.to_string(), TEXT, SUBTITLE, frame);
+    if let Some(kept) = kept_row(paid.withheld) {
+        let below = SUBTITLE + font.character_size.height.cast_signed() + GAP;
+        body.paragraph(&kept, MUTED, below, frame);
+    }
+}
+
+fn kept_row(withheld: Withheld) -> Option<String> {
+    match withheld {
+        Withheld::None => None,
+        Withheld::Sats(sats) => Some(format!("the LSP kept {}", Sats::from(sats))),
+        Withheld::UnderOneSat => Some("the LSP kept <1 sat".to_owned()),
     }
 }
 
@@ -327,6 +366,8 @@ mod tests {
     use crate::boundary::NoInvoice;
     use crate::invoice::{INVOICE_MAX, InvoiceText, PaymentHash};
     use crate::model::{Network, Time};
+    use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS};
+    use crate::text::fitting;
 
     const P2WPKH: &str = "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg";
 
@@ -606,6 +647,49 @@ mod tests {
             PaymentHash([0; 32]),
             Network::Mutinynet,
         )
+    }
+
+    #[test]
+    fn withheld_below_the_quote_reads_what_was_withheld() -> Result<(), Box<dyn Error>> {
+        let quoted = crate::fake::made(
+            typed(20_000).ok_or("untypable")?,
+            crate::fake::Route::Jit,
+            Time(core::time::Duration::ZERO),
+        )?;
+        assert_eq!(quoted.at_least(), Some(Sats(19_800)), "up to 200 sat");
+        let rows = [150_999, 1_000, 999, 1, 0].map(|withheld| {
+            let paid = Paid::new(Msat(20_000_000 - withheld), Msat(withheld));
+            kept_row(paid.withheld)
+        });
+        assert_eq!(
+            rows.each_ref().map(Option::as_deref),
+            [
+                Some("the LSP kept 150 sat"),
+                Some("the LSP kept 1 sat"),
+                Some("the LSP kept <1 sat"),
+                Some("the LSP kept <1 sat"),
+                None
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_received_amount_fits_its_row() {
+        let most = Paid::new(Msat(u64::MAX), Msat(u64::MAX));
+        assert_eq!(most.received, Sats(18_446_744_073_709_551));
+        let figure = most.received.to_string();
+        let font = fitting(&figure, LINE, &FIGURE_FONTS, FIGURE_FALLBACK);
+        assert!(figure.len() <= columns(font, LINE), "{figure}");
+        assert_eq!(kept_row(most.withheld).map(|row| lines(&row)), Some(2));
+    }
+
+    #[test]
+    fn the_longest_reason_an_invoice_is_unwatched_for_is_drawn_whole() {
+        let reason = Reason::from("m".repeat(400));
+        let text = unwatched(&reason);
+        assert!(lines(&text) <= layout::rows(SUBTITLE, button::ABOVE));
+        assert!(text.ends_with(reason.as_ref()));
     }
 
     #[test]

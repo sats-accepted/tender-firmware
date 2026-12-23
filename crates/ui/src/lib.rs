@@ -30,12 +30,12 @@ mod update;
 mod updater;
 
 pub use address::{Address, ParseAddressError};
-pub use amount::{Msat, Sats};
+pub use amount::{Msat, PositiveSats, Sats};
 pub use amount_entry::{Typed, Untypable};
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoAddress, NoCreate,
-    NoInvoice, NoJoin, NoScan, NoStore, REASON_MAX, ROOM, Readings, Reason, Report, Request,
-    Ticket, Unsent,
+    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, Paid, REASON_MAX, ROOM, Readings, Reason,
+    Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use causes::chain;

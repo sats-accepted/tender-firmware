@@ -370,6 +370,7 @@ impl Setup {
             | Answer::Create(_)
             | Answer::Import(_)
             | Answer::Invoice { .. }
+            | Answer::Invoiced { .. }
             | Answer::Setup(_) => self,
         }
     }

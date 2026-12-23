@@ -7,9 +7,11 @@ use bech32::{Hrp, hrp};
 
 use crate::address::Address;
 use crate::amount_entry::{self, Typed};
-use crate::boundary::{Answer, Halt, NoAddress, NoInvoice, Readings, Report, Request, Ticket};
+use crate::boundary::{
+    Answer, Halt, NoAddress, NoInvoice, NoPayment, Paid, Readings, Reason, Report, Request, Ticket,
+};
 use crate::button::Button;
-use crate::invoice::Invoice;
+use crate::invoice::{Invoice, PaymentHash};
 use crate::seed::{Backup, Seed};
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
@@ -108,7 +110,8 @@ impl Model {
 
     /// The model once the backer answers at `now`: an address shown if the receive screen is
     /// waiting for it, else kept for its next visit; an invoice's shown where its ticket waits,
-    /// until [`INVOICE_WITHIN`] after the request; setup's and seed setup's where they wait, until
+    /// until [`INVOICE_WITHIN`] after the request, and how it ended where it shows or has lapsed;
+    /// setup's and seed setup's where they wait, until
     /// [`ANSWER_WITHIN`]. Any other answer changes nothing, but a seed or a refusal to create still
     /// shows after the give-up (spec 03, Generating).
     #[must_use]
@@ -165,8 +168,8 @@ impl Model {
     }
 
     /// The model at `now`: the sync age in whole minutes then, a waiting screen's spinner on its
-    /// step then, and an address request unanswered for [`ANSWER_WITHIN`], or an invoice request
-    /// for [`INVOICE_WITHIN`], given up on.
+    /// step then, an invoice's code hidden from its stated expiry, and an address request
+    /// unanswered for [`ANSWER_WITHIN`], or an invoice request for [`INVOICE_WITHIN`], given up on.
     #[must_use]
     pub fn ticked(self, now: Time) -> Self {
         let phase = match self.phase {
@@ -408,7 +411,8 @@ impl Screen {
 
     /// The screen once an address request is answered at `now`: shown if the receive screen
     /// waits for it then, kept if the status, amount, invoice or setup screen does. An invoice
-    /// answer is shown only by the invoice screen waiting for its ticket then.
+    /// answer is shown only by the invoice screen waiting for its ticket then, and an invoice's end
+    /// only by the screen of that ticket and payment hash.
     fn answered(self, answer: Answer, now: Time) -> Self {
         match (answer, self) {
             (
@@ -427,6 +431,17 @@ impl Screen {
                     |error| Invoicing::Failed { error },
                     |invoice| Invoicing::Shown { ticket, invoice },
                 ),
+                kept,
+            },
+            (
+                Answer::Invoiced {
+                    ticket,
+                    payment_hash,
+                    end,
+                },
+                Self::Invoice { invoicing, kept },
+            ) if invoicing.followed() == Some((ticket, payment_hash)) => Self::Invoice {
+                invoicing: end.into(),
                 kept,
             },
             (
@@ -661,7 +676,8 @@ fn invoice_waiting(since: Time, now: Time) -> bool {
     now.0.saturating_sub(since.0) < INVOICE_WITHIN
 }
 
-/// The invoice the node made for the invoice screen, the wait for it, or why it did not.
+/// The invoice the node made for the invoice screen, the wait for it, or why it did not, and how
+/// the invoice ended.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Invoicing {
     /// Waiting for the answer to the request that took `ticket` at `since`.
@@ -670,19 +686,49 @@ pub enum Invoicing {
         since: Time,
         spinner: Spinner,
     },
+    /// The node stopped following the invoice with no payment received.
+    Expired,
     Failed {
         error: NoInvoice,
     },
+    /// The invoice's stated expiry has passed, but a payment to it may still arrive.
+    Lapsed {
+        ticket: Ticket,
+        payment_hash: PaymentHash,
+    },
+    Received(Paid),
     Shown {
         ticket: Ticket,
         invoice: Invoice,
     },
     /// The node gave no answer within [`INVOICE_WITHIN`].
     Unanswered,
+    /// The node no longer follows the invoice, for `reason`.
+    Unwatched {
+        reason: Reason,
+    },
 }
 
 impl Invoicing {
-    /// The screen at `now`: a wait on its spinner's step then, or given up on.
+    /// The ticket and payment hash of the invoice whose end the screen still waits for.
+    const fn followed(&self) -> Option<(Ticket, PaymentHash)> {
+        match self {
+            Self::Asking { .. }
+            | Self::Expired
+            | Self::Failed { .. }
+            | Self::Received(_)
+            | Self::Unanswered
+            | Self::Unwatched { .. } => None,
+            Self::Lapsed {
+                ticket,
+                payment_hash,
+            } => Some((*ticket, *payment_hash)),
+            Self::Shown { ticket, invoice } => Some((*ticket, invoice.payment_hash())),
+        }
+    }
+
+    /// The screen at `now`: a wait on its spinner's step then, or given up on, and an invoice
+    /// lapsed from its stated expiry.
     fn ticked(self, now: Time) -> Self {
         match self {
             Self::Asking { ticket, since, .. } if invoice_waiting(since, now) => Self::Asking {
@@ -691,7 +737,27 @@ impl Invoicing {
                 spinner: Spinner::at(now),
             },
             Self::Asking { .. } => Self::Unanswered,
-            Self::Failed { .. } | Self::Shown { .. } | Self::Unanswered => self,
+            Self::Shown { ticket, invoice } if now >= invoice.expires() => Self::Lapsed {
+                ticket,
+                payment_hash: invoice.payment_hash(),
+            },
+            Self::Expired
+            | Self::Failed { .. }
+            | Self::Lapsed { .. }
+            | Self::Received(_)
+            | Self::Shown { .. }
+            | Self::Unanswered
+            | Self::Unwatched { .. } => self,
+        }
+    }
+}
+
+impl From<Result<Paid, NoPayment>> for Invoicing {
+    fn from(end: Result<Paid, NoPayment>) -> Self {
+        match end {
+            Err(NoPayment::Expired) => Self::Expired,
+            Err(NoPayment::Node { reason }) => Self::Unwatched { reason },
+            Ok(paid) => Self::Received(paid),
         }
     }
 }
@@ -758,7 +824,7 @@ impl fmt::Display for Synced {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::amount::Sats;
+    use crate::amount::{Msat, Sats};
     use crate::boundary::NoJoin;
     use crate::button::Bar;
     use crate::keyboard::Key;
@@ -1734,6 +1800,149 @@ mod tests {
         assert_eq!(invoicing(&answered), Some(&shown(Ticket(0), 20_000)));
     }
 
+    fn paid() -> Paid {
+        Paid::new(Msat(19_800_000), Msat(200_000))
+    }
+
+    fn ended(ticket: Ticket, payment_hash: PaymentHash, end: Result<Paid, NoPayment>) -> Answer {
+        Answer::Invoiced {
+            ticket,
+            payment_hash,
+            end,
+        }
+    }
+
+    /// The invoice screen showing ticket 0's invoice, its payment hash and its stated expiry.
+    fn showing() -> (Model, PaymentHash, Time) {
+        let (asked, _) = ask(status(), "20000", NOW);
+        let invoice = invoice(20_000);
+        let shown = asked.answered(invoiced(Ticket(0), 20_000), NOW);
+        (shown, invoice.payment_hash(), invoice.expires())
+    }
+
+    const WRONG: PaymentHash = PaymentHash([0; 32]);
+
+    #[test]
+    fn received_shows_only_for_the_shown_ticket_and_hash() {
+        let (shown, hash, _) = showing();
+        let received = shown
+            .clone()
+            .answered(ended(Ticket(0), hash, Ok(paid())), NOW);
+        assert_eq!(invoicing(&received), Some(&Invoicing::Received(paid())));
+        for (ticket, hash) in [(Ticket(1), hash), (Ticket(0), WRONG), (Ticket(1), WRONG)] {
+            let end = ended(ticket, hash, Ok(paid()));
+            assert_eq!(shown.clone().answered(end, NOW), shown);
+        }
+        let (asking, _) = ask(status(), "20000", NOW);
+        let unanswered = asking.clone().ticked(Time(NOW.0 + INVOICE_WITHIN));
+        for model in [asking, unanswered, status()] {
+            let end = ended(Ticket(0), hash, Ok(paid()));
+            assert_eq!(model.clone().answered(end, NOW), model);
+        }
+    }
+
+    #[test]
+    fn the_code_hides_at_the_stated_expiry_and_a_late_paid_still_shows() {
+        let (shown, hash, expires) = showing();
+        let before = Time(expires.0.saturating_sub(Duration::from_nanos(1)));
+        assert_eq!(invoicing(&shown.clone().ticked(before)), invoicing(&shown));
+        let lapsed = shown.ticked(expires);
+        assert_eq!(
+            invoicing(&lapsed),
+            Some(&Invoicing::Lapsed {
+                ticket: Ticket(0),
+                payment_hash: hash
+            })
+        );
+        assert_eq!(
+            invoicing(&lapsed.clone().ticked(NOW)),
+            invoicing(&lapsed),
+            "a clock set back does not show the code again"
+        );
+        let late = lapsed.answered(ended(Ticket(0), hash, Ok(paid())), expires);
+        assert_eq!(invoicing(&late), Some(&Invoicing::Received(paid())));
+    }
+
+    #[test]
+    fn lapsed_waits_past_four_hours_for_paid_or_expired() {
+        let (shown, hash, expires) = showing();
+        let days = Time(expires.0 + Duration::from_hours(48));
+        let lapsed = [Duration::from_hours(4), Duration::from_hours(5)]
+            .into_iter()
+            .fold(shown.ticked(expires), |model, after| {
+                model.ticked(Time(expires.0 + after))
+            })
+            .ticked(days);
+        assert!(matches!(invoicing(&lapsed), Some(Invoicing::Lapsed { .. })));
+        let end = |end| {
+            let ended = lapsed.clone().answered(ended(Ticket(0), hash, end), days);
+            invoicing(&ended).cloned()
+        };
+        assert_eq!(end(Ok(paid())), Some(Invoicing::Received(paid())));
+        assert_eq!(end(Err(NoPayment::Expired)), Some(Invoicing::Expired));
+    }
+
+    #[test]
+    fn every_end_from_shown_and_lapsed_has_its_state() {
+        let (shown, hash, expires) = showing();
+        let lapsed = shown.clone().ticked(expires);
+        let reason = Reason::from("offline");
+        let ends = [
+            (Ok(paid()), Invoicing::Received(paid())),
+            (Err(NoPayment::Expired), Invoicing::Expired),
+            (
+                Err(NoPayment::Node {
+                    reason: reason.clone(),
+                }),
+                Invoicing::Unwatched { reason },
+            ),
+        ];
+        for model in [shown, lapsed] {
+            for (end, state) in &ends {
+                let after = model
+                    .clone()
+                    .answered(ended(Ticket(0), hash, end.clone()), expires);
+                assert_eq!(invoicing(&after), Some(state), "from {model:?}");
+                let later = after.clone().ticked(Time(expires.0 + INVOICE_WITHIN));
+                assert_eq!(invoicing(&later), Some(state), "it stays");
+                let again = ended(Ticket(0), hash, Ok(paid()));
+                assert_eq!(after.clone().answered(again, expires), after, "it is final");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_hash_paid_after_lapse_is_dropped() {
+        let (shown, hash, expires) = showing();
+        let lapsed = shown.ticked(expires);
+        for (ticket, hash) in [(Ticket(0), WRONG), (Ticket(1), hash)] {
+            let end = ended(ticket, hash, Ok(paid()));
+            assert_eq!(lapsed.clone().answered(end, expires), lapsed);
+        }
+    }
+
+    #[test]
+    fn back_after_lapse_drops_the_late_paid() {
+        let (shown, hash, expires) = showing();
+        let (back, _) = shown.ticked(expires).tapped(Button::Back, expires);
+        assert!(matches!(
+            back.phase,
+            Phase::Running {
+                screen: Screen::Status(_),
+                ..
+            }
+        ));
+        let end = || ended(Ticket(0), hash, Ok(paid()));
+        assert_eq!(back.clone().answered(end(), expires), back);
+        let (next, _) = ask(back, "20000", expires);
+        let next = next.answered(invoiced(Ticket(1), 20_000), NOW);
+        assert_eq!(
+            next.clone().answered(end(), NOW),
+            next,
+            "the same hash under an older ticket"
+        );
+    }
+
     #[test]
     fn invoice_screens_are_shown_the_same_only_when_drawn_the_same() {
         let jit = sample("invoice-jit").unwrap();
@@ -1773,6 +1982,19 @@ mod tests {
         .iter()
         .filter_map(|name| sample(name))
         .for_each(|other| assert!(!jit.same_shown(&other)));
+        let ends: Vec<_> = samples()
+            .into_iter()
+            .filter(|sample| sample.name.starts_with("invoice-"))
+            .map(|sample| (sample.name, rendered(&sample.model), sample.model))
+            .collect();
+        assert_eq!(ends.len(), 11);
+        for (name, frame, model) in &ends {
+            for (other, other_frame, other_model) in &ends {
+                let same = name == other;
+                assert_eq!(model.same_shown(other_model), same, "{name} and {other}");
+                assert_eq!(frame == other_frame, same, "{name} and {other} drawn");
+            }
+        }
         let asking = sample("invoice-asking").unwrap();
         let stepped = asking.clone().ticked(Time(NOW.0 + STEP));
         assert!(!asking.same_shown(&stepped));

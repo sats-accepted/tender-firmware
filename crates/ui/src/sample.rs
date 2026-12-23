@@ -6,16 +6,17 @@ use emlit_seed::Entropy;
 use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
 
 use crate::address::Address;
-use crate::amount::Sats;
+use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use emlit_seed::words::Letter;
 
 use crate::boundary::{
-    Answer, Filled, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Readings, Report,
-    Ticket,
+    Answer, Filled, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Paid, Readings,
+    Report, Ticket,
 };
 use crate::button::Button;
-use crate::fake::{Route, made};
+use crate::fake::{Route, made, paid};
+use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time,
@@ -84,8 +85,8 @@ pub fn samples() -> Vec<Sample> {
     };
     let found = || Found::from(access_points());
 
-    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 52]` is never built on the stack.
-    let mut list = Vec::with_capacity(52);
+    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 58]` is never built on the stack.
+    let mut list = Vec::with_capacity(58);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -195,6 +196,35 @@ pub fn samples() -> Vec<Sample> {
         "invoice-too-many",
         invoice(Invoicing::Failed {
             error: NoInvoice::TooMany,
+        }),
+    );
+    let received = |route| {
+        Typed::try_from(Sats(20_000)).map_or(Invoicing::Unanswered, |amount| {
+            Invoicing::Received(paid(amount, route))
+        })
+    };
+    push("invoice-received", invoice(received(Route::Jit)));
+    push(
+        "invoice-received-under-1-sat",
+        invoice(Invoicing::Received(Paid::new(Msat(49_500), Msat(500)))),
+    );
+    push(
+        "invoice-received-channel",
+        invoice(received(Route::Channel)),
+    );
+    push(
+        "invoice-lapsed",
+        invoice(Invoicing::Lapsed {
+            ticket: Ticket::default(),
+            payment_hash: PaymentHash([0x5a; 32]),
+        }),
+    );
+    push("invoice-expired", invoice(Invoicing::Expired));
+    push(
+        "invoice-unwatched",
+        invoice(Invoicing::Unwatched {
+            reason: "reading the invoice's record in the node's KV store: the request timed out"
+                .into(),
         }),
     );
     push("setup-networks", setup(Networks::Found(found())));

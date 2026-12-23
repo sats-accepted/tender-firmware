@@ -10,7 +10,9 @@ use emlit_seed::words::Count;
 
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
-use crate::boundary::{Answer, Halt, NoAddress, NoInvoice, Readings, Report, Request, Ticket};
+use crate::boundary::{
+    Answer, Halt, NoAddress, NoInvoice, Paid, Readings, Report, Request, Ticket,
+};
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
 use crate::sample;
@@ -54,6 +56,9 @@ const BUILD_FAILED: &str =
 const PERSIST_FAILED: &str = "Failed to persist data.";
 /// Making and recording an invoice with VSS up: not measured on the board.
 const INVOICED: Duration = Duration::from_secs(4);
+/// From an invoice's answer to its payment, long enough to see its code (spec 01, the iteration
+/// loop).
+const INVOICE_PAID: Duration = Duration::from_secs(10);
 /// The fake LSP's fee, in millionths of the amount: not any LSP's terms.
 const FEE_PPM: u64 = 10_000;
 /// Characters of a JIT invoice from ldk-node but its amount's: `lntbs` and the separator, the
@@ -83,13 +88,26 @@ fn prefix_amount(sats: u64) -> String {
     }
 }
 
+fn lsp_fee(amount: Typed, route: Route) -> Msat {
+    match route {
+        Route::Channel => Msat(0),
+        Route::Jit => Msat(Msat::from(amount).0 * FEE_PPM / 1_000_000),
+    }
+}
+
+pub(crate) fn paid(amount: Typed, route: Route) -> Paid {
+    let withheld = lsp_fee(amount, route);
+    let received = Msat(Msat::from(amount).0.saturating_sub(withheld.0));
+    Paid::new(received, withheld)
+}
+
 /// A synthetic invoice for `amount`, of the length ldk-node's would have on `route`, made at
 /// `now` with Tender's stated expiry: bech32's characters, but no invoice anyone can pay.
 pub(crate) fn made(amount: Typed, route: Route, now: Time) -> Result<Invoice, NoInvoice> {
     let sats = Sats::from(amount).0;
-    let (length, lsp_fee) = match route {
-        Route::Channel => (CHANNEL, Msat(0)),
-        Route::Jit => (JIT, Msat(Msat::from(amount).0 * FEE_PPM / 1_000_000)),
+    let length = match route {
+        Route::Channel => CHANNEL,
+        Route::Jit => JIT,
     };
     let head = format!("lntbs{}1", prefix_amount(sats));
     let data = BECH32
@@ -106,7 +124,7 @@ pub(crate) fn made(amount: Typed, route: Route, now: Time) -> Result<Invoice, No
         },
         Some(Msat::from(amount)),
         amount,
-        lsp_fee,
+        lsp_fee(amount, route),
         Time(now.0 + Duration::from_secs(3_600)),
         PaymentHash([0x5a; 32]),
         Network::Mutinynet,
@@ -191,6 +209,15 @@ pub const fn same(a: &str, b: &str) -> bool {
     true
 }
 
+/// An invoice the fake pays [`INVOICE_PAID`] after it answered with it at `shown`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Paying {
+    paid: Paid,
+    payment_hash: PaymentHash,
+    shown: Duration,
+    ticket: Ticket,
+}
+
 /// The fake node, as of its last request. Its times are since this run of the image started,
 /// `origin` after the first.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -211,6 +238,8 @@ pub struct Fake {
     pending: Option<Duration>,
     /// When the invoice request being made came, its ticket and its amount.
     invoicing: Option<(Duration, Ticket, Typed)>,
+    /// The invoice last answered with, still unpaid.
+    paying: Option<Paying>,
     /// The ticket of a request that came while one was being made, to answer as busy.
     busy: Option<Ticket>,
     scenario: Scenario,
@@ -229,6 +258,7 @@ impl Fake {
             handed: None,
             invoicing: None,
             origin: Duration::ZERO,
+            paying: None,
             pending: None,
             restart: None,
             scenario,
@@ -337,11 +367,6 @@ impl Fake {
             .invoicing
             .filter(|&(asked, _, _)| elapsed >= asked + self.invoicing_takes())
         {
-            let fake = Self {
-                invoicing: None,
-                ..self
-            };
-            let report = fake.report(elapsed);
             let now = Time(self.boot.0 + asked + self.invoicing_takes());
             let invoice = match self.scenario {
                 Scenario::AddressFails => Err(NoInvoice::Node {
@@ -351,7 +376,24 @@ impl Fake {
                     made(amount, Route::Jit, now)
                 }
             };
+            let fake = Self {
+                invoicing: None,
+                paying: invoice.as_ref().ok().map(|invoice| Paying {
+                    paid: paid(amount, Route::Jit),
+                    payment_hash: invoice.payment_hash(),
+                    shown: elapsed,
+                    ticket,
+                }),
+                ..self
+            };
+            let report = fake.report(elapsed);
             return (fake, report, Some(Answer::Invoice { ticket, invoice }));
+        }
+        if let Some(paying) = self
+            .paying
+            .filter(|paying| elapsed >= paying.shown + INVOICE_PAID)
+        {
+            return self.pays(paying, elapsed);
         }
         if self.scanning.is_some_and(|asked| elapsed >= asked + SCAN) {
             let fake = Self {
@@ -383,6 +425,20 @@ impl Fake {
         };
         let report = fake.report(elapsed);
         (fake, report, answer)
+    }
+
+    fn pays(self, paying: Paying, elapsed: Duration) -> (Self, Report, Option<Answer>) {
+        let fake = Self {
+            paying: None,
+            ..self
+        };
+        let report = fake.report(elapsed);
+        let answer = Answer::Invoiced {
+            ticket: paying.ticket,
+            payment_hash: paying.payment_hash,
+            end: Ok(paying.paid),
+        };
+        (fake, report, Some(answer))
     }
 
     /// How long an invoice request takes.
@@ -608,7 +664,35 @@ mod tests {
             invoice.expires(),
             Time(BOOT.0 + asked + INVOICED + Duration::from_secs(3_600))
         );
-        assert_eq!(fake.at(ms(60_000)).2, None);
+        assert_eq!(fake.at(asked + INVOICED + ms(1)).2, None);
+    }
+
+    #[test]
+    fn the_fake_pays_its_invoice_10_s_after_showing_it() {
+        let asked = ms(40_000);
+        let fake = Fake::new(Scenario::Boot, BOOT).asked(&invoice_request(7), asked);
+        let shown = asked + INVOICED + ms(900);
+        let (fake, _, answer) = fake.at(shown);
+        let Some(Answer::Invoice {
+            invoice: Ok(invoice),
+            ..
+        }) = answer
+        else {
+            panic!("no invoice: {answer:?}");
+        };
+        let due = shown + Duration::from_secs(10);
+        let (fake, _, early) = fake.at(just_before(due));
+        assert_eq!(early, None);
+        let (fake, _, answer) = fake.at(due);
+        assert_eq!(
+            answer,
+            Some(Answer::Invoiced {
+                ticket: Ticket(7),
+                payment_hash: invoice.payment_hash(),
+                end: Ok(Paid::new(Msat(19_800_000), Msat(200_000))),
+            })
+        );
+        assert_eq!(fake.at(due + Duration::from_hours(1)).2, None, "paid once");
     }
 
     #[test]

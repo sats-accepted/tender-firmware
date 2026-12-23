@@ -385,7 +385,10 @@ Tender's two writes lands, the open record is left without its invoice and Tende
 removes it at its next start. No invoice is shown on the screen once the
 node halts, though ldk-node logs each it makes on the board's console
 (spec 01). The node then stops every task holding
-the wallet, stops the wallet (`Wallet::stop`), and drops its runtime,
+the wallet, the one following an invoice included, and waits for each to end,
+as `Wallet::stop` needs the wallet to itself. A lookup Tender detached from
+one may still run, but it polls no timer of the node's runtime (Evidence).
+The node then stops the wallet (`Wallet::stop`), and drops its runtime,
 unless the node fail-stopped (above) or abandoned an invoice. The half
 of an abandoned invoice that Tender detached keeps running on the
 runtime, so the runtime stays in memory with its threads until the next
@@ -398,10 +401,10 @@ that is left running and logged. Stopping the tasks and the wallet can wait
 for a blocking thread: Tender acknowledges each event with ldk-node's
 synchronous `event_handled`, whose `block_on` hands the node's one worker
 to a blocking thread, and `Wallet::stop` runs ldk-node's stop on one
-(Evidence). While lookups hold all four, the hand-off and the stop queue
+(Evidence). While lookups hold all 20, the hand-off and the stop queue
 behind them in order, behind lookups queued earlier too, which a dropped
 request does not take off the queue. The wait then lasts until
-`event_handled` returns or enough threads free, each lookup within
+`event_handled` returns or enough threads free, each host name's lookup within
 lwIP's give-up (below; inferred). From the halt to the node stopped takes
 at most 70 s beyond `Wallet::stop` and that wait. `Wallet::stop` is not
 bounded: Tender first lets its event loop finish the event it is on, VSS
@@ -477,15 +480,30 @@ code, not yet run on the board). A response that takes longer than 10 s to
 arrive, a long script history on a slow link among them, fails however honest
 the server. Both clients run as tasks on the node's tokio runtime, so a
 timeout drops its request, connection and all, with one exception: a host
-name's lookup runs on one of tokio's four blocking threads, and a dropped
+name's lookup runs on one of tokio's 20 blocking threads, and a dropped
 request leaves it running until it returns, bounded by no timeout of the
 client's: lwIP's resolver gives a lookup up after four tries a server,
 about 7 s a server, over at most three servers, and twice that for a
 server that answers the IPv4 query with an error and the IPv6 one not at
 all (Evidence; computed from the code, not yet run on the board).
-Lookups stuck that way can fill the pool, and a `block_on` on the node's worker then
-waits behind them, stalling the node (Evidence; inferred from the code, not
-measured). A failed request's error keeps at most 512 B of the response's
+A `block_on` on the node's worker hands the worker's other tasks to a blocking
+thread, so a full pool stalls the node. lwIP runs at most four host names'
+lookups at once and fails a fifth. Lookups of an invoice's payment hold threads
+too: a follower the node stops for a newer invoice can leave one behind,
+waiting for a lock that ldk-node's handler of a claimed payment holds while a
+store write is retried. In a pool of four, four of them would leave no thread
+for the handler to go on in once VSS answers, with the worker held by Tender's
+`event_handled`, which waits for another of the handler's locks. That stall
+would last until a reset, and one that outlasts the payment's HTLC can lose the
+payment: LDK has stored its preimage by then, but the LSP may not have been
+given it. So the pool has a thread for each of the 16 invoices a boot can make,
+as a follower leaves at most one lookup behind, and four more for the rest of
+the node's blocking work. Invoice lookups alone cannot fill it. Together with
+four host names' lookups stuck as above they can, and the node then stalls
+until one of those four ends (Evidence; the bound was seen to hold on the host,
+the rest is inferred from the code). If ESP-IDF cannot start a thread, for want
+of memory, tokio panics and the board resets. A failed
+request's error keeps at most 512 B of the response's
 body, which ldk-node logs for the on-chain wallet's client. Once the node
 runs, a sync or fee update that fails is logged and runs again at its next
 interval: 30 s for the Lightning wallet, 80 s on-chain, 10 minutes for fees.
@@ -1461,7 +1479,7 @@ rejoined without a restart.
   `Runtime::block_on`, which is `block_in_place`, and logs its failure.
   `block_in_place` hands the worker's core to a new blocking thread, and
   the blocking pool holds at most `max_blocking_threads` plus the workers,
-  5 for emlit, queuing work past that first in, first out. Tender's
+  21 for emlit, queuing work past that first in, first out. Tender's
   `Wallet::stop` runs ldk-node's stop with `spawn_blocking`. A dropped
   `tokio::net::lookup_host` drops its `JoinHandle`, which leaves its
   closure queued or running. Checked 2026-12-22: ldk-node 1567da0
@@ -1470,6 +1488,49 @@ rejoined without a restart.
   `src/runtime/builder.rs:2195`, `src/runtime/blocking/pool.rs:119`,
   `:471-474`, `:624`, `:657`, `src/net/addr.rs:182`; Tender 7fdd484
   `crates/node/src/lib.rs:766-768`.
+- Tender's `Wallet::invoice`, which `follow_invoice` calls, looks a payment up
+  with `spawn_blocking`, holding the node and not the wallet. The lookup takes
+  ldk-node's claim lock, reads the store and removes a stale index entry;
+  `VssStore` runs each read and each awaited removal on a runtime of its own,
+  so the lookup polls no timer of the node's. One claim lock serves all payment
+  hashes, and ldk-node's `PaymentClaimed` handler holds it and the event
+  queue's `operation_lock`, which `event_handled` takes too, while it writes to
+  the store. `follow_invoice` reads one at a time, and a retry follows a read
+  that has returned, so an aborted follower leaves one lookup at most. The pool
+  starts a thread only when none is idle and ends one idle for 10 s; one the OS
+  refuses panics unless the error is `WouldBlock`, and ESP-IDF's
+  `pthread_create` answers `ENOMEM`. A thread takes its 256 KiB stack from
+  PSRAM, 4 MiB for 16 more, of which at least 21 MB stayed free in the runs on
+  mutinynet's graph here, and from internal RAM a 340 B task control block and
+  two small pthread records. `shutdown_timeout` waits once for all of them, not
+  for each. On the host, with one worker, the two locks held across a store
+  write, and the event loop waiting for one in `block_in_place`, the handler
+  went on in 10 runs of 10 with 3 lookups in a pool of 4 and with 16 and 19 in
+  a pool of 20, and in none with 4 in 4 or 20 in 20. tokio guarantees "that the
+  destructor of the spawned task has finished before task completion is
+  observed". On the host, `Arc::try_unwrap` succeeded 200 times in 200 after an
+  aborted task was awaited, whether it slept, waited, ran or had finished, and
+  never without the await unless the task had finished. Checked 2026-12-23:
+  Tender 2ffcbb1 `crates/node/src/lib.rs:826-832`,
+  `crates/node/src/invoices.rs` (`Wallet::invoice`, `state_of`),
+  `crates/node/src/wait.rs:821-852`; ldk-node 5bad9b7
+  `src/payment/inbound_hash_index.rs` (`lookup_with_pending_check`,
+  `remove_locked`), `src/io/vss_store.rs` (`KVStore::read`, `remove`),
+  `src/event.rs:878`, `:910-926`, `:980-981`, `:2358`, `:2499-2541`; tokio
+  1.54.1 `src/runtime/task/join.rs:25-27`, `src/runtime/blocking/pool.rs:231`,
+  `:314-339`, `:463-505`, `:752-754`, run with one worker; ESP-IDF v5.5.6
+  `components/pthread/pthread.c:396-404`,
+  `components/freertos/esp_additions/idf_additions.c:31-50`; the TCB's size
+  from the image's debug info.
+- LDK's background processor awaits the event handler before it next calls
+  `PeerManager::process_events`, and makes `PaymentClaimed` once the monitor
+  update that stores the preimage is complete. lwIP's DNS table has four
+  entries, and a lookup that finds none free fails with `ERR_MEM`. Checked
+  2026-12-23: rust-lightning b050555cf
+  `lightning-background-processor/src/lib.rs:1034`, `:1051`,
+  `lightning/src/ln/channelmanager.rs` (`MonitorUpdateCompletionAction`);
+  ESP-IDF v5.5.6 `components/lwip/lwip/src/core/dns.c:1525-1614`,
+  `components/lwip/lwip/src/include/lwip/opt.h:1148`.
 - Shutting a tokio runtime down drops a task spawned on it at its next
   yield, and leaves a `spawn_blocking` function running until it returns;
   `shutdown_timeout` stops waiting for those at its timeout. It shuts the

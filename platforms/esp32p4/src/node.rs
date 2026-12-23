@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use emlit_boot::follow::{FollowStep, Followed, follow_step};
 use emlit_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
 };
@@ -15,7 +16,8 @@ use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, InvoiceText, Msat, NoAddress, NoInvoice, Report, Ticket, Time, Typed, chain,
+    Answer, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoPayment, Paid, Report,
+    Ticket, Time, Typed, chain,
 };
 
 use esp_idf_svc::io::vfs::MountedEventfs;
@@ -24,11 +26,12 @@ use tender_node::bitcoin::secp256k1;
 use tender_node::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits, EsploraSyncConcurrency,
-    EventsEnded, FailStop, LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare,
-    Mnemonic, Network, NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable,
-    ReceiveError, Settings, SettingsError, SocketAddressParseError, StartError, StatusError,
-    StopError, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet,
-    WalletEvent, WalletStatus, ldk_network, receive_qr,
+    EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LogSink, Lsp,
+    MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
+    NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable, ReceiveError, Settings,
+    SettingsError, SocketAddressParseError, StartError, StatusError, StopError, Subscription,
+    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus,
+    ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -62,7 +65,8 @@ const MAX_TX_PREVOUTS: u32 = 1024 * 1024;
 const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
 
 const WORKERS: usize = 1;
-const BLOCKING_THREADS: usize = 4;
+/// Fewer lets lookups stopped followers leave, one an invoice, fill the pool and stall the node.
+const BLOCKING_THREADS: usize = 4 + INVOICES_PER_BOOT as usize;
 /// LDK's peer handler overflowed 96 KiB handling gossip (spec 00, Evidence).
 const WORKER_STACK: usize = 256 * 1024;
 /// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver needs (spec 00, Evidence).
@@ -364,10 +368,18 @@ struct BalanceReader {
 
 /// Every task on the runtime that holds the wallet or wakes one that does.
 struct WalletTasks {
+    follow: Option<Following>,
     reader: JoinHandle<()>,
     receive: Option<Receiving>,
     slot: Arc<BalanceSlot>,
     waker: JoinHandle<()>,
+}
+
+/// The one invoice followed, made for the request that took `ticket`.
+struct Following {
+    handle: JoinHandle<Result<Paid, NoPayment>>,
+    payment_hash: PaymentHash,
+    ticket: Ticket,
 }
 
 /// The one receive under way, for the request that took `ticket`.
@@ -443,6 +455,7 @@ impl BalanceReader {
             }
         });
         let tasks = WalletTasks {
+            follow: None,
             reader,
             receive: None,
             slot: Arc::clone(&slot),
@@ -524,11 +537,20 @@ fn drain(runtime: &Runtime, receive: Option<Receiving>) -> Drained {
     drained
 }
 
+/// Returns only once the follower has dropped its wallet, which `Wallet::stop` needs unshared.
+fn unfollow(runtime: &Runtime, follow: Option<Following>) {
+    if let Some(Following { handle, .. }) = follow {
+        handle.abort();
+        let _ = runtime.block_on(handle);
+    }
+}
+
 /// Drains the receive, then stops the other tasks and the wallet, in that order (spec 00, Failure
 /// Modes).
 fn stop_wallet(
     runtime: &Runtime,
     WalletTasks {
+        follow,
         reader,
         receive,
         slot,
@@ -537,6 +559,7 @@ fn stop_wallet(
     wallet: Arc<Wallet>,
 ) -> Drained {
     let drained = drain(runtime, receive);
+    unfollow(runtime, follow);
     reader.abort();
     waker.abort();
     let _ = runtime.block_on(reader);
@@ -838,25 +861,29 @@ fn serve_loop(
         if let Some(cause) = fail_stop.get() {
             return running.on_fail_stopped(cause);
         }
-        if tasks
-            .receive
-            .as_ref()
-            .is_some_and(|receiving| receiving.handle.is_finished())
-            && let Some(receiving) = tasks.receive.take()
+        if let Some(following) = tasks
+            .follow
+            .take_if(|following| following.handle.is_finished())
         {
-            let made = flattened(runtime.block_on(receiving.handle));
+            offer(&mut outbox, following.ticket, end(runtime, following));
+        }
+        if let Some(Receiving {
+            amount,
+            handle,
+            ticket,
+        }) = tasks
+            .receive
+            .take_if(|receiving| receiving.handle.is_finished())
+        {
+            let made = flattened(runtime.block_on(handle));
             issued = issued.after(&made);
-            let invoice = invoice(made, receiving.amount, receiving.ticket);
-            let answer = Answer::Invoice {
-                ticket: receiving.ticket,
-                invoice,
-            };
-            match outbox.offer(receiving.ticket, answer) {
-                Ok(Offered::Held) => {}
-                Ok(Offered::Superseded) => {
-                    log::info!("receive for ticket {} superseded", receiving.ticket.0);
-                }
-                Err(error) => log::warn!("holding the invoice's answer: {error}"),
+            let payment_hash = made.as_ref().ok().map(|made| made.invoice.payment_hash());
+            let invoice = invoice(made, amount, ticket);
+            let shows = payment_hash.filter(|_| invoice.is_ok());
+            let offered = offer(&mut outbox, ticket, Answer::Invoice { ticket, invoice });
+            if let (Some(payment_hash), Some(Offered::Held)) = (shows, offered) {
+                unfollow(runtime, tasks.follow.take());
+                tasks.follow = Some(follow(runtime, wallet, ticket, payment_hash));
             }
         }
         if let Some(answer) = outbox.head() {
@@ -930,6 +957,22 @@ fn serve_loop(
     }
 }
 
+/// Offers `answer` to the outbox, logging one it does not hold; `None` if it had no room.
+fn offer(outbox: &mut Outbox<Answer>, ticket: Ticket, answer: Answer) -> Option<Offered> {
+    match outbox.offer(ticket, answer) {
+        Err(error) => {
+            log::warn!("holding an invoice's answer: {error}");
+            None
+        }
+        Ok(offered) => {
+            if offered == Offered::Superseded {
+                log::info!("answer for ticket {} superseded", ticket.0);
+            }
+            Some(offered)
+        }
+    }
+}
+
 #[derive(Default)]
 struct NodeStarted(Arc<AtomicBool>);
 
@@ -969,6 +1012,80 @@ fn receive(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, amount: Type
         amount,
         handle,
         ticket,
+    }
+}
+
+fn follow(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    ticket: Ticket,
+    payment_hash: PaymentHash,
+) -> Following {
+    let wallet = Arc::clone(wallet);
+    let handle = runtime.spawn(async move {
+        let mut retries = 0_u32;
+        loop {
+            match follow_step(followed(&wallet, payment_hash).await, retries) {
+                FollowStep::Answer(end) => return end,
+                FollowStep::Retry(after) => {
+                    log::info!("claim to invoice {payment_hash} in progress, asking in {after:?}");
+                    retries = retries.saturating_add(1);
+                    tokio::time::sleep(after).await;
+                }
+            }
+        }
+    });
+    Following {
+        handle,
+        payment_hash,
+        ticket,
+    }
+}
+
+/// Blocks until the follower ends, so only for one that has finished.
+fn end(
+    runtime: &Runtime,
+    Following {
+        handle,
+        payment_hash,
+        ticket,
+    }: Following,
+) -> Answer {
+    let end = runtime.block_on(handle).unwrap_or_else(|error| {
+        let reason = chain(&error);
+        log::warn!("following invoice {payment_hash}: {reason}");
+        Err(NoPayment::Node {
+            reason: reason.into(),
+        })
+    });
+    Answer::Invoiced {
+        ticket,
+        payment_hash: emlit_ui::PaymentHash(payment_hash.0),
+        end,
+    }
+}
+
+/// Logs the end here, as an abort can drop the result before the node reads it.
+async fn followed(wallet: &Wallet, payment_hash: PaymentHash) -> Followed {
+    let aside = |reason: FailedBack| {
+        log::warn!("payment to invoice {payment_hash} failed back: {reason}");
+    };
+    match wallet.follow_invoice(payment_hash, aside).await {
+        Err(FollowError::Invoice(InvoiceError::ClaimInProgress { .. })) => Followed::Claiming,
+        Err(error) => {
+            let reason = chain(&error);
+            log::warn!("following invoice {payment_hash}: {reason}");
+            Followed::Failed(reason.into())
+        }
+        Ok(InvoiceEnd::Expired) => {
+            log::info!("invoice {payment_hash} expired unpaid");
+            Followed::Expired
+        }
+        Ok(InvoiceEnd::Paid(paid)) => {
+            let (received, withheld) = (Msat(paid.received.0), Msat(paid.withheld.0));
+            log::info!("invoice {payment_hash} paid: {received} received, {withheld} withheld");
+            Followed::Paid(Paid::new(received, withheld))
+        }
     }
 }
 

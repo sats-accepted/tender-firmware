@@ -159,6 +159,27 @@ mod tests {
     }
 
     #[test]
+    fn the_terminal_answer_waits_behind_the_invoice_answer() {
+        for full in [0, 1, 5] {
+            let mut outbox = held(&[3]);
+            assert_eq!(outbox.offer(Ticket(3), "invoice"), Ok(Offered::Held));
+            assert_eq!(outbox.offer(Ticket(3), "end"), Ok(Offered::Held));
+            let sends =
+                (0..full)
+                    .map(|_| Sent::Full)
+                    .chain([Sent::Queued, Sent::Full, Sent::Queued]);
+            let crossed: Vec<_> = sends
+                .filter_map(|sent| {
+                    let head = outbox.head().copied();
+                    outbox.sent(sent);
+                    head.filter(|_| sent == Sent::Queued)
+                })
+                .collect();
+            assert_eq!(crossed, ["invoice", "end"], "full {full} times first");
+        }
+    }
+
+    #[test]
     fn closed_clears_and_stops_retries() {
         let mut outbox = held(&[0]);
         assert_eq!(outbox.offer(Ticket(0), "invoice"), Ok(Offered::Held));

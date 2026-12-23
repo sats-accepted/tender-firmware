@@ -10,20 +10,25 @@ use proptest::prelude::*;
 
 use crate::amount_entry;
 use crate::fake::{Route, made};
-use crate::invoice::Invoice;
+use crate::invoice::{Invoice, PaymentHash};
 use crate::model::{Invoicing, Restart};
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::setup::{Joining, Networks, Setup, View};
 use crate::{
-    Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Network, NoAddress,
-    NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Phase, Point, Readings, Receive, Report, Request,
-    Sats, Scenario, Screen, Step, Ticket, Time, Touch, Typed, Unsent, WIDTH, draw, sample_address,
+    Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
+    NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, Paid, Phase, Point,
+    Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time, Touch, Typed,
+    Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 /// Spec 01: "Without an answer in 90 s the invoice screen gives up".
 const INVOICE_WITHIN: Duration = Duration::from_secs(90);
+/// Spec 01: "An invoice states its expiry, an hour after it is made".
+const EXPIRY: Duration = Duration::from_hours(1);
+/// Spec 01: "4 h past its expiry at the earliest".
+const LATE_CLAIM: Duration = Duration::from_hours(4);
 const BOOT: Time = Time(Duration::from_secs(1_765_000_000));
 
 fn text() -> impl Strategy<Value = String> {
@@ -142,6 +147,27 @@ fn invoice_answer() -> impl Strategy<Value = Answer> {
     (ticket, invoice).prop_map(|(ticket, invoice)| Answer::Invoice { ticket, invoice })
 }
 
+/// The payment hash of every invoice [`made`] makes.
+const HASH: PaymentHash = PaymentHash([0x5a; 32]);
+
+fn end_answer() -> impl Strategy<Value = Answer> {
+    let ticket = prop_oneof![4 => Just(0), 1 => 1..4_u32, 1 => any::<u32>()].prop_map(Ticket);
+    let hash = prop_oneof![3 => Just(HASH), 1 => any::<[u8; 32]>().prop_map(PaymentHash)];
+    let end = prop_oneof![
+        (any::<u64>(), prop_oneof![0..2_000_u64, any::<u64>()])
+            .prop_map(|(received, withheld)| Ok(Paid::new(Msat(received), Msat(withheld)))),
+        Just(Err(NoPayment::Expired)),
+        text().prop_map(|reason| Err(NoPayment::Node {
+            reason: reason.into()
+        })),
+    ];
+    (ticket, hash, end).prop_map(|(ticket, payment_hash, end)| Answer::Invoiced {
+        ticket,
+        payment_hash,
+        end,
+    })
+}
+
 fn answer() -> BoxedStrategy<Answer> {
     let address = prop_oneof![
         Just(sample_address()),
@@ -157,6 +183,7 @@ fn answer() -> BoxedStrategy<Answer> {
         prop_oneof![entropy().prop_map(Ok), no_create().prop_map(Err)].prop_map(Answer::Create),
         no_store().prop_map(Answer::Import),
         invoice_answer(),
+        end_answer(),
         no_join().prop_map(Answer::Join),
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
         no_join().prop_map(Answer::Setup),
@@ -245,6 +272,9 @@ fn gap() -> impl Strategy<Value = Duration> {
         INVOICE_WITHIN.saturating_sub(ms),
         INVOICE_WITHIN,
         INVOICE_WITHIN + ms,
+        EXPIRY.saturating_sub(ms),
+        EXPIRY,
+        LATE_CLAIM,
     ];
     prop_oneof![
         3 => (0..500_u64).prop_map(Duration::from_millis),
@@ -332,6 +362,14 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             },
         ) => ticket == asked,
         (
+            Answer::Invoiced {
+                ticket,
+                payment_hash,
+                ..
+            },
+            _,
+        ) => followed(model) == Some((*ticket, *payment_hash)),
+        (
             Answer::Setup(_),
             Phase::Halted {
                 restart: Restart::Asked(Joining::Asking { .. }),
@@ -361,6 +399,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Create(_)
         | Answer::Import(_)
         | Answer::Invoice { .. }
+        | Answer::Invoiced { .. }
         | Answer::Setup(_) => false,
     }
 }
@@ -422,6 +461,61 @@ fn shown(model: &Model) -> Option<(Ticket, &Invoice)> {
     }
 }
 
+fn invoicing(model: &Model) -> Option<&Invoicing> {
+    match &model.phase {
+        Phase::Running {
+            screen: Screen::Invoice { invoicing, .. },
+            ..
+        } => Some(invoicing),
+        _ => None,
+    }
+}
+
+/// The ticket and payment hash of the invoice the screen shows or has seen lapse, if any.
+fn followed(model: &Model) -> Option<(Ticket, PaymentHash)> {
+    match invoicing(model) {
+        Some(Invoicing::Lapsed {
+            ticket,
+            payment_hash,
+        }) => Some((*ticket, *payment_hash)),
+        _ => shown(model).map(|(ticket, invoice)| (ticket, invoice.payment_hash())),
+    }
+}
+
+fn end_shown(model: &Model) -> Option<Result<Paid, NoPayment>> {
+    match invoicing(model)? {
+        Invoicing::Expired => Some(Err(NoPayment::Expired)),
+        Invoicing::Received(paid) => Some(Ok(*paid)),
+        Invoicing::Unwatched { reason } => Some(Err(NoPayment::Node {
+            reason: reason.clone(),
+        })),
+        Invoicing::Asking { .. }
+        | Invoicing::Failed { .. }
+        | Invoicing::Lapsed { .. }
+        | Invoicing::Shown { .. }
+        | Invoicing::Unanswered => None,
+    }
+}
+
+/// Spec 01, Screens: an end the step newly shows is the one in `taken`, the answer for the
+/// followed invoice the screen took in it, if any, and one shown already never changes.
+fn end_shown_only_from(
+    taken: Option<&Answer>,
+    before: &Model,
+    after: &Model,
+) -> Result<(), TestCaseError> {
+    let answered = match taken {
+        Some(Answer::Invoiced { end, .. }) => Some(end.clone()),
+        _ => None,
+    };
+    let new = end_shown(after).filter(|_| end_shown(before).is_none());
+    prop_assert_eq!(new, answered, "ends newly shown and answered");
+    if let (Some(was), Some(_)) = (end_shown(before), invoicing(after)) {
+        prop_assert_eq!(end_shown(after), Some(was), "an end is final");
+    }
+    Ok(())
+}
+
 /// Spec 01, Screens: a code the step newly shows is the invoice in `taken`, the answer the screen
 /// waited for and took in it, if any.
 fn code_shown_only_from(
@@ -438,7 +532,7 @@ fn code_shown_only_from(
     };
     let new = shown(after).filter(|&code| shown(before) != Some(code));
     prop_assert_eq!(new, answered, "codes newly shown and answered");
-    Ok(())
+    end_shown_only_from(taken, before, after)
 }
 
 fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestCaseError> {
@@ -530,8 +624,12 @@ fn reported(ui: Ui, report: Report) -> Result<Ui, TestCaseError> {
         )
     });
     let before = ui.model.clone();
+    let running = matches!(report, Report::Running(_));
     let model = ui.model.reported(report, ui.now);
     code_shown_only_from(None, &before, &model)?;
+    if running {
+        prop_assert_eq!(end_shown(&model), end_shown(&before));
+    }
     prop_assert_eq!(model.tickets, before.tickets);
     let asked = ui
         .asked
@@ -561,6 +659,13 @@ fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
         // Spec 01, Screens: the invoice screen waits only on its latest request, for 90 s.
         prop_assert_eq!(ui.invoice, Some((ticket, since)));
         prop_assert!(ui.now.0.saturating_sub(since.0) < INVOICE_WITHIN);
+    }
+    // Spec 01, Screens: at the stated expiry the code goes and the invoice is still followed.
+    prop_assert!(shown(&model).is_none_or(|(_, invoice)| ui.now < invoice.expires()));
+    prop_assert_eq!(followed(&model), followed(&before));
+    prop_assert_eq!(end_shown(&model), end_shown(&before));
+    if let Some((_, invoice)) = shown(&before) {
+        prop_assert_eq!(shown(&model).is_some(), ui.now < invoice.expires());
     }
     prop_assert_eq!(&model.clone().ticked(ui.now), &model);
     let waiting = |since: Option<Time>| since.is_some_and(|since| !given_up(since, ui.now));
@@ -659,6 +764,118 @@ fn scenario() -> impl Strategy<Value = Scenario> {
     prop::sample::select(Scenario::ALL.to_vec())
 }
 
+/// The UI once a tap has asked for ticket 0's invoice at `BOOT`.
+fn asked() -> Result<Ui, TestCaseError> {
+    let readings = Readings {
+        peers: 1,
+        pending: None,
+        spendable: Sats(0),
+        synced: None,
+        uncounted: false,
+    };
+    let (key, invoice) = (Point::new(160, 216), Point::new(237, 444));
+    let asked = [invoice, key, invoice]
+        .into_iter()
+        .try_fold(first(Report::Running(readings)), |ui, at| {
+            step(ui, Input::Tap(at)).map(|(ui, _)| ui)
+        })?;
+    prop_assert_eq!(asked.invoice, Some((Ticket(0), BOOT)));
+    Ok(asked)
+}
+
+/// The UI showing ticket 0's invoice, made at `BOOT`.
+fn showing() -> Result<Ui, TestCaseError> {
+    let amount = Typed::try_from(Sats(20_000)).map_err(|_| TestCaseError::fail("untypable"))?;
+    let answer = Answer::Invoice {
+        ticket: Ticket(0),
+        invoice: made(amount, Route::Jit, BOOT),
+    };
+    let (shown, _) = step(asked()?, Input::Answer(answer))?;
+    prop_assert_eq!(followed(&shown.model), Some((Ticket(0), HASH)));
+    Ok(shown)
+}
+
+fn while_shown() -> impl Strategy<Value = Vec<(Duration, Input)>> {
+    let input = prop_oneof![
+        3 => end_answer().prop_map(Input::Answer),
+        3 => Just(Input::Wait),
+        1 => input(),
+    ];
+    prop::collection::vec((gap(), input), 1..20)
+}
+
+fn end_of(end: Result<Paid, NoPayment>) -> Input {
+    Input::Answer(Answer::Invoiced {
+        ticket: Ticket(0),
+        payment_hash: HASH,
+        end,
+    })
+}
+
+fn ends(paid: u64, reason: &str) -> [Result<Paid, NoPayment>; 3] {
+    [
+        Err(NoPayment::Expired),
+        Err(NoPayment::Node {
+            reason: reason.into(),
+        }),
+        Ok(Paid::new(Msat(paid), Msat(1_000))),
+    ]
+}
+
+/// `showing` once its stated expiry has passed and the screen has ticked since.
+fn lapsed() -> Result<Ui, TestCaseError> {
+    let (lapsed, _) = step(later(showing()?, EXPIRY), Input::Wait)?;
+    let hidden = matches!(invoicing(&lapsed.model), Some(Invoicing::Lapsed { .. }));
+    prop_assert!(hidden, "{:?}", lapsed.model);
+    Ok(lapsed)
+}
+
+#[test]
+fn each_end_shows_from_shown_and_from_lapsed() -> Result<(), TestCaseError> {
+    for from in [showing, lapsed] {
+        for end in ends(19_800_000, "offline") {
+            let (ended, _) = step(from()?, end_of(end.clone()))?;
+            prop_assert_eq!(end_shown(&ended.model), Some(end));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_end_shown_outlives_every_later_end_report_and_tick() -> Result<(), TestCaseError> {
+    let readings = Readings {
+        peers: 2,
+        pending: None,
+        spendable: Sats(19_800),
+        synced: Some(BOOT),
+        uncounted: false,
+    };
+    for from in [showing, lapsed] {
+        for end in ends(19_800_000, "offline") {
+            for next in ends(5_000_000, "no route") {
+                let (ended, _) = step(from()?, end_of(end.clone()))?;
+                [
+                    (Duration::ZERO, end_of(next.clone())),
+                    (
+                        Duration::ZERO,
+                        Input::Report(Report::Running(readings.clone())),
+                    ),
+                    (EXPIRY, Input::Wait),
+                    (LATE_CLAIM, Input::Wait),
+                    (Duration::ZERO, end_of(next)),
+                ]
+                .into_iter()
+                .try_fold(ended, |ui, (gap, input)| {
+                    let (ui, _) = step(later(ui, gap), input)?;
+                    prop_assert_eq!(end_shown(&ui.model), Some(end.clone()));
+                    Ok(ui)
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn behind_any_backer_every_step_keeps_the_screens_rules(
@@ -679,16 +896,14 @@ proptest! {
             1..40,
         ),
     ) {
-        let readings = Readings {
-            peers: 1, pending: None, spendable: Sats(0), synced: None, uncounted: false,
-        };
-        let (key, invoice) = (Point::new(160, 216), Point::new(237, 444));
-        let asked = [invoice, key, invoice].into_iter().try_fold(
-            first(Report::Running(readings)),
-            |ui, at| step(ui, Input::Tap(at)).map(|(ui, _)| ui),
-        )?;
-        prop_assert_eq!(asked.invoice, Some((Ticket(0), BOOT)));
-        inputs.into_iter().try_fold(asked, |ui, (gap, input)| {
+        inputs.into_iter().try_fold(asked()?, |ui, (gap, input)| {
+            step(later(ui, gap), input).map(|(ui, _)| ui)
+        })?;
+    }
+
+    #[test]
+    fn once_an_invoice_shows_every_step_keeps_the_screens_rules(inputs in while_shown()) {
+        inputs.into_iter().try_fold(showing()?, |ui, (gap, input)| {
             step(later(ui, gap), input).map(|(ui, _)| ui)
         })?;
     }

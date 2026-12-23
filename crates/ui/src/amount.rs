@@ -1,6 +1,7 @@
 //! Spec 01, Screens: integer amounts in millisatoshis and satoshis (satoshis grouped in threes).
 
 use core::fmt::{self, Write};
+use core::num::NonZeroU64;
 
 /// An amount in millisatoshis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +28,30 @@ impl fmt::Display for Sats {
             f.write_char(digit)
         })?;
         f.write_str(" sat")
+    }
+}
+
+impl Msat {
+    /// The whole satoshis in it, rounded down.
+    #[must_use]
+    pub const fn floored(self) -> Sats {
+        Sats(self.0 / 1_000)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PositiveSats(NonZeroU64);
+
+impl PositiveSats {
+    #[must_use]
+    pub fn new(sats: Sats) -> Option<Self> {
+        NonZeroU64::new(sats.0).map(Self)
+    }
+}
+
+impl From<PositiveSats> for Sats {
+    fn from(PositiveSats(sats): PositiveSats) -> Self {
+        Self(sats.get())
     }
 }
 

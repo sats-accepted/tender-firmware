@@ -8,8 +8,8 @@ use bech32::segwit::{self, VERSION_1};
 use embedded_graphics::pixelcolor::RgbColor;
 use emlit_ui::{
     Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, InvoiceText, Invoicing, Kept, Model,
-    Msat, Network, NoAddress, NoInvoice, ParseAddressError, PaymentHash, Phase, Readings, Receive,
-    Request, Sats, Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
+    Msat, Network, NoAddress, NoInvoice, Paid, ParseAddressError, PaymentHash, Phase, Readings,
+    Receive, Request, Sats, Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -200,13 +200,23 @@ fn an_invoice_asked_for_draws_no_qr_code() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn a_refused_invoice_draws_no_qr_code() {
-    let mut frame = Frame::new();
-    draw(
-        &invoicing(Invoicing::Failed {
+fn an_invoice_refused_or_ended_draws_no_qr_code() {
+    for state in [
+        Invoicing::Expired,
+        Invoicing::Failed {
             error: NoInvoice::TooMany,
-        }),
-        &mut frame,
-    );
-    assert_eq!(scanned(&frame), []);
+        },
+        Invoicing::Lapsed {
+            ticket: Ticket(0),
+            payment_hash: PaymentHash([0; 32]),
+        },
+        Invoicing::Received(Paid::new(Msat(19_800_000), Msat(200_000))),
+        Invoicing::Unwatched {
+            reason: "offline".into(),
+        },
+    ] {
+        let mut frame = Frame::new();
+        draw(&invoicing(state.clone()), &mut frame);
+        assert_eq!(scanned(&frame), [], "{state:?}");
+    }
 }
