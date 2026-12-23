@@ -3,6 +3,8 @@ linker = "ldproxy"
 rustflags = [
   # ESP-IDF 5 has a 64-bit time_t
   "--cfg", "espidf_time64",
+  # Each Rust function's frame size, in a section that is not loaded (spec 00, Constraints)
+  "-Zemit-stack-sizes",
 ]
 
 [env]

@@ -106,8 +106,9 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
 
 ## Style
 - Rust 2024 edition, on the nightly pinned in `flake.nix`. Nightly is there
-  only to build std for the device: no `#![feature]`, so the project can move
-  to stable once the target ships a prebuilt std
+  only to build std for the device and to record its stack frames (spec 00):
+  no `#![feature]`, so the project can move to stable once the target ships a
+  prebuilt std and rustc records frames on stable
 - `unsafe` is forbidden in the core. In the firmware it is denied, allowed only
   at an ESP-IDF call esp-idf-svc does not wrap, with a `// SAFETY:` line
 - Functional: iterators, combinators, folds over mutable loops

@@ -79,9 +79,21 @@ check-nix:
     for f in "${files[@]}"; do statix check "$f"; done
     deadnix --fail "${files[@]}"
 
-# Build the firmware
+# Build the firmware, failing on a stack frame of emlit's own past its limit (spec 00)
 build:
     cargo build {{firmware}}
+    @just frames
+
+# The node image's largest stack frames; fails when one of emlit's own passes its limit
+frames elf=(out + "/emlit-esp32p4"):
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    riscv32-esp-elf-objcopy --dump-section .stack_sizes="$tmp/sizes" {{quote(elf)}} /dev/null
+    # objcopy reports a missing section and still exits 0
+    [ -e "$tmp/sizes" ] || { echo "no .stack_sizes section: was it built with -Zemit-stack-sizes?" >&2; exit 1; }
+    riscv32-esp-elf-nm -C --defined-only {{quote(elf)}} | cargo run -q --release -p emlit-frames -- "$tmp/sizes"
 
 # An ELF's loaded code and data by crate and slot budget, or its change from base; approximate, as LTO inlines
 size elf=(out + "/emlit-esp32p4") base="":

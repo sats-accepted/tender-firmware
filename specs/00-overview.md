@@ -675,6 +675,26 @@ rejoined without a restart.
   ldk-node starts for VSS and the threads dependencies start themselves are
   not covered, VssStore's schema setup thread among them, which has
   overflowed once (Evidence).
+- rustc records each Rust function's stack frame in the image
+  (`-Zemit-stack-sizes`), std's and every dependency's built from source
+  among them, in a section that is not loaded. `just build` ends by reading
+  them and fails when one of emlit's own takes more than 2 KiB, an eighth of
+  the main task's stack, unless `crates/frames` allows it a larger one and
+  says why, or when one of emlit's own has none recorded. Emlit's own are the
+  functions on an emlit path, the methods of a trait impl whose type or trait
+  names anything of emlit's, and std's and tokio's runners of an emlit
+  closure or future. Libraries' frames are listed, not failed, and the
+  largest is named; every one past the limit that is instantiated over an
+  emlit type is listed.
+- What that check misses: emlit's code inlined into any other library
+  generic counts as the library's, such as a closure in ESP-IDF's event
+  subscription or a drop in `drop_glue`, and only a runner's first argument
+  is read. So does a library function over an emlit type that is not inlined
+  into emlit's, a sort among them: it is listed past the limit, not failed.
+  C, C++ and assembly have no recorded frame, ESP-IDF's and aws-lc's among
+  them. A recorded frame leaves out what realigning the stack skips. It reads
+  frames, not how deep calls go, and not the updater's image or the UI-only
+  one.
 
 ## Evidence
 
@@ -2224,6 +2244,22 @@ rejoined without a restart.
   `src/runtime/scheduler/multi_thread/worker.rs` (`Launch::launch`,
   `block_in_place`); ldk-node 5bad9b7
   `src/runtime.rs` (`StoreRuntime::new`).
+
+- In the node image the largest frames of emlit's are the UI thread's
+  3,424 B, `node::run`'s 3,248 B and `bring_up`'s 2,912 B; Tender's
+  `build_and_start` takes 6,192 B, and the largest recorded is LDK's
+  `PeerManager::do_handle_message_without_peer_lock`, 166,176 B of tokio's
+  256 KiB. With the stable sorts the scan and `Networks::from` had before,
+  the check fails on them at 4,208 B and 4,160 B. `-Zemit-stack-sizes`
+  changes no code: of 38,446 functions, all have the same instructions with
+  and without it but for two `jalr` offsets, and every frame is the same;
+  some outlined functions land in another order. The flashed image is
+  9,142,080 B either way and holds none of the section. Of the node image's
+  38,545 code symbols 4,881 have no entry, none of them Rust's. LLVM records
+  none for a function with a dynamic frame. Checked 2026-12-23: `just
+  frames`; `objdump -d`, `readelf -S` and `espflash save-image` of builds
+  with and without the flag; LLVM 23.1.4, the nightly's,
+  `llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp` (`emitStackSizeSection`).
 
 ## Open Questions
 
