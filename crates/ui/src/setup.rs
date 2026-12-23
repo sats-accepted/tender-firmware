@@ -468,7 +468,7 @@ impl From<Result<Scan, NoScan>> for Networks {
 
 /// The strongest access point of each SSID, strongest first, ties in the order found.
 fn strongest(mut found: Vec<AccessPoint>) -> Vec<AccessPoint> {
-    found.sort_by_key(|point| core::cmp::Reverse(point.rssi));
+    found.sort_by_cached_key(|point| core::cmp::Reverse(point.rssi));
     found.into_iter().fold(Vec::new(), |mut rows, point| {
         if rows.iter().all(|row: &AccessPoint| row.ssid != point.ssid) {
             rows.push(point);
@@ -727,6 +727,22 @@ mod tests {
             .map(|row| (row.ssid.as_str(), row.rssi))
             .collect();
         assert_eq!(shown, [("b", -50), ("a", -60), ("c", -60)]);
+    }
+
+    #[test]
+    fn equally_strong_networks_stay_in_the_order_found() {
+        let strength = |at: i8| -40 - at % 3;
+        let rows = strongest(
+            (0..60)
+                .filter_map(|at| point(&format!("net{at}"), strength(at)))
+                .collect(),
+        );
+        let shown: Vec<_> = rows.iter().map(|row| row.ssid.as_str()).collect();
+        let expected: Vec<_> = (0..3)
+            .flat_map(|third| (third..60).step_by(3))
+            .map(|at| format!("net{at}"))
+            .collect();
+        assert_eq!(shown, expected);
     }
 
     #[test]

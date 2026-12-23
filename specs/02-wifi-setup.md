@@ -263,9 +263,10 @@ must already survive (spec 00).
   this board (Evidence), so a strong network can be among those dropped;
   Other network still reaches it. The console logs how many there were.
 - The main task's stack is 16 KiB of internal RAM (Evidence). A scan runs on
-  it, so it sorts its records without std's stable sort, which as the
-  firmware builds std takes 4 KiB of stack. After each scan the console logs
-  the least the stack has had free since boot.
+  it, and the UI's thread sorts its answer: neither uses std's stable sort,
+  which as the firmware builds std takes 4 KiB of stack, and `clippy.toml`
+  refuses it in this repo's crates. After each scan the console logs the
+  least the main task's stack has had free since boot.
 - A thread whose stack is in PSRAM cannot write NVS (spec 00, Evidence).
 - Each call to the C6 waits at most 5 s for its answer, so a scan fails
   past about 5 s and holds main at most about 15 s, 20 s while the link is
@@ -404,15 +405,21 @@ must already survive (spec 00).
   (`TASK_EXTRA_STACK_SIZE`) to `CONFIG_ESP_MAIN_TASK_STACK_SIZE`, so the main
   task had 8,704 B until 2026-12-23 and has 16,896 B since, about 10 KiB over
   that chain, for 8 KiB more of internal RAM, whose lowest free was
-  181,636 B (spec 00, Evidence). The UI's thread sorts a scan's answer with
-  the same stable sort, a 4,160 B frame on its 16 KiB stack. Checked
-  2026-12-23: `objdump -d` of the node image before and after; `justfile`
+  181,636 B (spec 00, Evidence). The UI's thread sorted a scan's answer with
+  the same stable sort, a 4,160 B frame in `Networks::from` on its 16 KiB
+  stack; by a cached key, it is 112 B. Checked 2026-12-23: `objdump -d` of
+  the node image before and after; `justfile`
   (`build_std`); std of the pinned nightly,
   `core/src/slice/sort/stable/mod.rs` and `alloc/src/slice.rs`
   (`sort_by_cached_key`); ESP-IDF v5.5.6
   `components/esp_system/include/esp_task.h`,
   `components/freertos/FreeRTOS-Kernel/include/freertos/task.h`
   (`uxTaskGetStackHighWaterMark`, in bytes).
+- On the board, Wi-Fi opened twice from the running status screen scanned 7
+  and then 3 access points with no reset, and the main task's stack had at
+  least 9,140 B of its 16,896 B free since boot. Before the fix above, the
+  same tap overflowed the stack in 2 tries of 2. Checked 2026-12-23: the
+  board's console, with an image built on 7065b75.
 - `just flash` writes the bootloader, the partition table and the app, the
   app at 0x10000; NVS sits at 0x9000, 0x6000 long, and the recipe passes no
   erase flag. Checked 2026-12-02: `justfile` (`espflash_flash`),
