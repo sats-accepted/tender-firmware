@@ -71,23 +71,37 @@ and espflash locks that already (Evidence).
 ### Permissions
 
 - **Capture**, by the screen last shown: the running status, amount, receive
-  and invoice screens, a fee's explanation, and a halt.
-- **Act**, by the current screen and what the point lands on: Receive on the
-  running status screen; the keypad, Address, Invoice and Back on the amount
-  screen; Back on the receive screen; Back and a fee's rows on the invoice
-  screen; Back to code on a fee's explanation. A point that lands on nothing
-  is allowed on those five screens.
-- Everything else is withheld: every Wi-Fi button, setup and seed setup
-  whole, a boot step, and a halt's buttons. Seed setup shows the words and a
-  tap there can store a seed; setup shows network names and the password;
-  a halt's Wi-Fi button stores a request for setup at the next boot.
-- Both are matches that name every phase, screen, button and kind of key, so
-  a new one does not compile until someone decides.
+  and invoice screens, a fee's explanation, the network list opened from the
+  running status screen, and a halt.
+- **Act**, by the current screen and what the point lands on: Receive and
+  Wi-Fi on the running status screen; the keypad, Address, Invoice and Back on
+  the amount screen; Back on the receive screen; Back and a fee's rows on the
+  invoice screen; Back to code on a fee's explanation; Back, More and Scan on
+  that network list. A point that lands on nothing is allowed on those six
+  screens.
+- The list is open while it scans, lists and has failed, so that a script can
+  try a scan on a running node. Nothing on the way stores anything: Wi-Fi and
+  Scan ask for a scan, More and Back ask for nothing, and the running node
+  stores a network only on Join, past a choice on the list. A scan while the
+  link is down stops the pending rejoin, which is asked for again after it, so
+  a script that keeps scanning can keep the node offline.
+- Everything else is withheld: choosing a network or Other network, the name
+  and password screens and what follows Join, setup opened by the boot, seed
+  setup whole, a boot step, and a halt's buttons. A choice leads to Join,
+  which stores, past a password screen. Setup opened by the boot can start on
+  that screen, with the stored password filled in. Seed setup shows the words
+  and a tap there can store a seed. A halt's Wi-Fi button stores a request for
+  setup at the next boot.
+- Both are matches that name every phase, screen, view of setup, state of its
+  list, button and kind of key, so a new one does not compile until someone
+  decides.
 - A halt's error is on the console already, as the firmware logs what it
   shows, so capturing it gives the host nothing new. All the screen can add is
   why a person's request for setup failed, in ESP-IDF's words.
-- The remote image's console names no Wi-Fi network (spec 02), as the host
-  keeps the console in a file.
+- The remote image's console names no Wi-Fi network in text (spec 02), as the
+  host keeps the console in a file. A shot of the network list is the
+  exception: the names are in its picture, in the dump that file keeps and in
+  the PNG.
 
 ### Order
 
@@ -209,9 +223,11 @@ the remote image's recipes and checks.
 Does not own: the frame's encoding, the touch rules and the UI loop (spec
 01), the screens (specs 01 to 03), or signing (spec 04).
 
-Assumes: whoever holds the USB port may do what the act permission allows.
-They can already flash any image and read NVS (spec 04). The permissions keep
-secrets out of a log and a script off the settings; they are no defence
+Assumes: whoever holds the USB port may do what the act permission allows,
+scanning for Wi-Fi networks included, and see what the capture permission
+shows, their names included. They can already flash any image and read NVS
+(spec 04). The permissions keep the seed's words and the Wi-Fi password out of
+a log, and a script from storing a seed or a network; they are no defence
 against that person. Looked at again before any screen can send.
 
 It does not test the touch controller, the panel, or whether a phone reads

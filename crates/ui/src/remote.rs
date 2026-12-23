@@ -5,6 +5,7 @@ use embedded_graphics::prelude::Point;
 use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Model, Phase, Screen};
+use crate::setup::{Networks, Setup, View};
 use crate::target::Target;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,14 +60,37 @@ const fn running(screen: &Screen) -> Permission {
             fee: _,
             kept: _,
         } => Permission::Open,
-        Screen::Setup { setup: _, kept: _ } => Permission::Withheld,
+        Screen::Setup { setup, kept: _ } => wifi(setup),
+    }
+}
+
+/// Wi-Fi opened from the running status screen: its list is open, what a choice leads to is not.
+const fn wifi(Setup { networks, view }: &Setup) -> Permission {
+    match view {
+        View::Networks => match networks {
+            Networks::Asking {
+                since: _,
+                spinner: _,
+            }
+            | Networks::Failed { error: _ }
+            | Networks::Found(_)
+            | Networks::Unanswered => Permission::Open,
+        },
+        View::Joining(_) | View::Name(_) | View::Password(_) => Permission::Withheld,
     }
 }
 
 const fn on(target: Target) -> Permission {
     match target {
         Target::Button(
-            Button::Address | Button::Back | Button::Code | Button::Invoice | Button::Receive,
+            Button::Address
+            | Button::Back
+            | Button::Code
+            | Button::Invoice
+            | Button::More
+            | Button::Receive
+            | Button::Scan
+            | Button::Wifi,
         )
         | Target::Fee
         | Target::Key(Key::Backspace | Key::Char(_)) => Permission::Open,
@@ -76,14 +100,11 @@ const fn on(target: Target) -> Permission {
             | Button::Import
             | Button::Install
             | Button::Join
-            | Button::More
             | Button::Networks
             | Button::Next
             | Button::Restore
-            | Button::Scan
             | Button::TwelveWords
             | Button::TwentyFourWords
-            | Button::Wifi
             | Button::Written,
         )
         | Target::Key(Key::Layer | Key::Shift | Key::Show | Key::Space)
@@ -103,16 +124,47 @@ mod tests {
 
     use super::Permission::{Open, Withheld};
     use super::*;
+    use crate::boundary::Request;
     use crate::frame::{HEIGHT, WIDTH};
+    use crate::model::Time;
     use crate::sample::samples;
+
+    fn points() -> impl Iterator<Item = Point> {
+        (0..HEIGHT.cast_signed()).step_by(8).flat_map(|y| {
+            (0..WIDTH.cast_signed())
+                .step_by(8)
+                .map(move |x| Point::new(x, y))
+        })
+    }
+
+    /// Each setup screen of the boot's samples, as a person reaches it from the running status
+    /// screen.
+    fn opened_by_hand() -> impl Iterator<Item = (&'static str, Model)> {
+        let base = samples()
+            .into_iter()
+            .find(|sample| sample.name == "setup-by-hand")
+            .unwrap()
+            .model;
+        samples().into_iter().filter_map(move |sample| {
+            let Phase::Setup(boots) = sample.model.phase else {
+                return None;
+            };
+            let mut model = base.clone();
+            let Phase::Running {
+                screen: Screen::Setup { setup, .. },
+                ..
+            } = &mut model.phase
+            else {
+                panic!("{model:?}");
+            };
+            *setup = boots;
+            Some((sample.name, model))
+        })
+    }
 
     /// What of the model's screen a script may tap, `blank` for a point that lands on nothing.
     fn open(model: &Model) -> String {
-        let points = (0..HEIGHT.cast_signed())
-            .step_by(8)
-            .flat_map(|y| (0..WIDTH.cast_signed()).step_by(8).map(move |x| (x, y)));
-        points
-            .map(|(x, y)| Point::new(x, y))
+        points()
             .filter(|&point| model.act(point) == Open)
             .map(|point| match Target::at(model, point) {
                 None => "blank".to_owned(),
@@ -134,9 +186,9 @@ mod tests {
             .collect();
         let expected = [
             ("status-starting", Withheld, ""),
-            ("status-running", Open, "Receive blank"),
-            ("status-never-synced", Open, "Receive blank"),
-            ("status-supply", Open, "Receive blank"),
+            ("status-running", Open, "Receive Wifi blank"),
+            ("status-never-synced", Open, "Receive Wifi blank"),
+            ("status-supply", Open, "Receive Wifi blank"),
             ("status-halted", Open, ""),
             ("receive", Open, "Back blank"),
             ("receive-failed", Open, "Back blank"),
@@ -174,7 +226,7 @@ mod tests {
             ("setup-join-failed", Withheld, ""),
             ("setup-restarting", Withheld, ""),
             ("setup-not-stored", Withheld, ""),
-            ("setup-by-hand", Withheld, ""),
+            ("setup-by-hand", Open, "Back More Scan blank"),
             ("status-halted-restarting", Open, ""),
             ("seed-start", Withheld, ""),
             ("seed-create-count", Withheld, ""),
@@ -200,13 +252,79 @@ mod tests {
     }
 
     #[test]
-    fn a_script_taps_only_the_receive_paths_targets() {
+    fn opened_by_hand_only_the_network_list_is_open() {
+        let found: Vec<_> = opened_by_hand()
+            .map(|(name, model)| (name, model.capture(), open(&model)))
+            .collect();
+        let expected = [
+            ("setup-networks", Open, "Back More Scan blank"),
+            ("setup-networks-more", Open, "Back More Scan blank"),
+            ("setup-scanning", Open, "Back blank"),
+            ("setup-no-networks", Open, "Back Scan blank"),
+            ("setup-scan-failed", Open, "Back Scan blank"),
+            ("setup-unanswered", Open, "Back Scan blank"),
+            ("setup-name", Withheld, ""),
+            ("setup-password", Withheld, ""),
+            ("setup-password-short", Withheld, ""),
+            ("setup-password-shown", Withheld, ""),
+            ("setup-password-key", Withheld, ""),
+            ("setup-join-failed", Withheld, ""),
+            ("setup-restarting", Withheld, ""),
+            ("setup-not-stored", Withheld, ""),
+        ]
+        .map(|(name, capture, open)| (name, capture, open.to_owned()));
+        assert_eq!(found, expected);
+    }
+
+    const fn asks(request: &Request) -> &'static str {
+        match request {
+            Request::Acknowledge(_) => "acknowledge",
+            Request::Address => "address",
+            Request::Create(_) => "create",
+            Request::Import(_) => "import",
+            Request::Invoice { .. } => "invoice",
+            Request::Join(_) => "join",
+            Request::Scan => "scan",
+            Request::Setup => "setup",
+        }
+    }
+
+    /// None of these stores a seed or a network.
+    #[test]
+    fn a_scripts_taps_ask_only_for_an_address_an_invoice_and_a_scan() {
+        let models = samples()
+            .into_iter()
+            .map(|sample| sample.model)
+            .chain(opened_by_hand().map(|(_, model)| model));
+        let asked: BTreeSet<_> = models
+            .flat_map(|model| {
+                points()
+                    .filter(|&point| model.act(point) == Open)
+                    .filter_map(|point| Target::at(&model, point))
+                    .filter_map(|target| {
+                        model
+                            .clone()
+                            .tapped(target, Time(core::time::Duration::ZERO))
+                            .1
+                    })
+                    .map(|request| asks(&request))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(asked, BTreeSet::from(["address", "invoice", "scan"]));
+    }
+
+    #[test]
+    fn a_script_taps_only_the_open_targets() {
         let open = [
             Target::Button(Button::Address),
             Target::Button(Button::Back),
             Target::Button(Button::Code),
             Target::Button(Button::Invoice),
+            Target::Button(Button::More),
             Target::Button(Button::Receive),
+            Target::Button(Button::Scan),
+            Target::Button(Button::Wifi),
             Target::Fee,
             Target::Key(Key::Backspace),
             Target::Key(Key::Char('1')),
@@ -217,14 +335,11 @@ mod tests {
             Target::Button(Button::Import),
             Target::Button(Button::Install),
             Target::Button(Button::Join),
-            Target::Button(Button::More),
             Target::Button(Button::Networks),
             Target::Button(Button::Next),
             Target::Button(Button::Restore),
-            Target::Button(Button::Scan),
             Target::Button(Button::TwelveWords),
             Target::Button(Button::TwentyFourWords),
-            Target::Button(Button::Wifi),
             Target::Button(Button::Written),
             Target::Key(Key::Layer),
             Target::Key(Key::Shift),
@@ -236,7 +351,7 @@ mod tests {
             Target::Row(0),
             Target::Word(0),
         ];
-        assert_eq!(open.map(on), [Open; 8]);
-        assert_eq!(withheld.map(on), [Withheld; 23]);
+        assert_eq!(open.map(on), [Open; 11]);
+        assert_eq!(withheld.map(on), [Withheld; 20]);
     }
 }

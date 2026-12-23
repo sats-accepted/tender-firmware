@@ -136,6 +136,8 @@ mod tests {
     /// Wi-Fi on the status screen, and Back on the amount, invoice and hand-opened setup screens.
     const LEFT: Point = Point::new(13, 421);
     const BLANK: Point = Point::new(160, 200);
+    /// The first network on the hand-opened list.
+    const ROW: Point = Point::new(160, 100);
     const NOW: Time = Time(core::time::Duration::from_hours(490_032));
 
     fn screen(name: &str) -> Model {
@@ -144,6 +146,11 @@ mod tests {
             .find(|sample| sample.name == name)
             .map(|Sample { model, .. }| model)
             .unwrap()
+    }
+
+    /// The password screen a finger reaches from the list, with Networks at [`LEFT`].
+    fn password() -> Model {
+        screen("setup-by-hand").tapped(Target::Row(0), NOW).0
     }
 
     fn tap(id: u64, at: Point) -> Tap {
@@ -213,7 +220,7 @@ mod tests {
         let refused = |at| down.unread(&status, || Some(tap(1, at)));
         assert_eq!(refused(RIGHT), (down, None, Some(answer(1, Status::Busy))));
         assert_eq!(
-            refused(LEFT),
+            down.unread(&password(), || Some(tap(1, LEFT))),
             (down, None, Some(answer(1, Status::Withheld)))
         );
         let (_, tapped, _) = down.sampled(&status, None, || None);
@@ -242,9 +249,12 @@ mod tests {
 
     #[test]
     fn a_withheld_tap_is_answered_at_once_and_presses_nothing() {
-        let status = screen("status-running");
+        let password = password();
         assert_eq!(
-            run(&[(&status, None, Some(tap(1, LEFT))), (&status, None, None)]),
+            run(&[
+                (&password, None, Some(tap(1, LEFT))),
+                (&password, None, None)
+            ]),
             [(None, Some(answer(1, Status::Withheld))), NOTHING]
         );
     }
@@ -280,18 +290,18 @@ mod tests {
 
     #[test]
     fn a_screen_turning_withheld_mid_press_takes_no_release() {
-        let amount = screen("amount-typed");
-        let setup = screen("setup-by-hand");
-        // A finger held across the same change taps Back there, so a release would too.
+        let status = screen("status-running");
+        let halted = screen("status-halted");
+        // A finger held across the same change taps Wi-Fi there, so a release would too.
         assert_eq!(
-            run(&[(&amount, Some(LEFT), None), (&setup, None, None)]),
-            [NOTHING, (Some(button(Button::Back)), None)]
+            run(&[(&status, Some(LEFT), None), (&halted, None, None)]),
+            [NOTHING, (Some(button(Button::Wifi)), None)]
         );
         assert_eq!(
             run(&[
-                (&amount, None, Some(tap(1, LEFT))),
-                (&setup, None, None),
-                (&amount, None, None),
+                (&status, None, Some(tap(1, LEFT))),
+                (&halted, None, None),
+                (&status, None, None),
             ]),
             [NOTHING, (None, Some(answer(1, Status::Withheld))), NOTHING]
         );
@@ -300,7 +310,7 @@ mod tests {
     #[test]
     fn a_screen_turning_open_after_a_withheld_press_takes_no_release() {
         let amount = screen("amount-typed");
-        let setup = screen("setup-by-hand");
+        let setup = password();
         assert_eq!(
             run(&[
                 (&setup, None, Some(tap(1, LEFT))),
@@ -308,6 +318,20 @@ mod tests {
                 (&amount, None, None),
             ]),
             [(None, Some(answer(1, Status::Withheld))), NOTHING, NOTHING]
+        );
+    }
+
+    #[test]
+    fn a_network_listed_under_a_press_withholds_it() {
+        let listed = screen("setup-by-hand");
+        let (scanning, _) = listed.clone().tapped(Button::Scan, NOW);
+        assert_eq!(
+            run(&[(&listed, Some(ROW), None), (&listed, None, None)]),
+            [NOTHING, (Some(Target::Row(0)), None)]
+        );
+        assert_eq!(
+            run(&[(&scanning, None, Some(tap(1, ROW))), (&listed, None, None)]),
+            [NOTHING, (None, Some(answer(1, Status::Withheld)))]
         );
     }
 
@@ -350,9 +374,9 @@ mod tests {
     #[test]
     fn withheld_is_answered_before_busy() {
         let status = screen("status-running");
-        let setup = screen("setup-by-hand");
+        let setup = password();
         assert_eq!(
-            run(&[(&status, Some(BLANK), Some(tap(1, LEFT)))]),
+            run(&[(&setup, Some(BLANK), Some(tap(1, LEFT)))]),
             [(None, Some(answer(1, Status::Withheld)))]
         );
         assert_eq!(
