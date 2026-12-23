@@ -326,7 +326,7 @@ type Stop = StopReason<EventsEnded, BalanceError, StatusError, FailStop>;
 struct FailStopCell(Arc<OnceLock<FailStop>>);
 
 impl FailStopCell {
-    /// Tender calls it once, maybe in a `Drop` or under a payment lock, so it only stores: a log
+    /// Tender calls it once, maybe in a `Drop` or under an ldk-node lock, so it only stores: a log
     /// line there would hold that lock through the console's (Tender `Wallet::start_with_store`).
     fn handler(&self) -> impl Fn(&FailStop) + Send + Sync + 'static {
         let cell = Arc::clone(&self.0);
@@ -428,7 +428,7 @@ impl BalanceReader {
                     BalanceReading {
                         pending: Msat(report.balance.pending.0),
                         spendable: Msat(report.balance.spendable.0),
-                        synced: report.synced_at.map(Time),
+                        synced: report.synced.synced_at().map(Time),
                         uncounted: report.uncounted,
                     }
                 });
@@ -721,7 +721,7 @@ pub fn run(
         stop(&runtime, tasks, wallet, error, halting)
     };
     // ldk-node's own stop still runs on it: a shutdown cancels its background processor, and that
-    // stop panics on the cancelled join (ldk-node c7cb3aa `src/runtime.rs:258-270`).
+    // stop panics on the cancelled join (ldk-node 45974b5 `src/runtime.rs:258-270`).
     let stopping = fail_stop.get().is_some();
     // The receive's ldk-node half still runs on it: a shutdown stops the time driver, and the
     // half's next timer panics (tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).

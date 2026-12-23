@@ -51,7 +51,7 @@ ring = { version = "0.17", features = ["less-safe-getrandom-espidf"] }
 # Unused in code: its feature builds secp256k1-sys's small tables (spec 00, Evidence).
 secp256k1 = { version = "0.29", default-features = false, features = ["lowmemory"] }
 # Its compact-graph feature drops the graph's cache-line alignment, ChannelInfo 384 to 208 B (spec 00).
-tender-node = { git = "https://github.com/sats-accepted/tender", rev = "8fa8f4046092f8ce54ad9ef4ecf6b433e1aa1f37", default-features = false, features = ["aws-lc-rs", "compact-graph", "storage-vss"] }
+tender-node = { git = "https://github.com/sats-accepted/tender", rev = "45444c5400145387911521a793b47ba939af655f", default-features = false, features = ["aws-lc-rs", "compact-graph", "storage-vss"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 
