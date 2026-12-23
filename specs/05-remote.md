@@ -59,11 +59,12 @@ how long a press lasts, and one test runs at a time.
 ### Permissions
 
 - **Capture**, by the screen last shown: the running status, amount, receive
-  and invoice screens, and a halt.
+  and invoice screens, a fee's explanation, and a halt.
 - **Act**, by the current screen and what the point lands on: Receive on the
   running status screen; the keypad, Address, Invoice and Back on the amount
-  screen; Back on the receive and invoice screens. A point that lands on
-  nothing is allowed on those four screens.
+  screen; Back on the receive screen; Back and a fee's rows on the invoice
+  screen; Back to code on a fee's explanation. A point that lands on nothing
+  is allowed on those five screens.
 - Everything else is withheld: every Wi-Fi button, setup and seed setup
   whole, a boot step, and a halt's buttons. Seed setup shows the words and a
   tap there can store a seed; setup shows network names and the password;

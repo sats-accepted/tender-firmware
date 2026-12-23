@@ -1,5 +1,5 @@
-//! Specs 01, 02, 03 and 04: the user interface's pure core. A view model and the screens drawn from it into a
-//! 320x480 RGB565 frame, the same on the host and on the device.
+//! Specs 01, 02, 03, 04 and 05: the user interface's pure core. A view model and the screens drawn
+//! from it into a 320x480 RGB565 frame, the same on the host and on the device.
 
 mod address;
 mod amount;
@@ -17,6 +17,7 @@ mod layout;
 mod machine;
 mod model;
 mod receive;
+mod remote;
 mod sample;
 mod seed;
 mod setup;
@@ -44,6 +45,7 @@ pub use fake::{Fake, Scenario, same};
 pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
 pub use touch::Touch;
