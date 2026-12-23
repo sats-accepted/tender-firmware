@@ -4,10 +4,17 @@ use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use crate::boundary::{InvalidInvoice, NoInvoice};
 use crate::model::{Network, Time};
+use crate::text::cut;
 
-/// The most characters of an invoice the screen shows: `LIGHTNING:` and it fit version 13 at
-/// level M (spec 01, Evidence).
-pub const INVOICE_MAX: usize = 473;
+/// The most characters of an invoice the screen shows: [`QR_PREFIX_MAX`] bytes and it fit version
+/// 13 at level M (spec 01, Evidence).
+pub const INVOICE_MAX: usize = 451;
+
+/// The most bytes of a QR text before its invoice.
+pub(crate) const QR_PREFIX_MAX: usize = 19;
+
+/// The most characters of a refused QR text its error keeps.
+const QR_START_MAX: usize = 40;
 
 /// bech32's data characters (BIP 173).
 const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -16,11 +23,21 @@ const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PaymentHash(pub [u8; 32]);
 
+/// An invoice as the node gives it.
+#[derive(Clone, Copy, Debug)]
+pub struct InvoiceText<'a> {
+    pub bolt11: &'a str,
+    /// The text of its QR code: a URI of at most [`QR_PREFIX_MAX`] bytes to its last `=`, then
+    /// `bolt11` in uppercase.
+    pub qr: &'a str,
+}
+
 /// The node's invoice for an amount asked: at most [`INVOICE_MAX`] characters of bech32, in
 /// lowercase, on the network's prefix, for the amount.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Invoice {
     bolt11: String,
+    qr: String,
     amount: Typed,
     at_least: Option<Sats>,
     expires: Time,
@@ -28,11 +45,11 @@ pub struct Invoice {
 }
 
 impl Invoice {
-    /// Checks `bolt11`, whose own amount is `amount`, against the request for `asked` on
+    /// Checks the invoice, whose own amount is `amount`, against the request for `asked` on
     /// `network`. `lsp_fee` is the most the LSP may withhold, and `expires` the invoice's stated
     /// expiry.
     pub fn new(
-        bolt11: &str,
+        InvoiceText { bolt11, qr }: InvoiceText<'_>,
         amount: Option<Msat>,
         asked: Typed,
         lsp_fee: Msat,
@@ -60,8 +77,10 @@ impl Invoice {
                 invoice: amount,
             }));
         }
+        check_qr(qr, &bolt11).map_err(NoInvoice::Invalid)?;
         Ok(Self {
             bolt11,
+            qr: qr.to_owned(),
             amount: asked,
             at_least: at_least(asked_msat, lsp_fee),
             expires,
@@ -69,10 +88,10 @@ impl Invoice {
         })
     }
 
-    /// The BOLT 11 URI a QR code carries: the scheme and the invoice, all uppercase.
+    /// The URI a QR code carries, as the node gave it.
     #[must_use]
-    pub fn uri(&self) -> String {
-        format!("LIGHTNING:{}", self.bolt11.to_ascii_uppercase())
+    pub fn uri(&self) -> &str {
+        &self.qr
     }
 
     #[must_use]
@@ -102,6 +121,26 @@ impl AsRef<str> for Invoice {
     fn as_ref(&self) -> &str {
         &self.bolt11
     }
+}
+
+/// Checks that `qr` is at most [`QR_PREFIX_MAX`] bytes to its last `=`, then `bolt11` in uppercase.
+fn check_qr(qr: &str, bolt11: &str) -> Result<(), InvalidInvoice> {
+    let start = || cut(qr, QR_START_MAX);
+    let at = qr.rfind('=').map_or(0, |at| at + 1);
+    let (prefix, payload) = qr.split_at(at);
+    if prefix.is_empty() || payload != bolt11.to_ascii_uppercase() {
+        return Err(InvalidInvoice::Qr {
+            length: qr.len(),
+            start: start(),
+        });
+    }
+    if prefix.len() > QR_PREFIX_MAX {
+        return Err(InvalidInvoice::QrPrefix {
+            length: prefix.len(),
+            start: start(),
+        });
+    }
+    Ok(())
 }
 
 /// `msat` less `lsp_fee` in whole sat rounded down, never below zero; none without a fee.
@@ -154,8 +193,18 @@ mod tests {
     }
 
     fn made(bolt11: &str, amount: Option<Msat>, lsp_fee: Msat) -> Result<Invoice, NoInvoice> {
+        let qr = format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase());
+        with_qr(bolt11, &qr, amount, lsp_fee)
+    }
+
+    fn with_qr(
+        bolt11: &str,
+        qr: &str,
+        amount: Option<Msat>,
+        lsp_fee: Msat,
+    ) -> Result<Invoice, NoInvoice> {
         Invoice::new(
-            bolt11,
+            InvoiceText { bolt11, qr },
             amount,
             typed(20_000),
             lsp_fee,
@@ -174,8 +223,68 @@ mod tests {
         );
         assert_eq!(invoice.as_ref().map(AsRef::as_ref), Ok(BOLT11));
         assert_eq!(
-            invoice.map(|invoice| invoice.uri()),
-            Ok("LIGHTNING:LNTBS200U1PQQQQQQQQQQQ".to_owned())
+            invoice.as_ref().map(Invoice::uri),
+            Ok("bitcoin:?lightning=LNTBS200U1PQQQQQQQQQQQ")
+        );
+    }
+
+    #[test]
+    fn a_qr_text_that_does_not_carry_the_invoice_in_uppercase_is_refused() {
+        for qr in [
+            "",
+            "LNTBS200U1PQQQQQQQQQQQ",
+            "bitcoin:LNTBS200U1PQQQQQQQQQQQ",
+            "bitcoin:?lightning=",
+            "bitcoin:?lightning=lntbs200u1pqqqqqqqqqqq",
+            "bitcoin:?lightning=LNTBS200U1PQQQQQQQQQQ",
+            "bitcoin:?lightning=LNTBS200U1PQQQQQQQQQQP",
+            "bitcoin:?lightning=LNTBS200U1PQQQQQQQQQQQ&pop=A",
+            "LNTBS200U1PQQQQQQQQQQQ=bitcoin:?lightning",
+        ] {
+            assert_eq!(
+                with_qr(BOLT11, qr, Some(Msat(20_000_000)), Msat(0)),
+                Err(NoInvoice::Invalid(InvalidInvoice::Qr {
+                    length: qr.len(),
+                    start: cut(qr, 40)
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_qr_text_with_more_than_19_bytes_before_the_longest_invoice_is_refused() {
+        let longest = format!("lntbs200u1{}", "q".repeat(INVOICE_MAX - 10));
+        let with_prefix = |prefix: &str| {
+            let qr = format!("{prefix}{}", longest.to_ascii_uppercase());
+            with_qr(&longest, &qr, Some(Msat(20_000_000)), Msat(0)).map(|_| ())
+        };
+        let refused = |length, start: &str| {
+            Err(NoInvoice::Invalid(InvalidInvoice::QrPrefix {
+                length,
+                start: start.to_owned(),
+            }))
+        };
+        assert_eq!(with_prefix("bitcoin:?lightning="), Ok(()));
+        assert_eq!(
+            with_prefix("bitcoin:?xlightning="),
+            refused(20, "bitcoin:?xlightning=LNTBS200U1QQQQQQQ...")
+        );
+        // 19 characters, 20 bytes: a byte segment holds bytes.
+        assert_eq!(
+            with_prefix("bitcoin:?lightnin\u{e9}="),
+            refused(20, "bitcoin:?lightnin\u{e9}=LNTBS200U1QQQQQQQQ...")
+        );
+    }
+
+    #[test]
+    fn a_refused_qr_text_is_kept_only_to_its_length_and_start() {
+        let long = "x".repeat(10_000);
+        assert_eq!(
+            with_qr(BOLT11, &long, Some(Msat(20_000_000)), Msat(0)),
+            Err(NoInvoice::Invalid(InvalidInvoice::Qr {
+                length: 10_000,
+                start: format!("{}...", "x".repeat(37)),
+            }))
         );
     }
 
@@ -186,7 +295,7 @@ mod tests {
         assert!(made(&longest, amount, Msat(0)).is_ok());
         assert_eq!(
             made(&format!("{longest}q"), amount, Msat(0)),
-            Err(NoInvoice::TooLong { length: 474 })
+            Err(NoInvoice::TooLong { length: 452 })
         );
         let invalid = |bolt11, amount| match made(bolt11, amount, Msat(0)) {
             Err(NoInvoice::Invalid(invalid)) => Some(invalid),
@@ -260,6 +369,24 @@ mod tests {
         assert_eq!(
             network.to_string(),
             "an invoice starting \"lnbc200u\", not mutinynet's \"lntbs\""
+        );
+        let qr = InvalidInvoice::Qr {
+            length: 8,
+            start: "bitcoin:".to_owned(),
+        };
+        assert_eq!(
+            qr.to_string(),
+            "a QR text of 8 bytes, starting \"bitcoin:\", that does not end in \"=\" and the \
+             invoice in uppercase"
+        );
+        let prefix = InvalidInvoice::QrPrefix {
+            length: 20,
+            start: "bitcoin:?xlightning=".to_owned(),
+        };
+        assert_eq!(
+            prefix.to_string(),
+            "a QR text, starting \"bitcoin:?xlightning=\", with 20 bytes before the invoice, \
+             more than 19"
         );
     }
 

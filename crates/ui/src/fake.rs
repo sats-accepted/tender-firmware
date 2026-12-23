@@ -11,7 +11,7 @@ use emlit_seed::words::Count;
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use crate::boundary::{Answer, Halt, NoAddress, NoInvoice, Readings, Report, Request, Ticket};
-use crate::invoice::{Invoice, PaymentHash};
+use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
 use crate::sample;
 
@@ -98,8 +98,12 @@ pub(crate) fn made(amount: Typed, route: Route, now: Time) -> Result<Invoice, No
         .take(length - 6)
         .map(|&c| char::from(c));
     let bolt11: String = head.chars().chain(data).collect();
+    let qr = format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase());
     Invoice::new(
-        &bolt11,
+        InvoiceText {
+            bolt11: &bolt11,
+            qr: &qr,
+        },
         Some(Msat::from(amount)),
         amount,
         lsp_fee,

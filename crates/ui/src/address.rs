@@ -31,9 +31,10 @@ impl Address {
         }
     }
 
-    /// The BIP 321 URI a QR code carries: the scheme and the address, all uppercase.
+    /// The BIP 321 URI a QR code carries: the scheme in lowercase, as a phone could not handle
+    /// it in uppercase (spec 01, Evidence), and the address in uppercase.
     pub fn uri(&self) -> String {
-        format!("BITCOIN:{}", self.0.to_ascii_uppercase())
+        format!("bitcoin:{}", self.0.to_ascii_uppercase())
     }
 }
 
@@ -84,10 +85,10 @@ mod tests {
     }
 
     #[test]
-    fn the_uri_is_the_scheme_and_the_address_all_uppercase() {
+    fn the_uri_is_the_scheme_in_lowercase_and_the_address_in_uppercase() {
         assert_eq!(
             parsed(ADDRESS).map(|address| address.uri()),
-            Ok("BITCOIN:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG".to_owned())
+            Ok("bitcoin:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG".to_owned())
         );
     }
 

@@ -42,7 +42,7 @@ pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
-pub use invoice::{INVOICE_MAX, Invoice, PaymentHash};
+pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;

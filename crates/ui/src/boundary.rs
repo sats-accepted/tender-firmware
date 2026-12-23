@@ -9,7 +9,7 @@ use core::fmt;
 use crate::address::{Address, ParseAddressError};
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
-use crate::invoice::{INVOICE_MAX, Invoice};
+use crate::invoice::{INVOICE_MAX, Invoice, QR_PREFIX_MAX};
 use crate::model::{Network, Step, Time};
 use crate::text;
 
@@ -211,6 +211,16 @@ pub enum InvalidInvoice {
     Characters { at: usize, character: char },
     #[error("an invoice starting {prefix:?}, not {network}'s \"{}\"", network.invoice_prefix())]
     Network { network: Network, prefix: String },
+    #[error(
+        "a QR text of {length} bytes, starting {start:?}, that does not end in \"=\" and the \
+         invoice in uppercase"
+    )]
+    Qr { length: usize, start: String },
+    #[error(
+        "a QR text, starting {start:?}, with {length} bytes before the invoice, more than \
+         {QR_PREFIX_MAX}"
+    )]
+    QrPrefix { length: usize, start: String },
 }
 
 fn amount_of(invoice: Option<&Msat>) -> String {

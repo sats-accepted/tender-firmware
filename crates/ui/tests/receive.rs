@@ -7,9 +7,9 @@ use std::error::Error;
 use bech32::segwit::{self, VERSION_1};
 use embedded_graphics::pixelcolor::RgbColor;
 use emlit_ui::{
-    Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, Invoicing, Kept, Model, Msat, Network,
-    NoAddress, NoInvoice, ParseAddressError, PaymentHash, Phase, Readings, Receive, Request, Sats,
-    Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
+    Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, InvoiceText, Invoicing, Kept, Model,
+    Msat, Network, NoAddress, NoInvoice, ParseAddressError, PaymentHash, Phase, Readings, Receive,
+    Request, Sats, Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -56,8 +56,7 @@ fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
 const LEVEL_M: u16 = 0;
 
 #[test]
-fn the_qr_code_scans_back_to_the_uppercase_uri_at_version_3_level_m()
--> Result<(), ParseAddressError> {
+fn the_qr_code_scans_back_to_the_uri_at_version_3_level_m() -> Result<(), ParseAddressError> {
     let address = Address::new(
         "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg",
         Network::Mutinynet,
@@ -69,7 +68,7 @@ fn the_qr_code_scans_back_to_the_uppercase_uri_at_version_3_level_m()
         [Ok((
             3,
             LEVEL_M,
-            "BITCOIN:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG".to_owned()
+            "bitcoin:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG".to_owned()
         ))]
     );
     Ok(())
@@ -111,7 +110,7 @@ fn an_address_with_an_amount_decodes_to_its_uri() -> Result<(), Box<dyn Error>> 
                 &receiving(Receive::Address(shown), Some(Typed::try_from(Sats(sats))?)),
                 &mut frame,
             );
-            let uri = format!("BITCOIN:{}?AMOUNT={btc}", address.to_ascii_uppercase());
+            let uri = format!("bitcoin:{}?amount={btc}", address.to_ascii_uppercase());
             Ok((scanned(&frame), vec![Ok((version, LEVEL_M, uri))]))
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
@@ -137,7 +136,7 @@ fn invoicing(invoicing: Invoicing) -> Model {
 fn an_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
     let amount = Typed::try_from(Sats(999_999_999))?;
     let head = "lntbs9999999990n1";
-    let scans = [(409, 12), (INVOICE_MAX, 13)]
+    let scans = [(387, 12), (INVOICE_MAX, 13)]
         .into_iter()
         .map(|(length, version)| {
             let bolt11 = format!(
@@ -147,8 +146,12 @@ fn an_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
                     .get(..length - head.len())
                     .unwrap_or("")
             );
+            let uri = format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase());
             let invoice = Invoice::new(
-                &bolt11,
+                InvoiceText {
+                    bolt11: &bolt11,
+                    qr: &uri,
+                },
                 Some(Msat(999_999_999_000)),
                 amount,
                 Msat(10_000_000),
@@ -164,7 +167,6 @@ fn an_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
                 }),
                 &mut frame,
             );
-            let uri = format!("LIGHTNING:{}", bolt11.to_ascii_uppercase());
             Ok((scanned(&frame), vec![Ok((version, LEVEL_M, uri))]))
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;

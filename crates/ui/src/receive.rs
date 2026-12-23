@@ -72,12 +72,14 @@ mod alphanumeric {
 
 use alphanumeric::Alphanumeric;
 
-/// The URI a QR code carries, in its two segments.
+/// The URI a QR code carries, in its segments.
 #[derive(Debug, Eq, PartialEq)]
 struct Uri {
-    /// The scheme and the address or the invoice.
-    head: Alphanumeric,
-    /// `?AMOUNT=` and the amount in decimal bitcoin, in byte mode, if one was typed.
+    /// The scheme, and for an invoice the key, in byte mode.
+    prefix: String,
+    /// The address or the invoice.
+    payload: Alphanumeric,
+    /// `?amount=` and the amount in decimal bitcoin, in byte mode, if one was typed.
     query: Option<String>,
 }
 
@@ -96,16 +98,22 @@ enum Unencodable {
 
 impl Uri {
     fn new(address: &Address, amount: Option<Typed>) -> Result<Self, Unencodable> {
-        Ok(Self {
-            head: alphanumeric::checked(address.uri())?,
-            query: amount.map(|typed| format!("?AMOUNT={}", btc_decimal(typed.into()))),
-        })
+        let query = amount.map(|typed| format!("?amount={}", btc_decimal(typed.into())));
+        Self::split(&address.uri(), query)
     }
 
     fn invoice(invoice: &Invoice) -> Result<Self, Unencodable> {
+        Self::split(invoice.uri(), None)
+    }
+
+    /// `text` split after its last `:` or `=`, neither of which bech32 has.
+    fn split(text: &str, query: Option<String>) -> Result<Self, Unencodable> {
+        let at = text.rfind([':', '=']).map_or(0, |at| at + 1);
+        let (prefix, payload) = text.split_at(at);
         Ok(Self {
-            head: alphanumeric::checked(invoice.uri())?,
-            query: None,
+            prefix: prefix.to_owned(),
+            payload: alphanumeric::checked(payload.to_owned())?,
+            query,
         })
     }
 }
@@ -248,10 +256,11 @@ fn modules(version: i16) -> u32 {
     u32::from(Version::Normal(version).width().unsigned_abs())
 }
 
-/// `uri` at `version`, alphanumeric then byte segment, if it fits at level M.
+/// `uri` at `version`, a segment for each of its parts, if it fits at level M.
 fn bits(uri: &Uri, version: i16) -> Option<Bits> {
     let mut bits = Bits::new(Version::Normal(version));
-    bits.push_alphanumeric_data(uri.head.as_ref()).ok()?;
+    bits.push_byte_data(uri.prefix.as_bytes()).ok()?;
+    bits.push_alphanumeric_data(uri.payload.as_ref()).ok()?;
     if let Some(query) = &uri.query {
         bits.push_byte_data(query.as_bytes()).ok()?;
     }
@@ -316,7 +325,7 @@ mod tests {
     use super::*;
     use crate::amount::Msat;
     use crate::boundary::NoInvoice;
-    use crate::invoice::{INVOICE_MAX, PaymentHash};
+    use crate::invoice::{INVOICE_MAX, InvoiceText, PaymentHash};
     use crate::model::{Network, Time};
 
     const P2WPKH: &str = "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg";
@@ -358,33 +367,41 @@ mod tests {
     ];
 
     #[test]
-    fn the_drawn_code_is_the_uri_as_one_alphanumeric_segment() -> Result<(), Box<dyn Error>> {
+    fn the_drawn_code_is_a_byte_scheme_then_an_alphanumeric_address() -> Result<(), Box<dyn Error>>
+    {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
         let uri = Uri::new(&address, None)?;
         let segment = || bits(&uri, 3).ok_or("the URI does not fit version 3");
         let bytes = segment()?.into_bytes();
-        let [first, second, ..] = bytes.as_slice() else {
-            return Err("fewer than two bytes".into());
+        let ([first, second, ..], Some([tenth, eleventh, twelfth])) =
+            (bytes.as_slice(), bytes.get(9..12))
+        else {
+            return Err("fewer than twelve bytes".into());
         };
-        // The mode indicator's 4 bits, then a 9-bit character count, as versions 1 to 9 have
-        // (qrcode 0.15.0 `src/types.rs`, `Mode::length_bits_count`).
-        let header = (
-            first >> 4,
-            (u16::from(first & 0x0F) << 5) | u16::from(second >> 3),
+        // Each segment's 4 bits of mode, then its count, 8 bits for bytes and 9 for alphanumeric
+        // at versions 1 to 9 (qrcode 0.15.0 `src/types.rs`, `Mode::length_bits_count`).
+        let scheme = (first >> 4, (first & 0x0F) << 4 | second >> 4);
+        assert_eq!(scheme, (0b0100, 8));
+        let address = (
+            tenth & 0x0F,
+            u16::from(*eleventh) << 1 | u16::from(twelfth >> 7),
         );
-        assert_eq!(header, (0b0010, 50));
+        assert_eq!(address, (0b0010, 42));
         let code = QrCode::with_bits(segment()?, EcLevel::M).map_err(|error| error.to_string())?;
         assert_eq!(encode(&uri)?.colors, code.into_colors());
         Ok(())
     }
 
     #[test]
-    fn no_amount_keeps_todays_uri_and_version() -> Result<(), Box<dyn Error>> {
+    fn no_amount_gives_the_plain_uri_at_version_3() -> Result<(), Box<dyn Error>> {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
         let uri = Uri::new(&address, None)?;
         assert_eq!(
-            uri.head.as_ref(),
-            b"BITCOIN:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG"
+            (uri.prefix.as_str(), uri.payload.as_ref()),
+            (
+                "bitcoin:",
+                b"TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG".as_slice()
+            )
         );
         assert_eq!(uri.query, None);
         assert_eq!(encode(&uri)?.modules, 29, "version 3");
@@ -395,7 +412,7 @@ mod tests {
     fn an_amount_goes_on_as_bip_321_decimal_bitcoin() -> Result<(), Box<dyn Error>> {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
         let uri = Uri::new(&address, typed(20_000))?;
-        assert_eq!(uri.query.as_deref(), Some("?AMOUNT=0.0002"));
+        assert_eq!(uri.query.as_deref(), Some("?amount=0.0002"));
         let modules = |sats| {
             Uri::new(&address, typed(sats))
                 .and_then(|uri| encode(&uri))
@@ -434,13 +451,14 @@ mod tests {
 
     #[test]
     fn the_amount_row_can_decide_the_scale() -> Result<(), Box<dyn Error>> {
-        // 62 characters, 3 lines: version 4 at 7 px leaves 3 rows, so the amount's takes it to 6.
-        let p2wsh = segwit(VERSION_0, 32)?;
-        assert_eq!(p2wsh.as_ref().len(), 62);
-        assert_eq!(under(&p2wsh, typed(100_000_000)), 4);
-        let (code, scale) = fitted(&p2wsh, typed(100_000_000))?;
-        assert_eq!((code.modules, scale), (33, 6));
-        assert_eq!(fitted(&p2wsh, None)?.1, 7);
+        // 60 characters, 3 lines: version 4 at 7 px leaves 3 rows, so the amount's takes it to 6.
+        let long = segwit(VERSION_1, 31)?;
+        assert_eq!(long.as_ref().len(), 60);
+        assert_eq!(under(&long, typed(100_000_000)), 4);
+        let modules_and_scale =
+            |amount| fitted(&long, amount).map(|(code, scale)| (code.modules, scale));
+        assert_eq!(modules_and_scale(typed(100_000_000))?, (33, 6));
+        assert_eq!(modules_and_scale(None)?, (33, 7));
         // 31 characters, 2 lines: version 3 at 8 px leaves 3 rows, 1 px to spare (296 of 297).
         let short = segwit(VERSION_1, 13)?;
         assert_eq!(short.as_ref().len(), 31);
@@ -479,14 +497,14 @@ mod tests {
 
     #[test]
     fn a_non_alphanumeric_address_byte_is_refused_not_zeroed() {
-        let text = "BITCOIN:TB1Q?AMOUNT=1";
+        let text = "TB1Q?A=1";
         assert_eq!(
             alphanumeric::checked(text.to_owned()),
             Err(Unencodable::Outside { byte: b'?' })
         );
         assert_eq!(
-            alphanumeric::checked("BITCOIN:TB1QGHFH".to_owned()).map(|text| text.as_ref().to_vec()),
-            Ok(b"BITCOIN:TB1QGHFH".to_vec())
+            alphanumeric::checked("TB1QGHFH".to_owned()).map(|text| text.as_ref().to_vec()),
+            Ok(b"TB1QGHFH".to_vec())
         );
         // What the check stands in front of: qrcode pushes `?` and `=` as `0`, without an error.
         let pushed = |text: &str| {
@@ -494,7 +512,7 @@ mod tests {
             bits.push_alphanumeric_data(text.as_bytes())
                 .map(|()| bits.into_bytes())
         };
-        assert_eq!(pushed(text), pushed("BITCOIN:TB1Q0AMOUNT01"));
+        assert_eq!(pushed(text), pushed("TB1Q0A01"));
         assert!(pushed(text).is_ok());
     }
 
@@ -551,38 +569,36 @@ mod tests {
         }
     }
 
-    /// A `LIGHTNING:` URI of `length` characters in all.
+    /// The URI of an invoice of `length` characters.
     fn lightning(length: usize) -> Result<Uri, Unencodable> {
-        Ok(Uri {
-            head: alphanumeric::checked(format!("LIGHTNING:{}", "Q".repeat(length - 10)))?,
-            query: None,
-        })
+        Uri::split(&format!("bitcoin:?lightning={}", "Q".repeat(length)), None)
     }
 
     #[test]
-    fn uris_of_419_and_420_characters_are_v12_and_v13() -> Result<(), Box<dyn Error>> {
-        assert_eq!(encode(&lightning(419)?)?.modules, 65, "version 12");
-        assert_eq!(encode(&lightning(420)?)?.modules, 69, "version 13");
+    fn invoices_of_387_and_388_characters_are_v12_and_v13() -> Result<(), Box<dyn Error>> {
+        assert_eq!(encode(&lightning(387)?)?.modules, 65, "version 12");
+        assert_eq!(encode(&lightning(388)?)?.modules, 69, "version 13");
         Ok(())
     }
 
     #[test]
-    fn uris_of_483_and_484_characters_are_v13_and_refused() -> Result<(), Box<dyn Error>> {
-        assert_eq!(encode(&lightning(483)?)?.modules, 69, "version 13");
-        // 484 would need version 14, which draws at 3 px; the invoice's cap refuses it first.
-        assert_eq!(encode(&lightning(484)?)?.modules, 73, "version 14");
+    fn invoices_of_451_and_452_characters_are_v13_and_refused() -> Result<(), Box<dyn Error>> {
+        assert_eq!(encode(&lightning(451)?)?.modules, 69, "version 13");
+        // 452 would need version 14, which draws at 3 px; the invoice's cap refuses it first.
+        assert_eq!(encode(&lightning(452)?)?.modules, 73, "version 14");
         let longer = format!("lntbs200u1{}", "q".repeat(INVOICE_MAX - 9));
         assert_eq!(
             made_from(&longer, 20_000, Msat(0)),
-            Err(NoInvoice::TooLong { length: 474 })
+            Err(NoInvoice::TooLong { length: 452 })
         );
         Ok(())
     }
 
     fn made_from(bolt11: &str, sats: u64, lsp_fee: Msat) -> Result<Invoice, NoInvoice> {
         let asked = typed(sats).ok_or(NoInvoice::TooMany)?;
+        let qr = format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase());
         Invoice::new(
-            bolt11,
+            InvoiceText { bolt11, qr: &qr },
             Some(Msat::from(asked)),
             asked,
             lsp_fee,
@@ -612,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn a_jit_invoice_is_v12_at_4_px_for_every_amount() -> Result<(), Box<dyn Error>> {
+    fn a_jit_invoice_is_v13_at_4_px_for_every_amount() -> Result<(), Box<dyn Error>> {
         [1, 999, 20_000, 129_999, 100_000_000, 999_999_999]
             .into_iter()
             .try_for_each(|sats| {
@@ -624,7 +640,7 @@ mod tests {
                 )?;
                 assert!(invoice.as_ref().len() <= 398, "{sats}");
                 let (code, scale) = fitted_invoice(&invoice)?;
-                assert_eq!((code.modules, scale), (65, 4), "{sats}: version 12");
+                assert_eq!((code.modules, scale), (69, 4), "{sats}: version 13");
                 Ok::<_, Box<dyn Error>>(())
             })
     }

@@ -14,7 +14,9 @@ use emlit_boot::node::{
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
 use emlit_seed::Entropy;
-use emlit_ui::{Answer, Msat, NoAddress, NoInvoice, Report, Ticket, Time, Typed, chain};
+use emlit_ui::{
+    Answer, InvoiceText, Msat, NoAddress, NoInvoice, Report, Ticket, Time, Typed, chain,
+};
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
@@ -26,7 +28,7 @@ use tender_node::{
     Mnemonic, Network, NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable,
     ReceiveError, Settings, SettingsError, SocketAddressParseError, StartError, StatusError,
     Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
-    WalletStatus, ldk_network,
+    WalletStatus, ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -1000,8 +1002,12 @@ fn invoice(
     log_recorded(&made, amount);
     let Receivable { invoice, lsp_fee } = made;
     let expires = invoice.expires_at().unwrap_or(Duration::MAX);
+    let bolt11 = invoice.to_string();
     emlit_ui::Invoice::new(
-        &invoice.to_string(),
+        InvoiceText {
+            bolt11: &bolt11,
+            qr: &receive_qr(&bolt11),
+        },
         invoice.amount_milli_satoshis().map(Msat),
         amount,
         Msat(lsp_fee.0),
