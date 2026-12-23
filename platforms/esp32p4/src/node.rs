@@ -70,8 +70,8 @@ const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
 const WORKERS: usize = 1;
 /// Fewer lets lookups stopped followers leave, one an invoice, fill the pool and stall the node.
 const BLOCKING_THREADS: usize = 4 + INVOICES_PER_BOOT as usize;
-/// LDK's peer handler overflowed 96 KiB handling gossip (spec 00, Evidence).
-pub const WORKER_STACK: usize = 256 * 1024;
+/// One frame of LDK's peer handler takes 166,176 B (spec 00, Evidence).
+pub const WORKER_STACK: usize = 384 * 1024;
 /// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver needs (spec 00, Evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);

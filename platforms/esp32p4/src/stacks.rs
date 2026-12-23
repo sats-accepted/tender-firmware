@@ -10,7 +10,7 @@ use esp_idf_svc::sys::{ESP_TASK_MAIN_STACK, uxTaskGetStackHighWaterMark};
 
 use crate::{NODE_STACK, node};
 
-/// A walk of a tokio thread's 256 KiB stack holds it for milliseconds (spec 00, Constraints).
+/// A walk of a tokio thread's 384 KiB stack holds it for milliseconds (spec 00, Constraints).
 const WORKER_EVERY: Duration = Duration::from_secs(60);
 
 static LOW_WATER: LowWater = LowWater::new();

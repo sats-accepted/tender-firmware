@@ -647,9 +647,9 @@ rejoined without a restart.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
 - Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf`.
 - Threads that run ldk-node keep their stacks in PSRAM: about 100 KB for the
-  thread calling into it, and 256 KiB for each tokio worker and blocking
-  thread, as LDK's peer handler needs more than 96 KiB handling gossip. A
-  thread a dependency spawns without a size gets 256 KiB too, from
+  thread calling into it, and 384 KiB for each tokio worker and blocking
+  thread, as one frame of LDK's peer handler takes 166,176 B (Evidence). A
+  thread a dependency spawns without a size gets 256 KiB, from
   `RUST_MIN_STACK`, which the firmware sets as it starts; ESP-IDF would give
   it 3 KiB. That stack is in PSRAM only when the spawning thread carries the
   inherited PSRAM configuration, as ldk-node's threads do; spawned from an
@@ -663,7 +663,7 @@ rejoined without a restart.
   ring's C code needs `-D__ILP32__` for the device.
 - The main task, the node's thread, tokio's threads and the UI's thread each
   measure their own stack, with no lock held: the measure reads the whole
-  unused part a byte at a time, milliseconds for an unused 256 KiB
+  unused part a byte at a time, milliseconds for an unused 384 KiB
   (Evidence). tokio's threads have one figure between them, as
   `block_in_place` hands the worker's role from one thread of the pool to
   another. One is measured as it unparks as the worker, at most once a minute
@@ -1583,13 +1583,13 @@ rejoined without a restart.
   that has returned, so an aborted follower leaves one lookup at most. The pool
   starts a thread only when none is idle and ends one idle for 10 s; one the OS
   refuses panics unless the error is `WouldBlock`, and ESP-IDF's
-  `pthread_create` answers `ENOMEM`. A thread takes its 256 KiB stack from
-  PSRAM, 4 MiB for 16 more, of which at least 21 MB stayed free in the runs on
-  mutinynet's graph here, and from internal RAM a 340 B task control block and
-  two small pthread records. `shutdown_timeout` waits once for all of them, not
-  for each. On the host, with one worker, the two locks held across a store
-  write, and the event loop waiting for one in `block_in_place`, the handler
-  went on in 10 runs of 10 with 3 lookups in a pool of 4 and with 16 and 19 in
+  `pthread_create` answers `ENOMEM`. A thread takes its 384 KiB stack from
+  PSRAM, 6 MiB for 16 more and 8,064 KiB for the 20 and the worker, and from
+  internal RAM a 340 B task control block and two small pthread records.
+  `shutdown_timeout` waits once for all of them, not for each. On the host,
+  with one worker, the two locks held across a store write, and the event loop
+  waiting for one in `block_in_place`, the handler went on in 10 runs of 10
+  with 3 lookups in a pool of 4 and with 16 and 19 in
   a pool of 20, and in none with 4 in 4 or 20 in 20. tokio guarantees "that the
   destructor of the spawned task has finished before task completion is
   observed". On the host, `Arc::try_unwrap` succeeded 200 times in 200 after an
@@ -2228,7 +2228,7 @@ rejoined without a restart.
 - `uxTaskGetStackHighWaterMark` gives a task's least free stack since it
   started, in bytes. It takes no lock and reads the stack from its low end
   to the first byte that is not the fill value: 5 instructions a byte in
-  this build, so at the P4's 360 MHz at least 3.6 ms for 256 KiB, and more
+  this build, so at the P4's 360 MHz at least 5.4 ms for 384 KiB, and more
   with PSRAM's cache misses. Reading every task at once instead, with
   `uxTaskGetSystemState`, holds the kernel lock over every such walk, with
   interrupts masked. tokio runs its workers on threads of its blocking pool,
@@ -2249,7 +2249,7 @@ rejoined without a restart.
   3,424 B, `node::run`'s 3,248 B and `bring_up`'s 2,912 B; Tender's
   `build_and_start` takes 6,192 B, and the largest recorded is LDK's
   `PeerManager::do_handle_message_without_peer_lock`, 166,176 B of tokio's
-  256 KiB. With the stable sorts the scan and `Networks::from` had before,
+  384 KiB. With the stable sorts the scan and `Networks::from` had before,
   the check fails on them at 4,208 B and 4,160 B. `-Zemit-stack-sizes`
   changes no code: of 38,446 functions, all have the same instructions with
   and without it but for two `jalr` offsets, and every frame is the same;
@@ -2260,6 +2260,12 @@ rejoined without a restart.
   frames`; `objdump -d`, `readelf -S` and `espflash save-image` of builds
   with and without the flag; LLVM 23.1.4, the nightly's,
   `llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp` (`emitStackSizeSection`).
+
+- With tokio's stacks at 256 KiB, after five receives, a splice and a reset,
+  the board's least-free-stack line gave tokio 52,412 B of 262,144, so
+  209,732 B used, which leaves 183,484 B of 384 KiB. The lowest free PSRAM the
+  board showed was about 27.9 MB, so 21 whole stacks of 384 KiB (8.3 MB) taken
+  from that would still leave 19.6 MB. Checked 2026-12-23: the board's console.
 
 ## Open Questions
 
