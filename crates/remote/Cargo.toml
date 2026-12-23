@@ -1,0 +1,17 @@
+[package]
+name = "emlit-remote"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32fast = "1"
+emlit-ui = { path = "../ui" }
+thiserror = "2"
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }

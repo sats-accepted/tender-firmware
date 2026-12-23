@@ -940,6 +940,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "emlit-remote"
+version = "0.0.1"
+dependencies = [
+ "crc32fast",
+ "emlit-ui",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "emlit-seed"
 version = "0.0.1"
 dependencies = [

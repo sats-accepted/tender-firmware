@@ -46,9 +46,12 @@ how long a press lasts, and one test runs at a time.
   - `no-frame`: nothing has been shown yet.
   - `stopped`: the UI is not running.
 - A line that is no command is answered `EMLIT-REMOTE - error <cause>
-  <length>`, the cause one of `checksum`, `length`, `point` and `syntax`.
-  The answer never repeats the line. An overlong line is dropped up to its
-  line feed and answered once. An empty line is passed over.
+  <length>`, the cause one of `checksum`, `length`, `point` and `syntax`, and
+  the length the line's bytes without its line feed. The answer never repeats
+  the line. An overlong line is dropped up to its line feed and answered once.
+  A line with no space, or that is not UTF-8, is `syntax`. Any other line
+  within the limit whose last field is not the CRC-32 of what precedes it is
+  `checksum`, whatever its words. An empty line is passed over.
 - A shot is spec 01's dump of the frame, named `shot-<id>`, then `ok`.
 - One command is out at a time: the host sends the next only once the last
   is answered or its deadline has passed.
@@ -97,10 +100,14 @@ how long a press lasts, and one test runs at a time.
   and takes its commands from a script or stdin: tap, shot to a PNG, wait
   for a console line, reset the board.
 - Ids start from the clock in milliseconds and count up, so none repeats,
-  across runs either. A run starts with an empty line, which ends whatever an
-  earlier one left half-sent.
+  across runs either. It compares an answer's id with the command's as
+  numbers, as the board drops leading zeros.
+- A resync is `?` and a line feed, which a run sends first. The `?` spoils
+  whatever the board still holds, so that even a whole command that lost only
+  its line feed fails its checksum and never taps, as an empty line would let
+  it. The `error` the board answers is passed over.
 - Every command has a deadline. When it passes, or the board resets, the id
-  is retired, what was read of its answer is dropped, an empty line is sent,
+  is retired, what was read of its answer is dropped, a resync is sent,
   and the command is never sent again: the tap may have been taken.
 - A shot counts only if its frame decodes, its checksum matches, its name is
   the command's, and its `ok` follows.
@@ -163,7 +170,7 @@ image, which has one thread and one frame less.
 
 - **A command is damaged or cut:** `error`, and nothing is tapped. If its
   line feed is lost too, no answer comes; the deadline passes and the host's
-  empty line ends it.
+  resync ends it.
 - **An answer is lost:** the host cannot tell whether the tap was taken. The
   command fails and the script looks at the screen before going on.
 - **A shot is cut or garbled:** the decoder names why (spec 01), nothing is
