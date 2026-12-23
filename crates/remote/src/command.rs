@@ -5,6 +5,9 @@ use emlit_ui::{HEIGHT, Point, WIDTH};
 /// The most bytes a command line takes, its line feed included.
 pub const LINE_MAX: usize = 48;
 
+/// Its `?` spoils what the board holds of a line, so a command that lost its line feed never taps.
+pub const RESYNC: &str = "?\n";
+
 /// The host's number for a command, which its answer repeats.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Id(pub u64);
@@ -44,6 +47,22 @@ pub struct Bad {
     pub length: usize,
 }
 
+/// The command's line, without its line feed.
+impl core::fmt::Display for Command {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Id(id) = self.id;
+        let head = match self.verb {
+            Verb::Shot => format!("{id} shot"),
+            Verb::Tap(point) => format!("{id} tap {} {}", point.x, point.y),
+        };
+        write!(f, "{head} {:08x}", checksum(&head))
+    }
+}
+
+fn checksum(head: &str) -> u32 {
+    crc32fast::hash(head.as_bytes())
+}
+
 /// The line being read, holding at most [`LINE_MAX`] - 1 of its bytes.
 #[derive(Debug, Default)]
 pub struct Reader {
@@ -77,7 +96,7 @@ fn parse(line: &[u8]) -> Result<Command, Cause> {
         .ok()
         .and_then(|line| line.rsplit_once(' '))
         .ok_or(Cause::Syntax)?;
-    if crc != format!("{:08x}", crc32fast::hash(head.as_bytes())) {
+    if crc != format!("{:08x}", checksum(head)) {
         return Err(Cause::Checksum);
     }
     let mut words = head.split(' ');
@@ -247,7 +266,7 @@ mod tests {
     fn the_hosts_resync_spoils_a_command_held_without_its_line_feed() {
         let held = line("1 tap 10 20").replace('\n', "");
         assert_eq!(
-            read(format!("{held}?\n").as_bytes()),
+            read(format!("{held}{RESYNC}").as_bytes()),
             [Err(Bad {
                 cause: Cause::Checksum,
                 length: held.len() + 1
@@ -275,6 +294,13 @@ mod tests {
         #[test]
         fn every_command_is_read(id in any::<u64>(), verb in verb()) {
             prop_assert_eq!(read(line(&head(id, verb)).as_bytes()), [Ok(command(id, verb))]);
+        }
+
+        #[test]
+        fn every_command_written_is_read_back(id in any::<u64>(), verb in verb()) {
+            let written = format!("{}\n", command(id, verb));
+            prop_assert!(written.len() <= LINE_MAX, "{:?}", written);
+            prop_assert_eq!(read(written.as_bytes()), [Ok(command(id, verb))]);
         }
 
         #[test]

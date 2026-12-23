@@ -27,6 +27,14 @@ holds here too, and the image rules below are there to catch it.
 **Rejected: a long press, and a daemon many clients share.** No screen acts on
 how long a press lasts, and one test runs at a time.
 
+**Rejected: the `serialport` crate.** Its MPL-2.0 is not among the licences
+`deny.toml` allows. The host program sets the reset's lines with `serial2`
+(BSD-2-Clause or Apache-2.0) and does the rest through `rustix`.
+
+**Rejected: a lock file.** A container can have its own `/tmp` and `/run`,
+and a checkout its own tree. Every opener of the port has the device node,
+and espflash locks that already (Evidence).
+
 ## Behavior
 
 ### Protocol
@@ -107,25 +115,58 @@ how long a press lasts, and one test runs at a time.
 
 ### The host program
 
-- One process a run owns the port. It reads all the time, into a log file,
-  and takes its commands from a script or stdin: tap, shot to a PNG, wait
-  for a console line, reset the board.
+- One process a run owns the port. It reads all the time, appending what it
+  reads to a log file, and takes its steps from stdin, a script's or a
+  program's, one a line: `tap <x> <y>`, `shot <png>`,
+  `wait <seconds> <from|-> <text>` and `reset`. An empty line or a `#` comment
+  is no step. A last line without its line feed is refused, as cut,
+  `tap 240 445` reads as a tap elsewhere.
+- Each step writes one line on stdout, `ok` or `failed`, with where the log
+  stood, how long it took, and what it found or why. The next step is read
+  only then. A failed step does not end the run, as the script looks before
+  it goes on; the run exits 1 if any failed, and 2 when it cannot go on, as
+  when the port closes.
 - Ids start from the clock in milliseconds and count up, so none repeats,
   across runs either. It compares an answer's id with the command's as
   numbers, as the board drops leading zeros.
 - A resync is `?` and a line feed, which a run sends first. The `?` spoils
   whatever the board still holds, so that even a whole command that lost only
   its line feed fails its checksum and never taps, as an empty line would let
-  it. The `error` the board answers is passed over.
-- Every command has a deadline. When it passes, or the board resets, the id
-  is retired, what was read of its answer is dropped, a resync is sent,
-  and the command is never sent again: the tap may have been taken.
+  it. The `error` the board answers is passed over. The board answers lines in
+  order, so an `error` with no resync unanswered is the command's, and fails
+  it.
+- Every step has a deadline: 5 s for a tap, 30 s for a shot, 5 s for a reset
+  and a wait's own. When it passes, or the board resets, the id is retired,
+  what was read of its answer is dropped, and the command is never sent
+  again: the tap may have been taken. A resync follows a reset, and a passed
+  deadline of anything that went to the board.
 - A shot counts only if its frame decodes, its checksum matches, its name is
-  the command's, and its `ok` follows.
-- A reset, asked for or not, is seen by the boot ROM's `rst:` line.
-- The port is raw and without echo, and is held by one at a time: the host
-  program and every recipe that opens the port, `just console` included,
-  take the same lock first, and one that finds it held fails, saying so.
+  the command's, and its `ok` follows. It is saved as a PNG, and reports the
+  text of the QR code on it.
+- A line counts for a step only if it began after the step's command went
+  out, whether it is a log line, an answer, a dump's line or the boot ROM's.
+  What was read of a line by then keeps the whole of it from counting.
+- A wait looks for a log line holding its text, from a byte of the log or,
+  with `-`, among the lines that began after the last tap, shot or reset went
+  out. After a `reset` step that saw the boot ROM's line, `-` starts at that
+  line. The board's own lines are no log lines.
+- The program reads all that waits on the port before each step, and for a
+  `reset` again while it holds the board, whose command goes out as it lets
+  the board go. What is still on the wire by then cannot be told apart, nor
+  can a line the board logs before it acts on a command. A script matches on
+  what only the new action can produce, such as an invoice's hash or a new
+  id, never on order alone.
+- A reset, asked for or not, is seen by the boot ROM's line, one that starts
+  `rst:0x`, as the firmware's own lines can end a word in `rst:`. It fails the
+  step under way, except the reset that asked for it and a wait whose text is
+  on that line.
+- To reset the board, the program turns DTR off, then RTS on for 100 ms.
+- The port is raw and without echo, with its modem lines ignored and left up
+  at the close. It is held by one at a time, by an exclusive `flock` on its
+  device node, which the host program takes before it changes anything.
+  espflash takes the same lock when it opens the port, so a recipe that runs
+  it only checks first that the lock is free, to say that the port is held.
+  `just console` holds the lock while it reads.
 
 ### Image
 
@@ -190,6 +231,11 @@ image, which has one thread and one frame less.
   the board reset. The node comes back as after any reset (spec 00).
 - **The panel fails, or never started:** every command is answered
   `stopped`, the one under way included, and the node runs on.
+- **An answer comes after its deadline:** its id is retired, so it is passed
+  over.
+- **A resync is lost,** as one sent to a booting board may be: the host takes
+  the next `error` for its answer, so a command the board refused fails at its
+  deadline. A command's own answer ends the miscount.
 - **Touch reads fail:** every tap is still answered, as under Order. A finger
   that was on the panel at the last good read makes taps `busy` until a read
   succeeds. With no touch controller there is never a finger.
@@ -219,7 +265,7 @@ image, which has one thread and one frame less.
   copied over one being sent.
 - An invoice screen takes about 6.4 s to send, an amount screen 2.6 s and the
   running status screen 1.4 s (Evidence), or up to twice that if each line's
-  sleep takes a second tick.
+  sleep takes a second tick. A running node's invoice has taken 13.2 s.
 
 ## Evidence
 
@@ -256,6 +302,20 @@ image, which has one thread and one frame less.
   uppercase. Checked 2026-12-23: ldk-node 5bad9b7 `src/payment/bolt11.rs:125`,
   `src/liquidity/client/lsps2/mod.rs:472` and `:587`; Tender 1efadb0
   `crates/core/src/invoice.rs` (`receive_qr`).
+- For a USB bridge such as the board's, espflash resets into the app by
+  turning RTS on for 100 ms, DTR being off from the reset into the bootloader
+  before it. Checked 2026-12-23: espflash 4.7.0, the dev shell's,
+  `espflash/src/connection/reset.rs` (`reset_after_flash`, `ClassicReset`),
+  the same code as in 4.4.0.
+- espflash opens a port with `TIOCEXCL` and then
+  `flock(LOCK_EX | LOCK_NB)` on it, and fails if another holds either.
+  Checked 2026-12-23: serialport 4.10.1, which espflash 4.7.0 builds with, and
+  4.9.0, which 4.4.0 does, `src/posix/tty.rs` (`TTYPort::open`).
+- On the board, shots took 1.6 to 13.2 s, an invoice's the longest, and a tap
+  was answered in about 0.1 s. Opening the port with `CLOCAL` set and `HUPCL`
+  clear did not reset it, and the first line read after one open arrived
+  damaged. Measured 2026-12-23 with a script on the port, not the host
+  program.
 
 ## Open Questions
 
@@ -265,8 +325,8 @@ image, which has one thread and one frame less.
 - **Dump time under load:** how long an invoice's shot takes while the node
   starts and runs, and what it costs the node. Settled by timing one on the
   board, with the watchdog, the stack's headroom and internal RAM watched.
-- **Opening the port:** whether the host's serial library resets the board
-  through DTR or RTS when it opens or closes the port. `just console` does
-  not (spec 01, Evidence). Settled on the board.
-- **The reset sequence:** which levels on DTR and RTS reset this board into
-  its app. Settled from espflash 4.4.0's source, then on the board.
+- **Opening the port:** whether the host program's open or close resets the
+  board. A script that set the port up the same way did not (Evidence).
+  Settled on the board.
+- **The reset sequence:** whether DTR off and RTS on for 100 ms resets this
+  board into its app, as espflash's source has it. Settled on the board.

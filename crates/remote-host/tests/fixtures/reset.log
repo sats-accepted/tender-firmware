@@ -1,0 +1,8 @@
+
+Rebooting...
+ESP-ROM:esp32p4-eco2-20240710
+Build:Jul 10 2024
+rst:0xc (SW_CPU_RESET),boot:0xf (SPI_FAST_FLASH_BOOT)
+Core0 Saved PC:0x4ff00efe
+Core1 Saved PC:0x407630fa
+SPI mode:DIO, clock div:1

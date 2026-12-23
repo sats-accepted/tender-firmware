@@ -1,0 +1,23 @@
+[package]
+name = "emlit-remote-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+emlit-remote = { path = "../remote" }
+emlit-ui = { path = "../ui" }
+emlit-ui-png = { path = "../ui-png" }
+png = "0.18"
+rqrr = { version = "0.11", default-features = false }
+rustix = { version = "1.1", features = ["event", "fs", "termios"] }
+serial2 = "0.2"
+thiserror = "2"
+
+[dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+rustix = { version = "1.1", features = ["pty"] }

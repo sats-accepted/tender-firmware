@@ -38,6 +38,9 @@ espflash_flash := "espflash flash --baud " + flash_baud + " --flash-freq 80mhz -
 flash_node := espflash_flash + " --bootloader " + out + "/build/bootloader.bin --target-app-partition node"
 flash_remote := espflash_flash + " --bootloader " + remote_out + "/build/bootloader.bin --target-app-partition node"
 flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootloader.bin --target-app-partition updater"
+# The lock on the port's device node (spec 05). espflash takes it itself when it opens the port,
+# so its recipes only check it is free, to say who holds it.
+port_lock := "scripts/port-lock.sh"
 
 default:
     @just --list
@@ -243,11 +246,13 @@ fix:
 
 # Read the chip, revision, flash and MAC from the ROM bootloader; writes nothing
 board-info port="/dev/ttyACM0":
+    {{port_lock}} {{quote(port)}}
     espflash board-info --port {{quote(port)}}
 
 # Flash the node's image with the bootloader ESP-IDF built for it and emlit's partition table
 flash port="/dev/ttyACM0" *flags: build
     scripts/remote-mark.sh absent {{out}}/emlit-esp32p4
+    {{port_lock}} {{quote(port)}}
     {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
@@ -266,6 +271,7 @@ build-remote:
 
 # Flash the remote image into the node's slot, with its own bootloader; just flash puts the node back
 flash-remote port="/dev/ttyACM0" *flags: build-remote
+    {{port_lock}} {{quote(port)}}
     {{flash_remote}} {{flags}} --port {{quote(port)}} {{remote_out}}/emlit-esp32p4
 
 # Build the updater (spec 04)
@@ -274,6 +280,7 @@ build-updater:
 
 # Flash the updater's image into its slot, with the bootloader and partition table as flash does
 flash-updater port="/dev/ttyACM0" *flags: build-updater
+    {{port_lock}} {{quote(port)}}
     {{flash_updater}} {{flags}} --port {{quote(port)}} {{updater_out}}/emlit-updater
 
 # Flash the updater, then print the console from the first boot until interrupted
@@ -297,6 +304,7 @@ read-flash offset length port="/dev/ttyACM0":
     [[ $offset =~ $number && $length =~ $number ]] || { echo "offset and length are numbers" >&2; exit 1; }
     mkdir -p backups
     file="backups/flash-$offset-$length-$(date -u +%Y%m%dT%H%M%SZ).bin"
+    {{port_lock}} {{quote(port)}}
     espflash read-flash --baud {{flash_baud}} --port {{quote(port)}} "$offset" "$length" "$file"
     echo "$file"
 
@@ -309,6 +317,7 @@ erase-partition name port="/dev/ttyACM0":
         otadata|updater) ;;
         *) echo "only otadata or updater, not $name" >&2; exit 1;;
     esac
+    {{port_lock}} {{quote(port)}}
     espflash erase-parts --baud {{flash_baud}} --port {{quote(port)}} --partition-table {{partitions}} "$name"
 
 # Build only the UI-only image, without relinking the node's, behind a fake node following
@@ -318,6 +327,7 @@ build-ui scenario="boot":
 
 # Flash the UI-only image for scenario: no node, no Wi-Fi, nothing secret
 flash-ui scenario="boot" port="/dev/ttyACM0" *flags: (build-ui scenario)
+    {{port_lock}} {{quote(port)}}
     {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4-ui
 
 # Flash the UI-only image for scenario, then print the console from the first boot until
@@ -330,6 +340,7 @@ dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
     #!/usr/bin/env bash
     set -eu
     cargo build --release -p emlit-ui-png --bin emlit-dump
+    {{port_lock}} {{quote(port)}}
     tmp="$(mktemp -d)"
     trap 'kill ${monitor:-} 2>/dev/null; rm -rf "$tmp"' EXIT
     mkfifo "$tmp/console"
@@ -369,11 +380,16 @@ sign-update key file="target/UPDATE.BIN" image="":
 
 # Reset the board and print its console until interrupted, symbolising with the image's ELF
 monitor port="/dev/ttyACM0" image="emlit-esp32p4":
+    {{port_lock}} {{quote(port)}}
     espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/{{image}}
 
 # Print the console until interrupted, unsymbolised, without a reset (spec 01, Evidence)
 console port="/dev/ttyACM0":
-    { stty {{console_baud}} cs8 -parenb -cstopb raw -echo; exec cat; } < {{quote(port)}}
+    {{port_lock}} {{quote(port)}} sh -c 'exec <"$1"; stty {{console_baud}} cs8 -parenb -cstopb raw -echo; exec cat' sh {{quote(port)}}
+
+# Hold the board's port for one run: log its console and take stdin's steps (spec 05)
+remote port="/dev/ttyACM0" log="target/remote.log":
+    cargo run -q --release -p emlit-remote-host -- {{quote(port)}} {{quote(log)}}
 
 # Format code
 fmt:
