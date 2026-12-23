@@ -152,6 +152,9 @@ nothing and would make desktop and device measurements incomparable.
   start time, which must differ on every start.
 - Flash holds emlit's partition table: NVS, the node's slot, and an updater
   app that rewrites it from the microSD card (spec 04).
+- The images built from the node's package run their code from PSRAM, where
+  ESP-IDF copies it and their constants from flash at boot. The updater runs
+  from flash (spec 04).
 - Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
   own placement, which prefers internal RAM for small allocations.
 - With each status line, every 2 minutes while the node runs, it logs the
@@ -269,8 +272,8 @@ about a thousand for 40 pages (inferred). Channel monitoring does not depend
 on the wallet's sync, as LDK's sync fetches transactions raw (Evidence). What
 the wallet keeps has no bound: it holds every transaction its scripts'
 histories list, with the prevouts it was given, until the sync ends, and then
-keeps them in memory and in its store. About 50 or fewer of the standard-relay
-transactions with the most inputs paying the node's addresses, about 5 million
+keeps them in memory and in its store. About 40 or fewer of the standard-relay
+transactions with the most inputs paying the node's addresses, about 4 million
 vB, would fill PSRAM, and the wallet would then fail on every load (Evidence;
 inferred, not measured). The wallet never sees a script's unconfirmed
 transactions past the server's first 50, and one malformed header line can
@@ -638,16 +641,26 @@ rejoined without a restart.
   (`CONFIG_CACHE_L2_CACHE_256KB=y`, taking 128 KB more L2 memory than
   ESP-IDF's 128 KB default), a firmware with Wi-Fi has about 470 KiB of
   internal heap (about 600 KiB at 128 KB L2 cache).
-- 16 MiB of flash. With ldk-node the image is about 11.7 MB, more than two app
+- The node's image runs from PSRAM (`CONFIG_SPIRAM_XIP_FROM_PSRAM=y`): the board
+  then spends about 1.2 s running code for a payment it receives, where from
+  flash it spends about 1.5 s, and a route takes as long either way. The copy
+  adds about 0.8 s to the boot and takes the image's size, about 9 MB, from the
+  PSRAM heap, so every byte added to the image is one the heap loses. The heap
+  is 24.4 MB, of which the lowest seen free was 16.2 MB, on mutinynet's graph.
+  The node must not run from PSRAM on mainnet until the graph's bound (Graph
+  growth, below) is shown to fit the heap that leaves.
+- 16 MiB of flash. With ldk-node the image is about 9.1 MB, more than two app
   slots in 16 MiB can hold. secp256k1's precomputed tables are built small,
   1 MB less flash for signing about 1.6 to 1.7 times and verifying about 1.25
-  to 1.3 times slower when they are in cache; when they are not, signing is
-  about 12% faster and verifying 1.15 times slower.
+  to 1.3 times slower when they are in cache; when they are not, and come from
+  flash, signing is about 12% faster and verifying 1.15 times slower. From
+  PSRAM that is not measured.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
   the graph and routing over it take under 9.5 MB.
-- A found route takes about 0.7 s at the median; the slowest of a
-  1,000-payment sample, a failed one, took 2.6 s. Routing back to back starves
+- On mainnet's graph a found route takes about 0.7 s at the median from random
+  payers and 0.05 s from the best-connected node; the slowest seen, a failed
+  one, took 2.8 s. Routing back to back starves
   an idle task, which the task watchdog expects to run within 5 s.
 - Once the node has started, the thread calling into it runs at FreeRTOS's
   idle priority, 0, as do tokio's workers from their next unpark and the
@@ -675,7 +688,10 @@ rejoined without a restart.
   before that on purpose, with a 16 KiB stack in internal RAM (spec 01). A
   thread with its stack in PSRAM must not call ESP-IDF's SPI flash API, to
   read, write or erase: ESP-IDF asserts that a task disabling the cache for a
-  flash operation has its stack in internal RAM.
+  flash operation has its stack in internal RAM. An image that runs from PSRAM
+  still disables it to map or unmap a page of flash, but not to read, and to
+  write or erase only while some page is mapped, so such a write can pass every
+  test and still panic later (Evidence).
 - ldk-node needs ESP-IDF's eventfd VFS registered, for tokio's I/O driver, and
   ring's C code needs `-D__ILP32__` for the device.
 - The main task, the node's thread, tokio's threads and the UI's thread each
@@ -857,12 +873,24 @@ rejoined without a restart.
   (`end`), `crates/node/src/receive.rs`,
   `crates/node/src/invoices.rs` (`repair_open_invoices_with`); tokio
   1.54.1 `src/runtime/runtime.rs`.
-- A flash write, an NVS one among them, turns the caches off, and ESP-IDF first
-  asserts that the calling task's stack is in internal DRAM, so a thread with
-  its stack in PSRAM, as the node's, cannot write NVS. A draft that cleared the
-  boot's restart count from the node's thread failed that assert as the node
-  started, on every boot. Checked 2026-11-29: `just monitor`; ESP-IDF v5.5.2
+- In an image that runs from flash, a flash write, an NVS one among them, turns
+  the caches off, and ESP-IDF first asserts that the calling task's stack is in
+  internal DRAM, so a thread with its stack in PSRAM, as the node's, cannot
+  write NVS. A draft that cleared the boot's restart count from the node's
+  thread failed that assert as the node started, on every boot. Checked
+  2026-11-29: `just monitor`; ESP-IDF v5.5.2
   `components/spi_flash/cache_utils.c:56` and `:127`.
+- In an image that runs from PSRAM, a flash read leaves the caches on, and a
+  write or erase turns them off, with the same assert, only while a page of
+  flash is memory-mapped. Mapping or unmapping a page turns them off in any
+  image, so `esp_partition_mmap`, a read of `otadata` and the first load of the
+  partition table fail the assert on a stack in PSRAM. Checked 2026-12-24:
+  ESP-IDF v5.5.6 `components/esp_mm/esp_mmu_map.c:379`, `:445` and `:642`,
+  `components/app_update/esp_ota_ops.c:86`,
+  `components/esp_partition/partition.c:135`,
+  `components/spi_flash/spi_flash_os_func_app.c:234-245`,
+  `components/spi_flash/include/esp_private/flash_mmap.h:17`,
+  `components/spi_flash/cache_utils.c:57` and `:141`.
 - Newer nightlies cannot build std for ESP-IDF after libc 0.2.191 renamed the
   `stat` fields; esp-rs pins nightly-2026-10-19. Checked 2026-11-14:
   esp-rs/esp-idf `ci.yml`.
@@ -909,6 +937,32 @@ rejoined without a restart.
   0.3 routes about 23% slower at the median and slightly faster at the 95th
   percentile. Why is not measured. Checked 2026-11-17: `just bench-graph` at
   df805c4 and on v0.3-rc3, two runs each.
+- On RGS snapshot sha256
+  55a546535925e1ca9be1df4deae55579e7845bd9835ee830efe9daa958ce71c6 (1,502,173
+  B, 3,998 nodes, 23,905 channels), with the fork b050555cf on v0.3-rc5, a 256
+  KB L2 cache and today's firmware profile, the board routes 112 of 160 sampled
+  payments from random payers, and 58 of the first 80 of them when the
+  best-connected node, with 1,834 channels, pays instead; the desktop finds as
+  many. Times are ms, code in flash then in PSRAM: found from random payers,
+  median 679 and 674, 95th percentile 1,254 and 1,246, worst 1,755 and 1,739;
+  the slowest failed, 2,788 and 2,773; found from the best-connected node, 53
+  and 50, 263 and 259, 485 and 480. Over all of a sample's searches PSRAM is 1%
+  and 4% faster. In both images the graph takes 8.52 MB, the sync, its snapshot
+  included, peaks at 10.2 MB above its start, and a route at 0.97 MB above its
+  own. Checked 2026-12-24: one run each of a throwaway image, not committed, of
+  the workload 1b334dd removed, with no node or Wi-Fi.
+- Running the node's code from PSRAM in place of flash, for payments 2 to 4 of
+  1,000 sat received over an open channel after a start, the board runs code
+  for 1,244, 1,192 and 1,178 ms from reading `update_add_htlc` to `paid`,
+  against 1,818, 1,526 and 1,528 ms, 46 to 78 ms of each writing the console.
+  The totals do not compare, as the servers
+  were slower in the second run. ESP-IDF calls `app_main` 0.76 s later, at 2.79
+  s; the PSRAM heap is 24,415,616 B, not 33,554,432, and the internal one
+  471,311 B, not 481,359. PSRAM free just after the node starts is 19,440,444
+  B, not 28,621,508, and the lowest seen, 16,177,484 B, came within 8.4 minutes
+  of a start, on an image 0.1 MB larger. Checked 2026-12-24: the board's
+  console, on mutinynet, one run each of throwaway builds, not committed, that
+  hold 0.5 MB more for their timings.
 - During the sync the workload holds about 10.2 MB of PSRAM above what was in
   use before the download: the snapshot as downloaded (free PSRAM fell
   1,540,396 B across the download), the empty graph, and the sync's peak above
@@ -2170,9 +2224,10 @@ rejoined without a restart.
   its prevouts, in its `TxGraph` in memory and in its store; a 2,395-input
   transaction holds about 0.19 MB parsed and its prevouts at least about 0.27
   MB more there, before the graph's indexes of its spends. Free PSRAM fell to
-  between about 22 and 25 MB in the runs on mutinynet's graph above, so about
-  50 such transactions or fewer fill it. The sizes are inferred from the rules
-  and from 32-bit layouts, not measured. Checked 2026-12-16: bkb, BIP 54
+  between about 22 and 25 MB in the runs on mutinynet's graph above, and to 16
+  MB with the code in PSRAM, so about 40 such transactions or fewer fill it.
+  The sizes are inferred from the rules and from 32-bit layouts, not measured.
+  Checked 2026-12-16: bkb, BIP 54
   (Specification; Miner forward compatibility); the esplora-client fork
   1dcd91d `src/history.rs`, `src/lib.rs`
   (`Builder::max_history_page_prevout_bytes`); the bdk fork 1028b3f
@@ -2328,23 +2383,36 @@ rejoined without a restart.
   209,732 B used, which leaves 183,484 B of 384 KiB. The lowest free PSRAM the
   board showed was about 27.9 MB, so 21 whole stacks of 384 KiB (8.3 MB) taken
   from that would still leave 19.6 MB. Checked 2026-12-23: the board's console.
+  With the code in PSRAM the lowest seen is 16.2 MB (above), which would leave
+  7.9 MB.
 
 ## Open Questions
 
 - **Graph growth:** the node's mutinynet graph is sized for 1,000 nodes and
-  5,000 channels; on mainnet a graph sized for 5,000 nodes and 25,000
-  channels, as the routing measurements used, sits 609 channels above today's
-  network. Past that its key vectors grow, and past about 7,200 nodes or
-  28,700 channels its tables grow by copying, holding old and new at once. The
-  bounds RGS has are loose. ldk-node accepts a 15 MiB snapshot, about ten
-  times today's network from an honest server, and a hostile one can
-  encode an announcement in a few bytes, so RGS's 630,000 channels, about 26
-  times today's, bind first (inferred from the format). That either would
-  exhaust PSRAM is inferred. Settled by a bound on the graph, chosen with a
-  measured peak at two to three times today's network.
-- **Routing latency:** is 0.7 s at the median, 2.6 s at worst, fast enough for
-  paying, and can hot graph data live in internal RAM? Settled by profiling
-  where a route spends its time.
+  5,000 channels; on mainnet a graph sized for 5,000 nodes and 25,000 channels,
+  as the routing measurements used, sits 1,095 channels above today's network.
+  Past that its key vectors grow, and past about 7,200 nodes or 28,700 channels
+  its tables grow by copying, holding old and new at once. The next channel
+  table takes 14.2 MB in one block, 65,536 buckets of 217 B. With the code in
+  PSRAM, 16.2 MB is the least seen free on mutinynet's small graph, and
+  mainnet's takes 8.5 MB of it, so there is no room: growing would abort the
+  node. A graph read back from the store is sized for 115% of its channels, so
+  from about 24,900 of them, 4% above today's, a restart asks for that table at
+  once and leaves about 1 MB. With the code in flash, 9 MB more is free and
+  both fit, up to about 49,900 channels, where a restart asks for a table twice
+  as large. These are computed from the tables' layout, not measured. The
+  bounds RGS has are loose. ldk-node accepts a 15 MiB snapshot, about ten times
+  today's network from an honest server, and a hostile one can encode an
+  announcement in a few bytes, so RGS's 630,000 channels, about 26 times
+  today's, bind first (inferred from the format). That either would exhaust
+  PSRAM is inferred. Settled by a bound on the graph, chosen with a measured
+  peak at two to three times today's network.
+- **Routing latency:** emlit pays through its LSP, so its routes take between
+  the best-connected node's 0.05 s and random payers' 0.7 s at the median, and
+  up to 2.8 s to fail. Is that fast enough for paying, and can hot graph data
+  live in internal RAM? Where the code runs from does not decide it (Evidence).
+  Settled by timing routes from the LSP's place in the graph, then by profiling
+  where one spends its time.
 - **Scorer:** LDK's default probabilistic scorer is empty until it learns from
   payments, and its memory with history is unmeasured. Settled by measuring it
   after it has scored a run of payments.

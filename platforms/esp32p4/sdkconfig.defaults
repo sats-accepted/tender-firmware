@@ -9,6 +9,9 @@ CONFIG_ESP32P4_REV_MIN_1=y
 CONFIG_SPIRAM=y
 # Default writes/reads one word per 32 B across 32 MB PSRAM at boot (~1 s; ESP-IDF esp_psram.c:693)
 CONFIG_SPIRAM_MEMTEST=n
+# Copies code and constants to PSRAM at boot, about 9 MB of it, and runs them there (spec 00,
+# Constraints); the updater turns it off
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 # ESP-IDF defaults to 128 KB L2 cache; 256 KB takes 128 KB from internal L2MEM (memory.ld.in:31)
 CONFIG_CACHE_L2_CACHE_256KB=y
 # The partition table is partitions.csv, which `just flash` hands to espflash; esp-idf-sys would

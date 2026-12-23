@@ -268,7 +268,7 @@ must already survive (spec 00).
   which as the firmware builds std takes 4 KiB of stack, and `clippy.toml`
   refuses it in this repo's crates. After each scan the console logs the
   least the main task's stack has had free since boot.
-- A thread whose stack is in PSRAM cannot write NVS (spec 00, Evidence).
+- A thread whose stack is in PSRAM must not write NVS (spec 00, Constraints).
 - Each call to the C6 waits at most 5 s for its answer, so a scan fails
   past about 5 s and holds main at most about 15 s, 20 s while the link is
   down (Evidence, inferred).

@@ -310,7 +310,7 @@ fn main() -> Result<Infallible, Error> {
     let boot = Arc::new(Boot::new(backer.reporter()));
     let deadline = Arc::clone(&boot);
     // Before bring_up's spawn_threads_in_psram, or this stack lands in PSRAM and its NVS writes
-    // panic (spec 00, Evidence).
+    // can panic (spec 00, Evidence).
     std::thread::Builder::new()
         .name("deadline".to_owned())
         .stack_size(DEADLINE_STACK)
@@ -446,8 +446,8 @@ impl Boot {
             })
             .unwrap_or_else(PoisonError::into_inner);
         match phase.deadline(self.count.get().map(|count| (count, count.stored))) {
-            // Here, not on the node's thread: a flash write from a stack in PSRAM fails ESP-IDF's
-            // assert (v5.5.2 `components/spi_flash/cache_utils.c:127`).
+            // Here, not on the node's thread: a flash write from a stack in PSRAM can fail ESP-IDF's
+            // assert (v5.5.6 `components/spi_flash/cache_utils.c:141`).
             Deadline::Clear(count) => count.clear(),
             Deadline::Fail => {
                 let error = self.fail_in(

@@ -10,8 +10,8 @@ or on none, never on a half-written one.
 ESP-IDF's answer is two app slots, ota_0 and ota_1, with rollback: the
 running image writes the other slot and the bootloader switches to it. The
 node's image does not fit twice. In 16 MiB of flash each slot is about
-8.32 MB, 3.4 MB under the node's 11.67 MB image, and the size levers left
-sum to about 2.4 MB at their upper bound (Evidence).
+8.32 MB, 0.8 MB under the node's 9.1 MB image, with that image already built
+for size, without panic messages and with secp256k1's small tables (Evidence).
 
 The mechanism is a small updater app in the factory slot and the node in one
 large ota_0 slot. The node hands over by erasing the bootloader's selection
@@ -34,7 +34,7 @@ to the card, and the updater reads it from there (Behavior, Where an image
 comes from).
 
 **Rejected: the image in the spare flash.** Under 1 MB of flash is left
-unallocated, against an 11.7 MB image. The card is the only other place
+unallocated, against a 9.1 MB image. The card is the only other place
 that holds one.
 
 **Rejected: the node rewriting its own slot.** ESP-IDF refuses to write the
@@ -108,7 +108,7 @@ only USB. It changes only by `just flash-updater`.
 - The node's slot starts where the factory slot did, so the node image
   already on a board stays where it is, and neither `otadata` nor the
   updater's slot covers flash that slot held. It is 14 MiB, 14,680,064 B,
-  about 3.0 MB above the node's image (Evidence). It grows into the spare
+  about 5.5 MB above the node's image (Evidence). It grows into the spare
   by changing its size alone, to at most `0xEEE000`.
 - The updater's slot is 1 MiB at the top of flash. The updater measured
   617,942 B with the card, the checks, a screen, touch and the slot's
@@ -413,7 +413,10 @@ point a reset can come at:
   bootloader's factory-reset pin (whose default list erases `nvs`), or
   skipping image validation at boot (Evidence).
 - The updater builds from the node's sdkconfig defaults, so the bootloader
-  built with either has the same rollback and chip-revision settings, v1.x.
+  built with either has the same rollback and chip-revision settings, v1.x. It
+  turns off the one that runs the node from PSRAM (spec 00): it does its work
+  on one thread that waits mostly for the card and the flash, so it would gain
+  little for the copy at each boot (inferred, not measured).
 - An update's image is at most the node's slot, checked before anything is
   erased.
 - The card is on SDMMC slot 0 and ESP-Hosted on slot 1 of the one host: a
@@ -430,6 +433,9 @@ point a reset can come at:
   Evidence), so it is 3.4 MB over. The size levers found summed to about
   3.5 MB at their upper bounds, 1.1 MB of it those tables. Checked
   2026-12-04 to 2026-12-07: `just size` on ELFs `just build` makes.
+  `opt-level = "z"` and immediate abort then took it from 12,205,734 to
+  8,668,884 B (2eeffe3); it has grown since, and loads 9,141,522 B, 818,450 B
+  over. Checked 2026-12-24: `just size`.
 - Boot selection: with no `otadata` partition the bootloader boots factory;
   with both copies erased or invalid and a factory slot, it boots factory;
   else the copy with the higher valid sequence selects ota slot `(seq - 1) %
@@ -704,6 +710,6 @@ point a reset can come at:
   keys would take m holders; each signature adds 7,856 bytes to the header
   and the format byte would change.
 - **Update time:** verifying the signature, erasing and writing about
-  11.7 MB of flash, reading it from the card twice, and hashing the slot up
+  9.1 MB of flash, reading it from the card twice, and hashing the slot up
   to four times (the updater's first step, its read-back, ESP-IDF's check
   as it selects the slot, and the bootloader's) is not measured.
