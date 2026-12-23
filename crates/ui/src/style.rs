@@ -11,6 +11,8 @@ use profont::{
 pub const HEADING_FONT: &MonoFont<'static> = &PROFONT_14_POINT;
 /// A keyboard's letter and digit keys.
 pub const KEY_FONT: &MonoFont<'static> = &PROFONT_18_POINT;
+/// The amount under a code.
+pub const AMOUNT_FONT: &MonoFont<'static> = &PROFONT_18_POINT;
 /// A keyboard's symbol keys: `ProFont`'s `%` reads as another glyph at every size.
 pub const SYMBOL_FONT: &MonoFont<'static> = &FONT_10X20;
 /// Paragraphs, labels and the lines under a figure.

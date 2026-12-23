@@ -115,13 +115,24 @@ pub(crate) fn rows(top: i32, bottom: i32) -> usize {
 
 /// One line of text at the left margin, its top at `y`.
 pub fn text(line: &str, font: &MonoFont<'_>, color: Rgb565, y: i32, frame: &mut Frame) {
-    let Ok(_) = Text::with_baseline(
-        line,
-        Point::new(MARGIN, y),
-        MonoTextStyle::new(font, color),
-        Baseline::Top,
-    )
-    .draw(frame);
+    text_at(line, font, color, Point::new(MARGIN, y), frame);
+}
+
+/// One line of text, its top left at `at`.
+pub fn text_at(line: &str, font: &MonoFont<'_>, color: Rgb565, at: Point, frame: &mut Frame) {
+    let style = MonoTextStyle::new(font, color);
+    let Ok(_) = Text::with_baseline(line, at, style, Baseline::Top).draw(frame);
+}
+
+/// One line of text in the middle of the screen, its top at `y`.
+pub fn centred(line: &str, font: &MonoFont<'_>, color: Rgb565, y: i32, frame: &mut Frame) {
+    let aligned = TextStyleBuilder::new()
+        .alignment(Alignment::Center)
+        .baseline(Baseline::Top)
+        .build();
+    let at = Point::new(WIDTH.cast_signed() / 2, y);
+    let style = MonoTextStyle::new(font, color);
+    let Ok(_) = Text::with_text_style(line, at, style, aligned).draw(frame);
 }
 
 #[cfg(test)]

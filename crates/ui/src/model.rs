@@ -6,6 +6,7 @@ use core::time::Duration;
 use bech32::{Hrp, hrp};
 
 use crate::address::Address;
+use crate::amount::PositiveSats;
 use crate::amount_entry::{self, Typed};
 use crate::boundary::{
     Answer, Halt, NoAddress, NoInvoice, NoPayment, Paid, Readings, Reason, Report, Request, Ticket,
@@ -45,8 +46,9 @@ impl Model {
     /// The model after a tap on `target` at `now`, and the request it makes, if any: Back shows
     /// the status screen, Receive the amount screen, a key there changes the amount, Address the
     /// receive screen, asking for an address only if none is kept or waited for, Invoice the
-    /// invoice screen, asking with the next ticket, Wi-Fi opens setup or, halted, asks for it at
-    /// the next boot, and setup takes its own (spec 02). A target the screen does not show changes
+    /// invoice screen, asking with the next ticket, the fee's rows under its code show why there is
+    /// one and Code the code again, Wi-Fi opens setup or, halted, asks for it at the next boot, and
+    /// setup takes its own (spec 02). A target the screen does not show changes
     /// nothing.
     #[must_use]
     pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
@@ -376,6 +378,13 @@ pub enum Screen {
     Setup { setup: Setup, kept: Kept },
     /// The status screen, and what it keeps of the receive screen for the next visit.
     Status(Kept),
+    /// Why `invoice` costs `fee`, its own, in place of its code. The invoice is still followed.
+    Why {
+        ticket: Ticket,
+        invoice: Invoice,
+        fee: PositiveSats,
+        kept: Kept,
+    },
 }
 
 impl Screen {
@@ -405,14 +414,15 @@ impl Screen {
                 },
             ) => left_amount == right_amount && left == right,
             (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
+            (Self::Why { fee: left, .. }, Self::Why { fee: right, .. }) => left == right,
             (left, right) => left == right,
         }
     }
 
     /// The screen once an address request is answered at `now`: shown if the receive screen
-    /// waits for it then, kept if the status, amount, invoice or setup screen does. An invoice
-    /// answer is shown only by the invoice screen waiting for its ticket then, and an invoice's end
-    /// only by the screen of that ticket and payment hash.
+    /// waits for it then, kept if the status, amount, invoice, explanation or setup screen does.
+    /// An invoice answer is shown only by the invoice screen waiting for its ticket then, and an
+    /// invoice's end only by the screen of that ticket and payment hash, or its explanation.
     fn answered(self, answer: Answer, now: Time) -> Self {
         match (answer, self) {
             (
@@ -495,7 +505,36 @@ impl Screen {
                     kept,
                 }
             }
+            (
+                answer,
+                Self::Why {
+                    ticket,
+                    invoice,
+                    fee,
+                    kept,
+                },
+            ) => {
+                let invoicing = Invoicing::Shown { ticket, invoice };
+                let code = Self::Invoice { invoicing, kept };
+                code.answered(answer, now).explaining(fee)
+            }
             (_, screen) => screen,
+        }
+    }
+
+    /// An invoice screen back under the explanation of its `fee`, while it still shows its code.
+    fn explaining(self, fee: PositiveSats) -> Self {
+        match self {
+            Self::Invoice {
+                invoicing: Invoicing::Shown { ticket, invoice },
+                kept,
+            } => Self::Why {
+                ticket,
+                invoice,
+                fee,
+                kept,
+            },
+            screen => screen,
         }
     }
 
@@ -532,6 +571,22 @@ impl Screen {
                 let request = Request::Invoice { ticket, amount };
                 (Self::Invoice { invoicing, kept }, Some(request))
             }
+            (
+                Target::Button(Button::Code),
+                Self::Why {
+                    ticket,
+                    invoice,
+                    kept,
+                    ..
+                },
+            ) => (Self::code(ticket, invoice, kept, now), None),
+            (
+                Target::Fee,
+                Self::Invoice {
+                    invoicing: Invoicing::Shown { ticket, invoice },
+                    kept,
+                },
+            ) => (Self::why(ticket, invoice, kept, now), None),
             (Target::Button(Button::Receive), Self::Status(kept)) => {
                 (Self::Amount { amount: None, kept }, None)
             }
@@ -576,6 +631,31 @@ impl Screen {
                 kept: kept.ticked(now),
             },
             Self::Status(kept) => Self::Status(kept.ticked(now)),
+            Self::Why {
+                ticket,
+                invoice,
+                kept,
+                ..
+            } => Self::why(ticket, invoice, kept.ticked(now), now),
+        }
+    }
+
+    /// The invoice screen at `now` for an invoice it has shown: its code, until its stated expiry.
+    fn code(ticket: Ticket, invoice: Invoice, kept: Kept, now: Time) -> Self {
+        let invoicing = Invoicing::Shown { ticket, invoice }.ticked(now);
+        Self::Invoice { invoicing, kept }
+    }
+
+    /// The explanation of the invoice's fee at `now`; its invoice screen if expired or free.
+    fn why(ticket: Ticket, invoice: Invoice, kept: Kept, now: Time) -> Self {
+        match invoice.fee() {
+            Some(fee) if now < invoice.expires() => Self::Why {
+                ticket,
+                invoice,
+                fee,
+                kept,
+            },
+            Some(_) | None => Self::code(ticket, invoice, kept, now),
         }
     }
 }
@@ -1339,7 +1419,7 @@ mod tests {
             }
             | Phase::Setup(setup) => setup_waits(setup),
             Phase::Running {
-                screen: Screen::Amount { .. } | Screen::Status(_),
+                screen: Screen::Amount { .. } | Screen::Status(_) | Screen::Why { .. },
                 ..
             } => false,
             Phase::Seed(seed) => matches!(
@@ -1943,6 +2023,113 @@ mod tests {
         );
     }
 
+    /// Ticket 0's invoice with its fee explained, its payment hash and its stated expiry.
+    fn explaining() -> (Model, PaymentHash, Time) {
+        let (shown, hash, expires) = showing();
+        (shown.tapped(Target::Fee, NOW).0, hash, expires)
+    }
+
+    fn explained(model: &Model) -> Option<Sats> {
+        match &model.phase {
+            Phase::Running {
+                screen: Screen::Why { fee, .. },
+                ..
+            } => Some((*fee).into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_tap_on_the_fee_explains_it_and_code_returns_to_the_same_invoice() {
+        let (shown, ..) = showing();
+        let (why, request) = shown.clone().tapped(Target::Fee, NOW);
+        assert_eq!((explained(&why), request), (Some(Sats(200)), None));
+        assert_eq!(why.clone().tapped(Target::Fee, NOW), (why.clone(), None));
+        assert_eq!(why.clone().tapped(Button::Back, NOW), (why.clone(), None));
+        let (asked, _) = ask(status(), "3000", NOW);
+        let other = asked.answered(invoiced(Ticket(0), 3_000), NOW);
+        assert!(!why.same_shown(&other.tapped(Target::Fee, NOW).0));
+        assert_eq!(why.tapped(Button::Code, NOW), (shown, None));
+    }
+
+    #[test]
+    fn a_tap_on_the_fee_of_an_invoice_without_one_does_nothing() {
+        let free = sample("invoice-channel").unwrap();
+        assert_eq!(free.clone().tapped(Target::Fee, NOW), (free, None));
+    }
+
+    #[test]
+    fn every_end_shows_at_once_from_the_explanation() {
+        let (why, hash, _) = explaining();
+        let reason = Reason::from("offline");
+        let ends = [
+            (Ok(paid()), Invoicing::Received(paid())),
+            (Err(NoPayment::Expired), Invoicing::Expired),
+            (
+                Err(NoPayment::Node {
+                    reason: reason.clone(),
+                }),
+                Invoicing::Unwatched { reason },
+            ),
+        ];
+        for (end, state) in ends {
+            let after = why
+                .clone()
+                .answered(ended(Ticket(0), hash, end.clone()), NOW);
+            assert_eq!(invoicing(&after), Some(&state));
+        }
+        for (ticket, hash) in [(Ticket(1), hash), (Ticket(0), WRONG)] {
+            let other = ended(ticket, hash, Ok(paid()));
+            assert_eq!(why.clone().answered(other, NOW), why);
+        }
+    }
+
+    #[test]
+    fn at_the_stated_expiry_neither_a_tick_nor_code_brings_the_code_back() {
+        let (why, hash, expires) = explaining();
+        let lapsed = Some(Invoicing::Lapsed {
+            ticket: Ticket(0),
+            payment_hash: hash,
+        });
+        let before = Time(expires.0.saturating_sub(Duration::from_millis(1)));
+        assert_eq!(explained(&why.clone().ticked(before)), Some(Sats(200)));
+        let ticked = why.clone().ticked(expires);
+        assert_eq!(invoicing(&ticked), lapsed.as_ref());
+        assert_eq!(ticked.clone().tapped(Button::Code, expires).0, ticked);
+        assert_eq!(ticked.clone().tapped(Target::Fee, NOW).0, ticked);
+        // A tap on Code that the next tick has not caught up with.
+        let (tapped, _) = why.tapped(Button::Code, expires);
+        assert_eq!(invoicing(&tapped), lapsed.as_ref());
+        let (shown, ..) = showing();
+        let (tapped, _) = shown.tapped(Target::Fee, expires);
+        assert_eq!(invoicing(&tapped), lapsed.as_ref());
+    }
+
+    #[test]
+    fn an_address_answered_under_the_explanation_is_kept() {
+        let (receiving, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
+        let (asked, _) = ask(receiving, "20000", NOW);
+        let shown = asked.answered(invoiced(Ticket(0), 20_000), NOW);
+        let (why, _) = shown.tapped(Target::Fee, NOW);
+        let answered_why = why.clone().answered(answered(), NOW);
+        assert_eq!(explained(&answered_why), Some(Sats(200)));
+        assert_ne!(answered_why, why);
+        assert!(answered_why.same_shown(&why));
+        let (code, _) = answered_why.tapped(Button::Code, NOW);
+        let (next, requests) = taps(code, &[Button::Back, Button::Receive, Button::Address]);
+        assert_eq!(requests, []);
+        assert!(matches!(
+            next.phase,
+            Phase::Running {
+                screen: Screen::Receive {
+                    receive: Receive::Address(_),
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
     #[test]
     fn invoice_screens_are_shown_the_same_only_when_drawn_the_same() {
         let jit = sample("invoice-jit").unwrap();
@@ -1987,7 +2174,7 @@ mod tests {
             .filter(|sample| sample.name.starts_with("invoice-"))
             .map(|sample| (sample.name, rendered(&sample.model), sample.model))
             .collect();
-        assert_eq!(ends.len(), 12);
+        assert_eq!(ends.len(), 14);
         for (name, frame, model) in &ends {
             for (other, other_frame, other_model) in &ends {
                 let same = name == other;

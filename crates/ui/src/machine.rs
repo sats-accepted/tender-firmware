@@ -14,6 +14,7 @@ use crate::invoice::{Invoice, PaymentHash};
 use crate::model::{Invoicing, Restart};
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::setup::{Joining, Networks, Setup, View};
+use crate::target::Target;
 use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
     NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, Paid, Phase, Point,
@@ -49,6 +50,7 @@ fn point() -> impl Strategy<Value = Point> {
         (-8..width + 8, -8..height + 8).prop_map(|(x, y)| Point::new(x, y)),
         (prop::sample::select(vec![80, 160, 237]), 430..460).prop_map(|(x, y)| Point::new(x, y)),
         prop::sample::select(keypad),
+        (0..width, 356..420).prop_map(|(x, y)| Point::new(x, y)),
     ]
 }
 
@@ -441,10 +443,27 @@ fn waits_for_an_address(model: &Model) -> bool {
             } | Screen::Setup {
                 kept: Kept::Asking { .. },
                 ..
-            } | Screen::Status(Kept::Asking { .. }),
+            } | Screen::Status(Kept::Asking { .. })
+                | Screen::Why {
+                    kept: Kept::Asking { .. },
+                    ..
+                },
             ..
         }
     )
+}
+
+/// The ticket and invoice whose fee the screen explains, if any.
+fn explaining(model: &Model) -> Option<(Ticket, &Invoice)> {
+    match &model.phase {
+        Phase::Running {
+            screen: Screen::Why {
+                ticket, invoice, ..
+            },
+            ..
+        } => Some((*ticket, invoice)),
+        _ => None,
+    }
 }
 
 /// The ticket and invoice whose code the screen shows, if any.
@@ -472,14 +491,16 @@ fn invoicing(model: &Model) -> Option<&Invoicing> {
     }
 }
 
-/// The ticket and payment hash of the invoice the screen shows or has seen lapse, if any.
+/// The ticket and payment hash of the invoice the screen shows, explains or has seen lapse.
 fn followed(model: &Model) -> Option<(Ticket, PaymentHash)> {
     match invoicing(model) {
         Some(Invoicing::Lapsed {
             ticket,
             payment_hash,
         }) => Some((*ticket, *payment_hash)),
-        _ => shown(model).map(|(ticket, invoice)| (ticket, invoice.payment_hash())),
+        _ => shown(model)
+            .or_else(|| explaining(model))
+            .map(|(ticket, invoice)| (ticket, invoice.payment_hash())),
     }
 }
 
@@ -518,12 +539,21 @@ fn end_shown_only_from(
 }
 
 /// Spec 01, Screens: a code the step newly shows is the invoice in `taken`, the answer the screen
-/// waited for and took in it, if any.
+/// waited for and took in it, or `returned`, the one a tap went back to from its explanation. An
+/// explanation is of an invoice that charges the fee it states.
 fn code_shown_only_from(
     taken: Option<&Answer>,
+    returned: Option<(Ticket, &Invoice)>,
     before: &Model,
     after: &Model,
 ) -> Result<(), TestCaseError> {
+    if let Phase::Running {
+        screen: Screen::Why { invoice, fee, .. },
+        ..
+    } = &after.phase
+    {
+        prop_assert_eq!(invoice.fee(), Some(*fee));
+    }
     let answered = match taken {
         Some(Answer::Invoice {
             ticket,
@@ -532,7 +562,7 @@ fn code_shown_only_from(
         _ => None,
     };
     let new = shown(after).filter(|&code| shown(before) != Some(code));
-    prop_assert_eq!(new, answered, "codes newly shown and answered");
+    prop_assert_eq!(new, answered.or(returned), "codes newly shown and answered");
     end_shown_only_from(taken, before, after)
 }
 
@@ -579,7 +609,25 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
         _ => previous.tickets,
     };
     prop_assert_eq!(model.tickets, tickets);
-    code_shown_only_from(None, &previous, &model)?;
+    // Spec 01, Screens: only the fee's rows explain it, only Code leaves the explanation, and
+    // neither shows anything of an invoice at or past its stated expiry.
+    let live = |code: &(Ticket, &Invoice)| ui.now < code.1.expires();
+    let opened = shown(&previous)
+        .filter(|_| target == Target::Fee)
+        .filter(|code| live(code) && code.1.fee().is_some());
+    let returned = explaining(&previous)
+        .filter(|_| target == Target::Button(Button::Code))
+        .filter(live);
+    if target == Target::Fee {
+        prop_assert_eq!(explaining(&model), opened.or_else(|| explaining(&previous)));
+        prop_assert_eq!(followed(&model), followed(&previous));
+    } else if target == Target::Button(Button::Code) {
+        prop_assert_eq!(explaining(&model), None);
+        prop_assert_eq!(followed(&model), followed(&previous));
+    } else {
+        prop_assert_eq!(explaining(&model), explaining(&previous));
+    }
+    code_shown_only_from(None, returned, &previous, &model)?;
     Ok((
         Ui {
             model,
@@ -603,7 +651,8 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     if !takes {
         prop_assert_eq!(&model, &before, "an answer nothing waits for is dropped");
     }
-    code_shown_only_from(waited_on.as_ref(), &before, &model)?;
+    prop_assert!(explaining(&model).is_none_or(|code| explaining(&before) == Some(code)));
+    code_shown_only_from(waited_on.as_ref(), None, &before, &model)?;
     prop_assert_eq!(model.tickets, before.tickets);
     let asked = ui.asked.filter(|_| !address);
     Ok(Ui {
@@ -627,9 +676,10 @@ fn reported(ui: Ui, report: Report) -> Result<Ui, TestCaseError> {
     let before = ui.model.clone();
     let running = matches!(report, Report::Running(_));
     let model = ui.model.reported(report, ui.now);
-    code_shown_only_from(None, &before, &model)?;
+    code_shown_only_from(None, None, &before, &model)?;
     if running {
         prop_assert_eq!(end_shown(&model), end_shown(&before));
+        prop_assert_eq!(explaining(&model), explaining(&before));
     }
     prop_assert_eq!(model.tickets, before.tickets);
     let asked = ui
@@ -646,7 +696,7 @@ fn reported(ui: Ui, report: Report) -> Result<Ui, TestCaseError> {
 fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
     let before = ui.model.clone();
     let model = ui.model.ticked(ui.now);
-    code_shown_only_from(None, &before, &model)?;
+    code_shown_only_from(None, None, &before, &model)?;
     prop_assert_eq!(model.tickets, before.tickets);
     if let Phase::Running {
         screen:
@@ -667,6 +717,11 @@ fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
     prop_assert_eq!(end_shown(&model), end_shown(&before));
     if let Some((_, invoice)) = shown(&before) {
         prop_assert_eq!(shown(&model).is_some(), ui.now < invoice.expires());
+    }
+    // Spec 01, Screens: the explanation lasts until the same expiry, and no code follows it.
+    if let Some((_, invoice)) = explaining(&before) {
+        prop_assert_eq!(explaining(&model).is_some(), ui.now < invoice.expires());
+        prop_assert_eq!(shown(&model), None);
     }
     prop_assert_eq!(&model.clone().ticked(ui.now), &model);
     let waiting = |since: Option<Time>| since.is_some_and(|since| !given_up(since, ui.now));
@@ -805,6 +860,21 @@ fn while_shown() -> impl Strategy<Value = Vec<(Duration, Input)>> {
     prop::collection::vec((gap(), input), 1..20)
 }
 
+/// `showing` once a tap on the fee under its code has asked why.
+fn explained() -> Result<Ui, TestCaseError> {
+    let (explained, _) = step(showing()?, Input::Tap(FEE))?;
+    prop_assert!(
+        explaining(&explained.model).is_some(),
+        "{:?}",
+        explained.model
+    );
+    Ok(explained)
+}
+
+/// On the fee's rows under the invoice's code, and on the explanation's button.
+const FEE: Point = Point::new(160, 390);
+const BUTTON: Point = Point::new(160, 444);
+
 fn end_of(end: Result<Paid, NoPayment>) -> Input {
     Input::Answer(Answer::Invoiced {
         ticket: Ticket(0),
@@ -832,8 +902,8 @@ fn lapsed() -> Result<Ui, TestCaseError> {
 }
 
 #[test]
-fn each_end_shows_from_shown_and_from_lapsed() -> Result<(), TestCaseError> {
-    for from in [showing, lapsed] {
+fn each_end_shows_from_shown_from_explained_and_from_lapsed() -> Result<(), TestCaseError> {
+    for from in [showing, explained, lapsed] {
         for end in ends(19_800_000, "offline") {
             let (ended, _) = step(from()?, end_of(end.clone()))?;
             prop_assert_eq!(end_shown(&ended.model), Some(end));
@@ -851,7 +921,7 @@ fn an_end_shown_outlives_every_later_end_report_and_tick() -> Result<(), TestCas
         synced: Some(BOOT),
         uncounted: false,
     };
-    for from in [showing, lapsed] {
+    for from in [showing, explained, lapsed] {
         for end in ends(19_800_000, "offline") {
             for next in ends(5_000_000, "no route") {
                 let (ended, _) = step(from()?, end_of(end.clone()))?;
@@ -874,6 +944,23 @@ fn an_end_shown_outlives_every_later_end_report_and_tick() -> Result<(), TestCas
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn the_explanation_returns_to_the_code_until_the_stated_expiry() -> Result<(), TestCaseError> {
+    let (back, _) = step(explained()?, Input::Tap(BUTTON))?;
+    let showing = showing()?;
+    prop_assert_eq!(shown(&back.model), shown(&showing.model));
+    let (lapsed, _) = step(later(explained()?, EXPIRY), Input::Wait)?;
+    let hidden = matches!(invoicing(&lapsed.model), Some(Invoicing::Lapsed { .. }));
+    prop_assert!(hidden, "{:?}", lapsed.model);
+    [BUTTON, FEE, FEE].into_iter().try_fold(lapsed, |ui, at| {
+        let (ui, _) = step(ui, Input::Tap(at))?;
+        prop_assert_eq!(shown(&ui.model), None);
+        prop_assert_eq!(explaining(&ui.model), None);
+        Ok::<_, TestCaseError>(ui)
+    })?;
     Ok(())
 }
 
@@ -905,6 +992,13 @@ proptest! {
     #[test]
     fn once_an_invoice_shows_every_step_keeps_the_screens_rules(inputs in while_shown()) {
         inputs.into_iter().try_fold(showing()?, |ui, (gap, input)| {
+            step(later(ui, gap), input).map(|(ui, _)| ui)
+        })?;
+    }
+
+    #[test]
+    fn once_a_fee_is_explained_every_step_keeps_the_screens_rules(inputs in while_shown()) {
+        inputs.into_iter().try_fold(explained()?, |ui, (gap, input)| {
             step(later(ui, gap), input).map(|(ui, _)| ui)
         })?;
     }

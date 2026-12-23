@@ -659,7 +659,7 @@ mod tests {
         };
         assert_eq!(invoice.as_ref().len(), 391, "a JIT invoice for 200u");
         assert!(invoice.as_ref().starts_with("lntbs200u1"));
-        assert_eq!(invoice.at_least(), Some(Sats(19_800)));
+        assert_eq!(invoice.fee().map(Sats::from), Some(Sats(200)));
         assert_eq!(
             invoice.expires(),
             Time(BOOT.0 + asked + INVOICED + Duration::from_secs(3_600))
@@ -725,7 +725,11 @@ mod tests {
             .into_iter()
             .try_for_each(|(sats, left)| {
                 let invoice = made(Typed::try_from(Sats(sats))?, Route::Jit, BOOT)?;
-                assert_eq!(invoice.at_least(), Some(Sats(left)), "of {sats}");
+                assert_eq!(
+                    invoice.fee().map(Sats::from),
+                    Some(Sats(sats - left)),
+                    "of {sats}"
+                );
                 Ok(())
             })
     }
@@ -733,7 +737,7 @@ mod tests {
     #[test]
     fn a_channel_invoice_has_no_fee_and_its_own_length() -> Result<(), Box<dyn std::error::Error>> {
         let invoice = made(Typed::try_from(Sats(20_000))?, Route::Channel, BOOT)?;
-        assert_eq!(invoice.at_least(), None);
+        assert_eq!(invoice.fee(), None);
         assert_eq!(invoice.as_ref().len(), 399, "one hint, for 200u");
         Ok(())
     }

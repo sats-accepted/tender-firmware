@@ -22,6 +22,8 @@ pub enum Button {
     Back,
     /// Goes back to the node without installing (spec 04).
     Cancel,
+    /// Back from a fee's explanation to its invoice's code.
+    Code,
     /// Draws a new seed (spec 03).
     Create,
     /// Stores the restored seed and restarts (spec 03).
@@ -126,6 +128,10 @@ impl Bar {
                 },
             ),
             Phase::Running {
+                screen: Screen::Why { .. },
+                ..
+            } => Self::one(Button::Code),
+            Phase::Running {
                 screen: Screen::Invoice { .. } | Screen::Receive { .. },
                 ..
             } => Self::one(Button::Back),
@@ -216,6 +222,7 @@ impl Button {
             Self::Address => "Address",
             Self::Back => "Back",
             Self::Cancel => "Cancel",
+            Self::Code => "Back to code",
             Self::Create => "Create",
             Self::Import => "Import",
             Self::Install => "Install",
@@ -277,6 +284,8 @@ mod tests {
                 ("receive-address-amount", back),
                 ("invoice-asking", back),
                 ("invoice-jit", back),
+                ("invoice-why", Bar::one(Button::Code)),
+                ("invoice-jit-large-fee", back),
                 ("invoice-channel", back),
                 ("invoice-failed", back),
                 ("invoice-deposit-joining", back),

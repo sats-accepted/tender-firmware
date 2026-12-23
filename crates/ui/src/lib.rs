@@ -94,6 +94,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             ..
         } => receive::draw(receive, *amount, body, frame),
         Phase::Running {
+            screen: Screen::Why { fee, .. },
+            ..
+        } => receive::draw_why(*fee, body, frame),
+        Phase::Running {
             screen: Screen::Setup { setup, .. },
             ..
         }

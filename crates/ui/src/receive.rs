@@ -1,25 +1,29 @@
 //! Spec 01, Screens: the receive screen, an address as a QR code and as text, with the amount
-//! typed for it, and the invoice screen, an invoice as a QR code with its amount.
+//! typed for it, and the invoice screen, an invoice as a QR code with its amount and its fee, and
+//! the explanation of that fee.
 
+use std::iter::successors;
+
+use embedded_graphics::Drawable;
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::{DrawTarget, Point, Size};
-use embedded_graphics::primitives::Rectangle;
+use embedded_graphics::primitives::{Circle, Primitive, PrimitiveStyle, Rectangle};
 use qrcode::bits::Bits;
 use qrcode::types::QrError;
 use qrcode::{Color, EcLevel, QrCode, Version};
 
 use crate::address::Address;
-use crate::amount::Sats;
+use crate::amount::{PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::boundary::{Paid, Reason, Withheld};
 use crate::button;
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::invoice::Invoice;
-use crate::layout::{self, Body, LINE, LINE_HEIGHT, RULE, SUBTITLE, figure, text, title};
+use crate::layout::{Body, LINE, LINE_HEIGHT, RULE, SUBTITLE, centred, figure, text_at, title};
 use crate::model::{ANSWER_WITHIN, INVOICE_WITHIN, Invoicing, Receive};
 use crate::spinner;
-use crate::style::{BODY_FONT, GOOD, MUTED, TEXT};
+use crate::style::{ACCENT, AMOUNT_FONT, BODY_FONT, GOOD, MUTED, TEXT};
 use crate::text::{columns, wrap};
 
 /// A QR code's quiet zone, in modules on each side.
@@ -30,6 +34,14 @@ const TOP: i32 = RULE + 8;
 const GROUP: usize = 4;
 /// Pixels between the QR code and the rows under it.
 const GAP: i32 = 12;
+/// Pixels between the QR code and the amount under it.
+const AMOUNT_GAP: i32 = 8;
+/// From the amount's top to the line under it.
+const AMOUNT_HEIGHT: i32 = 23;
+/// The diameter of the mark after a fee's sentence.
+const MARK: u32 = 16;
+/// Pixels between the sentence and its mark.
+const MARK_GAP: u32 = 5;
 /// The waiting spinner's centre: the middle of the widest square a code is drawn in.
 const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, TOP + WIDTH.cast_signed() / 2);
 /// A QR code's colours, whatever the screen's.
@@ -143,18 +155,15 @@ pub fn draw(receive: &Receive, amount: Option<Typed>, body: Body, frame: &mut Fr
                 body.failure("No address", &format!("{address} {}", chain(&error)), frame);
             }
             Ok((code, scale)) => {
-                let below = code_drawn(&code, scale, frame) + GAP;
-                let below = amount.map_or(below, |typed| {
-                    text(
-                        &Sats::from(typed).to_string(),
-                        BODY_FONT,
-                        TEXT,
-                        below,
-                        frame,
-                    );
-                    below + LINE_HEIGHT
-                });
-                body.paragraph(&grouped(address), TEXT, below, frame);
+                let below = code_drawn(&code, scale, frame);
+                if let Some(typed) = amount {
+                    amount_drawn(typed.into(), below, frame);
+                }
+                let first = below + under(address, amount).first();
+                address_lines(address)
+                    .iter()
+                    .zip((0..).map(|row| first + row * LINE_HEIGHT))
+                    .for_each(|(line, y)| centred(line, BODY_FONT, MUTED, y, frame));
             }
         },
         Receive::Asking { spinner, .. } => {
@@ -199,12 +208,12 @@ pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
         Invoicing::Shown { invoice, .. } => match fitted_invoice(invoice) {
             Err(error) => body.failure("No invoice", &chain(&error), frame),
             Ok((code, scale)) => {
-                let top = code_drawn(&code, scale, frame) + GAP;
-                invoice_rows(invoice).iter().fold(top, |top, row| {
-                    body.paragraph(row, TEXT, top, frame);
-                    let lines = i32::try_from(lines(row)).unwrap_or(i32::MAX);
-                    top.saturating_add(LINE_HEIGHT.saturating_mul(lines))
-                });
+                let below = code_drawn(&code, scale, frame);
+                amount_drawn(invoice.amount().into(), below, frame);
+                if let Some(fee) = invoice.fee() {
+                    let first = below + under_invoice(invoice).first();
+                    fee_drawn(fee.into(), first, frame);
+                }
             }
         },
         Invoicing::Unanswered => body.failure(
@@ -239,16 +248,26 @@ fn kept_row(withheld: Withheld) -> Option<String> {
     }
 }
 
-/// The rows under an invoice's code: its amount, and what the payment leaves after the LSP's
-/// fee, if it may take one.
-fn invoice_rows(invoice: &Invoice) -> Vec<String> {
-    core::iter::once(Sats::from(invoice.amount()).to_string())
-        .chain(
-            invoice
-                .at_least()
-                .map(|left| format!("you receive at least {left}")),
-        )
-        .collect()
+/// Why the invoice costs `fee`.
+pub fn draw_why(fee: PositiveSats, body: Body, frame: &mut Frame) {
+    title("Why a fee?", TEXT, frame);
+    why(fee).iter().fold(SUBTITLE, |top, paragraph| {
+        body.paragraph(paragraph, TEXT, top, frame);
+        let rows = i32::try_from(lines(paragraph) + 1).unwrap_or(i32::MAX);
+        top.saturating_add(LINE_HEIGHT.saturating_mul(rows))
+    });
+}
+
+/// The explanation's paragraphs.
+fn why(fee: PositiveSats) -> [String; 3] {
+    let fee = Sats::from(fee);
+    [
+        "Think of your wallet as a jar. It can only hold what it has space for, and this payment \
+         needs a bigger jar."
+            .to_owned(),
+        format!("Making it bigger costs up to {fee}, taken from this payment."),
+        "Payments that still fit in the jar are free.".to_owned(),
+    ]
 }
 
 /// Lines `row` takes, wrapped across the line.
@@ -256,33 +275,124 @@ fn lines(row: &str) -> usize {
     wrap(row, columns(BODY_FONT, LINE), usize::MAX).len()
 }
 
+/// `amount`, large, under a code whose bottom is `code`.
+fn amount_drawn(amount: Sats, code: i32, frame: &mut Frame) {
+    let top = code + AMOUNT_GAP;
+    centred(&amount.to_string(), AMOUNT_FONT, TEXT, top, frame);
+}
+
+/// The fee's sentence and the mark that says a tap explains it, centred together, at row `y`.
+fn fee_drawn(fee: Sats, y: i32, frame: &mut Frame) {
+    let sentence = fee_sentence(fee);
+    let width = marked_width(&sentence);
+    let left = (WIDTH.saturating_sub(width) / 2).cast_signed();
+    text_at(&sentence, BODY_FONT, MUTED, Point::new(left, y), frame);
+    let right = left + width.cast_signed();
+    mark(Point::new(right - MARK.cast_signed(), y - 1), frame);
+}
+
+fn fee_sentence(fee: Sats) -> String {
+    format!("{} {fee} fee will apply", article(fee))
+}
+
+/// "An" where the fee is read with a vowel, which its leading group of digits decides.
+fn article(fee: Sats) -> &'static str {
+    let leading = successors(Some(fee.0), |&n| (n >= 1_000).then_some(n / 1_000)).last();
+    match leading {
+        Some(8 | 11 | 18 | 80..=89 | 800..=899) => "An",
+        _ => "A",
+    }
+}
+
+/// Pixels a sentence and the mark after it take.
+fn marked_width(sentence: &str) -> u32 {
+    let advance = BODY_FONT.character_size.width + BODY_FONT.character_spacing;
+    let chars = u32::try_from(sentence.chars().count()).unwrap_or(u32::MAX);
+    let text = chars
+        .saturating_mul(advance)
+        .saturating_sub(BODY_FONT.character_spacing);
+    text.saturating_add(MARK_GAP + MARK)
+}
+
+/// An `i` in a circle, in the buttons' colour as a tap on it acts, its box's top left at `at`.
+fn mark(at: Point, frame: &mut Frame) {
+    let Ok(()) = Circle::new(at, MARK)
+        .into_styled(PrimitiveStyle::with_stroke(ACCENT, 1))
+        .draw(frame);
+    let dot = Rectangle::new(at + Point::new(7, 3), Size::new(2, 2));
+    let stem = Rectangle::new(at + Point::new(7, 7), Size::new(2, 6));
+    let Ok(()) = frame.fill_solid(&dot, ACCENT);
+    let Ok(()) = frame.fill_solid(&stem, ACCENT);
+}
+
+/// Whether a tap at `point` asks why: under a charging invoice's code and above the button.
+pub fn on_fee(invoice: &Invoice, point: Point) -> bool {
+    invoice.fee().is_some()
+        && placed_invoice(invoice).is_ok_and(|(version, _, scale)| {
+            let top = TOP + side(modules(version), scale).cast_signed();
+            let height = (button::AREA.top_left.y - top).unsigned_abs();
+            Rectangle::new(Point::new(0, top), Size::new(WIDTH, height)).contains(point)
+        })
+}
+
+/// What is under an invoice's code: its amount, and its fee's line if it has one.
+fn under_invoice(invoice: &Invoice) -> Under {
+    Under {
+        amount: true,
+        lines: usize::from(invoice.fee().is_some()),
+    }
+}
+
+/// The version and bits of the code for `invoice`, and the pixels per module it is drawn at.
+fn placed_invoice(invoice: &Invoice) -> Result<(i16, Bits, u32), Unencodable> {
+    let (version, bits) = versioned(&Uri::invoice(invoice)?)?;
+    let under = under_invoice(invoice);
+    let scale = scale(modules(version), under).ok_or(Unencodable::Tall { rows: under.lines })?;
+    Ok((version, bits, scale))
+}
+
 /// The code for `invoice`, and the pixels per module it is drawn at.
 fn fitted_invoice(invoice: &Invoice) -> Result<(Code, u32), Unencodable> {
-    let code = encode(&Uri::invoice(invoice)?)?;
-    let rows = invoice_rows(invoice).iter().map(|row| lines(row)).sum();
-    let scale = scale(code.modules, rows).ok_or(Unencodable::Tall { rows })?;
-    Ok((code, scale))
+    let (version, bits, scale) = placed_invoice(invoice)?;
+    Ok((coded(version, bits)?, scale))
 }
 
 /// The code for `address` with `amount`, and the pixels per module it is drawn at.
 fn fitted(address: &Address, amount: Option<Typed>) -> Result<(Code, u32), Unencodable> {
     let code = encode(&Uri::new(address, amount)?)?;
-    let rows = under(address, amount);
-    let scale = scale(code.modules, rows).ok_or(Unencodable::Tall { rows })?;
+    let under = under(address, amount);
+    let scale = scale(code.modules, under).ok_or(Unencodable::Tall { rows: under.lines })?;
     Ok((code, scale))
 }
 
-/// The rows of text under the code: the amount's, if any, and the address's lines.
-fn under(address: &Address, amount: Option<Typed>) -> usize {
-    let lines = wrap(&grouped(address), columns(BODY_FONT, LINE), usize::MAX).len();
-    lines + usize::from(amount.is_some())
+/// The address as the lines of text under its code.
+fn address_lines(address: &Address) -> Vec<String> {
+    wrap(&grouped(address), columns(BODY_FONT, LINE), usize::MAX)
+}
+
+/// What is under an address's code: the amount, if one was typed, and the address.
+fn under(address: &Address, amount: Option<Typed>) -> Under {
+    Under {
+        amount: amount.is_some(),
+        lines: address_lines(address).len(),
+    }
 }
 
 /// `uri` at level M, at the smallest version it fits.
 fn encode(uri: &Uri) -> Result<Code, Unencodable> {
-    let (version, bits) = (1..=40)
+    let (version, bits) = versioned(uri)?;
+    coded(version, bits)
+}
+
+/// The smallest version `uri` fits at level M, and its bits there.
+fn versioned(uri: &Uri) -> Result<(i16, Bits), Unencodable> {
+    (1..=40)
         .find_map(|version| bits(uri, version).map(|bits| (version, bits)))
-        .ok_or(Unencodable::Long)?;
+        .ok_or(Unencodable::Long)
+}
+
+/// The code of `bits` at `version`.
+fn coded(version: i16, bits: Bits) -> Result<Code, Unencodable> {
     let code = QrCode::with_bits(bits, EcLevel::M).map_err(Unencodable::Qr)?;
     Ok(Code {
         colors: code.into_colors(),
@@ -307,11 +417,39 @@ fn bits(uri: &Uri, version: i16) -> Option<Bits> {
     Some(bits)
 }
 
-/// Pixels per module: the most at which the code, its quiet zone and `rows` fit above the button.
-fn scale(modules: u32, rows: usize) -> Option<u32> {
+/// What is drawn under a code, which bounds the code's size.
+#[derive(Clone, Copy, Debug)]
+struct Under {
+    /// The amount, drawn first and larger.
+    amount: bool,
+    /// Lines of body text after it: the address's, or a fee's.
+    lines: usize,
+}
+
+impl Under {
+    /// Pixels from the code's bottom to the first line's top.
+    const fn first(self) -> i32 {
+        if self.amount {
+            AMOUNT_GAP + AMOUNT_HEIGHT
+        } else {
+            GAP
+        }
+    }
+
+    /// Pixels from the code's bottom to the last glyphs', with room for one line at least.
+    fn height(self) -> i32 {
+        i32::try_from(self.lines.saturating_sub(1))
+            .unwrap_or(i32::MAX)
+            .saturating_mul(LINE_HEIGHT)
+            .saturating_add(self.first() + BODY_FONT.character_size.height.cast_signed())
+    }
+}
+
+/// Pixels per module: the most at which the code, its quiet zone and `under` fit above the button.
+fn scale(modules: u32, under: Under) -> Option<u32> {
     (1..=WIDTH / (modules + 2 * QUIET)).rev().find(|&scale| {
-        let below = TOP + side(modules, scale).cast_signed() + GAP;
-        rows <= layout::rows(below, button::ABOVE)
+        let below = TOP + side(modules, scale).cast_signed();
+        below.saturating_add(under.height()) <= button::ABOVE
     })
 }
 
@@ -363,10 +501,13 @@ mod tests {
 
     use super::*;
     use crate::amount::Msat;
-    use crate::boundary::NoInvoice;
+    use crate::amount_entry::AMOUNT_DIGITS;
+    use crate::boundary::{NoInvoice, Ticket};
+    use crate::button::{Bar, Button};
     use crate::invoice::{INVOICE_MAX, InvoiceText, PaymentHash};
+    use crate::layout;
     use crate::model::{Network, Time};
-    use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS};
+    use crate::style::{BACKGROUND, FIGURE_FALLBACK, FIGURE_FONTS};
     use crate::text::fitting;
 
     const P2WPKH: &str = "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg";
@@ -483,7 +624,7 @@ mod tests {
                 fitted(address, amount).is_ok_and(|(code, scale)| {
                     let below = TOP + side(code.modules, scale).cast_signed() + GAP;
                     side(code.modules, scale) <= WIDTH
-                        && under(address, amount) <= layout::rows(below, button::ABOVE)
+                        && below - GAP + under(address, amount).height() <= button::ABOVE
                 })
             })
         }));
@@ -492,20 +633,23 @@ mod tests {
 
     #[test]
     fn the_amount_row_can_decide_the_scale() -> Result<(), Box<dyn Error>> {
-        // 60 characters, 3 lines: version 4 at 7 px leaves 3 rows, so the amount's takes it to 6.
+        // 60 characters, 3 lines: version 4 at 7 px leaves 3 rows, so the amount takes it to 6.
         let long = segwit(VERSION_1, 31)?;
         assert_eq!(long.as_ref().len(), 60);
-        assert_eq!(under(&long, typed(100_000_000)), 4);
+        assert_eq!(under(&long, typed(100_000_000)).lines, 3);
         let modules_and_scale =
             |amount| fitted(&long, amount).map(|(code, scale)| (code.modules, scale));
         assert_eq!(modules_and_scale(typed(100_000_000))?, (33, 6));
         assert_eq!(modules_and_scale(None)?, (33, 7));
-        // 31 characters, 2 lines: version 3 at 8 px leaves 3 rows, 1 px to spare (296 of 297).
+        // 31 characters, 2 lines: version 3 at 8 px with the amount ends exactly at the button.
         let short = segwit(VERSION_1, 13)?;
         assert_eq!(short.as_ref().len(), 31);
-        assert_eq!(under(&short, typed(100_000_000)), 3);
+        let under = under(&short, typed(100_000_000));
+        assert_eq!(under.lines, 2);
         let (code, scale) = fitted(&short, typed(100_000_000))?;
         assert_eq!((code.modules, scale), (29, 8));
+        let end = TOP + side(code.modules, scale).cast_signed() + under.height();
+        assert_eq!(end, button::ABOVE);
         Ok(())
     }
 
@@ -513,7 +657,11 @@ mod tests {
     fn every_version_fits_across_the_screen_at_a_whole_pixel_a_module() {
         assert!((1..=40).all(|version| {
             let modules = modules(version);
-            scale(modules, 0).is_some_and(|scale| {
+            let nothing = Under {
+                amount: false,
+                lines: 0,
+            };
+            scale(modules, nothing).is_some_and(|scale| {
                 side(modules, scale) <= WIDTH
                     && TOP + side(modules, scale).cast_signed() <= button::ABOVE
             })
@@ -656,7 +804,11 @@ mod tests {
             crate::fake::Route::Jit,
             Time(core::time::Duration::ZERO),
         )?;
-        assert_eq!(quoted.at_least(), Some(Sats(19_800)), "up to 200 sat");
+        assert_eq!(
+            quoted.fee().map(Sats::from),
+            Some(Sats(200)),
+            "up to 200 sat"
+        );
         let rows = [150_999, 1_000, 999, 1, 0].map(|withheld| {
             let paid = Paid::new(Msat(20_000_000 - withheld), Msat(withheld));
             kept_row(paid.withheld)
@@ -693,21 +845,16 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_invoice_and_its_rows_end_above_the_button() -> Result<(), Box<dyn Error>> {
+    fn the_longest_invoice_and_what_is_under_it_end_above_the_button() -> Result<(), Box<dyn Error>>
+    {
         let head = "lntbs9999999990n1";
         let longest = format!("{head}{}", "q".repeat(INVOICE_MAX - head.len()));
         let invoice = made_from(&longest, 999_999_999, Msat(1))?;
-        assert_eq!(
-            invoice_rows(&invoice)
-                .iter()
-                .map(|row| lines(row))
-                .sum::<usize>(),
-            2
-        );
+        assert_eq!(under_invoice(&invoice).lines, 1);
         let (code, scale) = fitted_invoice(&invoice)?;
         assert_eq!((code.modules, scale), (69, 4), "version 13");
-        let below = TOP + side(code.modules, scale).cast_signed() + GAP;
-        assert!(2 <= layout::rows(below, button::ABOVE));
+        let end = TOP + side(code.modules, scale).cast_signed() + under_invoice(&invoice).height();
+        assert!(end <= button::ABOVE);
         Ok(())
     }
 
@@ -727,6 +874,188 @@ mod tests {
                 assert_eq!((code.modules, scale), (69, 4), "{sats}: version 13");
                 Ok::<_, Box<dyn Error>>(())
             })
+    }
+
+    /// Whether the screen's rows between the text's end and the button are empty.
+    fn clear_above_the_button(frame: &Frame) -> bool {
+        let width = WIDTH as usize;
+        let [above, button] =
+            [button::ABOVE, button::AREA.top_left.y].map(|y| y.unsigned_abs() as usize * width);
+        frame
+            .pixels()
+            .skip(above)
+            .take(button - above)
+            .all(|color| color == BACKGROUND)
+    }
+
+    /// The largest scale by the rule of plain rows: every line 18 px, 12 px under the code.
+    fn plain_scale(modules: u32, rows: usize) -> Option<u32> {
+        (1..=WIDTH / (modules + 2 * QUIET)).rev().find(|&scale| {
+            let below = TOP + side(modules, scale).cast_signed() + 12;
+            rows <= layout::rows(below, button::ABOVE)
+        })
+    }
+
+    #[test]
+    fn a_large_amount_never_makes_an_address_code_smaller_or_goes_under_the_button()
+    -> Result<(), Box<dyn Error>> {
+        let mut frame = Frame::new();
+        for address in every_address()? {
+            for sats in AMOUNTS {
+                let amount = sats.and_then(typed);
+                let (code, scale) = fitted(&address, amount)?;
+                let rows = address_lines(&address).len() + usize::from(amount.is_some());
+                assert_eq!(
+                    Some(scale),
+                    plain_scale(code.modules, rows),
+                    "{address} {sats:?}"
+                );
+                let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut frame);
+                draw(&Receive::Address(address.clone()), amount, body, &mut frame);
+                assert!(clear_above_the_button(&frame), "{address} {sats:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn no_amount_or_fee_makes_an_invoice_code_smaller_or_goes_under_the_button()
+    -> Result<(), Box<dyn Error>> {
+        let head = "lntbs9999999990n1";
+        let longest = format!("{head}{}", "q".repeat(INVOICE_MAX - head.len()));
+        let mut frame = Frame::new();
+        for sats in [1, 250_000, 999_999_999] {
+            for lsp_fee in [0, 1, 2_500_000, 10_000_000, u64::MAX] {
+                let invoice = made_from(&longest, sats, Msat(lsp_fee))?;
+                let (code, scale) = fitted_invoice(&invoice)?;
+                assert_eq!((code.modules, scale), (69, 4), "{sats} {lsp_fee}");
+                let end = TOP + side(69, 4).cast_signed() + under_invoice(&invoice).height();
+                assert!(end <= button::ABOVE, "{sats} {lsp_fee}");
+                let shown = Invoicing::Shown {
+                    ticket: Ticket::default(),
+                    invoice,
+                };
+                let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut frame);
+                draw_invoice(&shown, body, &mut frame);
+                assert!(clear_above_the_button(&frame), "{sats} {lsp_fee}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_longest_fee_sentence_the_keypad_allows_fits_the_buttons_width() {
+        let width = |fee| {
+            let sentence = fee_sentence(Sats(fee));
+            (marked_width(&sentence), sentence)
+        };
+        assert_eq!(width(200), (212, "A 200 sat fee will apply".to_owned()));
+        // The fee is at most the amount, 9 digits: the longest sentences are those with "An".
+        let longest = 10_u64.pow(AMOUNT_DIGITS) - 1;
+        assert_eq!(
+            width(longest),
+            (276, "A 999,999,999 sat fee will apply".to_owned())
+        );
+        assert_eq!(
+            width(888_888_888),
+            (284, "An 888,888,888 sat fee will apply".to_owned())
+        );
+        assert_eq!(button::AREA.size.width, 296);
+    }
+
+    #[test]
+    fn the_article_follows_how_the_fee_is_read() {
+        let read = [
+            (1, "A"),
+            (7, "A"),
+            (8, "An"),
+            (9, "A"),
+            (10, "A"),
+            (11, "An"),
+            (12, "A"),
+            (17, "A"),
+            (18, "An"),
+            (19, "A"),
+            (79, "A"),
+            (80, "An"),
+            (89, "An"),
+            (90, "A"),
+            (110, "A"),
+            (180, "A"),
+            (799, "A"),
+            (800, "An"),
+            (899, "An"),
+            (900, "A"),
+            (1_000, "A"),
+            (1_100, "A"),
+            (2_500, "A"),
+            (7_999, "A"),
+            (8_000, "An"),
+            (8_999, "An"),
+            (11_000, "An"),
+            (18_000, "An"),
+            (80_000, "An"),
+            (800_000, "An"),
+            (8_000_000, "An"),
+            (11_000_000, "An"),
+            (100_000_000, "A"),
+            (999_999_999, "A"),
+        ];
+        for (fee, article) in read {
+            let fee = Sats(fee);
+            assert_eq!(fee_sentence(fee), format!("{article} {fee} fee will apply"));
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn every_fee_an_invoice_can_carry_is_a_sentence_no_wider_than_the_button(
+            fee in 1..1_000_000_000_u64,
+        ) {
+            let sentence = fee_sentence(Sats(fee));
+            prop_assert!(sentence.ends_with(" fee will apply"), "{}", sentence);
+            prop_assert!(marked_width(&sentence) <= button::AREA.size.width);
+        }
+    }
+
+    #[test]
+    fn the_explanation_is_drawn_whole_at_the_largest_fee() -> Result<(), Box<dyn Error>> {
+        let fee = PositiveSats::new(Sats(999_999_999)).ok_or("no fee")?;
+        let paragraphs = why(fee);
+        assert!(paragraphs.join(" ").contains("up to 999,999,999 sat"));
+        let rows = paragraphs.iter().map(|text| lines(text) + 1).sum::<usize>() - 1;
+        assert!(rows <= layout::rows(SUBTITLE, button::ABOVE));
+        Ok(())
+    }
+
+    #[test]
+    fn the_explanation_needs_no_lightning_words() -> Result<(), Box<dyn Error>> {
+        let fee = PositiveSats::new(Sats(200)).ok_or("no fee")?;
+        let text = why(fee).join(" ").to_lowercase();
+        for word in ["channel", "liquidity", "lsp", "inbound"] {
+            assert!(!text.contains(word), "{word}: {text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_tap_asks_why_only_between_a_charging_invoices_code_and_the_button()
+    -> Result<(), Box<dyn Error>> {
+        let amount = typed(20_000).ok_or("untypable")?;
+        let now = Time(core::time::Duration::ZERO);
+        let charged = crate::fake::made(amount, crate::fake::Route::Jit, now)?;
+        let free = crate::fake::made(amount, crate::fake::Route::Channel, now)?;
+        // Version 13 at 4 px ends at row 356, and the button starts at row 420.
+        let on = [(0, 356), (319, 356), (0, 419), (319, 419), (160, 390)];
+        let off = [(160, 355), (160, 420), (-1, 390), (320, 390), (160, 100)];
+        for (x, y) in on {
+            assert!(on_fee(&charged, Point::new(x, y)), "({x}, {y})");
+            assert!(!on_fee(&free, Point::new(x, y)), "({x}, {y}) with no fee");
+        }
+        for (x, y) in off {
+            assert!(!on_fee(&charged, Point::new(x, y)), "({x}, {y})");
+        }
+        Ok(())
     }
 
     #[test]

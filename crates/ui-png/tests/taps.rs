@@ -42,17 +42,41 @@ fn tapped(model: Model, at: Point) -> Model {
     }
 }
 
+/// From an invoice that charges a fee: on its code, on its fee, then back to the code.
+const WHY: [(Point, &str); 3] = [
+    (Point::new(160, 200), "invoice-jit"),
+    (Point::new(160, 390), "invoice-why"),
+    (Point::new(160, 444), "invoice-jit"),
+];
+
 #[test]
 fn a_script_of_taps_goes_to_the_receive_screen_and_back() -> Result<(), Box<dyn Error>> {
-    let running = samples().swap_remove(1);
+    followed("status-running", &SCRIPT, "tap")
+}
+
+#[test]
+fn a_script_of_taps_asks_why_there_is_a_fee_and_returns() -> Result<(), Box<dyn Error>> {
+    followed("invoice-jit", &WHY, "why-tap")
+}
+
+/// Taps through `script` from the sample `from`, comparing the frame after each with its golden.
+fn followed(from: &str, script: &[(Point, &str)], actual: &str) -> Result<(), Box<dyn Error>> {
+    let from = samples()
+        .into_iter()
+        .find(|sample| sample.name == from)
+        .ok_or("no such sample")?;
     let mut frame = Frame::new();
-    let failures = SCRIPT
+    let failures = script
         .iter()
         .enumerate()
-        .scan(running.model, |model, (step, &(at, golden))| {
+        .scan(from.model, |model, (step, &(at, golden))| {
             *model = tapped(model.clone(), at);
             draw(model, &mut frame);
-            Some(common::compared(&frame, golden, &format!("tap-{step}")))
+            Some(common::compared(
+                &frame,
+                golden,
+                &format!("{actual}-{step}"),
+            ))
         })
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
@@ -60,7 +84,7 @@ fn a_script_of_taps_goes_to_the_receive_screen_and_back() -> Result<(), Box<dyn 
         .collect::<Vec<_>>();
     assert!(
         failures.is_empty(),
-        "{failures:#?}\ncompare tests/golden/tap-<step>.actual.png"
+        "{failures:#?}\ncompare tests/golden/{actual}-<step>.actual.png"
     );
     Ok(())
 }

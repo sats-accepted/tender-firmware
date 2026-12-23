@@ -128,6 +128,43 @@ mod tests {
         );
     }
 
+    /// The sample `name`.
+    fn sample(name: &str) -> Model {
+        samples()
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .unwrap()
+            .model
+    }
+
+    /// On the rows under the invoice's code, and above them on the code.
+    const FEE: Point = Point::new(160, 390);
+    const CODE: Point = Point::new(160, 300);
+
+    #[test]
+    fn a_tap_on_an_invoices_fee_follows_the_buttons_rules() {
+        let charged = sample("invoice-jit");
+        let tap = |samples: &[Option<Point>]| tapped(&charged, samples);
+        assert_eq!(tap(&[Some(FEE), None]), [Target::Fee]);
+        assert_eq!(
+            tap(&[Some(FEE), Some(CODE), Some(FEE), None]),
+            [Target::Fee]
+        );
+        assert_eq!(tap(&[Some(FEE), Some(CODE), None]), []);
+        assert_eq!(tap(&[Some(CODE), Some(FEE), None]), []);
+        assert_eq!(tap(&[Some(FEE), Some(ON), None]), []);
+        assert_eq!(tapped(&sample("invoice-channel"), &[Some(FEE), None]), []);
+    }
+
+    #[test]
+    fn a_release_taps_no_fee_once_the_code_is_gone() {
+        let (down, _) = Touch::Up.sampled(&sample("invoice-jit"), Some(FEE));
+        assert_eq!(
+            down.sampled(&sample("invoice-lapsed"), None),
+            (Touch::Up, None)
+        );
+    }
+
     #[test]
     fn a_release_taps_only_the_button_the_screen_still_shows() {
         let (down, _) = Touch::Up.sampled(&status(), Some(ON));

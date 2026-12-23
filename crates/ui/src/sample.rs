@@ -168,8 +168,8 @@ pub fn samples() -> Vec<Sample> {
             spinner: Spinner::at(NOW),
         }),
     );
-    let shown = |route| {
-        Typed::try_from(Sats(20_000))
+    let shown = |sats, route| {
+        Typed::try_from(Sats(sats))
             .map_err(|_| NoInvoice::TooMany)
             .and_then(|amount| made(amount, route, NOW))
             .map_or_else(
@@ -180,8 +180,12 @@ pub fn samples() -> Vec<Sample> {
                 },
             )
     };
-    push("invoice-jit", invoice(shown(Route::Jit)));
-    push("invoice-channel", invoice(shown(Route::Channel)));
+    let jit = invoice(shown(20_000, Route::Jit));
+    push("invoice-jit", jit.clone());
+    push("invoice-why", jit.tapped(Target::Fee, NOW).0);
+    // A 2,500 sat fee, the dev LSP's largest.
+    push("invoice-jit-large-fee", invoice(shown(250_000, Route::Jit)));
+    push("invoice-channel", invoice(shown(20_000, Route::Channel)));
     push(
         "invoice-failed",
         invoice(Invoicing::Failed {

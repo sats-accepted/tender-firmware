@@ -1,4 +1,4 @@
-//! Specs 01, 02 and 03, Screens: what a tap lands on, a button, a key, a row or a word.
+//! Specs 01, 02 and 03, Screens: what a tap lands on, a button, a key, a row, a word or a fee.
 
 use embedded_graphics::prelude::Point;
 use emlit_seed::words::Letter;
@@ -6,12 +6,15 @@ use emlit_seed::words::Letter;
 use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
-use crate::model::{Model, Phase, Screen};
+use crate::model::{Invoicing, Model, Phase, Screen};
+use crate::receive;
 
 /// What a tap on the model's screen acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
     Button(Button),
+    /// The rows under an invoice's code that state the LSP's fee: a tap asks why.
+    Fee,
     /// A key of the setup keyboard (spec 02) or of the amount screen's keypad.
     Key(Key),
     /// A letter key of the word screen's keyboard (spec 03).
@@ -43,6 +46,14 @@ impl Target {
                     screen: Screen::Amount { amount, .. },
                     ..
                 } => amount_entry::at(*amount, point).map(Self::Key),
+                Phase::Running {
+                    screen:
+                        Screen::Invoice {
+                            invoicing: Invoicing::Shown { invoice, .. },
+                            ..
+                        },
+                    ..
+                } => receive::on_fee(invoice, point).then_some(Self::Fee),
                 Phase::Running {
                     screen: Screen::Setup { setup, .. },
                     ..

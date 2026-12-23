@@ -1,6 +1,6 @@
 //! Spec 01, Screens: the Lightning invoice the invoice screen shows, checked before it is.
 
-use crate::amount::{Msat, Sats};
+use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::boundary::{InvalidInvoice, NoInvoice};
 use crate::model::{Network, Time};
@@ -39,7 +39,7 @@ pub struct Invoice {
     bolt11: String,
     qr: String,
     amount: Typed,
-    at_least: Option<Sats>,
+    fee: Option<PositiveSats>,
     expires: Time,
     payment_hash: PaymentHash,
 }
@@ -82,7 +82,7 @@ impl Invoice {
             bolt11,
             qr: qr.to_owned(),
             amount: asked,
-            at_least: at_least(asked_msat, lsp_fee),
+            fee: fee(asked_msat, lsp_fee),
             expires,
             payment_hash,
         })
@@ -99,10 +99,10 @@ impl Invoice {
         self.amount
     }
 
-    /// What the payment leaves after the most the LSP may withhold, if it may withhold any.
+    /// The most the LSP may withhold, if any, rounded up so that it and what arrives make the amount.
     #[must_use]
-    pub const fn at_least(&self) -> Option<Sats> {
-        self.at_least
+    pub const fn fee(&self) -> Option<PositiveSats> {
+        self.fee
     }
 
     /// The expiry the invoice states.
@@ -143,9 +143,9 @@ fn check_qr(qr: &str, bolt11: &str) -> Result<(), InvalidInvoice> {
     Ok(())
 }
 
-/// `msat` less `lsp_fee` in whole sat rounded down, never below zero; none without a fee.
-fn at_least(msat: Msat, lsp_fee: Msat) -> Option<Sats> {
-    (lsp_fee.0 > 0).then(|| Sats(msat.0.saturating_sub(lsp_fee.0) / 1000))
+/// `lsp_fee` in whole sat rounded up, at most `amount`, of whole sat; none without a fee.
+fn fee(amount: Msat, lsp_fee: Msat) -> Option<PositiveSats> {
+    PositiveSats::new(Sats(lsp_fee.0.min(amount.0).div_ceil(1000)))
 }
 
 /// `bolt11` in lowercase if it is bech32 in one case: lowercase letters and digits before its
@@ -391,9 +391,22 @@ mod tests {
     }
 
     #[test]
-    fn no_fee_gives_no_at_least_row() {
-        let invoice = made(BOLT11, Some(Msat(20_000_000)), Msat(0));
-        assert_eq!(invoice.map(|invoice| invoice.at_least()), Ok(None));
+    fn a_fee_rounds_up_to_a_whole_sat_and_none_is_none() {
+        let fees = [0, 1, 999, 1_000, 1_001, 200_000, 20_000_000, u64::MAX].map(|lsp_fee| {
+            made(BOLT11, Some(Msat(20_000_000)), Msat(lsp_fee))
+                .map(|invoice| invoice.fee().map(|fee| Sats::from(fee).0))
+        });
+        let sats = [
+            None,
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(200),
+            Some(20_000),
+            Some(20_000),
+        ];
+        assert_eq!(fees, sats.map(Ok));
     }
 
     #[test]
@@ -416,26 +429,35 @@ mod tests {
         );
     }
 
-    /// The floor by another path: through u128.
-    fn oracle(msat: u64, fee: u64) -> Option<u64> {
-        (fee > 0).then(|| {
-            let left = u128::from(msat).saturating_sub(u128::from(fee)) / 1000;
-            u64::try_from(left).unwrap_or(u64::MAX)
-        })
+    /// The fee by another path: the amount less what is left of it in whole sat rounded down.
+    fn oracle(msat: u64, lsp_fee: u64) -> Option<u64> {
+        let left = u128::from(msat).saturating_sub(u128::from(lsp_fee)) / 1000;
+        let fee = u64::try_from(u128::from(msat) / 1000 - left).unwrap_or(u64::MAX);
+        (lsp_fee > 0).then_some(fee)
+    }
+
+    fn charged(msat: Msat, lsp_fee: u64) -> Option<u64> {
+        fee(msat, Msat(lsp_fee)).map(|fee| Sats::from(fee).0)
     }
 
     proptest! {
         #[test]
-        fn at_least_floors_and_saturates(sats in 1..1_000_000_000_u64, fee in any::<u64>()) {
+        fn what_arrives_and_the_fee_add_up_to_the_amount(
+            sats in 1..1_000_000_000_u64,
+            lsp_fee in any::<u64>(),
+        ) {
             let msat = Msat::from(typed(sats));
-            prop_assert_eq!(at_least(msat, Msat(fee)).map(|sats| sats.0), oracle(msat.0, fee));
+            prop_assert_eq!(charged(msat, lsp_fee), oracle(msat.0, lsp_fee));
         }
 
         #[test]
-        fn at_least_near_the_amount(sats in 1..1_000_000_000_u64, under in 0..2_000_u64) {
+        fn a_fee_near_the_amount_adds_up_too(
+            sats in 1..1_000_000_000_u64,
+            under in 0..2_000_u64,
+        ) {
             let msat = Msat::from(typed(sats));
-            let fee = msat.0.saturating_sub(under).max(1);
-            prop_assert_eq!(at_least(msat, Msat(fee)).map(|sats| sats.0), oracle(msat.0, fee));
+            let lsp_fee = msat.0.saturating_sub(under).max(1);
+            prop_assert_eq!(charged(msat, lsp_fee), oracle(msat.0, lsp_fee));
         }
     }
 }
