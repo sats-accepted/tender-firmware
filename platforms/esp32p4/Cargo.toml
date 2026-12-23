@@ -24,6 +24,10 @@ name = "emlit-esp32p4-ui"
 path = "src/bin/ui.rs"
 harness = false
 
+[features]
+# The remote image: a script on the console sees and taps the screen (spec 05). Never in a release.
+remote = ["dep:emlit-remote"]
+
 [package.metadata.esp-idf-sys]
 esp_idf_sdkconfig_defaults = ["platforms/esp32p4/sdkconfig.defaults"]
 
@@ -39,6 +43,7 @@ remote_component = { name = "espressif/esp_wifi_remote", version = "0.14.*" }
 [dependencies]
 emlit-board = { path = "board" }
 emlit-boot = { path = "../../crates/boot" }
+emlit-remote = { path = "../../crates/remote", optional = true }
 emlit-seed = { path = "../../crates/seed" }
 emlit-ui = { path = "../../crates/ui" }
 emlit-update = { path = "../../crates/update" }

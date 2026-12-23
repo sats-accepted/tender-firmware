@@ -92,6 +92,11 @@ impl Frame {
         &self.pixels
     }
 
+    /// Takes `from`'s pixels, allocating nothing.
+    pub fn copy_from(&mut self, from: &Self) {
+        self.pixels.copy_from_slice(&from.pixels);
+    }
+
     /// The smallest region holding every pixel that differs from `sent`'s, if any does.
     pub fn changed(&self, sent: &Self) -> Option<Region> {
         self.rows()

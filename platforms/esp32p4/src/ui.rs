@@ -10,8 +10,13 @@ use emlit_board::display::{self, Panel};
 use emlit_board::touch::Controller;
 use emlit_ui::{
     Answer, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, ROOM,
-    Region, Report, Request, Time, Touch, Unsent, chain, draw,
+    Region, Report, Request, Time, Unsent, draw,
 };
+#[cfg(not(feature = "remote"))]
+use emlit_ui::{Touch, chain};
+
+#[cfg(feature = "remote")]
+use crate::remote::{Desk, Hands};
 
 /// In internal RAM (spec 00, Constraints).
 pub const STACK: usize = 16 * 1024;
@@ -45,8 +50,22 @@ pub const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
 
 pub struct Ui {
     answers: Receiver<Answer>,
+    #[cfg(feature = "remote")]
+    desk: Option<Desk>,
     requests: SyncSender<Request>,
     slot: Arc<Slot>,
+}
+
+#[cfg(feature = "remote")]
+impl Ui {
+    /// Takes a script's commands through `desk` as well (spec 05).
+    #[must_use]
+    pub fn commanded(self, desk: Desk) -> Self {
+        Self {
+            desk: Some(desk),
+            ..self
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -82,6 +101,8 @@ pub fn boundary() -> (Ui, Backer) {
     let (answered, answers) = mpsc::sync_channel(ROOM);
     let ui = Ui {
         answers,
+        #[cfg(feature = "remote")]
+        desk: None,
         requests,
         slot: Arc::clone(&slot),
     };
@@ -143,12 +164,14 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
     }
 }
 
+#[cfg(not(feature = "remote"))]
 struct Finger {
     controller: Controller,
     failed: bool,
     touch: Touch,
 }
 
+#[cfg(not(feature = "remote"))]
 impl Finger {
     fn read(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
         match self.controller.finger() {
@@ -208,11 +231,14 @@ pub fn run_observed(
     first_shown: impl FnOnce(),
     mut on_redraw: impl FnMut(Redraw),
 ) -> Result<Infallible, display::Error> {
+    #[cfg(not(feature = "remote"))]
     let mut finger = controller.map(|controller| Finger {
         controller,
         failed: false,
         touch: Touch::Up,
     });
+    #[cfg(feature = "remote")]
+    let mut hands = Hands::new(controller, ui.desk.as_ref());
     let mut first_shown = Some(first_shown);
     let mut frames = Frames::default();
     let mut model: Option<Model> = None;
@@ -221,7 +247,11 @@ pub fn run_observed(
         std::thread::sleep(POLL);
         let now = now();
         let current = match (model.take(), ui.slot.take()) {
-            (None, None) => continue,
+            (None, None) => {
+                #[cfg(feature = "remote")]
+                hands.unshown();
+                continue;
+            }
             (None, Some(report)) => Model::new(network, report, now),
             (Some(model), None) => model,
             (Some(model), Some(report)) => model.reported(report, now),
@@ -230,10 +260,13 @@ pub fn run_observed(
             .answers
             .try_iter()
             .fold(current, |model, answer| model.answered(answer, now));
+        #[cfg(not(feature = "remote"))]
         let (current, request) = match &mut finger {
             None => (current, None),
             Some(finger) => finger.read(current, now),
         };
+        #[cfg(feature = "remote")]
+        let (current, request) = hands.read(current, now);
         let current = match request {
             None => current,
             Some(request) => match ui.requests.try_send(request) {
@@ -276,6 +309,10 @@ pub fn run_observed(
                 sent,
             });
             shown = Some(current.clone());
+        }
+        #[cfg(feature = "remote")]
+        if let Some(shown) = &shown {
+            hands.passed(shown, frames.sent());
         }
         model = Some(current);
     }

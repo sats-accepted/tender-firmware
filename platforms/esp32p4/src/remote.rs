@@ -1,0 +1,235 @@
+//! Spec 05, Order and Constraints: the remote thread, on the console's port, and the script's side
+//! of the UI's passes.
+
+use std::io::{self, Read, Write};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::Duration;
+
+use emlit_board::touch::Controller;
+use emlit_remote::{Answer, Ask, Command, Id, Reader, Reply, Script, Status, Tap, Unread, Verb};
+use emlit_ui::{Frame, Model, Point, Request, Time, chain, dump};
+use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
+use esp_idf_svc::sys::EspError;
+
+/// In PSRAM, so nothing on this thread may call ESP-IDF's flash API (spec 00, Constraints).
+const STACK: usize = 16 * 1024;
+/// Below ESP-IDF's pthread default of 5, which the UI's thread runs at.
+const PRIORITY: u8 = 4;
+/// One scheduler tick: a shorter sleep busy-waits (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
+const TICK: Duration = Duration::from_millis(10);
+/// The most bytes read between sleeps, the UART's FIFO.
+const READ_MAX: usize = 128;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("putting the remote thread's stack in PSRAM, below the UI's priority")]
+    Config(#[source] EspError),
+    #[error("giving later threads ESP-IDF's defaults back")]
+    Restore(#[source] EspError),
+    #[error("starting the remote thread")]
+    Spawn(#[source] io::Error),
+}
+
+/// The UI's ends of the channels to the remote thread. Dropped, every command is answered
+/// `stopped`.
+pub struct Desk {
+    answers: SyncSender<Answer>,
+    asks: Receiver<Ask>,
+}
+
+/// The finger and the script, on one panel; with no `desk`, the finger alone.
+pub(crate) struct Hands<'a> {
+    controller: Option<Controller>,
+    desk: Option<&'a Desk>,
+    failed: bool,
+    script: Script,
+}
+
+impl Desk {
+    fn ask(&self) -> Option<Ask> {
+        self.asks.try_recv().ok()
+    }
+
+    /// Never waits: one command is out at a time, so the channel has room.
+    fn answer(&self, answer: Answer) {
+        // Fails only if the remote thread is gone, and nobody waits for the answer.
+        self.answers.try_send(answer).ok();
+    }
+}
+
+impl<'a> Hands<'a> {
+    pub(crate) fn new(controller: Option<Controller>, desk: Option<&'a Desk>) -> Self {
+        Self {
+            controller,
+            desk,
+            failed: false,
+            script: Script::default(),
+        }
+    }
+
+    /// The end of a pass, when the panel shows `sent`, drawn from `shown`.
+    pub(crate) fn passed(&mut self, shown: &Model, sent: &Frame) {
+        if let Some(desk) = self.desk
+            && let Some(answer) = self.script.passed(shown, sent)
+        {
+            desk.answer(answer);
+        }
+    }
+
+    /// `model` after what this pass's sample tapped on its screen, and the request it makes.
+    pub(crate) fn read(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
+        let finger = self.finger();
+        let ask = || self.desk.and_then(Desk::ask);
+        match self.script.sampled(&model, finger, ask) {
+            None => (model, None),
+            Some(target) => model.tapped(target, now),
+        }
+    }
+
+    /// A pass before the first report, with nothing shown.
+    pub(crate) fn unshown(&self) {
+        if let Some(desk) = self.desk
+            && let Some(ask) = desk.ask()
+        {
+            desk.answer(Script::unshown(ask));
+        }
+    }
+
+    /// Where the finger is, `None` if lifted or never read; the first read to fail is logged.
+    fn finger(&mut self) -> Result<Option<Point>, Unread> {
+        let Some(controller) = &mut self.controller else {
+            return Ok(None);
+        };
+        controller.finger().map_err(|error| {
+            if !self.failed {
+                log::warn!(
+                    "skipping touch reads that fail, the first: {}",
+                    chain(&error)
+                );
+                self.failed = true;
+            }
+            Unread
+        })
+    }
+}
+
+/// Starts the remote thread, which reads the console for as long as the board runs.
+pub fn start() -> Result<Desk, Error> {
+    let (ask, asks) = mpsc::sync_channel(1);
+    let (answers, answered) = mpsc::sync_channel(1);
+    ThreadSpawnConfiguration {
+        name: Some(c"remote"),
+        priority: PRIORITY,
+        stack_alloc_caps: MallocCap::Spiram | MallocCap::Cap8bit,
+        ..Default::default()
+    }
+    .set()
+    .map_err(Error::Config)?;
+    let spawned = std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            Port {
+                answered,
+                ask,
+                frame: Some(Frame::new()),
+            }
+            .serve()
+        });
+    // Before the UI's thread is spawned, whose stack stays in internal RAM (spec 01).
+    ThreadSpawnConfiguration::default()
+        .set()
+        .map_err(Error::Restore)?;
+    spawned.map_err(Error::Spawn)?;
+    Ok(Desk { answers, asks })
+}
+
+struct Port {
+    answered: Receiver<Answer>,
+    ask: SyncSender<Ask>,
+    /// The one buffer for shots; gone once the UI has stopped with it.
+    frame: Option<Frame>,
+}
+
+impl Port {
+    fn serve(mut self) -> ! {
+        log::info!("taking commands from the console");
+        let mut console = io::stdin().lock();
+        let mut reader = Reader::default();
+        let mut failed = false;
+        let mut bytes = [0; READ_MAX];
+        loop {
+            match console.read(&mut bytes) {
+                Ok(read) => bytes
+                    .iter()
+                    .take(read)
+                    .filter_map(|&byte| reader.push(byte))
+                    .for_each(|line| match line {
+                        Err(bad) => write(&Reply::Error(bad).to_string()),
+                        Ok(command) => self.run(command),
+                    }),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => {
+                    if !failed {
+                        log::warn!("skipping console reads that fail, the first: {error}");
+                        failed = true;
+                    }
+                }
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+
+    fn run(&mut self, Command { id, verb }: Command) {
+        let answer = match verb {
+            Verb::Shot => self
+                .frame
+                .take()
+                .and_then(|frame| self.asked(Ask::Shot { id, frame })),
+            Verb::Tap(at) => self.asked(Ask::Tap(Tap { id, at })),
+        };
+        let reply = match answer {
+            None => Reply::Answer {
+                id,
+                status: Status::Stopped,
+            },
+            Some(Answer::NoShot { reply, frame }) => {
+                self.frame = Some(frame);
+                reply
+            }
+            Some(Answer::Shot { id, frame }) => {
+                dump::encode(&name(id), &frame).for_each(|line| write(&line));
+                self.frame = Some(frame);
+                Reply::Answer {
+                    id,
+                    status: Status::Done,
+                }
+            }
+            Some(Answer::Tap(reply)) => reply,
+        };
+        write(&reply.to_string());
+    }
+
+    /// The UI's answer, `None` if it is not running, or stopped before it answered.
+    fn asked(&self, ask: Ask) -> Option<Answer> {
+        self.ask.send(ask).ok()?;
+        self.answered.recv().ok()
+    }
+}
+
+fn name(Id(id): Id) -> String {
+    format!("shot-{id}")
+}
+
+/// Writes `line` in one write, which no other can cut (spec 05, Protocol), then sleeps a tick, so
+/// a dump leaves the idle tasks time to run.
+fn write(line: &str) {
+    let mut console = io::stdout().lock();
+    if let Err(error) = console
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| console.flush())
+    {
+        log::warn!("writing an answer to the console: {error}");
+    }
+    drop(console);
+    std::thread::sleep(TICK);
+}

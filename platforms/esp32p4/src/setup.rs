@@ -156,10 +156,14 @@ pub fn join(
     stored: Option<&Stored>,
     zero: impl Fn() -> Result<(), EspError>,
 ) -> Answer {
-    log::info!(
-        "storing the credentials for {:?}, then restarting",
-        credentials.ssid.as_str()
-    );
+    if cfg!(feature = "remote") {
+        log::info!("storing the credentials entered, then restarting");
+    } else {
+        log::info!(
+            "storing the credentials for {:?}, then restarting",
+            credentials.ssid.as_str()
+        );
+    }
     let stored = Stored::joined(stored, credentials);
     let written = zero()
         .map_err(|error| format!("clearing the count of boot restarts: {error}"))

@@ -43,8 +43,9 @@ how long a press lasts, and one test runs at a time.
     what a tap did.
   - `withheld`: the permissions refuse it.
   - `busy`: a finger is on the panel, or landed during the press.
-  - `no-frame`: nothing has been shown yet.
-  - `stopped`: the UI is not running.
+  - `no-frame`: nothing has been shown yet, so there is no screen to tap
+    either.
+  - `stopped`: the UI is not running, or stopped before it answered.
 - A line that is no command is answered `EMLIT-REMOTE - error <cause>
   <length>`, the cause one of `checksum`, `length`, `point` and `syntax`, and
   the length the line's bytes without its line feed. The answer never repeats
@@ -74,6 +75,9 @@ how long a press lasts, and one test runs at a time.
   a halt's Wi-Fi button stores a request for setup at the next boot.
 - Both are matches that name every phase, screen, button and kind of key, so
   a new one does not compile until someone decides.
+- A halt's error is on the console already, as the firmware logs what it
+  shows, so capturing it gives the host nothing new. All the screen can add is
+  why a person's request for setup failed, in ESP-IDF's words.
 - The remote image's console names no Wi-Fi network (spec 02), as the host
   keeps the console in a file.
 
@@ -94,7 +98,12 @@ how long a press lasts, and one test runs at a time.
   finger's own press starts afresh. Cancelling resets the touch and never
   feeds a release, which could tap. No tap is taken on the sample that lifts
   the finger; it waits for the next one.
+- A touch read that fails is never taken as a lift, which could tap. The
+  finger is taken to be where it was last read: if that was off the panel, a
+  tap goes on without it, its release included; if on it, a tap is `busy`.
 - `withheld` is answered before `busy`.
+- The remote thread keeps the id of the command it waits on, so a UI that
+  stops mid-press still gets that tap answered, as `stopped`.
 
 ### The host program
 
@@ -128,13 +137,13 @@ how long a press lasts, and one test runs at a time.
 - It has recipes and a target directory of its own, and is flashed with the
   bootloader from that directory. Its builds and lints set
   `CARGO_WORKSPACE_DIR`, without which the build drops the sdkconfig defaults
-  unsaid (spec 04, Evidence). Before a flash, the recipe checks the
-  resulting sdkconfig for the chip revision, PSRAM and rollback.
+  unsaid (spec 04, Evidence). The build fails unless the sdkconfig it made
+  holds every one of them, the chip revision, PSRAM and rollback included.
 - Its description names it `emlit-remote`. The updater installs only
   `emlit-node` (spec 04, Images), so it refuses a remote image even if one is
   signed.
 - `just guard` fails if the firmware's default dependencies for the device
-  hold the remote crate.
+  hold the remote crate, or if it cannot find that crate with the feature on.
 - The bytes `EMLIT-REMOTE` mark the remote image. `just flash` and
   `just sign-update` fail if the very file they are about to use holds them,
   an image handed to `just sign-update` included. The remote build fails if
@@ -180,7 +189,10 @@ image, which has one thread and one frame less.
 - **The board resets:** the command under way fails and the host says that
   the board reset. The node comes back as after any reset (spec 00).
 - **The panel fails, or never started:** every command is answered
-  `stopped`, and the node runs on.
+  `stopped`, the one under way included, and the node runs on.
+- **Touch reads fail:** every tap is still answered, as under Order. A finger
+  that was on the panel at the last good read makes taps `busy` until a read
+  succeeds. With no touch controller there is never a finger.
 - **The host dies:** the board reads nothing and the node runs on. A press is
   both its samples, so none is left down.
 - **The port is opened with echo on:** each answer comes back as a bad line
@@ -196,9 +208,9 @@ image, which has one thread and one frame less.
 - The UART holds 128 bytes and nothing reads it during a dump, so at most one
   command, of at most 48 bytes, may be on its way.
 - The remote thread starts with the UI's, so a halt early in the boot can be
-  captured. It has an explicit stack size, as without one it would take
-  256 KiB (spec 00), its stack in PSRAM, as it calls no flash API, and a
-  priority below the UI's. It sleeps at least a tick when there is
+  captured. It has a stack of 16 KiB, as without a size it would take 256 KiB
+  (spec 00), in PSRAM, as it calls no flash API, and priority 4, below the 5
+  the UI's thread has. It sleeps at least a tick when there is
   nothing to read, after each line it writes, and after at most 128 bytes
   read, so neither a dump nor a flood of input keeps an idle task from
   running for the task watchdog's 5 s (spec 00).

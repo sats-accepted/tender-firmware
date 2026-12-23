@@ -677,8 +677,9 @@ rejoined without a restart.
   overflowed once (Evidence).
 - rustc records each Rust function's stack frame in the image
   (`-Zemit-stack-sizes`), std's and every dependency's built from source
-  among them, in a section that is not loaded. `just build` ends by reading
-  them and fails when one of emlit's own takes more than 2 KiB, an eighth of
+  among them, in a section that is not loaded. `just build`, and `just
+  build-remote` for the remote image (spec 05), end by reading them and fail
+  when one of emlit's own takes more than 2 KiB, an eighth of
   the main task's stack, unless `crates/frames` allows it a larger one and
   says why, or when one of emlit's own has none recorded. Emlit's own are the
   functions on an emlit path, the methods of a trait impl whose type or trait

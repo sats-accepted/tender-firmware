@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
+target=${1:?no target triple given for the firmware}
 
 status=0
 
@@ -127,5 +128,17 @@ for config in crates/{boot,remote,seed,ui,update,wifi}/clippy.toml; do
     fi
     [ "$blob" = "$shared" ] || fail "$config differs from $reference"
 done
+
+# remote_crate <cargo tree args>: whether the firmware's dependencies hold emlit-remote.
+remote_crate() {
+    local tree
+    tree=$(cargo tree --locked --offline -p emlit-esp32p4 --target "$1" --prefix none "${@:2}") || exit
+    grep -q '^emlit-remote ' <<< "$tree"
+}
+if remote_crate "$target"; then
+    fail "the node's image links emlit-remote (spec 05, Image)"
+fi
+# The same look with the feature on, so a renamed crate cannot pass unseen.
+remote_crate "$target" --features remote || fail "emlit-remote not found behind the remote feature"
 
 exit "$status"

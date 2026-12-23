@@ -49,6 +49,26 @@ impl Pointer {
         }
     }
 
+    /// As [`Self::sampled`], on a sample whose touch read failed: the finger is taken to be where
+    /// it was last read. While that is on the panel a script's tap is refused, never waited with.
+    #[must_use]
+    pub fn unread(
+        self,
+        model: &Model,
+        next: impl FnOnce() -> Option<Tap>,
+    ) -> (Self, Option<Target>, Option<Reply>) {
+        if self.pressed.is_some() || self.touch == Touch::Up {
+            return self.sampled(model, None, next);
+        }
+        let reply = next().map(|tap| {
+            tap.answered(match model.act(tap.at) {
+                Permission::Open => Status::Busy,
+                Permission::Withheld => Status::Withheld,
+            })
+        });
+        (self, None, reply)
+    }
+
     fn free(
         self,
         model: &Model,
@@ -169,6 +189,45 @@ mod tests {
                 (Some(button(Button::Receive)), Some(answer(1, Status::Done))),
                 NOTHING
             ]
+        );
+    }
+
+    #[test]
+    fn a_tap_goes_on_while_reads_fail_with_no_finger_last_read() {
+        let status = screen("status-running");
+        let (down, tapped, reply) = Pointer::default().unread(&status, || Some(tap(1, RIGHT)));
+        assert_eq!((tapped, reply), NOTHING);
+        let (up, tapped, reply) = down.unread(&status, || panic!("a press is down"));
+        assert_eq!(
+            (tapped, reply),
+            (Some(button(Button::Receive)), Some(answer(1, Status::Done)))
+        );
+        assert_eq!(up, Pointer::default());
+    }
+
+    #[test]
+    fn a_read_that_fails_under_a_finger_neither_lifts_it_nor_takes_a_tap() {
+        let status = screen("status-running");
+        let (down, ..) = Pointer::default().sampled(&status, Some(RIGHT), || None);
+        assert_eq!(down.unread(&status, || None), (down, None, None));
+        let refused = |at| down.unread(&status, || Some(tap(1, at)));
+        assert_eq!(refused(RIGHT), (down, None, Some(answer(1, Status::Busy))));
+        assert_eq!(
+            refused(LEFT),
+            (down, None, Some(answer(1, Status::Withheld)))
+        );
+        let (_, tapped, _) = down.sampled(&status, None, || None);
+        assert_eq!(tapped, Some(button(Button::Receive)));
+    }
+
+    #[test]
+    fn a_release_whose_read_fails_is_judged_like_any_other() {
+        let status = screen("status-running");
+        let secret = screen("seed-backup");
+        let (down, ..) = Pointer::default().sampled(&status, None, || Some(tap(1, RIGHT)));
+        assert_eq!(
+            down.unread(&secret, || None),
+            (Pointer::default(), None, Some(answer(1, Status::Withheld)))
         );
     }
 

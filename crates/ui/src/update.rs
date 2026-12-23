@@ -45,6 +45,11 @@ impl Frames {
         &mut self.drawn
     }
 
+    /// The frame last taken as sent, which the panel shows only once it has taken that update.
+    pub const fn sent(&self) -> &Frame {
+        &self.sent
+    }
+
     /// What takes the panel from the frame last sent to the one drawn, taking it as sent: the
     /// whole frame the first time, else the smallest rectangle holding what changed, if any.
     /// An update the panel did not take leaves later ones wrong: after one, drop the frames.
@@ -113,5 +118,17 @@ mod tests {
         let _ = frames.update();
         dot(&mut frames, Point::new(5, 4));
         assert!(frames.update().is_none());
+    }
+
+    #[test]
+    fn the_frame_sent_is_the_one_last_drawn_and_not_the_one_before() {
+        let mut frames = Frames::default();
+        dot(&mut frames, Point::new(3, 4));
+        let _ = frames.update();
+        dot(&mut frames, Point::new(5, 4));
+        let _ = frames.update();
+        let mut expected = Frames::default();
+        dot(&mut expected, Point::new(5, 4));
+        assert_eq!(frames.sent(), &expected.drawn);
     }
 }

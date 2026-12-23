@@ -15,6 +15,10 @@ host := "--workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude eml
 updater_env := "ESP_IDF_SYS_ROOT_CRATE=emlit-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
 updater := "--profile firmware -p emlit-updater --target " + target + " " + build_std + " --target-dir target/updater"
 updater_out := "target/updater/" + target + "/firmware"
+# As for updater_env; the remote image never shares a directory with the node's (spec 05, Image)
+remote_env := "CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
+remote := firmware + " --features remote --target-dir target/remote"
+remote_out := "target/remote/" + target + "/firmware"
 # Shell text, expanded where a recipe line runs: espflash's console fails without a
 # controlling terminal
 tty := "(: </dev/tty) 2>/dev/null"
@@ -32,6 +36,7 @@ partitions := "platforms/esp32p4/partitions.csv"
 # --flash-freq 80mhz stops espflash overwriting bootloader.bin's 80 MHz header (0x4f) with 40 MHz (0x40)
 espflash_flash := "espflash flash --baud " + flash_baud + " --flash-freq 80mhz --partition-table " + partitions + " --partition-table-offset 0x8000"
 flash_node := espflash_flash + " --bootloader " + out + "/build/bootloader.bin --target-app-partition node"
+flash_remote := espflash_flash + " --bootloader " + remote_out + "/build/bootloader.bin --target-app-partition node"
 flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootloader.bin --target-app-partition updater"
 
 default:
@@ -56,9 +61,9 @@ pre-commit:
     @just test
     cargo deny --offline check --hide-inclusion-graph bans licenses sources
 
-# Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, or a stale or missing clippy.toml
+# Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, a stale or missing clippy.toml, or the remote crate in the node's image
 guard:
-    scripts/guard.sh
+    scripts/guard.sh {{target}}
 
 # Supply-chain audit: RustSec advisories, yanked crates, dep sources,
 # licenses (policy in deny.toml)
@@ -84,7 +89,7 @@ build:
     cargo build {{firmware}}
     @just frames
 
-# The node image's largest stack frames; fails when one of emlit's own passes its limit
+# A node or remote image's largest stack frames; fails when one of emlit's own passes its limit
 frames elf=(out + "/emlit-esp32p4"):
     #!/usr/bin/env bash
     set -euo pipefail
@@ -201,6 +206,7 @@ size elf=(out + "/emlit-esp32p4") base="":
 lint:
     cargo clippy {{firmware}} -- --deny warnings
     {{updater_env}} cargo clippy {{updater}} -- --deny warnings
+    {{remote_env}} cargo clippy {{remote}} -- --deny warnings
     cargo clippy {{host}} --all-targets -- --deny warnings
 
 # Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
@@ -232,6 +238,7 @@ golden:
 fix:
     cargo clippy {{firmware}} --fix --allow-dirty --allow-staged
     {{updater_env}} cargo clippy {{updater}} --fix --allow-dirty --allow-staged
+    {{remote_env}} cargo clippy {{remote}} --fix --allow-dirty --allow-staged
     cargo clippy {{host}} --all-targets --fix --allow-dirty --allow-staged
 
 # Read the chip, revision, flash and MAC from the ROM bootloader; writes nothing
@@ -240,10 +247,26 @@ board-info port="/dev/ttyACM0":
 
 # Flash the node's image with the bootloader ESP-IDF built for it and emlit's partition table
 flash port="/dev/ttyACM0" *flags: build
+    scripts/remote-mark.sh absent {{out}}/emlit-esp32p4
     {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
+
+# Build the remote image, the node's with a script on the console tapping and reading the screen (spec 05)
+build-remote:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    built="$({{remote_env}} cargo build {{remote}} --bin emlit-esp32p4 --message-format=json-render-diagnostics)"
+    # The directory this build's ESP-IDF is in, as stale ones stay beside it
+    idf="$(jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("esp-idf-sys"))) | .out_dir' <<< "$built")"
+    scripts/sdkconfig-holds.sh "$idf/sdkconfig" platforms/esp32p4/sdkconfig.defaults
+    scripts/remote-mark.sh present {{remote_out}}/emlit-esp32p4
+    just frames {{remote_out}}/emlit-esp32p4
+
+# Flash the remote image into the node's slot, with its own bootloader; just flash puts the node back
+flash-remote port="/dev/ttyACM0" *flags: build-remote
+    {{flash_remote}} {{flags}} --port {{quote(port)}} {{remote_out}}/emlit-esp32p4
 
 # Build the updater (spec 04)
 build-updater:
@@ -336,6 +359,7 @@ sign-update key file="target/UPDATE.BIN" image="":
         {{just_executable()}} --justfile {{quote(justfile())}} build
         espflash save-image --chip esp32p4 --flash-size 16mb --flash-freq 80mhz --bootloader {{out}}/build/bootloader.bin {{out}}/emlit-esp32p4 "$tmp/image"
     fi
+    scripts/remote-mark.sh absent "$tmp/image"
     { printf 'emlit update v1'; openssl dgst -sha256 -binary "$tmp/image"; } > "$tmp/message"
     openssl pkeyutl -sign -rawin -inkey {{quote(key)}} -in "$tmp/message" -out "$tmp/signature"
     { printf 'EMLITUPD\x01\0\0\0\0\0\0\0'; cat "$tmp/signature" "$tmp/image"; } > "$tmp/update"

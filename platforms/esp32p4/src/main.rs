@@ -1,4 +1,4 @@
-//! Specs 00, 01, 02, 03 and 04: the node's image, which owns the board's peripherals.
+//! Specs 00, 01, 02, 03, 04 and 05: the node's image, which owns the board's peripherals.
 
 mod entropy;
 mod floor;
@@ -36,10 +36,15 @@ use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 use emlit_board::nvs::{self, NAMESPACE};
 use emlit_board::psram;
 use emlit_boot::stacks::Thread;
+#[cfg(feature = "remote")]
+use emlit_esp32p4::remote;
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, trial};
 
+#[cfg(not(feature = "remote"))]
 emlit_board::describe!("emlit-node");
+#[cfg(feature = "remote")]
+emlit_board::describe!("emlit-remote");
 
 /// ldk-node needs about 100 KB of it (spec 00, Constraints).
 const NODE_STACK: usize = 160 * 1024;
@@ -106,6 +111,9 @@ enum Error {
     Peripherals(#[source] EspError),
     #[error("provisioning the node from its seed and the build")]
     Provision(#[source] node::ProvisionError),
+    #[cfg(feature = "remote")]
+    #[error("starting the console's remote control")]
+    Remote(#[source] remote::Error),
     #[error("the node halted the boot with its own error, before it stopped")]
     Reported(node::Reported),
     #[error("reading the count of boot restarts from NVS key {RESTARTS_KEY:?}")]
@@ -306,6 +314,8 @@ fn main() -> Result<Infallible, Error> {
         .spawn(move || deadline.watch())
         .map_err(Error::DeadlineSpawn)?;
     let (first_shown, shown) = mpsc::sync_channel(1);
+    #[cfg(feature = "remote")]
+    let ui = ui.commanded(remote::start().map_err(Error::Remote)?);
     let taps = start_ui(
         peripherals.spi2,
         peripherals.i2c0,
@@ -604,7 +614,11 @@ fn join(
         }
     };
     begin(wifi, setup.boot, station(&joining.credentials)?)?;
-    log::info!("joining {:?}", joining.credentials.ssid.as_str());
+    if cfg!(feature = "remote") {
+        log::info!("joining the stored network");
+    } else {
+        log::info!("joining {:?}", joining.credentials.ssid.as_str());
+    }
     let join = connect(wifi).and_then(|()| wait_for_address(wifi));
     // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
     if let Err(error) = join {

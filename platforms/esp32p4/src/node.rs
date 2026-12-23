@@ -54,6 +54,11 @@ const LSP_ADDRESS: Option<&str> = non_empty(option_env!("EMLIT_LSP_ADDRESS"));
 /// Mutinynet shares signet's genesis block (spec 00, Evidence).
 const NETWORK: Network = Network::Signet;
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
+#[cfg(feature = "remote")]
+const _: () = assert!(
+    matches!(NETWORK, Network::Signet) && matches!(SCREEN_NETWORK, emlit_ui::Network::Mutinynet),
+    "the remote image is for mutinynet only (spec 05, Image)"
+);
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
 

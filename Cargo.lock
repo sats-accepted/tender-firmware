@@ -919,6 +919,7 @@ dependencies = [
  "embuild",
  "emlit-board",
  "emlit-boot",
+ "emlit-remote",
  "emlit-seed",
  "emlit-ui",
  "emlit-update",

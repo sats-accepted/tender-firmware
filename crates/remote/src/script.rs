@@ -1,0 +1,287 @@
+//! Spec 05, Order: what the UI's thread does with a script's commands, one pass at a time.
+
+use emlit_ui::{Frame, Model, Permission, Point, Target};
+
+use crate::command::Id;
+use crate::press::{Pointer, Tap};
+use crate::reply::{Reply, Status};
+
+/// A command as the UI's thread takes it.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Ask {
+    /// `frame` is the one buffer shots are copied into, and comes back with the answer.
+    Shot {
+        id: Id,
+        frame: Frame,
+    },
+    Tap(Tap),
+}
+
+/// What the UI's thread hands back for an [`Ask`].
+#[derive(Debug, Eq, PartialEq)]
+pub enum Answer {
+    /// `frame` is untouched.
+    NoShot {
+        reply: Reply,
+        frame: Frame,
+    },
+    Shot {
+        id: Id,
+        frame: Frame,
+    },
+    Tap(Reply),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Unread;
+
+/// What waits for the end of the pass.
+#[derive(Debug, Eq, PartialEq)]
+enum Held {
+    Shot { id: Id, frame: Frame },
+    Tapped(Reply),
+}
+
+/// The panel's touch, and the command under way. One is out at a time (spec 05, Protocol), so
+/// `next` is called at most once a pass and not while one is held.
+#[derive(Debug, Default)]
+pub struct Script {
+    held: Option<Held>,
+    pointer: Pointer,
+}
+
+impl Script {
+    /// The answer to `ask` while nothing has been shown.
+    #[must_use]
+    pub fn unshown(ask: Ask) -> Answer {
+        let reply = |id| Reply::Answer {
+            id,
+            status: Status::NoFrame,
+        };
+        match ask {
+            Ask::Shot { id, frame } => Answer::NoShot {
+                reply: reply(id),
+                frame,
+            },
+            Ask::Tap(tap) => Answer::Tap(reply(tap.id)),
+        }
+    }
+
+    /// What this pass's sample tapped on `model`'s screen. `finger` is where the finger was read,
+    /// `None` if lifted.
+    pub fn sampled(
+        &mut self,
+        model: &Model,
+        finger: Result<Option<Point>, Unread>,
+        next: impl FnOnce() -> Option<Ask>,
+    ) -> Option<Target> {
+        let held = &mut self.held;
+        let tap = || match held.is_none().then(next).flatten()? {
+            Ask::Shot { id, frame } => {
+                *held = Some(Held::Shot { id, frame });
+                None
+            }
+            Ask::Tap(tap) => Some(tap),
+        };
+        let (pointer, tapped, reply) = match finger {
+            Err(Unread) => self.pointer.unread(model, tap),
+            Ok(finger) => self.pointer.sampled(model, finger, tap),
+        };
+        self.pointer = pointer;
+        if let Some(reply) = reply {
+            self.held = Some(Held::Tapped(reply));
+        }
+        tapped
+    }
+
+    /// The answer due at the end of a pass, when the panel shows `sent`, drawn from `shown`.
+    pub fn passed(&mut self, shown: &Model, sent: &Frame) -> Option<Answer> {
+        Some(match self.held.take()? {
+            Held::Shot { id, mut frame } => match shown.capture() {
+                Permission::Open => {
+                    frame.copy_from(sent);
+                    Answer::Shot { id, frame }
+                }
+                Permission::Withheld => Answer::NoShot {
+                    reply: Reply::Answer {
+                        id,
+                        status: Status::Withheld,
+                    },
+                    frame,
+                },
+            },
+            Held::Tapped(reply) => Answer::Tap(reply),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use emlit_ui::{Button, Sample, draw, samples};
+
+    use super::*;
+
+    /// Receive on the status screen.
+    const RECEIVE: Point = Point::new(167, 421);
+    const LIFTED: Result<Option<Point>, Unread> = Ok(None);
+
+    fn screen(name: &str) -> Model {
+        samples()
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .map(|Sample { model, .. }| model)
+            .unwrap()
+    }
+
+    fn drawn(model: &Model) -> Frame {
+        let mut frame = Frame::new();
+        draw(model, &mut frame);
+        frame
+    }
+
+    fn shot(id: u64) -> Ask {
+        Ask::Shot {
+            id: Id(id),
+            frame: Frame::new(),
+        }
+    }
+
+    fn tap(id: u64) -> Ask {
+        Ask::Tap(Tap {
+            id: Id(id),
+            at: RECEIVE,
+        })
+    }
+
+    fn reply(id: u64, status: Status) -> Reply {
+        Reply::Answer { id: Id(id), status }
+    }
+
+    #[test]
+    fn a_shot_is_the_frame_last_sent() {
+        let status = screen("status-running");
+        let mut script = Script::default();
+        assert_eq!(script.sampled(&status, LIFTED, || Some(shot(1))), None);
+        assert_eq!(
+            script.passed(&status, &drawn(&status)),
+            Some(Answer::Shot {
+                id: Id(1),
+                frame: drawn(&status)
+            })
+        );
+        assert_eq!(script.passed(&status, &drawn(&status)), None);
+    }
+
+    #[test]
+    fn a_shot_is_judged_on_the_screen_shown_and_not_on_the_model_sampled() {
+        let (open, secret) = (screen("status-running"), screen("seed-backup"));
+        let mut script = Script::default();
+        script.sampled(&open, LIFTED, || Some(shot(1)));
+        assert_eq!(
+            script.passed(&secret, &drawn(&secret)),
+            Some(Answer::NoShot {
+                reply: reply(1, Status::Withheld),
+                frame: Frame::new()
+            })
+        );
+        script.sampled(&secret, LIFTED, || Some(shot(2)));
+        assert_eq!(
+            script.passed(&open, &drawn(&open)),
+            Some(Answer::Shot {
+                id: Id(2),
+                frame: drawn(&open)
+            })
+        );
+    }
+
+    #[test]
+    fn no_withheld_sample_reaches_a_shots_buffer() {
+        let blank = Frame::new();
+        for Sample { name, model } in samples() {
+            let mut script = Script::default();
+            script.sampled(&model, LIFTED, || Some(shot(1)));
+            let sent = drawn(&model);
+            let copied = match script.passed(&model, &sent) {
+                Some(Answer::Shot { frame, .. }) => {
+                    assert_eq!(frame, sent, "{name}");
+                    true
+                }
+                Some(Answer::NoShot { frame, .. }) => {
+                    assert_eq!(frame, blank, "{name}");
+                    false
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            assert_eq!(copied, model.capture() == Permission::Open, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tap_is_answered_at_the_end_of_the_pass_that_releases_it() {
+        let status = screen("status-running");
+        let sent = Frame::new();
+        let mut script = Script::default();
+        assert_eq!(script.sampled(&status, LIFTED, || Some(tap(1))), None);
+        assert_eq!(script.passed(&status, &sent), None);
+        assert_eq!(
+            script.sampled(&status, LIFTED, || None),
+            Some(Target::from(Button::Receive))
+        );
+        assert_eq!(
+            script.passed(&status, &sent),
+            Some(Answer::Tap(reply(1, Status::Done)))
+        );
+    }
+
+    #[test]
+    fn no_command_is_taken_while_an_answer_is_due() {
+        let status = screen("status-running");
+        let mut script = Script::default();
+        script.sampled(&status, LIFTED, || Some(shot(1)));
+        script.sampled(&status, LIFTED, || panic!("a shot is held"));
+        assert!(matches!(
+            script.passed(&status, &drawn(&status)),
+            Some(Answer::Shot { id: Id(1), .. })
+        ));
+    }
+
+    #[test]
+    fn a_shot_is_taken_with_a_finger_down_and_with_reads_failing() {
+        let status = screen("status-running");
+        for finger in [Ok(Some(RECEIVE)), Err(Unread)] {
+            let mut script = Script::default();
+            script.sampled(&status, finger, || Some(shot(1)));
+            assert!(matches!(
+                script.passed(&status, &drawn(&status)),
+                Some(Answer::Shot { id: Id(1), .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_read_that_fails_under_a_finger_is_not_its_lift() {
+        let status = screen("status-running");
+        let mut script = Script::default();
+        script.sampled(&status, Ok(Some(RECEIVE)), || None);
+        assert_eq!(script.sampled(&status, Err(Unread), || None), None);
+        assert_eq!(
+            script.sampled(&status, LIFTED, || None),
+            Some(Target::from(Button::Receive))
+        );
+    }
+
+    #[test]
+    fn nothing_shown_answers_no_frame_and_gives_the_buffer_back() {
+        assert_eq!(
+            Script::unshown(shot(1)),
+            Answer::NoShot {
+                reply: reply(1, Status::NoFrame),
+                frame: Frame::new()
+            }
+        );
+        assert_eq!(
+            Script::unshown(tap(2)),
+            Answer::Tap(reply(2, Status::NoFrame))
+        );
+    }
+}
