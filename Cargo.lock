@@ -910,6 +910,7 @@ dependencies = [
  "emlit-wifi",
  "proptest",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

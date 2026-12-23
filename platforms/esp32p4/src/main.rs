@@ -1,5 +1,6 @@
 //! Specs 00, 01, 02, 03, 04 and 05: the node's image, which owns the board's peripherals.
 
+mod asks;
 mod entropy;
 mod floor;
 mod node;
@@ -17,7 +18,7 @@ use emlit_boot::{Deadline, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
-    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, ROOM,
+    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore,
     Report, Request, Step, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
@@ -40,6 +41,8 @@ use emlit_boot::stacks::Thread;
 use emlit_esp32p4::remote;
 use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
 use emlit_esp32p4::{heap, trial};
+
+use crate::asks::Asker;
 
 #[cfg(not(feature = "remote"))]
 emlit_board::describe!("emlit-node");
@@ -798,7 +801,7 @@ fn run(
     boot.step(Step::Node)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
-    let (forward, asks) = mpsc::sync_channel(ROOM);
+    let (forward, asks) = asks::line();
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
     let halting = Arc::clone(boot);
@@ -841,7 +844,7 @@ fn run(
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
-    forward: &SyncSender<node::NodeAsk>,
+    forward: &Asker<node::NodeAsk>,
     namespace: &EspNvs<NvsDefault>,
     stored: Option<&Stored>,
     boot: &Boot,
@@ -866,17 +869,17 @@ fn serve(
             Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
         }
         Request::Address => forward
-            .try_send(node::NodeAsk::Address)
+            .ask(node::NodeAsk::Address)
             .err()
-            .map(|error| Answer::Address(Err(NoAddress::Unsent(ui::unsent(&error))))),
+            .map(|error| Answer::Address(Err(NoAddress::Unsent(error)))),
         Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running)))),
         Request::Import(_) => Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Running))),
         Request::Invoice { ticket, amount } => forward
-            .try_send(node::NodeAsk::Invoice { ticket, amount })
+            .ask(node::NodeAsk::Invoice { ticket, amount })
             .err()
             .map(|error| Answer::Invoice {
                 ticket,
-                invoice: Err(NoInvoice::Unsent(ui::unsent(&error))),
+                invoice: Err(NoInvoice::Unsent(error)),
             }),
         Request::Join(credentials) => {
             Some(setup::join(namespace, credentials, stored, || boot.zero()))

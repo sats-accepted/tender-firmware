@@ -41,7 +41,7 @@ impl Slot {
 #[error("the UI has stopped")]
 pub struct Stopped;
 
-pub const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
+const fn unsent<T>(error: &TrySendError<T>) -> Unsent {
     match error {
         TrySendError::Disconnected(_) => Unsent::Closed,
         TrySendError::Full(_) => Unsent::Full,

@@ -4,10 +4,10 @@
 use core::fmt;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use emlit_boot::asks::take_ended;
 use emlit_boot::follow::{FollowStep, Followed, follow_step};
 use emlit_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
@@ -42,6 +42,7 @@ use emlit_board::psram;
 use emlit_esp32p4::heap;
 use emlit_esp32p4::ui::{Answerer, Reporter};
 
+use crate::asks::Asks;
 use crate::stacks;
 
 const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
@@ -713,7 +714,7 @@ fn finish_start(
 pub fn run(
     provision: Provision,
     reporter: &Reporter,
-    asks: &Receiver<NodeAsk>,
+    asks: &Asks<NodeAsk>,
     answerer: &Answerer,
     started: impl FnOnce() -> bool,
     halted: impl Fn() -> bool,
@@ -869,32 +870,25 @@ fn serve_loop(
     tasks: &mut WalletTasks,
     mut running: Running,
     reporter: &Reporter,
-    asks: &Receiver<NodeAsk>,
+    asks: &Asks<NodeAsk>,
     answerer: &Answerer,
     fail_stop: &FailStopCell,
 ) -> Stop {
     let mut logged = Instant::now();
     let mut outbox = Outbox::default();
     let mut issued = Issued::default();
+    let waker = asks.waker();
     loop {
         if let Some(cause) = fail_stop.get() {
             return running.on_fail_stopped(cause);
         }
-        if let Some(following) = tasks
-            .follow
-            .take_if(|following| following.handle.is_finished())
-        {
-            offer(&mut outbox, following.ticket, end(runtime, following));
-        }
-        if let Some(Receiving {
-            amount,
-            handle,
-            ticket,
-        }) = tasks
-            .receive
-            .take_if(|receiving| receiving.handle.is_finished())
-        {
-            let made = flattened(runtime.block_on(handle));
+        // Before the follower, so one started here is looked at, and its end wakes, this round.
+        if let Some((Receiving { amount, ticket, .. }, joined)) = take_ended(
+            &mut tasks.receive,
+            |receiving| &mut receiving.handle,
+            &waker,
+        ) {
+            let made = flattened(joined);
             issued = issued.after(&made);
             let payment_hash = made.as_ref().ok().map(|made| made.invoice.payment_hash());
             let invoice = invoice(made, amount, ticket);
@@ -904,6 +898,12 @@ fn serve_loop(
                 unfollow(runtime, tasks.follow.take());
                 tasks.follow = Some(follow(runtime, wallet, ticket, payment_hash));
             }
+        }
+        if let Some((following, joined)) =
+            take_ended(&mut tasks.follow, |following| &mut following.handle, &waker)
+        {
+            let answer = end(following.ticket, following.payment_hash, joined);
+            offer(&mut outbox, following.ticket, answer);
         }
         if let Some(answer) = outbox.head() {
             outbox.sent(Sent::from(answerer.answer(answer.clone())));
@@ -933,8 +933,9 @@ fn serve_loop(
             log_status(wallet, &status, running.last_balance());
             logged = Instant::now();
         }
-        match asks.recv_timeout(POLL) {
-            Ok(NodeAsk::Address) => {
+        match asks.next(POLL) {
+            None => {}
+            Some(NodeAsk::Address) => {
                 if let Some(cause) = fail_stop.get() {
                     return running.on_fail_stopped(cause);
                 }
@@ -946,7 +947,7 @@ fn serve_loop(
                     log::warn!("answering the UI: {error}");
                 }
             }
-            Ok(NodeAsk::Invoice { ticket, amount }) => {
+            Some(NodeAsk::Invoice { ticket, amount }) => {
                 if let Some(cause) = fail_stop.get() {
                     return running.on_fail_stopped(cause);
                 }
@@ -969,9 +970,6 @@ fn serve_loop(
                     None => tasks.receive = Some(receive(runtime, wallet, ticket, amount)),
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            // Only once main has unwound; that returns at once, so without the sleep this spins.
-            Err(RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
         }
     }
 }
@@ -1061,16 +1059,12 @@ fn follow(
     }
 }
 
-/// Blocks until the follower ends, so only for one that has finished.
 fn end(
-    runtime: &Runtime,
-    Following {
-        handle,
-        payment_hash,
-        ticket,
-    }: Following,
+    ticket: Ticket,
+    payment_hash: PaymentHash,
+    joined: Result<Result<Paid, NoPayment>, JoinError>,
 ) -> Answer {
-    let end = runtime.block_on(handle).unwrap_or_else(|error| {
+    let end = joined.unwrap_or_else(|error| {
         let reason = chain(&error);
         log::warn!("following invoice {payment_hash}: {reason}");
         Err(NoPayment::Node {
