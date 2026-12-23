@@ -1,11 +1,12 @@
 //! Spec 05, The host program: the built program against a fake board on a pty, which reads with the
 //! board's own command reader. The fixtures are the board's console bytes, carriage returns and all.
 
-use std::error::Error;
+mod common;
+
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command as Process, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -15,8 +16,9 @@ use emlit_ui::{Frame, Point, draw, dump, samples};
 use emlit_ui_png::write_png;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{CWD, FileType, FlockOperation, Mode, OFlags, flock, mknodat};
-use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{ControlModes, LocalModes, OptionalActions, tcgetattr, tcsetattr};
+
+use crate::common::{Fallible, Pty, Scratch, pty, write};
 
 const ANSWERS: &str = include_str!("fixtures/answers.log");
 const INSIDE_A_DUMP: &str = include_str!("fixtures/inside-a-dump.log");
@@ -24,59 +26,14 @@ const RESET: &str = include_str!("fixtures/reset.log");
 
 const RECEIVE_URI: &str = "bitcoin:TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG";
 
-type Fallible<T = ()> = Result<T, Box<dyn Error>>;
-
 /// A line the board read.
 type Heard = Result<Command, Bad>;
-
-struct Pty {
-    master: OwnedFd,
-    path: PathBuf,
-    /// Kept open, or the master reads an error while no host has the port.
-    slave: OwnedFd,
-}
 
 struct Run {
     heard: Vec<Heard>,
     log: Vec<u8>,
     dir: Scratch,
     output: Output,
-}
-
-fn pty() -> Fallible<Pty> {
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
-    grantpt(&master)?;
-    unlockpt(&master)?;
-    let path = PathBuf::from(ptsname(&master, Vec::new())?.into_string()?);
-    let slave = rustix::fs::open(&path, OFlags::RDWR | OFlags::NOCTTY, Mode::empty())?;
-    Ok(Pty {
-        master,
-        path,
-        slave,
-    })
-}
-
-/// An empty directory of one test of one test run, removed with it.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn path(test: &str) -> PathBuf {
-        let name = format!("{test}-{}", std::process::id());
-        Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
-    }
-
-    fn new(test: &str) -> Fallible<Self> {
-        let dir = Self::path(test);
-        fs::create_dir_all(&dir)?;
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // A directory left behind costs a little of target/ and fails no test.
-        fs::remove_dir_all(&self.0).ok();
-    }
 }
 
 fn host(pty: &Pty, dir: &Path) -> Fallible<Child> {
@@ -88,14 +45,6 @@ fn host(pty: &Pty, dir: &Path) -> Fallible<Child> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?)
-}
-
-fn write(master: &OwnedFd, mut bytes: &[u8]) -> Fallible {
-    while !bytes.is_empty() {
-        let written = rustix::io::write(master, bytes)?;
-        bytes = bytes.get(written..).unwrap_or_default();
-    }
-    Ok(())
 }
 
 /// Reads the host's lines and gives each to `board`, until `over`.

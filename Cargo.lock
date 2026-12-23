@@ -954,6 +954,8 @@ dependencies = [
 name = "emlit-remote-host"
 version = "0.0.1"
 dependencies = [
+ "bech32",
+ "embedded-graphics",
  "emlit-remote",
  "emlit-ui",
  "emlit-ui-png",

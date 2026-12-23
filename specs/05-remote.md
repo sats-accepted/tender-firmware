@@ -212,8 +212,21 @@ and espflash locks that already (Evidence).
   tap, in uppercase, and the console has the node's line that this invoice is
   recorded (spec 01).
 - It writes the payment hash to a file before it asks the faucet to pay, and
-  never asks for a hash already there.
-- An unclear answer from the faucet stops the run. A person settles it.
+  never asks for a hash already there. One payment and one run are each
+  capped. The faucet is mutinynet's, by LNURL-withdraw (LUD-03). An offer
+  that names another server for the invoice is refused, and no redirect is
+  followed.
+- `ERROR` with a no-route reason fails its case and the run goes on: no
+  payment left. Any other answer but `OK`, no answer, an `OK` with no payment
+  after it, and a payment that arrives without an `OK` stop the run. A person
+  settles it.
+- Its cases: the receive screen's code is the address the console logged; an
+  invoice paid, one paid after Back and one paid after a reset; on request one
+  with an LSP fee. A reset ends the following (spec 01), so no `paid` line
+  comes for the one paid after it. The run ends on the status line's spendable
+  balance grown by exactly what was received.
+- A `rst:` line it did not ask for fails the case. After Back, and on the
+  screen after a payment, no code may be left, whether it reads or not.
 
 ## Boundaries
 
@@ -327,6 +340,13 @@ image, which has one thread and one frame less.
   `flock(LOCK_EX | LOCK_NB)` on it, and fails if another holds either.
   Checked 2026-12-23: serialport 4.10.1, which espflash 4.7.0 builds with, and
   4.9.0, which 4.4.0 does, `src/posix/tty.rs` (`TTYPort::open`).
+- mutinynet's faucet pays before it answers `/api/lnurlw/callback`, and
+  answers a payment LND failed for good with `ERROR` and the reason
+  `Payment failed: ` and LND's `PaymentFailureReason`, so
+  `FailureReasonNoRoute` for no route. It takes a transport error as not
+  knowing whether it paid. Checked 2026-12-23: MutinyWallet/mutinynet-faucet-rs
+  1481319 `src/main.rs` (`lnurlw_callback_handler`), `src/lightning.rs`
+  (`pay_lightning`).
 - On the board, shots took 1.6 to 13.2 s, an invoice's the longest, and a tap
   was answered in about 0.1 s. Opening the port with `CLOCAL` set and `HUPCL`
   clear did not reset it, and the first line read after one open arrived

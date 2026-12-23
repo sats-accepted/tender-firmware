@@ -12,6 +12,8 @@ backups/
 
 # Working files
 PLAN.md
+# The payment hashes the receive test has asked a faucet for
+/receive-test.paid
 commit-message.txt
 *-prompt.md
 *-handoff.md

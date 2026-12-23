@@ -391,6 +391,10 @@ console port="/dev/ttyACM0":
 remote port="/dev/ttyACM0" log="target/remote.log":
     cargo run -q --release -p emlit-remote-host -- {{quote(port)}} {{quote(log)}}
 
+# The receive test on the board, paid by mutinynet's faucet; a fee_amount above the room adds the case with an LSP fee (spec 05)
+receive-test amount="1000" fee_amount="0" port="/dev/ttyACM0" log="target/remote.log":
+    python3 scripts/receive-test.py --amount {{quote(amount)}} --fee-amount {{quote(fee_amount)}} --ledger receive-test.paid --shots target/receive-test -- just remote {{quote(port)}} {{quote(log)}}
+
 # Format code
 fmt:
     cargo fmt
