@@ -512,6 +512,7 @@ impl Fake {
     fn readings(&self, started: Duration, running: Duration) -> Readings {
         let Some(since) = running.checked_sub(FIRST_SYNC) else {
             return Readings {
+                held: None,
                 peers: 0,
                 pending: None,
                 spendable: Sats(0),
@@ -525,6 +526,7 @@ impl Fake {
         let seen = |after: Duration| self.handed.is_some_and(|handed| synced >= handed + after);
         let confirmed = seen(PAID + CONFIRMED);
         Readings {
+            held: None,
             peers: PEERS,
             // Tender counts an unconfirmed payment as pending (spec 01, Evidence); the fake skips
             // the splice-in and counts it spendable once confirmed.
@@ -594,6 +596,7 @@ mod tests {
                 Report::Starting(Step::Clock),
                 Report::Starting(Step::Node),
                 Report::Running(Readings {
+                    held: None,
                     peers: 0,
                     pending: None,
                     spendable: Sats(0),

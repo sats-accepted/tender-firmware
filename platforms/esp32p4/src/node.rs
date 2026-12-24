@@ -19,7 +19,7 @@ use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
     Answer, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoPayment, Paid, Report,
-    Ticket, Time, Typed, chain,
+    Sats, Ticket, Time, Typed, chain,
 };
 
 use esp_idf_svc::io::vfs::MountedEventfs;
@@ -28,8 +28,8 @@ use tender_node::bitcoin::secp256k1;
 use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits, EsploraSyncConcurrency,
-    EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LogSink, Lsp,
-    MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
+    EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LockReportError,
+    LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
     NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable, ReceiveError, Settings,
     SettingsError, SocketAddressParseError, StartError, StatusError, StopError, StuckSendAfter,
     Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
@@ -104,6 +104,15 @@ enum ReceiveFailed {
     Receive(ReceiveError),
 }
 
+/// Why a background balance read failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadBalanceError {
+    #[error("reading the balance")]
+    Balance(#[source] BalanceError),
+    #[error("reading the held locked coins")]
+    Locks(#[source] LockReportError),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("registering ESP-IDF's eventfd VFS with {EVENTFDS} descriptors")]
@@ -117,7 +126,7 @@ pub enum Error {
     #[error("reading the initial balance from VSS store {store_id} at {vss_url}")]
     InitialBalance {
         #[source]
-        source: BalanceError,
+        source: ReadBalanceError,
         store_id: VssStoreId,
         vss_url: &'static str,
     },
@@ -262,7 +271,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
     log::info!(
         "node {}: running {}, lsp_connected {}, graph {} nodes and {} channels, \
          RGS snapshot of {:?}, lightning synced at {:?}, onchain synced at {:?}, \
-         spendable {} pending {} uncounted {}, balance synced at {:?}",
+         spendable {} pending {} held {} uncounted {}, balance synced at {:?}",
         wallet.node_id(),
         status.running,
         status.lsp_connected,
@@ -273,6 +282,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
         status.synced.onchain,
         balance.spendable,
         balance.pending,
+        balance.held,
         balance.uncounted,
         balance.synced.map(|synced| synced.0),
     );
@@ -340,7 +350,7 @@ const fn wake(event: &WalletEvent) -> Option<Wake> {
     })
 }
 
-type Stop = StopReason<EventsEnded, BalanceError, StatusError, FailStop>;
+type Stop = StopReason<EventsEnded, ReadBalanceError, StatusError, FailStop>;
 
 /// The node's fail-stop, kept by its handler for the node's thread to halt on.
 #[derive(Clone, Default)]
@@ -364,11 +374,11 @@ impl FailStopCell {
 #[derive(Default)]
 struct BalanceSlot {
     ready: Condvar,
-    value: Mutex<Option<Result<BalanceReading, BalanceError>>>,
+    value: Mutex<Option<Result<BalanceReading, ReadBalanceError>>>,
 }
 
 impl BalanceSlot {
-    fn take(&self) -> Option<Result<BalanceReading, BalanceError>> {
+    fn take(&self) -> Option<Result<BalanceReading, ReadBalanceError>> {
         self.value
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -443,24 +453,31 @@ impl BalanceReader {
         let task_slot = Arc::clone(&slot);
         let reader = runtime.spawn(async move {
             loop {
-                let read = wallet.balance().await.map(|report| {
-                    let parts: PendingParts = report
-                        .pending
-                        .iter()
-                        .map(|part| (pending_reason(part), Msat(part.amount().0)))
-                        .collect();
-                    log::info!(
-                        "balance read: pending {} in {} parts: {parts}",
-                        Msat(report.balance.pending.0),
-                        report.pending.len(),
-                    );
-                    BalanceReading {
-                        pending: Msat(report.balance.pending.0),
-                        spendable: Msat(report.balance.spendable.0),
-                        synced: report.synced.synced_at().map(Time),
-                        uncounted: report.uncounted,
-                    }
-                });
+                let read = match wallet.balance().await {
+                    Err(error) => Err(ReadBalanceError::Balance(error)),
+                    Ok(report) => match wallet.lock_report().await {
+                        Err(error) => Err(ReadBalanceError::Locks(error)),
+                        Ok(locks) => {
+                            let parts: PendingParts = report
+                                .pending
+                                .iter()
+                                .map(|part| (pending_reason(part), Msat(part.amount().0)))
+                                .collect();
+                            log::info!(
+                                "balance read: pending {} in {} parts: {parts}",
+                                Msat(report.balance.pending.0),
+                                report.pending.len(),
+                            );
+                            Ok(BalanceReading {
+                                held: Sats(locks.held_total().0),
+                                pending: Msat(report.balance.pending.0),
+                                spendable: Msat(report.balance.spendable.0),
+                                synced: report.synced.synced_at().map(Time),
+                                uncounted: report.uncounted,
+                            })
+                        }
+                    },
+                };
                 *task_slot
                     .value
                     .lock()
@@ -479,7 +496,7 @@ impl BalanceReader {
         (Self { refresh, slot }, tasks)
     }
 
-    fn take(&self) -> Option<Result<BalanceReading, BalanceError>> {
+    fn take(&self) -> Option<Result<BalanceReading, ReadBalanceError>> {
         self.slot.take()
     }
 
@@ -488,7 +505,7 @@ impl BalanceReader {
         self.refresh.notify_one();
     }
 
-    fn wait_initial(&self, timeout: Duration) -> Option<Result<BalanceReading, BalanceError>> {
+    fn wait_initial(&self, timeout: Duration) -> Option<Result<BalanceReading, ReadBalanceError>> {
         let (mut guard, _) = self
             .slot
             .ready

@@ -271,6 +271,7 @@ mod tests {
             [
                 ("status-starting", Bar::Empty),
                 ("status-running", status),
+                ("status-held", status),
                 ("status-never-synced", status),
                 ("status-supply", status),
                 ("status-halted", Bar::one(Button::Wifi)),

@@ -187,6 +187,7 @@ mod tests {
         let expected = [
             ("status-starting", Withheld, ""),
             ("status-running", Open, "Receive Wifi blank"),
+            ("status-held", Open, "Receive Wifi blank"),
             ("status-never-synced", Open, "Receive Wifi blank"),
             ("status-supply", Open, "Receive Wifi blank"),
             ("status-halted", Open, ""),

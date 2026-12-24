@@ -58,6 +58,9 @@ pub struct Filled {
 /// The running node's figures, as last read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Readings {
+    /// Coins held locked for a reason that was lost, never added to `spendable` or `pending`
+    /// (spec 01, Screens).
+    pub held: Option<PositiveSats>,
     pub peers: usize,
     /// On its way and never added to `spendable`, `None` only at zero millisatoshis.
     pub pending: Option<Sats>,

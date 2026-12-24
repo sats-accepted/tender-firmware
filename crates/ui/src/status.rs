@@ -3,6 +3,7 @@
 use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::prelude::Point;
 
+use crate::amount::PositiveSats;
 use crate::boundary::Readings;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
@@ -11,11 +12,13 @@ use crate::spinner::Spinner;
 use embedded_graphics::pixelcolor::Rgb565;
 
 use crate::style::{BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
-use crate::text::fitting;
+use crate::text::{columns, fitting, wrap};
 
 /// Fonts for the lines under the balance, which fit a `u64` at the fallback.
 const DETAIL: [&MonoFont<'static>; 1] = [BODY_FONT];
 const DETAIL_FALLBACK: &MonoFont<'static> = SMALL_FONT;
+/// Even `u64::MAX` sat wraps inside 3 rows of `BODY_FONT` without truncation.
+const HELD_ROWS: usize = 3;
 
 pub fn halted(error: &str, body: Body, frame: &mut Frame) {
     body.failure("Halted", error, frame);
@@ -56,12 +59,26 @@ fn detail_rows(font: &MonoFont<'_>) -> impl Iterator<Item = i32> {
     (0..).map(move |row| below + row * LINE_HEIGHT)
 }
 
+fn held_lines(held: PositiveSats) -> Vec<String> {
+    wrap(
+        &format!("{held} set aside. Still yours, but this wallet can't use it for now."),
+        columns(BODY_FONT, LINE),
+        HELD_ROWS,
+    )
+}
+
 /// The lines under the balance, each with its colour.
 fn details(readings: &Readings, age: Synced) -> Vec<(String, Rgb565)> {
     readings
         .pending
         .map(|pending| (format!("pending {pending}"), MUTED))
         .into_iter()
+        .chain(
+            readings
+                .held
+                .into_iter()
+                .flat_map(|held| held_lines(held).into_iter().map(|line| (line, WAIT))),
+        )
         .chain(
             readings
                 .uncounted
@@ -79,11 +96,11 @@ mod tests {
     use crate::model::{Model, Network, Phase, Time};
     use crate::spinner::{self, STEP};
     use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS};
-    use crate::text::columns;
 
     #[test]
     fn every_detail_fits_at_the_largest_values() {
         let readings = Readings {
+            held: PositiveSats::new(Sats(u64::MAX)),
             peers: usize::MAX,
             pending: Some(Sats(u64::MAX)),
             spendable: Sats(u64::MAX),
@@ -101,6 +118,7 @@ mod tests {
     #[test]
     fn the_figures_end_above_the_receive_button() {
         let readings = Readings {
+            held: PositiveSats::new(Sats(u64::MAX)),
             peers: 0,
             pending: Some(Sats(0)),
             spendable: Sats(0),
@@ -108,7 +126,7 @@ mod tests {
             uncounted: true,
         };
         let lines = details(&readings, Synced::Never).len();
-        assert_eq!(lines, 4);
+        assert_eq!(lines, 7);
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
@@ -158,6 +176,7 @@ mod tests {
     #[test]
     fn the_sync_line_is_a_warning_exactly_when_the_age_warns() {
         let readings = Readings {
+            held: None,
             peers: 1,
             pending: Some(Sats(1)),
             spendable: Sats(0),
@@ -190,6 +209,7 @@ mod tests {
     fn the_pending_line_shows_exactly_when_pending_is_some() {
         let first = |pending| {
             let readings = Readings {
+                held: None,
                 peers: 1,
                 pending,
                 spendable: Sats(0),
@@ -208,6 +228,7 @@ mod tests {
     fn the_uncounted_line_shows_exactly_when_tender_sets_it() {
         let lines = |uncounted| {
             let readings = Readings {
+                held: None,
                 peers: 1,
                 pending: Some(Sats(1)),
                 spendable: Sats(0),
@@ -239,9 +260,66 @@ mod tests {
     }
 
     #[test]
+    fn the_held_notice_wraps_cleanly_at_typical_and_largest_values() {
+        let typical = PositiveSats::new(Sats(12_000)).unwrap();
+        assert_eq!(
+            held_lines(typical),
+            [
+                "12,000 sat set aside. Still yours,",
+                "but this wallet can't use it for now.",
+            ]
+        );
+        let largest = PositiveSats::new(Sats(u64::MAX)).unwrap();
+        assert_eq!(
+            held_lines(largest),
+            [
+                "18,446,744,073,709,551,615 sat set",
+                "aside. Still yours, but this wallet",
+                "can't use it for now.",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_held_notice_never_suppresses_the_uncounted_warning() {
+        let held = PositiveSats::new(Sats(12_000));
+        let lines = |held, uncounted| {
+            let readings = Readings {
+                held,
+                peers: 1,
+                pending: None,
+                spendable: Sats(0),
+                synced: None,
+                uncounted,
+            };
+            details(&readings, Synced::Never)
+        };
+        assert_eq!(
+            lines(held, true),
+            vec![
+                ("12,000 sat set aside. Still yours,".to_owned(), WAIT),
+                ("but this wallet can't use it for now.".to_owned(), WAIT),
+                ("some funds may be left out".to_owned(), WAIT),
+                ("peers 1".to_owned(), MUTED),
+                ("wallet not yet synced".to_owned(), WAIT),
+            ]
+        );
+        assert_eq!(
+            lines(held, false),
+            vec![
+                ("12,000 sat set aside. Still yours,".to_owned(), WAIT),
+                ("but this wallet can't use it for now.".to_owned(), WAIT),
+                ("peers 1".to_owned(), MUTED),
+                ("wallet not yet synced".to_owned(), WAIT),
+            ]
+        );
+    }
+
+    #[test]
     fn the_pending_amount_changes_no_pixel_of_the_figure() {
         let drawn = |pending| {
             let readings = Readings {
+                held: None,
                 peers: 1,
                 pending,
                 spendable: Sats(0),

@@ -370,9 +370,10 @@ coin that a listed splice does account for becomes held too if that splice
 ends without spending it. After a start that rebuilt the record, and after
 every start while a coin is held, the firmware logs one warning, with why the
 record was rebuilt and the number and the worth of the coins held. A coin that
-becomes held while the node runs is first in the next start's warning. The
-status screen says only that some funds may be left out, as for any
-`uncounted` balance (Evidence; inferred).
+becomes held while the node runs is first in the next start's warning, and shows
+on the status screen from the next balance read: the screen names the held
+satoshis as set aside and still yours but unusable for now, without suppressing
+the `uncounted` warning (spec 01, Screens; Evidence; inferred).
 
 A store that a firmware recording who holds each locked coin has written must
 not go back to a firmware that does not record it. Nothing on the board

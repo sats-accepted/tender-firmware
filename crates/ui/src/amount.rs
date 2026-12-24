@@ -55,6 +55,12 @@ impl From<PositiveSats> for Sats {
     }
 }
 
+impl fmt::Display for PositiveSats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Sats::from(*self).fmt(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +76,10 @@ mod tests {
                 "1,234,567 sat",
                 "18,446,744,073,709,551,615 sat"
             ]
+        );
+        assert_eq!(
+            PositiveSats::new(Sats(12_000)).map(|sats| sats.to_string()),
+            Some("12,000 sat".to_owned())
         );
     }
 

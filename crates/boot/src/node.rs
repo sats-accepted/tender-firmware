@@ -1,13 +1,14 @@
 //! Specs 00 and 01: exact millisatoshi balance conversion and the running node's background-reader
 //! coordinator.
 
-use emlit_ui::{Msat, Readings, Sats, Time};
+use emlit_ui::{Msat, PositiveSats, Readings, Sats, Time};
 
 const MSAT_PER_SAT: u64 = 1_000;
 
-/// One balance read, in millisatoshis, with when its chain view last synced (Tender's `synced_at`).
+/// One balance read, with held locked coins and when its chain view last synced (Tender's `synced_at`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BalanceReading {
+    pub held: Sats,
     pub pending: Msat,
     pub spendable: Msat,
     pub synced: Option<Time>,
@@ -15,6 +16,11 @@ pub struct BalanceReading {
 }
 
 impl BalanceReading {
+    /// Held locked coins in satoshis, `None` when none are held.
+    pub fn held_sats(self) -> Option<PositiveSats> {
+        PositiveSats::new(self.held)
+    }
+
     /// Spendable balance truncated to whole satoshis.
     pub const fn spendable_sats(self) -> Sats {
         Sats(self.spendable.0 / MSAT_PER_SAT)
@@ -202,6 +208,7 @@ impl Running {
 
 fn build_readings(balance: BalanceReading, status: StatusSample) -> Readings {
     Readings {
+        held: balance.held_sats(),
         peers: usize::from(status.lsp_connected),
         pending: balance.pending_sats(),
         spendable: balance.spendable_sats(),
@@ -219,12 +226,14 @@ mod tests {
     use super::*;
 
     const ZERO_BALANCE: BalanceReading = BalanceReading {
+        held: Sats(0),
         pending: Msat(0),
         spendable: Msat(0),
         synced: None,
         uncounted: false,
     };
     const PENDING_40K: BalanceReading = BalanceReading {
+        held: Sats(0),
         pending: Msat(40_000_000),
         spendable: Msat(0),
         synced: None,
@@ -290,6 +299,7 @@ mod tests {
         };
         assert_eq!(figures(PENDING_40K), (Sats(0), Some(Sats(40_000))));
         let fractions = BalanceReading {
+            held: Sats(0),
             pending: Msat(1),
             spendable: Msat(999),
             synced: None,
@@ -308,6 +318,25 @@ mod tests {
             running(balance, status(true, None)).1.uncounted
         };
         assert_eq!([false, true].map(uncounted), [false, true]);
+    }
+
+    #[test]
+    fn the_readings_carry_positive_held_sats_only() {
+        let held = |sats| {
+            let balance = BalanceReading {
+                held: Sats(sats),
+                ..PENDING_40K
+            };
+            running(balance, status(true, None)).1.held
+        };
+        assert_eq!(
+            [0, 1, 12_000].map(held),
+            [
+                None,
+                PositiveSats::new(Sats(1)),
+                PositiveSats::new(Sats(12_000))
+            ]
+        );
     }
 
     #[test]
@@ -334,6 +363,7 @@ mod tests {
         assert_eq!(
             initial,
             Readings {
+                held: None,
                 peers: 0,
                 pending: Some(Sats(40_000)),
                 spendable: Sats(0),
@@ -348,6 +378,7 @@ mod tests {
             tick,
             Tick {
                 report: Some(Readings {
+                    held: None,
                     peers: 1,
                     pending: Some(Sats(40_000)),
                     spendable: Sats(0),
@@ -359,6 +390,7 @@ mod tests {
         );
 
         let updated = BalanceReading {
+            held: Sats(0),
             pending: Msat(0),
             spendable: Msat(50_000_000),
             synced: Some(at(100)),
@@ -370,6 +402,7 @@ mod tests {
             tick,
             Tick {
                 report: Some(Readings {
+                    held: None,
                     peers: 1,
                     pending: None,
                     spendable: Sats(50_000),
@@ -553,6 +586,7 @@ mod tests {
             pending in any::<u64>(),
         ) {
             let balance = BalanceReading {
+                held: Sats(0),
                 pending: Msat(pending),
                 spendable: Msat(spendable),
                 synced: None,

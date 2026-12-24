@@ -222,6 +222,17 @@ pub fn run(
     run_observed(panel, controller, ui, network, first_shown, |_| {})
 }
 
+// Kept out of `run_observed` so `Report` does not sit on its frame (`just frames`).
+#[inline(never)]
+fn take_report(ui: &Ui, network: Network, model: Option<Model>, now: Time) -> Option<Model> {
+    match (model, ui.slot.take()) {
+        (None, None) => None,
+        (None, Some(report)) => Some(Model::new(network, report, now)),
+        (Some(model), None) => Some(model),
+        (Some(model), Some(report)) => Some(model.reported(report, now)),
+    }
+}
+
 /// As [`run`], calling `on_redraw` after each redraw.
 pub fn run_observed(
     mut panel: Panel,
@@ -246,15 +257,10 @@ pub fn run_observed(
     loop {
         std::thread::sleep(POLL);
         let now = now();
-        let current = match (model.take(), ui.slot.take()) {
-            (None, None) => {
-                #[cfg(feature = "remote")]
-                hands.unshown();
-                continue;
-            }
-            (None, Some(report)) => Model::new(network, report, now),
-            (Some(model), None) => model,
-            (Some(model), Some(report)) => model.reported(report, now),
+        let Some(current) = take_report(ui, network, model.take(), now) else {
+            #[cfg(feature = "remote")]
+            hands.unshown();
+            continue;
         };
         let current = ui
             .answers

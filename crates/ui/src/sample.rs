@@ -85,8 +85,8 @@ pub fn samples() -> Vec<Sample> {
     };
     let found = || Found::from(access_points());
 
-    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 58]` is never built on the stack.
-    let mut list = Vec::with_capacity(58);
+    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 59]` is never built on the stack.
+    let mut list = Vec::with_capacity(59);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -97,8 +97,17 @@ pub fn samples() -> Vec<Sample> {
     );
     push("status-running", status(running()));
     push(
+        "status-held",
+        status(Readings {
+            held: crate::amount::PositiveSats::new(Sats(12_000)),
+            uncounted: true,
+            ..running()
+        }),
+    );
+    push(
         "status-never-synced",
         status(Readings {
+            held: None,
             peers: 0,
             pending: None,
             spendable: Sats(0),
@@ -110,6 +119,7 @@ pub fn samples() -> Vec<Sample> {
     push(
         "status-supply",
         status(Readings {
+            held: crate::amount::PositiveSats::new(Sats(2_100_000_000_000_000)),
             peers: 12,
             pending: Some(Sats(2_100_000_000_000_000)),
             spendable: Sats(2_100_000_000_000_000),
@@ -525,6 +535,7 @@ fn ago(minutes: u64) -> Time {
 #[must_use]
 pub fn running() -> Readings {
     Readings {
+        held: None,
         peers: 2,
         pending: Some(Sats(9_567)),
         spendable: Sats(25_000),

@@ -196,19 +196,23 @@ fn answer() -> BoxedStrategy<Answer> {
 
 fn report() -> BoxedStrategy<Report> {
     let readings = (
+        prop::option::of(1_u64..=u64::MAX),
         any::<usize>(),
         prop::option::of(any::<u64>()),
         any::<u64>(),
         prop::option::of(time()),
         any::<bool>(),
     )
-        .prop_map(|(peers, pending, spendable, synced, uncounted)| Readings {
-            peers,
-            pending: pending.map(Sats),
-            spendable: Sats(spendable),
-            synced,
-            uncounted,
-        });
+        .prop_map(
+            |(held, peers, pending, spendable, synced, uncounted)| Readings {
+                held: held.and_then(|sats| crate::amount::PositiveSats::new(Sats(sats))),
+                peers,
+                pending: pending.map(Sats),
+                spendable: Sats(spendable),
+                synced,
+                uncounted,
+            },
+        );
     let password = prop_oneof!["[ -~]{8,63}", "[0-9a-f]{64}"]
         .prop_filter_map("a password", |text| text.parse::<Password>().ok());
     let filled =
@@ -823,6 +827,7 @@ fn scenario() -> impl Strategy<Value = Scenario> {
 /// The UI once a tap has asked for ticket 0's invoice at `BOOT`.
 fn asked() -> Result<Ui, TestCaseError> {
     let readings = Readings {
+        held: None,
         peers: 1,
         pending: None,
         spendable: Sats(0),
@@ -915,6 +920,7 @@ fn each_end_shows_from_shown_from_explained_and_from_lapsed() -> Result<(), Test
 #[test]
 fn an_end_shown_outlives_every_later_end_report_and_tick() -> Result<(), TestCaseError> {
     let readings = Readings {
+        held: None,
         peers: 2,
         pending: None,
         spendable: Sats(19_800),

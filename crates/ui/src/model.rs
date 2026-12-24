@@ -219,6 +219,7 @@ impl Model {
                     age: left_age,
                     readings:
                         Readings {
+                            held: left_held,
                             peers: left_peers,
                             pending: left_pending,
                             spendable: left_spendable,
@@ -231,6 +232,7 @@ impl Model {
                     age: right_age,
                     readings:
                         Readings {
+                            held: right_held,
                             peers: right_peers,
                             pending: right_pending,
                             spendable: right_spendable,
@@ -241,6 +243,7 @@ impl Model {
                 },
             ) => {
                 left_age == right_age
+                    && left_held == right_held
                     && left_peers == right_peers
                     && left_pending == right_pending
                     && left_spendable == right_spendable
@@ -1030,7 +1033,7 @@ mod tests {
             &[Button::Back, Button::Receive, Button::Address],
         );
         assert_eq!(requests, []);
-        assert_eq!(revisited, samples()[5].model);
+        assert_eq!(Some(revisited), sample("receive"));
     }
 
     #[test]
@@ -1063,7 +1066,7 @@ mod tests {
         let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
         let (back, requests) = visit(away.answered(answered(), NOW), NOW);
         assert_eq!(requests, None);
-        assert_eq!(back, samples()[5].model);
+        assert_eq!(Some(back), sample("receive"));
     }
 
     #[test]
@@ -1103,7 +1106,10 @@ mod tests {
         let in_time = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
         let (asking, _) = visit(status(), NOW);
         assert_eq!(asking.clone().answered(answered(), late), asking);
-        assert_eq!(asking.answered(answered(), in_time), samples()[5].model);
+        assert_eq!(
+            Some(asking.answered(answered(), in_time)),
+            sample("receive")
+        );
         let halted = sample("status-halted").unwrap();
         let (asking, _) = halted.tapped(Button::Wifi, NOW);
         let refusal = || Answer::Setup(NoJoin::Showing);
@@ -1160,6 +1166,7 @@ mod tests {
 
     fn readings(synced: Option<Time>) -> Readings {
         Readings {
+            held: None,
             peers: 1,
             pending: None,
             spendable: Sats(0),
@@ -1468,6 +1475,7 @@ mod tests {
             .model;
         let later = at(120);
         let updated = Readings {
+            held: None,
             peers: 9,
             pending: Some(Sats(23_457)),
             spendable: Sats(99_999),
@@ -1638,6 +1646,28 @@ mod tests {
         };
         assert!(!uncounted(false).same_shown(&uncounted(true)));
         assert!(uncounted(true).same_shown(&uncounted(true)));
+    }
+
+    #[test]
+    fn readings_differing_only_in_held_are_not_shown_the_same() {
+        let base = status();
+        let held = |held| {
+            base.clone().reported(
+                Report::Running(Readings {
+                    held,
+                    ..crate::sample::running()
+                }),
+                NOW,
+            )
+        };
+        let [none, one, more] = [
+            None,
+            PositiveSats::new(Sats(1)),
+            PositiveSats::new(Sats(12_000)),
+        ]
+        .map(held);
+        assert!(!none.same_shown(&one) && !one.same_shown(&more) && !none.same_shown(&more));
+        assert!(more.same_shown(&held(PositiveSats::new(Sats(12_000)))));
     }
 
     fn typed(sats: u64) -> Typed {

@@ -41,6 +41,7 @@ fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
         phase: Phase::Running {
             age: Synced::Never,
             readings: Readings {
+                held: None,
                 peers: 0,
                 pending: None,
                 spendable: Sats(0),

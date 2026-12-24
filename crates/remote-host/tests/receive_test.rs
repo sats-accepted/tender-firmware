@@ -148,6 +148,7 @@ struct Ran {
 
 fn running(balance_msat: u64) -> Report {
     Report::Running(Readings {
+        held: None,
         peers: 1,
         pending: None,
         spendable: Msat(balance_msat).floored(),
