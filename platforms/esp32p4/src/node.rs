@@ -25,7 +25,7 @@ use emlit_ui::{
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use tender_node::bitcoin::secp256k1;
-use tender_node::io::vss_store::{VssStoreBuildError, VssStoreBuilder};
+use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits, EsploraSyncConcurrency,
     EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LogSink, Lsp,
@@ -737,7 +737,7 @@ pub fn run(
             }
         };
         let wallet = Arc::new(wallet);
-        // Called from `start`, it takes this function past its frame limit (`just frames`).
+        // Kept out of `start`, which is near its frame limit (`just frames`).
         warn_of_locks(&runtime, &wallet);
         let subscription = wallet.subscribe();
         let (reader, mut tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
@@ -818,17 +818,14 @@ fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
     }
 }
 
-fn start(
-    runtime: &Runtime,
-    Provision {
-        mnemonic,
-        settings,
-        store_id,
-        vss_url,
-    }: Provision,
-    fail_stop: &FailStopCell,
-) -> Result<(Wallet, VssStoreId, &'static str), Error> {
-    let vss_store = VssStoreBuilder::new(
+// Kept out of `start`, or `build_with_sigs_auth` stacks on `start_with_store` (`just frames`).
+#[inline(never)]
+fn build_vss_store(
+    mnemonic: &Mnemonic,
+    store_id: &VssStoreId,
+    vss_url: &'static str,
+) -> Result<VssStore, Error> {
+    VssStoreBuilder::new(
         mnemonic.entropy(),
         vss_url.to_owned(),
         store_id.as_str().to_owned(),
@@ -839,7 +836,22 @@ fn start(
         source,
         store_id: store_id.clone(),
         vss_url,
-    })?;
+    })
+}
+
+// Kept out of `run` so `run` stays under its frame limit (`just frames`).
+#[inline(never)]
+fn start(
+    runtime: &Runtime,
+    Provision {
+        mnemonic,
+        settings,
+        store_id,
+        vss_url,
+    }: Provision,
+    fail_stop: &FailStopCell,
+) -> Result<(Wallet, VssStoreId, &'static str), Error> {
+    let vss_store = build_vss_store(&mnemonic, &store_id, vss_url)?;
     let wallet = runtime
         .block_on(Wallet::start_with_store(
             &settings,
