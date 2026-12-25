@@ -570,7 +570,10 @@ class FakeSendBoard:
         return MOD.Report(True, at, "")
 
     def scan(self, text):
-        if text in self.invoices:
+        if text in self.paid:
+            self.shown = None
+            self.lines.append(f"send parse refused: {self.duplicate}")
+        elif text in self.invoices:
             self.shown, self.amount, self.typed = text, self.invoices[text], ""
             said = "none" if self.amount is None else self.amount
             self.lines.append(f"send parse ok: amount={said} msat")
@@ -596,9 +599,7 @@ class FakeSendBoard:
     def pay(self, amount):
         max_fee = MOD.default_max_fee_msat(amount)
         self.lines.append(f"send attempt: amount={amount} msat max_fee={max_fee} msat")
-        if self.shown in self.paid:
-            self.lines.append(f"send refused: {self.duplicate} retryable=false")
-        elif amount > self.spendable_msat:
+        if amount > self.spendable_msat:
             self.lines.append("send refused: AmountOverLimit retryable=false")
         else:
             self.paid.add(self.shown)
@@ -655,7 +656,7 @@ class TestRunSend(unittest.TestCase):
         board = FakeSendBoard(fee_msat=7)
         sleeps, out = self.run_send(board)
         self.assertEqual(board.spendable_msat, 51_000_000 - 800_000 - 14)
-        self.assertEqual(sleeps, [MOD.GUARD_S] * 4)
+        self.assertEqual(sleeps, [MOD.GUARD_S] * 3)
         self.assertEqual(
             out,
             "PASS send: fixed=500000 msat fee=7 msat amountless=300000 msat fee=7 msat "
@@ -685,7 +686,7 @@ class TestRunSend(unittest.TestCase):
                     "reset",
                     send, "scan", right, "scan", left,
                     send, "scan", right, back,
-                    send, "scan", right, back,
+                    send, "scan", left,
                     send, "scan", "261,216 160,384 160,384", right, right, back,
                     send, "scan", right, back,
                     "reset",
@@ -700,7 +701,7 @@ class TestRunSend(unittest.TestCase):
         self.assertEqual(board.steps, ["reset"])
 
     def test_another_refusal_of_the_duplicate_fails(self):
-        with self.assertRaisesRegex(MOD.CaseFailed, "terminal AlreadyPaid refusal"):
+        with self.assertRaisesRegex(MOD.CaseFailed, "expected parse refusal AlreadyPaid"):
             self.run_send(FakeSendBoard(duplicate="AlreadyPending"))
 
     def test_a_wrong_received_amount_fails(self):

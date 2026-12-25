@@ -101,6 +101,13 @@ pub enum RawFollowOutcome {
     Joined,
 }
 
+/// Which invoice of a text's retry set a scan-time read asked about.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetryHash {
+    Chosen,
+    Other,
+}
+
 /// Halt cause raised by the send path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendHalt {
@@ -151,6 +158,23 @@ const fn classify_scan(error: RawScanError) -> NoParse {
         RawScanError::RequiredParameter => NoParse::RequiredParameter,
         RawScanError::UnsupportedMethod(method) => NoParse::UnsupportedMethod(method),
         RawScanError::WrongNetwork => NoParse::WrongNetwork,
+    }
+}
+
+/// Why a scan-time payment read refuses the parse; `None` lets the next hash be read.
+#[must_use]
+pub const fn preflight_refusal(
+    hash: RetryHash,
+    read: Result<Option<RawSendState>, RawPayError>,
+) -> Option<RawParseError> {
+    match read {
+        Err(RawPayError::ReadShutdown | RawPayError::Shutdown) => Some(RawParseError::Shutdown),
+        Err(source) => Some(RawParseError::Unchecked { source }),
+        Ok(None | Some(RawSendState::Failed)) => None,
+        Ok(Some(state @ (RawSendState::Pending | RawSendState::Succeeded))) => Some(match hash {
+            RetryHash::Chosen => RawParseError::Duplicate { state },
+            RetryHash::Other => RawParseError::SentToAnother { state },
+        }),
     }
 }
 
@@ -804,6 +828,72 @@ mod tests {
     }
 
     #[test]
+    fn preflight_refuses_only_pending_or_succeeded_sends() {
+        for hash in [RetryHash::Chosen, RetryHash::Other] {
+            assert_eq!(preflight_refusal(hash, Ok(None)), None);
+            assert_eq!(
+                preflight_refusal(hash, Ok(Some(RawSendState::Failed))),
+                None
+            );
+        }
+        for (hash, state, expected) in [
+            (
+                RetryHash::Chosen,
+                RawSendState::Pending,
+                NoParse::AlreadyPending,
+            ),
+            (
+                RetryHash::Chosen,
+                RawSendState::Succeeded,
+                NoParse::AlreadyPaid,
+            ),
+            (
+                RetryHash::Other,
+                RawSendState::Pending,
+                NoParse::OtherAlreadyPending,
+            ),
+            (
+                RetryHash::Other,
+                RawSendState::Succeeded,
+                NoParse::OtherAlreadyPaid,
+            ),
+        ] {
+            let error = preflight_refusal(hash, Ok(Some(state))).expect("refused");
+            assert_eq!(
+                classify_parse(error, false),
+                ParseOutcome::Refused(expected)
+            );
+            assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
+        }
+    }
+
+    #[test]
+    fn preflight_read_errors_halt_stop_or_stay_unchecked() {
+        for (source, expected) in [
+            (RawPayError::FailStopped, ParseOutcome::Halt),
+            (RawPayError::Kv, ParseOutcome::Refused(NoParse::Unchecked)),
+            (
+                RawPayError::Payment,
+                ParseOutcome::Refused(NoParse::Unchecked),
+            ),
+            (
+                RawPayError::ReadShutdown,
+                ParseOutcome::Refused(NoParse::Stopping),
+            ),
+            (
+                RawPayError::Shutdown,
+                ParseOutcome::Refused(NoParse::Stopping),
+            ),
+        ] {
+            for hash in [RetryHash::Chosen, RetryHash::Other] {
+                let error = preflight_refusal(hash, Err(source)).expect("refused");
+                assert_eq!(classify_parse(error, false), expected);
+                assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
+            }
+        }
+    }
+
+    #[test]
     fn every_pay_variant_maps_with_exact_retryability_and_fail_stop_precedence() {
         for (raw, expected, expected_retryable) in all_pay_cases() {
             let actual = classify_pay(raw, false);
@@ -1300,6 +1390,17 @@ mod tests {
         #[test]
         fn fail_stopped_always_halts_parse(error in arb_parse_error()) {
             prop_assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
+        }
+
+        #[test]
+        fn a_failed_preflight_read_always_refuses_and_halts_when_fail_stopped(
+            source in arb_pay_error(),
+        ) {
+            let error = preflight_refusal(RetryHash::Chosen, Err(source));
+            prop_assert!(error.is_some());
+            if let Some(error) = error {
+                prop_assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
+            }
         }
 
         #[test]

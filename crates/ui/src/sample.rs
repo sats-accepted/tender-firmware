@@ -359,6 +359,13 @@ pub fn samples() -> Vec<Sample> {
         }),
     );
     push(
+        "pay-sent-zero-fee",
+        pay(PayScreen::Sent {
+            amount: Msat(500_000),
+            fee: SendFee::from(Some(Msat(0))),
+        }),
+    );
+    push(
         "pay-sent-under-1-sat",
         pay(PayScreen::Sent {
             amount: Msat(500_000),

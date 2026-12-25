@@ -1367,9 +1367,8 @@ def run_send(session, clients, sleep=time.sleep):
     board.tap(BACK)
 
     board.tap(SEND)
-    _expect_parsed(board, fixed, fixed_msat)
-    _expect_refused(_pay(board, fixed_msat, sleep), "AlreadyPaid")
-    board.tap(BACK)
+    _expect_parse_refusal(board, fixed.bolt11, "AlreadyPaid")
+    board.tap(LEFT)
 
     open_msat = AMOUNTLESS_SEND_SATS * 1000
     amountless = clients.lsp_invoice(None)

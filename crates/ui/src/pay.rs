@@ -179,7 +179,7 @@ pub enum NoParse {
     RequiredParameter,
     #[error("Node is stopping")]
     Stopping,
-    #[error("Could not check if this expired invoice was paid")]
+    #[error("Could not check if this invoice was paid")]
     Unchecked,
     #[error("Node did not take the scan")]
     Unsent(#[source] Unsent),
@@ -339,6 +339,17 @@ pub enum SendFee {
     UnderOneSat,
     Unknown,
     Zero,
+}
+
+impl fmt::Display for SendFee {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sats(sats) => write!(f, "Fee {sats}"),
+            Self::UnderOneSat => f.write_str("Fee under 1 sat"),
+            Self::Unknown => f.write_str("Fee unknown"),
+            Self::Zero => f.write_str("Fee 0 sat"),
+        }
+    }
 }
 
 impl From<Option<Msat>> for SendFee {
@@ -1138,12 +1149,7 @@ pub(crate) fn draw(pay: &PayScreen, body: Body, frame: &mut Frame) {
         PayScreen::Sent { amount, fee } => {
             title("Sent", GOOD, frame);
             let y = draw_amount(*amount, frame) + 6;
-            match fee {
-                SendFee::Sats(sats) => text(&format!("Fee {sats}"), BODY_FONT, MUTED, y, frame),
-                SendFee::UnderOneSat => text("Fee under 1 sat", BODY_FONT, MUTED, y, frame),
-                SendFee::Unknown => text("Fee unknown", BODY_FONT, MUTED, y, frame),
-                SendFee::Zero => {}
-            }
+            text(&fee.to_string(), BODY_FONT, MUTED, y, frame);
         }
     }
 }
@@ -1517,6 +1523,14 @@ mod tests {
             SendFee::from(Some(Msat(1_001))),
             SendFee::Sats(PositiveSats::new(Sats(2)).unwrap())
         );
+        for (fee, copy) in [
+            (None, "Fee unknown"),
+            (Some(Msat(0)), "Fee 0 sat"),
+            (Some(Msat(999)), "Fee under 1 sat"),
+            (Some(Msat(1_001)), "Fee 2 sat"),
+        ] {
+            assert_eq!(SendFee::from(fee).to_string(), copy);
+        }
         assert_eq!(
             NoSend::AmountOverLimit { limit: Msat(1_999) }.to_string(),
             "Over the 1 sat this wallet can send now, fees included"

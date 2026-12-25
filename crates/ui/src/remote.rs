@@ -385,6 +385,7 @@ mod tests {
             ("pay-confirm-expired", Open, "Back blank"),
             ("pay-sending", Open, "blank"),
             ("pay-sent", Open, "Back blank"),
+            ("pay-sent-zero-fee", Open, "Back blank"),
             ("pay-sent-under-1-sat", Open, "Back blank"),
             ("pay-failed-retryable", Open, "Back TryAgain blank"),
             ("pay-failed-terminal", Open, "Back blank"),

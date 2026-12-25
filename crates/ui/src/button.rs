@@ -330,6 +330,7 @@ mod tests {
                 ("pay-confirm-expired", back),
                 ("pay-sending", Bar::One(Shown::Muted(Button::Back))),
                 ("pay-sent", back),
+                ("pay-sent-zero-fee", back),
                 ("pay-sent-under-1-sat", back),
                 ("pay-failed-retryable", pay_retry),
                 ("pay-failed-terminal", back),

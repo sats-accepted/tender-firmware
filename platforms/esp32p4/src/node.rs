@@ -18,9 +18,9 @@ use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
 use emlit_boot::send::{
     FollowOutcome, ParseOutcome, PayOutcome, RawFollowError, RawFollowOutcome, RawParseError,
-    RawPayError, RawScanError, RawSendEnd, RawSendNodeError, RawSendState, SendHalt, SendSlot,
-    classify_follow, classify_parse, classify_pay, fail_reason_tag, parse_refusal_tag,
-    send_fail_reason_from_code, send_refusal_tag,
+    RawPayError, RawScanError, RawSendEnd, RawSendNodeError, RawSendState, RetryHash, SendHalt,
+    SendSlot, classify_follow, classify_parse, classify_pay, fail_reason_tag, parse_refusal_tag,
+    preflight_refusal, send_fail_reason_from_code, send_refusal_tag,
 };
 use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
@@ -512,7 +512,7 @@ struct FollowingSend {
 
 /// The single-slot QR parse under way, for the request that took `ticket`.
 struct Parsing {
-    handle: JoinHandle<Result<Payable, ParseInvoiceError>>,
+    handle: JoinHandle<Result<Payable, ParseFailure>>,
     ticket: Ticket,
 }
 
@@ -530,6 +530,32 @@ struct Sending {
     parse_ticket: Ticket,
     payment_hash: PaymentHash,
     ticket: Ticket,
+}
+
+/// Why a scanned QR yields no payable: Tender's parse, or the send records read after it.
+enum ParseFailure {
+    Invoice(ParseInvoiceError),
+    Preflight {
+        error: RawParseError,
+        source: Option<Box<PayError>>,
+    },
+}
+
+impl ParseFailure {
+    fn raw(&self) -> RawParseError {
+        match self {
+            Self::Invoice(error) => raw_parse_error(error),
+            Self::Preflight { error, .. } => *error,
+        }
+    }
+
+    fn pay_source(&self) -> Option<&PayError> {
+        match self {
+            Self::Invoice(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
+            Self::Invoice(_) => None,
+            Self::Preflight { source, .. } => source.as_deref(),
+        }
+    }
 }
 
 enum FollowHalt {
@@ -768,7 +794,7 @@ fn drain_parse(
                 ticket.0
             );
         }
-        (Ok(Err(error)), _) => match classify_parse(raw_parse_error(&error), fail_stop.is_set()) {
+        (Ok(Err(error)), _) => match classify_parse(error.raw(), fail_stop.is_set()) {
             ParseOutcome::Halt => {
                 log::warn!("parse for ticket {} hit fail-stop while stopping", ticket.0);
             }
@@ -1604,13 +1630,9 @@ fn finish_parse(
             ParseOutcome::Halt => return Err(fail_stop_cause(fail_stop, None)),
             ParseOutcome::Refused(refusal) => Err(refusal),
         },
-        Ok(Err(error)) => match classify_parse(raw_parse_error(&error), fail_stop.is_set()) {
+        Ok(Err(error)) => match classify_parse(error.raw(), fail_stop.is_set()) {
             ParseOutcome::Halt => {
-                let pay_source = match &error {
-                    ParseInvoiceError::Unchecked { source, .. } => Some(source.as_ref()),
-                    _ => None,
-                };
-                return Err(fail_stop_cause(fail_stop, pay_source));
+                return Err(fail_stop_cause(fail_stop, error.pay_source()));
             }
             ParseOutcome::Refused(refusal) => Err(refusal),
         },
@@ -1830,8 +1852,34 @@ fn offer_send(outbox: &mut Outbox<Answer>, ticket: Ticket, answer: Answer) {
 fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &ScanText) -> Parsing {
     let wallet = Arc::clone(wallet);
     let raw = raw.as_str().to_owned();
-    let handle = runtime.spawn(async move { wallet.parse_invoice(raw).await });
+    let handle = runtime.spawn(async move {
+        let payable = wallet
+            .parse_invoice(raw)
+            .await
+            .map_err(ParseFailure::Invoice)?;
+        preflight(&wallet, &payable).await?;
+        Ok(payable)
+    });
     Parsing { handle, ticket }
+}
+
+/// Refuses at scan time what `Wallet::send` would refuse as a repeat, which still checks at `Pay`.
+async fn preflight(wallet: &Wallet, payable: &Payable) -> Result<(), ParseFailure> {
+    let kinds = std::iter::once(RetryHash::Chosen).chain(std::iter::repeat(RetryHash::Other));
+    for (kind, payment_hash) in kinds.zip(payable.retry_set().hashes()) {
+        let read = wallet.payment(payment_hash).await;
+        let raw = match &read {
+            Err(error) => Err(raw_pay_error(error)),
+            Ok(payment) => Ok(payment.map(|payment| raw_send_state(payment.state))),
+        };
+        if let Some(error) = preflight_refusal(kind, raw) {
+            return Err(ParseFailure::Preflight {
+                error,
+                source: read.err().map(Box::new),
+            });
+        }
+    }
+    Ok(())
 }
 
 #[expect(
