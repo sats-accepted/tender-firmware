@@ -2,22 +2,23 @@
 
 use core::time::Duration;
 
-use emlit_ui::{HEIGHT, Point, WIDTH};
-use esp_idf_svc::hal::delay::TickType;
+use embedded_hal::i2c::I2c as _;
+use emlit_ui::{HEIGHT, Point, WIDTH, chain};
 use esp_idf_svc::hal::gpio::{Gpio7, Gpio8, Gpio29, Output, PinDriver};
-use esp_idf_svc::hal::i2c::{I2C0, I2cConfig, I2cDriver, I2cError};
-use esp_idf_svc::hal::units::FromValueType;
 use esp_idf_svc::sys::EspError;
 use ft6x36::{Dimension, Ft6x36, TouchType};
+
+use crate::i2c::{self, Bus, Device, I2C_TIMEOUT_MS};
 
 /// The FT6336's address, then the GT911's two (spec 01, Evidence).
 const ADDRESSES: [u8; 3] = [FT6336, 0x5D, 0x14];
 const FT6336: u8 = 0x38;
-/// Reset held, then the wait before the first read, as Espressif's `esp_lcd_touch_ft5x06` times
-/// them (spec 01, Evidence).
+const SCL_HZ: u32 = 400_000;
+/// Reset pulse low time from Espressif's `esp_lcd_touch_ft5x06` (spec 01, Evidence).
 const RESET: Duration = Duration::from_millis(10);
-const STARTUP: Duration = Duration::from_millis(10);
-const TIMEOUT: Duration = Duration::from_millis(10);
+/// ft6x36 0.6.2 `init()` reads `ChipId..ReleaseCode` (src/lib.rs:438-454);
+/// 10 ms returned zeros on the board, so wait 300 ms after releasing reset.
+const STARTUP: Duration = Duration::from_millis(300);
 #[expect(clippy::cast_possible_truncation, reason = "320 and 480")]
 const SIZE: Dimension = Dimension(WIDTH as u16, HEIGHT as u16);
 
@@ -32,55 +33,62 @@ pub struct Pins {
 pub enum Error {
     #[error("no FT6336 at {FT6336:#04x}; the addresses that answered, in hex: {answered:02x?}")]
     Absent { answered: Vec<u8> },
+    #[error("attaching FT6336 at {FT6336:#04x} on I2C0")]
+    Attach(#[source] EspError),
     #[error("driving the touch controller's reset line")]
     Drive(#[source] EspError),
-    #[error("starting I2C0 on GPIO 7 and 8")]
-    I2c(#[source] EspError),
     #[error("reading the FT6336's chip registers and keeping it in active mode")]
-    Init(#[source] I2cError),
+    Init(#[source] i2c::Error),
     #[error("reading where the finger is from the FT6336")]
-    Read(#[source] I2cError),
+    Read(#[source] i2c::Error),
     #[error("taking the touch controller's reset pin, GPIO 29")]
     Reset(#[source] EspError),
 }
 
 /// Out of reset for as long as this lives: the board pulls the reset line low (spec 01, Evidence).
 pub struct Controller {
-    ft6336: Ft6x36<I2cDriver<'static>>,
+    ft6336: Ft6x36<Device>,
     _reset: PinDriver<'static, Output>,
 }
 
 impl Controller {
-    pub fn new(i2c: I2C0<'static>, pins: Pins) -> Result<Self, Error> {
-        let mut reset = PinDriver::output(pins.reset).map_err(Error::Reset)?;
+    pub fn new(bus: &Bus, reset_pin: Gpio29<'static>) -> Result<Self, Error> {
+        let mut reset = PinDriver::output(reset_pin).map_err(Error::Reset)?;
         reset.set_low().map_err(Error::Drive)?;
         std::thread::sleep(RESET);
         reset.set_high().map_err(Error::Drive)?;
         std::thread::sleep(STARTUP);
-        let mut bus = I2cDriver::new(
-            i2c,
-            pins.sda,
-            pins.scl,
-            &I2cConfig::new()
-                .baudrate(400.kHz().into())
-                .timeout(TIMEOUT.into()),
-        )
-        .map_err(Error::I2c)?;
-        let timeout = TickType::from(TIMEOUT).ticks();
+        // Probe with a 1-byte read rather than `i2c_master_probe`: ESP-IDF's probe leaves
+        // stale read indices for the ISR (`i2c_master.c:768-770,1372-1387`).
         let answered: Vec<u8> = ADDRESSES
             .into_iter()
-            .filter(|&address| {
-                bus.read(address, &mut [0], timeout)
-                    .inspect(|()| log::info!("{address:#04x} answered"))
-                    .inspect_err(|error| log::info!("{address:#04x} did not answer: {error}"))
-                    .is_ok()
-            })
+            .filter(
+                |&address| match bus.add_device(address, SCL_HZ, I2C_TIMEOUT_MS) {
+                    Err(error) => {
+                        log::info!("{address:#04x} could not attach: {error}");
+                        false
+                    }
+                    Ok(mut device) => device
+                        .read(address, &mut [0])
+                        .inspect(|()| log::info!("{address:#04x} answered"))
+                        .inspect_err(|error| {
+                            log::info!("{address:#04x} did not answer: {}", chain(error));
+                        })
+                        .is_ok(),
+                },
+            )
             .collect();
         if !answered.contains(&FT6336) {
             return Err(Error::Absent { answered });
         }
-        let mut ft6336 = Ft6x36::new(bus, SIZE);
+        let device = bus
+            .add_device(FT6336, SCL_HZ, I2C_TIMEOUT_MS)
+            .map_err(Error::Attach)?;
+        let mut ft6336 = Ft6x36::new(device, SIZE);
         ft6336.init().map_err(Error::Init)?;
+        if let Some(info) = ft6336.get_info() {
+            log::info!("ft6336: {info:?}");
+        }
         Ok(Self {
             ft6336,
             _reset: reset,

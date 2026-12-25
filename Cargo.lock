@@ -893,6 +893,7 @@ dependencies = [
 name = "emlit-board"
 version = "0.0.1"
 dependencies = [
+ "embedded-hal 1.0.0",
  "emlit-ui",
  "emlit-update",
  "esp-idf-svc",

@@ -6,6 +6,7 @@ pub mod description;
 pub mod display;
 pub mod dma;
 pub mod floor;
+pub mod i2c;
 pub mod nvs;
 pub mod psram;
 pub mod touch;
@@ -62,8 +63,13 @@ pub fn devices(
     display: display::Pins,
     touch: touch::Pins,
 ) -> Result<(Panel, Option<Controller>), display::Error> {
-    let controller = Controller::new(i2c, touch)
-        .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
-        .ok();
+    let controller = i2c::Bus::new(i2c, touch.sda, touch.scl)
+        .inspect_err(|error| log::warn!("no I2C0 bus: {error}"))
+        .ok()
+        .and_then(|bus| {
+            Controller::new(&bus, touch.reset)
+                .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
+                .ok()
+        });
     Ok((Panel::new(spi, display)?, controller))
 }

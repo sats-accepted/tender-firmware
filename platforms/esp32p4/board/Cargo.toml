@@ -14,6 +14,7 @@ harness = false
 doctest = false
 
 [dependencies]
+embedded-hal = "1"
 emlit-ui = { path = "../../../crates/ui" }
 emlit-update = { path = "../../../crates/update" }
 esp-idf-svc = "0.53"
