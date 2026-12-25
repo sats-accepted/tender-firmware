@@ -26,6 +26,26 @@ impl Model {
         }
     }
 
+    /// Whether a script may give this model a scanned payload: on the camera screen alone.
+    #[must_use]
+    pub const fn scan_permission(&self) -> Permission {
+        match &self.phase {
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Camera { started: _ },
+                        kept: _,
+                    },
+                ..
+            } => send_network(self.network),
+            Phase::Halted { .. }
+            | Phase::Running { .. }
+            | Phase::Seed(_)
+            | Phase::Setup(_)
+            | Phase::Starting { .. } => Permission::Withheld,
+        }
+    }
+
     /// Whether a script may press or release at `point`, on what this model's screen has there.
     #[must_use]
     pub fn act(&self, point: Point) -> Permission {

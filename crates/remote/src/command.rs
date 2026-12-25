@@ -1,9 +1,12 @@
-//! Spec 05, Protocol: a command line, `<id> tap <x> <y> <crc>` or `<id> shot <crc>`.
+//! Spec 05, Protocol: a command line, `<id> tap <x> <y> <crc>`, `<id> shot <crc>`,
+//! `<id> scan+ <chunk> <crc>` or `<id> scan <crc>`.
 
 use emlit_ui::{HEIGHT, Point, WIDTH};
 
 /// The most bytes a command line takes, its line feed included.
-pub const LINE_MAX: usize = 48;
+pub const LINE_MAX: usize = 64;
+/// The most bytes of one `scan+` chunk, which keeps its line within [`LINE_MAX`].
+pub const SCAN_CHUNK_MAX: usize = 24;
 
 /// Its `?` spoils what the board holds of a line, so a command that lost its line feed never taps.
 pub const RESYNC: &str = "?\n";
@@ -12,14 +15,50 @@ pub const RESYNC: &str = "?\n";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Id(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// A piece of a scanned payload: 1 to [`SCAN_CHUNK_MAX`] printable ASCII bytes, no space.
+#[derive(Clone, Eq, PartialEq)]
+pub struct ScanChunk(String);
+
+impl ScanChunk {
+    #[must_use]
+    pub fn new(text: &str) -> Option<Self> {
+        let fits = (1..=SCAN_CHUNK_MAX).contains(&text.len());
+        (fits && text.bytes().all(|byte| byte.is_ascii_graphic())).then(|| Self(text.to_owned()))
+    }
+
+    /// `text` in chunks, `None` if it holds a byte no chunk takes.
+    #[must_use]
+    pub fn split(text: &str) -> Option<Vec<Self>> {
+        text.as_bytes()
+            .chunks(SCAN_CHUNK_MAX)
+            .map(|chunk| core::str::from_utf8(chunk).ok().and_then(Self::new))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The length alone: a payload reaches no log.
+impl core::fmt::Debug for ScanChunk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ScanChunk({} B)", self.0.len())
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Verb {
+    /// Ends a scan, giving the UI the chunks before it.
+    Scan,
+    ScanChunk(ScanChunk),
     Shot,
     /// A point on the panel.
     Tap(Point),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Command {
     pub id: Id,
     pub verb: Verb,
@@ -51,7 +90,9 @@ pub struct Bad {
 impl core::fmt::Display for Command {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let Id(id) = self.id;
-        let head = match self.verb {
+        let head = match &self.verb {
+            Verb::Scan => format!("{id} scan"),
+            Verb::ScanChunk(chunk) => format!("{id} scan+ {}", chunk.as_str()),
             Verb::Shot => format!("{id} shot"),
             Verb::Tap(point) => format!("{id} tap {} {}", point.x, point.y),
         };
@@ -64,13 +105,25 @@ fn checksum(head: &str) -> u32 {
 }
 
 /// The line being read, holding at most [`LINE_MAX`] - 1 of its bytes.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Reader {
     held: Vec<u8>,
     length: usize,
 }
 
+/// The length alone: the bytes held may be a payload's.
+impl core::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Reader({} B)", self.length)
+    }
+}
+
 impl Reader {
+    /// The bytes of the line so far.
+    pub(crate) const fn length(&self) -> usize {
+        self.length
+    }
+
     /// Takes the next byte read, and gives what a line feed ends, an empty line aside.
     pub fn push(&mut self, byte: u8) -> Option<Result<Command, Bad>> {
         if byte != b'\n' {
@@ -102,6 +155,10 @@ fn parse(line: &[u8]) -> Result<Command, Cause> {
     let mut words = head.split(' ');
     let id = words.next().and_then(number).map(Id).ok_or(Cause::Syntax)?;
     let verb = match (words.next(), words.next(), words.next(), words.next()) {
+        (Some("scan"), None, None, None) => Verb::Scan,
+        (Some("scan+"), Some(chunk), None, None) => {
+            Verb::ScanChunk(ScanChunk::new(chunk).ok_or(Cause::Syntax)?)
+        }
         (Some("shot"), None, None, None) => Verb::Shot,
         (Some("tap"), Some(x), Some(y), None) => {
             Verb::Tap(Point::new(coordinate(x, WIDTH)?, coordinate(y, HEIGHT)?))
@@ -153,8 +210,10 @@ mod tests {
         Command { id: Id(id), verb }
     }
 
-    fn head(id: u64, verb: Verb) -> String {
+    fn head(id: u64, verb: &Verb) -> String {
         match verb {
+            Verb::Scan => format!("{id} scan"),
+            Verb::ScanChunk(chunk) => format!("{id} scan+ {}", chunk.as_str()),
             Verb::Shot => format!("{id} shot"),
             Verb::Tap(point) => format!("{id} tap {} {}", point.x, point.y),
         }
@@ -162,6 +221,8 @@ mod tests {
 
     fn verb() -> impl Strategy<Value = Verb> {
         prop_oneof![
+            Just(Verb::Scan),
+            "[!-~]{1,24}".prop_map(|text| Verb::ScanChunk(ScanChunk::new(&text).unwrap())),
             Just(Verb::Shot),
             (0..WIDTH.cast_signed(), 0..HEIGHT.cast_signed())
                 .prop_map(|(x, y)| Verb::Tap(Point::new(x, y))),
@@ -184,13 +245,62 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_is_1_to_24_printable_bytes_and_no_space() {
+        let chunk = "a".repeat(SCAN_CHUNK_MAX);
+        assert_eq!(
+            read(line(&format!("1 scan+ {chunk}")).as_bytes()),
+            [Ok(command(
+                1,
+                Verb::ScanChunk(ScanChunk::new(&chunk).unwrap())
+            ))]
+        );
+        let long = format!("1 scan+ {chunk}a");
+        let heads = [
+            long.as_str(),
+            "1 scan+",
+            "1 scan+ ",
+            "1 scan+ a b",
+            "1 scan+ a\tb",
+            "1 scan+ a\u{7f}",
+            "1 scan+ é",
+            "1 scan a",
+        ];
+        let causes: Vec<_> = heads
+            .into_iter()
+            .flat_map(|head| read(line(head).as_bytes()))
+            .map(|read| read.map_err(|bad| bad.cause))
+            .collect();
+        assert_eq!(causes, vec![Err(Cause::Syntax); heads.len()]);
+    }
+
+    #[test]
+    fn the_longest_chunk_line_fits() {
+        let chunk = ScanChunk::new(&"~".repeat(SCAN_CHUNK_MAX)).unwrap();
+        let written = format!("{}\n", command(u64::MAX, Verb::ScanChunk(chunk)));
+        assert_eq!(written.len(), 61);
+    }
+
+    #[test]
+    fn no_debug_output_holds_a_payload() {
+        let chunk = ScanChunk::new("lnbcsecret").unwrap();
+        let mut reader = Reader::default();
+        for byte in b"1 scan+ lnbcsecret" {
+            reader.push(*byte);
+        }
+        assert_eq!(
+            format!("{:?} {reader:?}", command(1, Verb::ScanChunk(chunk))),
+            "Command { id: Id(1), verb: ScanChunk(ScanChunk(10 B)) } Reader(18 B)"
+        );
+    }
+
+    #[test]
     fn a_point_off_the_panel_is_refused() {
         let causes: Vec<_> = ["1 tap 320 0", "1 tap 0 480", "1 tap 99999999999 0"]
             .into_iter()
             .flat_map(|head| read(line(head).as_bytes()))
             .map(|read| read.map_err(|bad| bad.cause))
             .collect();
-        assert_eq!(causes, [Err(Cause::Point); 3]);
+        assert_eq!(causes, vec![Err(Cause::Point); 3]);
     }
 
     #[test]
@@ -214,7 +324,7 @@ mod tests {
             .flat_map(|head| read(line(head).as_bytes()))
             .map(|read| read.map_err(|bad| bad.cause))
             .collect();
-        assert_eq!(causes, [Err(Cause::Syntax); 12]);
+        assert_eq!(causes, vec![Err(Cause::Syntax); 12]);
     }
 
     #[test]
@@ -275,8 +385,8 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_line_is_48_bytes_with_its_line_feed() {
-        let causes: Vec<_> = [47, 48]
+    fn the_longest_line_is_64_bytes_with_its_line_feed() {
+        let causes: Vec<_> = [63, 64]
             .into_iter()
             .flat_map(|length| read(format!("{}\n", "a".repeat(length)).as_bytes()))
             .map(|read| read.map_err(|bad| bad.cause))
@@ -293,12 +403,13 @@ mod tests {
     proptest! {
         #[test]
         fn every_command_is_read(id in any::<u64>(), verb in verb()) {
-            prop_assert_eq!(read(line(&head(id, verb)).as_bytes()), [Ok(command(id, verb))]);
+            let sent = line(&head(id, &verb));
+            prop_assert_eq!(read(sent.as_bytes()), [Ok(command(id, verb))]);
         }
 
         #[test]
         fn every_command_written_is_read_back(id in any::<u64>(), verb in verb()) {
-            let written = format!("{}\n", command(id, verb));
+            let written = format!("{}\n", command(id, verb.clone()));
             prop_assert!(written.len() <= LINE_MAX, "{:?}", written);
             prop_assert_eq!(read(written.as_bytes()), [Ok(command(id, verb))]);
         }
@@ -309,7 +420,7 @@ mod tests {
             verb in verb(),
             lost in any::<prop::sample::Index>(),
         ) {
-            let mut sent = line(&head(id, verb));
+            let mut sent = line(&head(id, &verb));
             // The checksum's letters are digits too.
             let digits: Vec<usize> = sent
                 .char_indices()

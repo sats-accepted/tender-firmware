@@ -205,8 +205,8 @@ and espflash locks that already (Evidence).
   out, whether it is a log line, an answer, a dump's line or the boot ROM's.
   What was read of a line by then keeps the whole of it from counting.
 - A wait looks for a log line holding its text, from a byte of the log or,
-  with `-`, among the lines that began after the last tap, shot or reset went
-  out. After a `reset` step that saw the boot ROM's line, `-` starts at that
+  with `-`, among the lines that began after the last tap, shot, scan or reset
+  went out. After a `reset` step that saw the boot ROM's line, `-` starts at that
   line. The board's own lines are no log lines.
 - The program reads all that waits on the port before each step, and for a
   `reset` again while it holds the board, whose command goes out as it lets

@@ -230,6 +230,10 @@ impl Board<'_> {
         match line {
             Err(bad) => self.reply(Reply::Error(bad)),
             Ok(Command {
+                verb: verb @ (Verb::Scan | Verb::ScanChunk(_)),
+                ..
+            }) => Err(format!("the receive test scans nothing: {verb:?}").into()),
+            Ok(Command {
                 id,
                 verb: Verb::Shot,
             }) => self.shot(id),

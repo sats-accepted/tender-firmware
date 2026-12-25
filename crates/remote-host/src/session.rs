@@ -2,13 +2,15 @@
 
 use core::time::Duration;
 
-use emlit_remote::{Bad, Command, Id, RESYNC, Reply, Status, Verb};
+use emlit_remote::{Bad, Command, Id, RESYNC, Reply, ScanChunk, Status, Verb};
 use emlit_ui::{Frame, dump};
 
 use crate::console::{Joiner, Line};
 use crate::script::{BadStep, Since, Step};
 
 const RESET_DEADLINE: Duration = Duration::from_secs(5);
+/// Each chunk's and the final `scan`'s.
+const SCAN_DEADLINE: Duration = Duration::from_secs(5);
 /// An invoice's shot has taken 13.2 s (spec 05, Evidence).
 const SHOT_DEADLINE: Duration = Duration::from_secs(30);
 const TAP_DEADLINE: Duration = Duration::from_secs(5);
@@ -19,6 +21,7 @@ const ROM_RESET: &str = "rst:0x";
 #[derive(Debug, Eq, PartialEq)]
 pub enum Done {
     Reset,
+    Scanned,
     /// The frame the board sent for this shot, its checksum good.
     Shot(Box<Frame>),
     Tap,
@@ -111,6 +114,11 @@ enum Awaits {
         joiner: Joiner,
         needle: String,
     },
+    /// `left` are the chunks not yet sent; `None` once the final `scan` is out.
+    Scan {
+        id: Id,
+        left: Option<std::vec::IntoIter<ScanChunk>>,
+    },
     Shot {
         id: Id,
         decoder: dump::Decoder,
@@ -146,7 +154,7 @@ pub struct Session {
     next_id: u64,
     /// Resyncs sent whose `error` has not come.
     resyncs: u32,
-    /// When the last tap, shot or reset went out, moved on by a reset to the ROM's line that
+    /// When the last tap, scan, shot or reset went out, moved on by a reset to the ROM's line that
     /// ends it.
     sent: Mark,
     under_way: Option<UnderWay>,
@@ -244,6 +252,13 @@ impl Session {
         let (failure, sent) = match under_way.awaits {
             Awaits::Boot | Awaits::Held => (Failure::NoBoot, true),
             Awaits::Line { needle, .. } => (Failure::NoLine { needle, deadline }, false),
+            Awaits::Scan { .. } => (
+                Failure::NoAnswer {
+                    deadline: SCAN_DEADLINE,
+                    dump: None,
+                },
+                true,
+            ),
             Awaits::Shot { dumped, .. } => {
                 let dump = dumped.and_then(Result::err);
                 (Failure::NoAnswer { deadline, dump }, true)
@@ -281,6 +296,12 @@ impl Session {
                 return fail(self.logged, step, failure);
             }
             Step::Reset => (self.logged, Awaits::Held, RESET_DEADLINE, Effect::Reset),
+            Step::Scan(chunks) => {
+                let mut left = chunks.clone().into_iter();
+                let (id, send, left) = self.scan(&mut left);
+                let awaits = Awaits::Scan { id, left };
+                (self.logged, awaits, SCAN_DEADLINE, send)
+            }
             Step::Shot(_) => {
                 let (id, send) = self.command(Verb::Shot);
                 let awaits = Awaits::Shot {
@@ -332,6 +353,17 @@ impl Session {
         (id, Effect::Send(format!("{}\n", Command { id, verb })))
     }
 
+    /// The next of a scan's commands: a chunk of `left`, or the `scan` that ends it.
+    fn scan(
+        &mut self,
+        left: &mut std::vec::IntoIter<ScanChunk>,
+    ) -> (Id, Effect, Option<std::vec::IntoIter<ScanChunk>>) {
+        let chunk = left.next();
+        let rest = chunk.is_some().then(|| core::mem::take(left));
+        let (id, send) = self.command(chunk.map_or(Verb::Scan, Verb::ScanChunk));
+        (id, send, rest)
+    }
+
     fn finish(&mut self, now: Duration, result: Result<Done, Failure>) -> Option<Effect> {
         self.under_way
             .take()
@@ -378,9 +410,12 @@ impl Session {
                 };
                 self.finish(now, Ok(Done::Reset))
             }
-            Some(Awaits::Line { .. } | Awaits::Shot { .. } | Awaits::Tap { .. }) => {
-                self.finish(now, Err(Failure::Reset))
-            }
+            Some(
+                Awaits::Line { .. }
+                | Awaits::Scan { .. }
+                | Awaits::Shot { .. }
+                | Awaits::Tap { .. },
+            ) => self.finish(now, Err(Failure::Reset)),
         };
         effects.push(outcome.unwrap_or(Effect::Note(Note::Reset { at })));
         effects.push(self.resync());
@@ -418,7 +453,7 @@ impl Session {
         match reply? {
             Reply::Answer { id, status } => self.answered(now, id, status),
             Reply::Error(bad) => match under_way.awaits {
-                Awaits::Shot { .. } | Awaits::Tap { .. } => {
+                Awaits::Scan { .. } | Awaits::Shot { .. } | Awaits::Tap { .. } => {
                     self.finish(now, Err(Failure::Refused(bad)))
                 }
                 Awaits::Boot | Awaits::Held | Awaits::Line { .. } => None,
@@ -429,6 +464,11 @@ impl Session {
     fn answered(&mut self, now: Duration, id: Id, status: Status) -> Option<Effect> {
         let under_way = self.under_way.as_mut()?;
         let result = match &mut under_way.awaits {
+            Awaits::Scan { id: sent, left } if *sent == id => match (status, left.take()) {
+                (Status::Done, Some(left)) => return Some(self.continued(now, left)),
+                (Status::Done, None) => Ok(Done::Scanned),
+                (status, _) => Err(Failure::Board(status)),
+            },
             Awaits::Shot {
                 id: sent, dumped, ..
             } if *sent == id => match (status, dumped.take()) {
@@ -445,6 +485,7 @@ impl Session {
             Awaits::Boot
             | Awaits::Held
             | Awaits::Line { .. }
+            | Awaits::Scan { .. }
             | Awaits::Shot { .. }
             | Awaits::Tap { .. } => {
                 return None;
@@ -453,6 +494,17 @@ impl Session {
         // Its command came after every resync, so their answers have come or are lost.
         self.resyncs = 0;
         self.finish(now, result)
+    }
+
+    /// A chunk was taken: sends what follows it, under a deadline of its own.
+    fn continued(&mut self, now: Duration, mut left: std::vec::IntoIter<ScanChunk>) -> Effect {
+        self.resyncs = 0;
+        let (id, send, left) = self.scan(&mut left);
+        if let Some(under_way) = &mut self.under_way {
+            under_way.awaits = Awaits::Scan { id, left };
+            under_way.deadline = now.saturating_add(SCAN_DEADLINE);
+        }
+        send
     }
 }
 
@@ -511,6 +563,7 @@ mod tests {
             .map(|effect| match effect {
                 Effect::Finished(finished) => match finished.result {
                     Ok(Done::Reset) => "done reset".to_owned(),
+                    Ok(Done::Scanned) => "done scan".to_owned(),
                     Ok(Done::Shot(_)) => "done shot".to_owned(),
                     Ok(Done::Tap) => "done tap".to_owned(),
                     Ok(Done::Waited { line, next }) => format!("done wait {next} {line}"),
@@ -616,6 +669,63 @@ mod tests {
         assert_eq!(
             read(&mut session, "EMLIT-REMOTE 1001 busy\r\n"),
             ["failed the board answered busy"]
+        );
+    }
+
+    fn scan(length: usize) -> String {
+        format!("scan {}", "a".repeat(length))
+    }
+
+    fn chunk(length: usize) -> Verb {
+        Verb::ScanChunk(ScanChunk::new(&"a".repeat(length)).unwrap())
+    }
+
+    #[test]
+    fn a_scan_sends_each_chunk_on_the_last_ones_ok() {
+        let mut session = session();
+        assert_eq!(start(&mut session, &scan(25)), [sent(FIRST, chunk(24))]);
+        assert_eq!(
+            read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"),
+            [sent(FIRST + 1, chunk(1))]
+        );
+        assert_eq!(
+            read(&mut session, "EMLIT-REMOTE 1001 ok\r\n"),
+            [sent(FIRST + 2, Verb::Scan)]
+        );
+        assert_eq!(
+            read(&mut session, "EMLIT-REMOTE 1002 ok\r\n"),
+            ["done scan"]
+        );
+    }
+
+    #[test]
+    fn a_scan_stops_at_the_first_answer_that_is_not_ok() {
+        for (answer, failure) in [
+            (
+                "EMLIT-REMOTE 1000 withheld",
+                "failed the board answered withheld",
+            ),
+            (
+                "EMLIT-REMOTE - error length 45",
+                "failed the board refused the line: a line of 45 B is no command: length",
+            ),
+        ] {
+            let mut session = answered_session();
+            start(&mut session, &scan(25));
+            assert_eq!(read(&mut session, &format!("{answer}\r\n")), [failure]);
+            assert!(session.idle());
+        }
+    }
+
+    #[test]
+    fn each_chunk_has_a_deadline_of_its_own() {
+        let mut session = session();
+        start(&mut session, &scan(25));
+        session.read(at(4000), b"EMLIT-REMOTE 1000 ok\r\n");
+        assert_eq!(effects(session.tick(at(8999))), Vec::<String>::new());
+        assert_eq!(
+            effects(session.tick(at(9000))),
+            ["failed no answer in 5 s", "send ?"]
         );
     }
 

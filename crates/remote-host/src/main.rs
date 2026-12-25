@@ -189,10 +189,12 @@ impl Shell {
         } = finished;
         let result = match result {
             Err(failure) => Err(chain(&failure)),
-            Ok(Done::Reset | Done::Tap) => Ok(String::new()),
+            Ok(Done::Reset | Done::Scanned | Done::Tap) => Ok(String::new()),
             Ok(Done::Shot(frame)) => match &step {
                 Step::Shot(path) => save(path, &frame).map_err(|error| chain(&error)),
-                Step::Bad(_) | Step::Reset | Step::Tap(_) | Step::Wait { .. } => Ok(String::new()),
+                Step::Bad(_) | Step::Reset | Step::Scan(_) | Step::Tap(_) | Step::Wait { .. } => {
+                    Ok(String::new())
+                }
             },
             Ok(Done::Waited { line, next }) => Ok(format!("next={next} line={line}")),
         };

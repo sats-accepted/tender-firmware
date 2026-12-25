@@ -125,6 +125,13 @@ impl Run {
             .iter()
             .map(|line| match line {
                 Ok(Command {
+                    verb: Verb::Scan, ..
+                }) => "scan".to_owned(),
+                Ok(Command {
+                    verb: Verb::ScanChunk(chunk),
+                    ..
+                }) => format!("scan+ {}", chunk.as_str()),
+                Ok(Command {
                     verb: Verb::Shot, ..
                 }) => "shot".to_owned(),
                 Ok(Command {
@@ -139,8 +146,8 @@ impl Run {
     fn ids(&self) -> Vec<u64> {
         self.heard
             .iter()
-            .filter_map(|line| line.ok())
-            .map(|Command { id: Id(id), .. }| id)
+            .filter_map(|line| line.as_ref().ok())
+            .map(|&Command { id: Id(id), .. }| id)
             .collect()
     }
 }
@@ -404,12 +411,10 @@ fn a_reset_mid_dump_fails_the_shot_and_saves_nothing() -> Fallible {
 
 #[test]
 fn a_stale_answer_is_passed_over() -> Fallible {
-    let run = run("stale", "tap 1 2\n", |line, master| match *line {
-        Ok(Command {
-            id: Id(id), verb, ..
-        }) => {
+    let run = run("stale", "tap 1 2\n", |line, master| match line {
+        Ok(Command { id: Id(id), .. }) => {
             answer(master, Id(id - 1), Status::Withheld)?;
-            obliging(&Ok(Command { id: Id(id), verb }), master)
+            obliging(line, master)
         }
         Err(_) => obliging(line, master),
     })?;
@@ -438,6 +443,47 @@ fn an_answer_after_its_deadline_does_not_answer_the_next_command() -> Fallible {
         ]
     );
     assert_eq!(run.heard(), [RESYNC, "tap 1 2", RESYNC, "tap 3 4"]);
+    Ok(())
+}
+
+#[test]
+fn a_scan_goes_as_chunks_and_then_its_end() -> Fallible {
+    let payload: String = ('a'..='z').collect();
+    let run = run("scan", &format!("scan {payload}\n"), obliging)?;
+    assert_eq!(run.reports(), ["ok scan"]);
+    assert_eq!(run.output.status.code(), Some(0));
+    assert_eq!(
+        run.heard(),
+        [RESYNC, "scan+ abcdefghijklmnopqrstuvwx", "scan+ yz", "scan"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_chunk_not_answered_ok_ends_the_scan() -> Fallible {
+    let script = format!("scan {}\ntap 1 2\n", "a".repeat(60));
+    let mut chunks = 0;
+    let run = run("scan-refused", &script, |line, master| match line {
+        Ok(Command {
+            id,
+            verb: Verb::ScanChunk(_),
+        }) => {
+            chunks += 1;
+            let status = if chunks == 2 {
+                Status::Stopped
+            } else {
+                Status::Done
+            };
+            answer(master, *id, status)
+        }
+        _ => obliging(line, master),
+    })?;
+    assert_eq!(
+        run.reports(),
+        ["failed scan: the board answered stopped", "ok tap"]
+    );
+    let chunk = format!("scan+ {}", "a".repeat(24));
+    assert_eq!(run.heard(), [RESYNC, &chunk, &chunk, "tap 1 2"]);
     Ok(())
 }
 

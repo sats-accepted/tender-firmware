@@ -4,17 +4,18 @@ use core::str::FromStr;
 use core::time::Duration;
 use std::path::PathBuf;
 
-use emlit_ui::{HEIGHT, Point, WIDTH};
+use emlit_remote::ScanChunk;
+use emlit_ui::{HEIGHT, Point, ScanText, ScanTextError, WIDTH};
 
 /// The most bytes of one script line, its line feed aside.
-pub const SCRIPT_LINE_MAX: usize = 1024;
+pub const SCRIPT_LINE_MAX: usize = 2096;
 
 /// Where a wait starts looking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Since {
     /// A byte of the log.
     At(u64),
-    /// Where the log ended when the last tap, shot or reset went out, or at the run's start.
+    /// Where the log ended when the last tap, shot, scan or reset went out, or at the run's start.
     LastSent,
 }
 
@@ -23,6 +24,8 @@ pub enum Step {
     /// A line that names no step, which fails as one.
     Bad(BadStep),
     Reset,
+    /// A payload's chunks, never none.
+    Scan(Vec<ScanChunk>),
     Shot(PathBuf),
     /// A point on the panel.
     Tap(Point),
@@ -47,9 +50,13 @@ pub enum BadStep {
     },
     #[error("the point {x} {y} is off the {WIDTH}x{HEIGHT} panel")]
     OffPanel { x: u32, y: u32 },
+    #[error("byte {at} of the `scan` payload is a space or not printable ASCII")]
+    ScanByte { at: usize },
+    #[error("the `scan` payload")]
+    ScanSize(#[source] ScanTextError),
     #[error(
-        "{line:?} is none of `tap <x> <y>`, `shot <png>`, `wait <seconds> <from|-> <text>` and \
-         `reset`"
+        "{line:?} is none of `tap <x> <y>`, `shot <png>`, `scan <text>`, \
+         `wait <seconds> <from|-> <text>` and `reset`"
     )]
     Unknown { line: String },
 }
@@ -61,6 +68,7 @@ impl Step {
         match self {
             Self::Bad(_) => "line",
             Self::Reset => "reset",
+            Self::Scan(_) => "scan",
             Self::Shot(_) => "shot",
             Self::Tap(_) => "tap",
             Self::Wait { .. } => "wait",
@@ -75,6 +83,13 @@ fn number<T: FromStr<Err = core::num::ParseIntError>>(word: &str) -> Result<T, B
     })
 }
 
+fn scan(payload: &str) -> Result<Vec<ScanChunk>, BadStep> {
+    let text = ScanText::new(payload).map_err(BadStep::ScanSize)?;
+    ScanChunk::split(text.as_str()).ok_or_else(|| BadStep::ScanByte {
+        at: payload.bytes().take_while(u8::is_ascii_graphic).count(),
+    })
+}
+
 impl FromStr for Step {
     type Err = BadStep;
 
@@ -85,6 +100,7 @@ impl FromStr for Step {
         let (verb, rest) = line.split_once(' ').unwrap_or((line, ""));
         match verb {
             "reset" if rest.is_empty() => Ok(Self::Reset),
+            "scan" => scan(rest).map(Self::Scan),
             "shot" if !rest.is_empty() => Ok(Self::Shot(PathBuf::from(rest))),
             "tap" => {
                 let (x, y) = rest.split_once(' ').ok_or_else(unknown)?;
@@ -235,6 +251,38 @@ mod tests {
                 .map(|step| matches!(step, Step::Bad(_)))
                 .collect();
         assert_eq!(found, [true; 7]);
+    }
+
+    #[test]
+    fn a_scan_is_split_into_chunks_of_24_bytes() {
+        let lengths =
+            |length: usize| match steps(format!("scan {}\n", "a".repeat(length)).as_bytes())
+                .as_slice()
+            {
+                [Step::Scan(chunks)] => {
+                    Ok(chunks.iter().map(|chunk| chunk.as_str().len()).collect())
+                }
+                [Step::Bad(bad)] => Err(bad.clone()),
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(lengths(1), Ok(vec![1]));
+        assert_eq!(lengths(24), Ok(vec![24]));
+        assert_eq!(lengths(25), Ok(vec![24, 1]));
+        let most: Vec<usize> = lengths(2048).unwrap();
+        assert_eq!((most.len(), most.iter().sum::<usize>()), (86, 2048));
+        assert_eq!(lengths(0), Err(BadStep::ScanSize(ScanTextError::Empty)));
+        assert_eq!(
+            lengths(2049),
+            Err(BadStep::ScanSize(ScanTextError::TooLong { len: 2049 }))
+        );
+    }
+
+    #[test]
+    fn a_scan_of_a_byte_no_chunk_takes_is_no_step() {
+        assert_eq!(
+            steps("scan a b\nscan a\té\nscan ab\u{e9}\n".as_bytes()),
+            [1, 1, 2].map(|at| Step::Bad(BadStep::ScanByte { at }))
+        );
     }
 
     #[test]

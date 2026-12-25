@@ -1,6 +1,6 @@
 //! Spec 05, Order: what the UI's thread does with a script's commands, one pass at a time.
 
-use emlit_ui::{Frame, Model, Permission, Point, Target};
+use emlit_ui::{Frame, Model, Permission, Point, ScanText, Target};
 
 use crate::command::Id;
 use crate::press::{Pointer, Tap};
@@ -9,6 +9,10 @@ use crate::reply::{Reply, Status};
 /// A command as the UI's thread takes it.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Ask {
+    Scan {
+        id: Id,
+        text: ScanText,
+    },
     /// `frame` is the one buffer shots are copied into, and comes back with the answer.
     Shot {
         id: Id,
@@ -25,11 +29,19 @@ pub enum Answer {
         reply: Reply,
         frame: Frame,
     },
+    /// A tap's or a scan's.
+    Reply(Reply),
     Shot {
         id: Id,
         frame: Frame,
     },
-    Tap(Reply),
+}
+
+/// What a pass's sample does to the model.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Act {
+    Scanned(ScanText),
+    Tapped(Target),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,8 +50,8 @@ pub struct Unread;
 /// What waits for the end of the pass.
 #[derive(Debug, Eq, PartialEq)]
 enum Held {
+    Replied(Reply),
     Shot { id: Id, frame: Frame },
-    Tapped(Reply),
 }
 
 /// The panel's touch, and the command under way. One is out at a time (spec 05, Protocol), so
@@ -59,24 +71,37 @@ impl Script {
             status: Status::NoFrame,
         };
         match ask {
+            Ask::Scan { id, text: _ } => Answer::Reply(reply(id)),
             Ask::Shot { id, frame } => Answer::NoShot {
                 reply: reply(id),
                 frame,
             },
-            Ask::Tap(tap) => Answer::Tap(reply(tap.id)),
+            Ask::Tap(tap) => Answer::Reply(reply(tap.id)),
         }
     }
 
-    /// What this pass's sample tapped on `model`'s screen. `finger` is where the finger was read,
-    /// `None` if lifted.
+    /// What this pass's sample tapped on `model`'s screen, or the scan it takes. `finger` is where
+    /// the finger was read, `None` if lifted.
     pub fn sampled(
         &mut self,
         model: &Model,
         finger: Result<Option<Point>, Unread>,
         next: impl FnOnce() -> Option<Ask>,
-    ) -> Option<Target> {
+    ) -> Option<Act> {
         let held = &mut self.held;
+        let mut scanned = None;
         let tap = || match held.is_none().then(next).flatten()? {
+            Ask::Scan { id, text } => {
+                let status = match model.scan_permission() {
+                    Permission::Open => {
+                        scanned = Some(Act::Scanned(text));
+                        Status::Done
+                    }
+                    Permission::Withheld => Status::Withheld,
+                };
+                *held = Some(Held::Replied(Reply::Answer { id, status }));
+                None
+            }
             Ask::Shot { id, frame } => {
                 *held = Some(Held::Shot { id, frame });
                 None
@@ -89,14 +114,15 @@ impl Script {
         };
         self.pointer = pointer;
         if let Some(reply) = reply {
-            self.held = Some(Held::Tapped(reply));
+            self.held = Some(Held::Replied(reply));
         }
-        tapped
+        scanned.or_else(|| tapped.map(Act::Tapped))
     }
 
     /// The answer due at the end of a pass, when the panel shows `sent`, drawn from `shown`.
     pub fn passed(&mut self, shown: &Model, sent: &Frame) -> Option<Answer> {
         Some(match self.held.take()? {
+            Held::Replied(reply) => Answer::Reply(reply),
             Held::Shot { id, mut frame } => match shown.capture() {
                 Permission::Open => {
                     frame.copy_from(sent);
@@ -110,7 +136,6 @@ impl Script {
                     frame,
                 },
             },
-            Held::Tapped(reply) => Answer::Tap(reply),
         })
     }
 }
@@ -225,11 +250,11 @@ mod tests {
         assert_eq!(script.passed(&status, &sent), None);
         assert_eq!(
             script.sampled(&status, LIFTED, || None),
-            Some(Target::from(Button::Receive))
+            Some(Act::Tapped(Target::from(Button::Receive)))
         );
         assert_eq!(
             script.passed(&status, &sent),
-            Some(Answer::Tap(reply(1, Status::Done)))
+            Some(Answer::Reply(reply(1, Status::Done)))
         );
     }
 
@@ -266,7 +291,48 @@ mod tests {
         assert_eq!(script.sampled(&status, Err(Unread), || None), None);
         assert_eq!(
             script.sampled(&status, LIFTED, || None),
-            Some(Target::from(Button::Receive))
+            Some(Act::Tapped(Target::from(Button::Receive)))
+        );
+    }
+
+    fn text() -> ScanText {
+        ScanText::new("lntbs1abc").unwrap()
+    }
+
+    fn scan(id: u64) -> Ask {
+        Ask::Scan {
+            id: Id(id),
+            text: text(),
+        }
+    }
+
+    #[test]
+    fn a_scan_is_taken_on_the_camera_screen_alone() {
+        let mut taken = Vec::new();
+        for Sample { name, model } in samples() {
+            let mut script = Script::default();
+            let act = script.sampled(&model, LIFTED, || Some(scan(1)));
+            let status = if act.is_some() {
+                assert_eq!(act, Some(Act::Scanned(text())), "{name}");
+                taken.push(name);
+                Status::Done
+            } else {
+                Status::Withheld
+            };
+            assert_eq!(
+                script.passed(&model, &Frame::new()),
+                Some(Answer::Reply(reply(1, status))),
+                "{name}"
+            );
+        }
+        assert_eq!(taken, ["pay-camera"]);
+    }
+
+    #[test]
+    fn nothing_shown_answers_a_scan_no_frame() {
+        assert_eq!(
+            Script::unshown(scan(3)),
+            Answer::Reply(reply(3, Status::NoFrame))
         );
     }
 
@@ -281,7 +347,7 @@ mod tests {
         );
         assert_eq!(
             Script::unshown(tap(2)),
-            Answer::Tap(reply(2, Status::NoFrame))
+            Answer::Reply(reply(2, Status::NoFrame))
         );
     }
 }

@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
 use emlit_board::touch::Controller;
-use emlit_remote::{Answer, Ask, Command, Id, Reader, Reply, Script, Status, Tap, Unread, Verb};
+use emlit_remote::{Act, Answer, Ask, Id, Inbox, Order, Reply, Script, Status, Unread};
 use emlit_ui::{Frame, Model, Point, Request, Time, chain, dump};
 use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::EspError;
@@ -76,13 +76,17 @@ impl<'a> Hands<'a> {
         }
     }
 
-    /// `model` after what this pass's sample tapped on its screen, and the request it makes.
+    /// `model` after what this pass's sample tapped or scanned on its screen, and the request it
+    /// makes.
+    // Kept out of the UI's loop so a `Model` does not add to its frame (`just frames`).
+    #[inline(never)]
     pub(crate) fn read(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
         let finger = self.finger();
         let ask = || self.desk.and_then(Desk::ask);
         match self.script.sampled(&model, finger, ask) {
             None => (model, None),
-            Some(target) => model.tapped(target, now),
+            Some(Act::Scanned(text)) => model.scanned(text, now),
+            Some(Act::Tapped(target)) => model.tapped(target, now),
         }
     }
 
@@ -154,7 +158,7 @@ impl Port {
     fn serve(mut self) -> ! {
         log::info!("taking commands from the console");
         let mut console = io::stdin().lock();
-        let mut reader = Reader::default();
+        let mut inbox = Inbox::default();
         let mut failed = false;
         let mut bytes = [0; READ_MAX];
         loop {
@@ -162,11 +166,8 @@ impl Port {
                 Ok(read) => bytes
                     .iter()
                     .take(read)
-                    .filter_map(|&byte| reader.push(byte))
-                    .for_each(|line| match line {
-                        Err(bad) => write(&Reply::Error(bad).to_string()),
-                        Ok(command) => self.run(command),
-                    }),
+                    .filter_map(|&byte| inbox.push(byte))
+                    .for_each(|order| self.run(order)),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(error) => {
                     if !failed {
@@ -179,13 +180,16 @@ impl Port {
         }
     }
 
-    fn run(&mut self, Command { id, verb }: Command) {
-        let answer = match verb {
-            Verb::Shot => self
-                .frame
-                .take()
-                .and_then(|frame| self.asked(Ask::Shot { id, frame })),
-            Verb::Tap(at) => self.asked(Ask::Tap(Tap { id, at })),
+    fn run(&mut self, order: Order) {
+        let (id, answer) = match order {
+            Order::Reply(reply) => return write(&reply.to_string()),
+            Order::Scan { id, text } => (id, self.asked(Ask::Scan { id, text })),
+            Order::Shot(id) => {
+                let frame = self.frame.take();
+                let answer = frame.and_then(|frame| self.asked(Ask::Shot { id, frame }));
+                (id, answer)
+            }
+            Order::Tap(tap) => (tap.id, self.asked(Ask::Tap(tap))),
         };
         let reply = match answer {
             None => Reply::Answer {
@@ -196,6 +200,7 @@ impl Port {
                 self.frame = Some(frame);
                 reply
             }
+            Some(Answer::Reply(reply)) => reply,
             Some(Answer::Shot { id, frame }) => {
                 dump::encode(&name(id), &frame).for_each(|line| write(&line));
                 self.frame = Some(frame);
@@ -204,7 +209,6 @@ impl Port {
                     status: Status::Done,
                 }
             }
-            Some(Answer::Tap(reply)) => reply,
         };
         write(&reply.to_string());
     }
