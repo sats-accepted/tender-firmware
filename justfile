@@ -15,10 +15,13 @@ host := "--workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude eml
 updater_env := "ESP_IDF_SYS_ROOT_CRATE=emlit-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
 updater := "--profile firmware -p emlit-updater --target " + target + " " + build_std + " --target-dir target/updater"
 updater_out := "target/updater/" + target + "/firmware"
-# As for updater_env; the remote image never shares a directory with the node's (spec 05, Image)
+# As for updater_env; the remote and regtest images never share a directory with the node's (spec 05, Image)
 remote_env := "CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
 remote := firmware + " --features remote --target-dir target/remote"
 remote_out := "target/remote/" + target + "/firmware"
+regtest_env := "CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
+regtest := firmware + " --features regtest --target-dir target/regtest"
+regtest_out := "target/regtest/" + target + "/firmware"
 # Shell text, expanded where a recipe line runs: espflash's console fails without a
 # controlling terminal
 tty := "(: </dev/tty) 2>/dev/null"
@@ -37,6 +40,7 @@ partitions := "platforms/esp32p4/partitions.csv"
 espflash_flash := "espflash flash --baud " + flash_baud + " --flash-freq 80mhz --partition-table " + partitions + " --partition-table-offset 0x8000"
 flash_node := espflash_flash + " --bootloader " + out + "/build/bootloader.bin --target-app-partition node"
 flash_remote := espflash_flash + " --bootloader " + remote_out + "/build/bootloader.bin --target-app-partition node"
+flash_regtest := espflash_flash + " --bootloader " + regtest_out + "/build/bootloader.bin --target-app-partition node"
 flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootloader.bin --target-app-partition updater"
 # The lock on the port's device node (spec 05). espflash takes it itself when it opens the port,
 # so its recipes only check it is free, to say who holds it.
@@ -64,7 +68,7 @@ pre-commit:
     @just test
     cargo deny --offline check --hide-inclusion-graph bans licenses sources
 
-# Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, a stale or missing clippy.toml, or the remote crate in the node's image
+# Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, a stale or missing clippy.toml, or remote/regtest drifting into the node's image
 guard:
     scripts/guard.sh {{target}}
 
@@ -210,11 +214,13 @@ lint:
     cargo clippy {{firmware}} -- --deny warnings
     {{updater_env}} cargo clippy {{updater}} -- --deny warnings
     {{remote_env}} cargo clippy {{remote}} -- --deny warnings
+    {{regtest_env}} cargo clippy {{regtest}} -- --deny warnings
     cargo clippy {{host}} --all-targets -- --deny warnings
 
 # Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
 test:
     PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}}
+    scripts/test-regtest-env.sh
 
 # Run tests matching a name (e.g. just test-one password)
 test-one name:
@@ -242,6 +248,7 @@ fix:
     cargo clippy {{firmware}} --fix --allow-dirty --allow-staged
     {{updater_env}} cargo clippy {{updater}} --fix --allow-dirty --allow-staged
     {{remote_env}} cargo clippy {{remote}} --fix --allow-dirty --allow-staged
+    {{regtest_env}} cargo clippy {{regtest}} --fix --allow-dirty --allow-staged
     cargo clippy {{host}} --all-targets --fix --allow-dirty --allow-staged
 
 # Read the chip, revision, flash and MAC from the ROM bootloader; writes nothing
@@ -273,6 +280,26 @@ build-remote:
 flash-remote port="/dev/ttyACM0" *flags: build-remote
     {{port_lock}} {{quote(port)}}
     {{flash_remote}} {{flags}} --port {{quote(port)}} {{remote_out}}/emlit-esp32p4
+
+# Build the regtest image (implies remote control), validated from .env.regtest against .env.local (spec 05)
+build-regtest:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset EMLIT_VSS_URL EMLIT_ESPLORA_URL EMLIT_RGS_URL EMLIT_LSP_NODE_ID EMLIT_LSP_ADDRESS
+    regtest_exports="$(scripts/regtest-env.sh .env.regtest .env.local)"
+    set -a
+    eval "$regtest_exports"
+    set +a
+    built="$({{regtest_env}} cargo build {{regtest}} --bin emlit-esp32p4 --message-format=json-render-diagnostics)"
+    idf="$(jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("esp-idf-sys"))) | .out_dir' <<< "$built")"
+    scripts/sdkconfig-holds.sh "$idf/sdkconfig" platforms/esp32p4/sdkconfig.defaults
+    scripts/remote-mark.sh present {{regtest_out}}/emlit-esp32p4
+    just frames {{regtest_out}}/emlit-esp32p4
+
+# Flash the regtest image into the node's slot, with its own bootloader; just flash puts the node back
+flash-regtest port="/dev/ttyACM0" *flags: build-regtest
+    {{port_lock}} {{quote(port)}}
+    {{flash_regtest}} {{flags}} --port {{quote(port)}} {{regtest_out}}/emlit-esp32p4
 
 # Build the updater (spec 04)
 build-updater:
@@ -410,7 +437,7 @@ nix-files:
     @git ls-files -co --exclude-standard '*.nix' | while read -r f; do [ ! -e "$f" ] || echo "$f"; done
 
 # Untracked files a worktree links from the main checkout; a file tools rewrite by rename must not be one
-wt_links := ".claude/settings.local.json .env.local .isolate"
+wt_links := ".claude/settings.local.json .env.local .env.regtest .isolate"
 
 # Worktree at .worktrees/<branch> (branch reused, else made from base), local files linked, direnv allowed
 wt branch base="HEAD":

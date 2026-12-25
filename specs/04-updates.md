@@ -132,8 +132,10 @@ only USB. It changes only by `just flash-updater`.
   precedes it, with the app's 256-byte description at the start of the
   first segment (Evidence).
 - Every image names itself in its description: the node `emlit-node`, the
-  UI-only image `emlit-ui`, the updater `emlit-updater`, the image built for
-  remote control `emlit-remote` (spec 05), each with the workspace's version.
+  UI-only image `emlit-ui`, the updater `emlit-updater`, the mutinynet image
+  built for remote control `emlit-remote`, and the regtest image built for
+  remote control `emlit-regtest-remote` (spec 05), each with the workspace's
+  version.
 - An update file is a 7,872-byte header followed by the image. The header
   is the ASCII magic `EMLITUPD`, a format byte of 1, seven zero bytes, and
   a 7,856-byte SLH-DSA-SHA2-128s signature (FIPS 205, the pure variant with

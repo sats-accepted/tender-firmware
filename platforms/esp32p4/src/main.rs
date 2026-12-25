@@ -46,8 +46,10 @@ use crate::asks::Asker;
 
 #[cfg(not(feature = "remote"))]
 emlit_board::describe!("emlit-node");
-#[cfg(feature = "remote")]
+#[cfg(all(feature = "remote", not(feature = "regtest")))]
 emlit_board::describe!("emlit-remote");
+#[cfg(feature = "regtest")]
+emlit_board::describe!("emlit-regtest-remote");
 
 /// ldk-node needs about 100 KB of it (spec 00, Constraints).
 const NODE_STACK: usize = 160 * 1024;

@@ -25,6 +25,8 @@ path = "src/bin/ui.rs"
 harness = false
 
 [features]
+# Regtest build with remote control: never in a release (spec 05).
+regtest = ["remote"]
 # The remote image: a script on the console sees and taps the screen (spec 05). Never in a release.
 remote = ["dep:emlit-remote"]
 

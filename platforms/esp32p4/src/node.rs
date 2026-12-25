@@ -1,5 +1,4 @@
-//! Specs 00 and 01: the node, Tender over ldk-node on mutinynet with its state in VSS and its
-//! graph from RGS.
+//! Specs 00 and 01: the node, Tender over ldk-node with its state in VSS and its graph from RGS.
 
 use core::fmt;
 use core::task::Waker;
@@ -56,12 +55,21 @@ const LSP_NODE_ID: Option<&str> = non_empty(option_env!("EMLIT_LSP_NODE_ID"));
 const LSP_ADDRESS: Option<&str> = non_empty(option_env!("EMLIT_LSP_ADDRESS"));
 
 /// Mutinynet shares signet's genesis block (spec 00, Evidence).
+#[cfg(not(feature = "regtest"))]
 const NETWORK: Network = Network::Signet;
+#[cfg(not(feature = "regtest"))]
 pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
-#[cfg(feature = "remote")]
+#[cfg(feature = "regtest")]
+const NETWORK: Network = Network::Regtest;
+#[cfg(feature = "regtest")]
+pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Regtest;
 const _: () = assert!(
-    matches!(NETWORK, Network::Signet) && matches!(SCREEN_NETWORK, emlit_ui::Network::Mutinynet),
-    "the remote image is for mutinynet only (spec 05, Image)"
+    matches!(
+        (NETWORK, SCREEN_NETWORK),
+        (Network::Signet, emlit_ui::Network::Mutinynet)
+            | (Network::Regtest, emlit_ui::Network::Regtest)
+    ),
+    "node and screen networks must match and stay on mutinynet or regtest (spec 05, Image)"
 );
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;

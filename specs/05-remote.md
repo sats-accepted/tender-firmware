@@ -11,7 +11,7 @@ without hands, a script can repeat them, and an agent can run them.
 
 A node image built for it, the remote image, reads taps and requests for the
 screen from the console, and a host program sends them. It is a tool for
-tests, and builds only for mutinynet.
+tests, and builds only for mutinynet or regtest, never mainnet.
 
 **Rejected: the UI-only image.** Its node is a fake (spec 01), and these
 tests are of the real one.
@@ -186,24 +186,37 @@ and espflash locks that already (Evidence).
 
 - The remote image is the node's binary with the firmware's `remote` feature,
   off by default. The thread, the channels, the commands and their crate are
-  all behind it.
-- With the feature, any network but mutinynet, for the node or for the
-  screen, does not compile.
-- It has recipes and a target directory of its own, and is flashed with the
-  bootloader from that directory. Its builds and lints set
+  all behind it. The `regtest` feature enables `remote`, so there is no bare
+  regtest image.
+- Any `(node, screen)` network pair other than mutinynet or regtest does not
+  compile, so mainnet never builds with remote control and the node and screen
+  cannot disagree.
+- Remote and regtest images have recipes and target directories of their own
+  (`target/remote` and `target/regtest`), and each is flashed with the
+  bootloader from its own directory. Their builds and lints set
   `CARGO_WORKSPACE_DIR`, without which the build drops the sdkconfig defaults
-  unsaid (spec 04, Evidence). The build fails unless the sdkconfig it made
-  holds every one of them, the chip revision, PSRAM and rollback included.
-- Its description names it `emlit-remote`. The updater installs only
-  `emlit-node` (spec 04, Images), so it refuses a remote image even if one is
-  signed.
-- `just guard` fails if the firmware's default dependencies for the device
-  hold the remote crate, or if it cannot find that crate with the feature on.
-- The bytes `EMLIT-REMOTE` mark the remote image. `just flash` and
-  `just sign-update` fail if the very file they are about to use holds them,
-  an image handed to `just sign-update` included. The remote build fails if
-  its image does not, which shows that the check can find them. A check that
-  cannot read the file fails.
+  unsaid (spec 04, Evidence). Each build fails unless the sdkconfig it made
+  holds every one of them, the chip revision, PSRAM and rollback included, and
+  unless `just frames` passes on its ELF.
+- `build-regtest` clears the five `EMLIT_*` variables loaded from
+  `.env.local`, validates `.env.regtest` with `scripts/regtest-env.sh` (all five
+  required and non-empty, no trailing `/` on the Esplora or RGS URL, and a
+  fail-closed check refusing any endpoint authority or LSP node id overlap with
+  `.env.local` when present; authorities are compared as written after
+  normalizing IP literals, case, trailing dots and default ports, so DNS
+  aliases are not detected), and exports them for the build.
+- Its description names it `emlit-remote` on mutinynet and
+  `emlit-regtest-remote` on regtest. The updater installs only `emlit-node`
+  (spec 04, Images), so it refuses either even if signed.
+- `just guard` fails if the firmware's default build for the device enables
+  `remote` or `regtest` or links the remote crate, if `--features remote` does
+  not link that crate, or if `--features regtest` does not enable both
+  `regtest` and `remote` and link that crate.
+- The bytes `EMLIT-REMOTE` mark every remote and regtest image. `just flash`
+  and `just sign-update` fail if the very file they are about to use holds
+  them, an image handed to `just sign-update` included. The remote and regtest
+  builds fail if their image does not, which shows that the check can find
+  them. A check that cannot read the file fails.
 
 ### The receive test
 
