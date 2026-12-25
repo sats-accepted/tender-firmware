@@ -218,10 +218,14 @@ only USB. It changes only by `just flash-updater`.
 
 ### The update
 
-- On the node, a person taps Update on the running or the halted status
-  screen (spec 01). Main stops the node with Tender's `Wallet::stop`, clears the
-  count of boot restarts as Join does (spec 00), erases `otadata` and
-  restarts. The bootloader then boots the updater.
+- On the node, a person taps Update on the settings screen or the halted
+  screen (spec 01). Main clears the count of boot restarts as Join does
+  (spec 00), erases `otadata`, stops the node if it runs, draining what is in
+  flight as a halt does and then calling Tender's `Wallet::stop` (spec 00),
+  and restarts. The bootloader then boots the updater. Every step that can
+  fail comes before the stop, so a failure is answered on the screen and a
+  running node runs on; nothing after it relies on `stop`'s result (Failure
+  Modes). The running node reads nothing from `otadata`.
 - The updater, on every boot:
   1. reads the floor, and whether the node's slot holds an image that
      verifies, which project and which version;
@@ -364,8 +368,8 @@ point a reset can come at:
 
 | Reset during | `otadata` | Node's slot | The board comes up in |
 |---|---|---|---|
-| the node's `stop` | selects ota_0 | old node | the old node |
 | the node's erase of `otadata` | erased, or one copy left | old node | the updater, or the old node |
+| the node's `stop` | erased | old node | the updater |
 | the updater's checks, or its wait for a tap | erased, given up on, or selecting a slot that fails to verify | old node, or an image that fails | the updater, which checks again |
 | the updater's erase of `otadata` | erased, or one copy left | old node, or an image that fails | the updater, which checks again |
 | the slot's erase | erased | partly erased | the updater, which asks again |
@@ -403,6 +407,12 @@ point a reset can come at:
   once more, and the bootloader give up on it again.
 - A new node that crashes before it marks itself valid is given up on; one
   that panics on every boot after it loops in itself (Open Questions).
+- An erase of `otadata` by the node's Update that fails partway may leave
+  one copy, which the bootloader still reads, or none: the screen shows
+  the error and the node runs on, and its next reset of any kind, a Join's
+  restart included, may come up in the updater, as after Update.
+- Update on a halted screen while the halt is still stopping the node (spec
+  00) restarts at once, without waiting for the rest of the stop.
 - A node whose `stop` does not finish is a node reset at that point, which
   every node must survive (spec 00, Failure Modes). Tender's `Wallet::stop`
   delegates to ldk-node's `stop`, which returns success even when the final
@@ -617,13 +627,19 @@ point a reset can come at:
   compiled out. Checked 2026-12-07: ESP-IDF v5.5.2
   `components/fatfs/Kconfig:10-23`, `components/fatfs/src/ffconf.h:282`; the
   build's `sdkconfig`.
-- ldk-node's `stop` signals the background tasks, waits for them, then waits
-  up to 30 s for the background processor, which writes the ChannelManager a
-  last time; on that timeout it aborts the task, logs, and `stop` still
-  returns `Ok`. Checked 2026-12-07: ldk-node fork 734a590
-  `src/lib.rs:1025-1082`, `src/runtime.rs:241-277`, `src/config.rs:193`;
-  rust-lightning fork 4298881
-  `lightning-background-processor/src/lib.rs:1389-1420`.
+- ldk-node's `stop` signals the background tasks, cancels the cancellable
+  ones and waits for them with no timeout, waits up to 5 s for each next one
+  of its four other background tasks to finish, then up to 30 s for the
+  background processor, which on its way out writes the ChannelManager, the
+  scorer and the network graph a last time. On a timeout it aborts what is
+  still running, logs, and `stop` still returns `Ok`. Its timed waits so add
+  up to at most 50 s (inferred). Tender's `Wallet::stop` ends its event loop,
+  and waits for it with no timeout, before it calls that `stop`. Checked
+  2026-12-26: Tender f8eb4b5 `crates/node/src/lib.rs:898-926`,
+  `crates/node/src/wait.rs:457-463`; ldk-node 0624eff `src/lib.rs:491`,
+  `:810`, `:816`, `:948`, `:1071-1085`, `:3674-3702`,
+  `src/runtime.rs:188-279`, `src/config.rs:206-209`; rust-lightning b050555
+  `lightning-background-processor/src/lib.rs:1389-1424`.
 - SLH-DSA-SHA2-128s signs with a 7,856-byte signature and verifies with a
   32-byte public key, and takes every function it uses from SHA-256. Checked
   2026-12-11: FIPS 205, §11 (Table 2) and §11.2.1.

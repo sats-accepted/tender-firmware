@@ -14,7 +14,7 @@ keyboard for the password (and for the name of a hidden network), and one
 NVS entry holding what was entered. The boot joins from that entry, and
 only the boot joins: Join stores what was entered and restarts the board.
 Setup opens when there is no entry, when credentials just entered fail to
-associate, and by hand from the status and halted screens.
+associate, and by hand from the settings and halted screens.
 
 **Rejected as the first path: a QR code read by the camera.** It would fill
 the same form as the keyboard, so it adds to the typed path and cannot
@@ -112,10 +112,11 @@ well.
   is a failed join whichever credentials it holds, as a restart is what
   clears both faults (spec 00, Evidence). The unproven credentials survive
   the restart in NVS, and the boot after it tries them again.
-- The running status screen has a Wi-Fi button that opens setup while the
-  node runs. Setup opened this way has Back on the networks screen, which
-  returns to the status screen with nothing stored. Its Join restarts the
-  board, which stops the node as any reset does (spec 00, Failure Modes).
+- The settings screen (spec 01) has a Wi-Fi button that opens setup while
+  the node runs. Setup opened this way has Back on the networks screen,
+  which returns to the settings screen with nothing stored. Its Join
+  restarts the board, which stops the node as any reset does (spec 00,
+  Failure Modes).
 - The halted screen, but on a halt on the seed (spec 03) or the version
   floor (spec 04), has a Wi-Fi button that marks the stored value as asking
   for setup and restarts the board, as a halt has no station to scan with

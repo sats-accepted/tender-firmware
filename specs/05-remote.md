@@ -99,23 +99,24 @@ and espflash locks that already (Evidence).
 
 ### Permissions
 
-- **Capture**, by the screen last shown: the running status, amount, receive
-  and invoice screens, a fee's explanation, the network list opened from the
-  running status screen, the send screens (`Parsing`, `SendAmount`, `Confirm`,
-  `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on mutinynet and
-  regtest, and a halt. The `Camera` screen is withheld from capture so a shot
-  never dumps a live viewfinder over UART.
-- **Act**, scoped by the current screen and what the point lands on: `Receive`,
-  `Wi-Fi`, and `Send` on the running status screen; the keypad, `Address`,
-  `Invoice`, and `Back` on the amount screen; `Back` on the receive screen;
-  `Back` and a fee's rows on the invoice screen; `Back to code` on a fee's
-  explanation; `Back`, `More`, and `Scan` on that network list; and, on
-  mutinynet and regtest send screens (`Camera`, `Parsing`, `SendAmount`,
-  `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`), `Back`,
-  `Cancel`, `Next`, `Pay`, `ScanAgain`, `TryAgain`, and the amount keypad keys
-  (`Key::Char(_)` and `Key::Backspace`). A point that lands on nothing is
-  allowed on open screens. `Cancel` and `Next` stay strictly withheld on all
-  setup, seed setup, and update screens.
+- **Capture**, by the screen last shown: the running status, settings, amount,
+  receive and invoice screens, Update's screen, a fee's explanation, the
+  network list opened from the settings screen, the send screens (`Parsing`,
+  `SendAmount`, `Confirm`, `Sending`, `Sent`, `SendFailed`, and
+  `CameraFailed`) on mutinynet and regtest, and a halt. The `Camera` screen is
+  withheld from capture so a shot never dumps a live viewfinder over UART.
+- **Act**, scoped by the current screen and what the point lands on:
+  `Receive`, `Settings`, and `Send` on the running status screen; `Back` and
+  `Wi-Fi` on the settings screen; the keypad, `Address`, `Invoice`, and `Back`
+  on the amount screen; `Back` on the receive screen; `Back` and a fee's rows
+  on the invoice screen; `Back to code` on a fee's explanation; `Back`,
+  `More`, and `Scan` on that network list; and, on mutinynet and regtest send
+  screens (`Camera`, `Parsing`, `SendAmount`, `Confirm`, `Sending`, `Sent`,
+  `SendFailed`, and `CameraFailed`), `Back`, `Cancel`, `Next`, `Pay`,
+  `ScanAgain`, `TryAgain`, and the amount keypad keys (`Key::Char(_)` and
+  `Key::Backspace`). A point that lands on nothing is allowed on open screens.
+  `Cancel` and `Next` stay strictly withheld on all setup, seed setup, and
+  update screens.
 - The list is open while it scans, lists and has failed, so that a script can
   try a scan on a running node. Nothing on the way stores anything: Wi-Fi and
   Scan ask for a scan, More and Back ask for nothing, and the running node
@@ -124,19 +125,20 @@ and espflash locks that already (Evidence).
   a script that keeps scanning can keep the node offline.
 - Everything else is withheld: choosing a network or Other network, the name
   and password screens and what follows Join, setup opened by the boot, seed
-  setup whole, a boot step, the live camera viewfinder from capture, and a
-  halt's buttons. A choice leads to Join,
-  which stores, past a password screen. Setup opened by the boot can start on
-  that screen, with the stored password filled in. Seed setup shows the words
-  and a tap there can store a seed. A halt's Wi-Fi button stores a request for
-  setup at the next boot.
+  setup whole, a boot step, the live camera viewfinder from capture, `Update`
+  on the settings screen, every tap on Update's screen, and a halt's buttons.
+  A choice leads to Join, which stores, past a password screen. Setup opened
+  by the boot can start on that screen, with the stored password filled in.
+  Seed setup shows the words and a tap there can store a seed. Update erases
+  `otadata` and leaves the node's image, and with it remote control, for the
+  updater. A halt's Wi-Fi button stores a request for setup at the next boot.
 - Both permissions are exhaustive matches naming every network (mutinynet and
   regtest, with no catch-all, so a future mainnet variant fails to compile
   until decided), phase, screen, view of setup, state of its list, button, and
   kind of key.
 - A halt's error is on the console already, as the firmware logs what it
   shows, so capturing it gives the host nothing new. All the screen can add is
-  why a person's request for setup failed, in ESP-IDF's words.
+  why a person's request for setup or for an update failed, in ESP-IDF's words.
 - The remote image's console names no Wi-Fi network in text (spec 02), as the
   host keeps the console in a file. A shot of the network list is the
   exception: the names are in its picture, in the dump that file keeps and in

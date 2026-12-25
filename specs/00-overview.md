@@ -425,9 +425,10 @@ payment to it can fail while a splice is on its way. Neither changes whether
 the node can claim a payment that arrives (Evidence).
 
 A running node halts in one order. The halt shows at once, reported once,
-and from then on main answers every request from the screen as halted, routing
-send refusals through the retained send answer slot (spec 01) so a waiting
-send screen is never left spinning; none reaches the node. The node then
+and from then on main answers every request from the screen as halted, but
+those for setup (spec 02) and for an update (spec 04), routing send refusals
+through the retained send answer slot (spec 01) so a waiting send screen is
+never left spinning; none reaches the node. The node then
 drains any in-flight receive, send, and QR parse within one shared 60 s
 deadline (`HALT_DRAIN`), logging each that finishes
 in time and abandoning any that outlast the deadline. An in-flight send is
@@ -653,10 +654,11 @@ build makes several requests in turn, so a VSS that stops answering partway
 through can outlast the deadline, and so can a slow build followed by a
 slow Esplora server; the boot then restarts as a late one. Once a boot has
 halted, by the deadline or otherwise, it takes no further step but a person's
-request for setup (spec 02) and shows no second halt, only logging it: a stuck
-step that returns after the halt goes no further, and a node that starts as the
-halt comes is stopped again. A halt by the deadline leaves Wi-Fi up until the
-stuck step returns, as that step holds it.
+request for setup (spec 02) or for an update (spec 04), and shows no second
+halt, only logging it: a stuck step that returns after the halt goes no
+further, and a node that starts as the halt comes is stopped again. A halt by
+the deadline leaves Wi-Fi up until the stuck step returns, as that step holds
+it.
 
 Both restart at most three times in a row, counted together in NVS, then halt
 as above, saying so, and leave the count as stored. The count carries only
