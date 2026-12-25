@@ -2459,6 +2459,87 @@ rejoined without a restart.
   With the code in PSRAM the lowest seen is 16.2 MB (above), which would leave
   7.9 MB.
 
+- Six throwaway fault builds flashed with `just flash-regtest` (driven by
+  `emlit-remote-host`, wrapping `VssStore` in a `FaultStore` in
+  `platforms/esp32p4/src/node.rs`, none committed) checked the node's receive,
+  halt, event-loop and fail-stop paths on the board:
+  - Failed invoice record (fail writes to `tender/invoices/*`): a screen shot
+    showed no QR code, the console logged `receive for ticket 0: ... was made
+    but not recorded`, and after a reboot Tender's startup repair removed the
+    orphaned `tender/open_invoices/<hash>` entry (`lazy=false`).
+  - Halt during an invoice record (block writes to `tender/invoices/*`
+    forever; harness returned `StopReason::Halted` from `serve_loop` 5 s
+    after `Receiving` started): a screen shot showed no QR code, a single `halted:` line appeared in the
+    same millisecond as the trigger (`t = 20,156 ms`), the receive was
+    abandoned after `HALT_DRAIN` (`t = 80,206 ms`, +60.05 s), `Shutdown
+    complete.` followed 0.24 s later (`t = 80,446 ms`) with no panic and no
+    remaining-references warning (in code, `node::run` forgets the runtime
+    when `Drained::Abandoned`), and after a reboot startup repair removed
+    `tender/open_invoices/<hash>`.
+  - Halt with a live invoice follower (no store fault; 2,000 sat JIT invoice
+    recorded and QR shown; harness returned `StopReason::Halted` from
+    `serve_loop` 10 s after the follower started): a single `halted:` line appeared in the same
+    millisecond as the trigger (`t = 33,336 ms`), `Shutdown complete.`
+    followed 0.25 s later (`t = 33,586 ms`) with no remaining-references
+    warning (in code, `stop_wallet` aborts and joins the follower, reader and
+    waker before unwrapping the wallet), and a screen shot afterward showed
+    no QR code.
+  - Event loop ending (fail removal of `tender/open_invoices/<hash>` for
+    hashes written in the current boot; 2,000 sat JIT invoice paid while
+    followed): payment arrival hit the injected removal failure
+    (`t = 37,070 ms`), ending Tender's event loop (`Unhandled::Record` in
+    Tender's loop); a single `halted:` line (`Tender's event loop ended`)
+    appeared at `t = 37,270 ms`, `Shutdown complete.` followed 0.29 s later
+    (`t = 37,560 ms`) with no remaining-references warning, and a screen shot
+    afterward showed no QR code.
+  - In-flight fail-stop cancellation (stall `bdk_wallet//address_pool` write
+    for 30 s during `wallet.new_address()`, fire `fail_stop` after 1 s at
+    `t = 20,546 ms`): `block_on_or_fail_stop` cancelled the stalled call and
+    a single `halted:` line (`fail-stop: ...`) appeared 10 ms later
+    (`t = 20,556 ms`), with no address logged and no QR code in the screen
+    shot afterward; `ldk_node` began stopping at `t = 20,596 ms`, logged
+    `Stopping background task timed out: deadline has elapsed` at
+    `t = 25,626 ms`, and logged `Shutdown complete.` at `t = 25,796 ms`
+    (+5.24 s after the halt).
+  - Startup fail-stop against the boot deadline (`BOOT_DEADLINE` shortened to
+    25 s; stall `start_wallet`'s `tender//schema_version` read for 60 s and
+    fire `fail_stop` after 2 s at `t = 13,376 ms`): `start_wallet` logged
+    `abandoned starting the node ... after a fail-stop` at `t = 13,376 ms`, a
+    single `halted:` line (`fail-stop: ...`) appeared 10 ms later
+    (`t = 13,386 ms`; the log does not show whether `Boot::watch` or the node
+    thread reported first, as both print `running the node: fail-stop:`); the
+    host test script then slept 30 s before taking a screen shot (no QR code),
+    observing no reset line (`rst:0x`) and no deadline halt on the console
+    during that wait.
+  Checked 2026-12-25: the board's console and screen shots over `just remote`.
+
+- On the board's 16 MiB SPI NOR flash, `esp_flash_read_id` returned JEDEC ID
+  `0x204018`, which ESP-IDF v5.5.6 lists as an XMC flash
+  (`components/spi_flash/spi_flash_hpm_enable.c:152`). A throwaway probe run
+  on `main` (internal DRAM stack) right after `EspDefaultNvsPartition::take_with`
+  wrote 1,000 distinct 82 B blobs (5 NVS entries per write, 25 writes per
+  4 KiB page) to key `"cell"` in the `"bench"` namespace, verified the last
+  read, and erased `"cell"` (`nvs_get_stats` unchanged before and after at
+  13 used, 743 free, 617 available of 756 entries across 2 namespaces),
+  alongside a priority-0 peer-core `esp_timer_get_time()` stall probe:
+  - `CONFIG_SPIRAM_XIP_FROM_PSRAM=y`: total 2,799.7 ms; 920 writes under
+    10 ms (0.99 ms min, 1.36 ms median, 1.52 ms max); 80 writes of at least
+    10 ms (11.14 ms min, 11.40 ms median, 26.58 ms p95, 26.99 ms max,
+    alternating spacings of 14 and 11 writes summing to 25); peer-core probe
+    `max_gap_us` 10,007 µs (`gaps_10ms` 71; inferred to reflect FreeRTOS's
+    10 ms tick).
+  - `CONFIG_SPIRAM_XIP_FROM_PSRAM=n`: total 3,593.1 ms; 881 writes under
+    10 ms (1.43 ms min, 1.85 ms median, 2.04 ms max); 79 writes between 10
+    and 20 ms (11.49 ms min, 11.78 ms median, 11.98 ms max; cause
+    unmeasured); 40 writes of at least 20 ms (the first four logged 25 writes
+    apart at indices 18, 43, 68 and 93; 24.79 ms min, 24.81 ms median,
+    28.57 ms max; inferred to be 4 KiB page erases); peer-core probe `max_gap_us` 22,651 µs (`gaps_10ms` 38). Because
+    `max_gap_us` rises from 10.01 ms to 22.65 ms (near the 24.8 ms erase),
+    `XIP_FROM_PSRAM=n` is inferred to stall the other core during a 4 KiB
+    sector erase while `XIP_FROM_PSRAM=y` does not.
+  Checked 2026-12-25: throwaway probe flashed with `just flash`, not
+  committed.
+
 ## Open Questions
 
 - **Graph growth:** the node's mutinynet graph is sized for 1,000 nodes and
