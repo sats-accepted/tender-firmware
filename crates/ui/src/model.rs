@@ -15,12 +15,15 @@ use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
 use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
 use crate::seed::{Backup, Seed};
+use crate::settings::Updating;
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
 use crate::target::Target;
 
 /// How long the receive screen waits for an address before giving up on it.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+/// How long the Update screen waits for the restart, over the node's drain and stop (spec 01).
+pub const RESTART_WITHIN: Duration = Duration::from_secs(105);
 /// How long the invoice screen waits for an invoice before giving up on it.
 pub const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 
@@ -44,8 +47,9 @@ impl Model {
         }
     }
 
-    /// The model after a tap on `target` at `now`, and the request it makes, if any: Back shows
-    /// the status screen, Receive the amount screen, a key there changes the amount, Address the
+    /// The model after a tap on `target` at `now`, and the request it makes, if any: Back goes
+    /// back a screen, Settings shows the settings screen, Update asks for the updater, Receive
+    /// shows the amount screen, a key there changes the amount, Address the
     /// receive screen, asking for an address only if none is kept or waited for, Invoice the
     /// invoice screen, asking with the next ticket, the fee's rows under its code show why there is
     /// one and Code the code again, Wi-Fi opens setup or, halted, asks for it at the next boot, and
@@ -59,15 +63,19 @@ impl Model {
             tickets,
         } = self;
         let (phase, request) = match (target.into(), phase) {
-            (
-                Target::Button(Button::Wifi),
-                Phase::Halted {
-                    error,
-                    restart:
-                        Restart::Asked(Joining::Failed { .. } | Joining::Unanswered) | Restart::Offered,
-                },
-            ) => {
-                let restart = Restart::Asked(Joining::Asking {
+            (Target::Button(Button::Update), Phase::Halted { error, restart })
+                if !restart.asking() =>
+            {
+                let restart = Restart::Update {
+                    update: Updating::asked(now),
+                    wifi: restart.wifi(),
+                };
+                (Phase::Halted { error, restart }, Some(Request::Update))
+            }
+            (Target::Button(Button::Wifi), Phase::Halted { error, restart })
+                if !restart.asking() && restart.wifi() == Wifi::Offered =>
+            {
+                let restart = Restart::Setup(Joining::Asking {
                     since: now,
                     spinner: Spinner::at(now),
                 });
@@ -205,7 +213,7 @@ impl Model {
     /// waiting for it, else kept for its next visit; an invoice's shown where its ticket waits,
     /// until [`INVOICE_WITHIN`] after the request, and how it ended where it shows or has lapsed;
     /// setup's and seed setup's where they wait, until
-    /// [`ANSWER_WITHIN`]. Any other answer changes nothing, but a seed or a refusal to create still
+    /// [`ANSWER_WITHIN`], and the update's until [`RESTART_WITHIN`]. Any other answer changes nothing, but a seed or a refusal to create still
     /// shows after the give-up (spec 03, Generating).
     #[must_use]
     pub fn answered(self, answer: Answer, now: Time) -> Self {
@@ -214,11 +222,24 @@ impl Model {
                 Answer::Setup(error),
                 Phase::Halted {
                     error: halt,
-                    restart: Restart::Asked(Joining::Asking { since, .. }),
+                    restart: Restart::Setup(Joining::Asking { since, .. }),
                 },
             ) if waiting(since, now) => Phase::Halted {
                 error: halt,
-                restart: Restart::Asked(Joining::Failed { error }),
+                restart: Restart::Setup(Joining::Failed { error }),
+            },
+            (
+                Answer::Update(error),
+                Phase::Halted {
+                    error: halt,
+                    restart: Restart::Update { update, wifi },
+                },
+            ) => Phase::Halted {
+                error: halt,
+                restart: Restart::Update {
+                    update: update.answered(error, now),
+                    wifi,
+                },
             },
             (
                 answer,
@@ -240,8 +261,8 @@ impl Model {
     }
 
     /// The model after `report` at `now`. A running report keeps the running screen, a setup
-    /// report the setup screen, a seed report the seed screens, and a halted report a request
-    /// for setup; any other leaves them.
+    /// report the setup screen, a seed report the seed screens, and a halted report the halted
+    /// screen's request; any other leaves them.
     #[must_use]
     pub fn reported(self, report: Report, now: Time) -> Self {
         let phase = match (self.phase, report) {
@@ -268,10 +289,10 @@ impl Model {
         let phase = match self.phase {
             Phase::Halted {
                 error,
-                restart: Restart::Asked(Joining::Asking { since, .. }),
+                restart: Restart::Setup(Joining::Asking { since, .. }),
             } => Phase::Halted {
                 error,
-                restart: Restart::Asked(if waiting(since, now) {
+                restart: Restart::Setup(if waiting(since, now) {
                     Joining::Asking {
                         since,
                         spinner: Spinner::at(now),
@@ -279,6 +300,16 @@ impl Model {
                 } else {
                     Joining::Unanswered
                 }),
+            },
+            Phase::Halted {
+                error,
+                restart: Restart::Update { update, wifi },
+            } => Phase::Halted {
+                error,
+                restart: Restart::Update {
+                    update: update.ticked(now),
+                    wifi,
+                },
             },
             halted @ Phase::Halted { .. } => halted,
             Phase::Running {
@@ -389,8 +420,8 @@ impl fmt::Display for Network {
 /// Where the node is in its life.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Phase {
-    /// The node returned this error and stopped, and what the halted screen offers for setup at
-    /// the next boot.
+    /// The node returned this error and stopped, and the halted screen's last request and how it
+    /// went.
     Halted { error: String, restart: Restart },
     Running {
         /// How long ago the wallet synced, at the last tick or report.
@@ -406,27 +437,61 @@ pub enum Phase {
     Starting { spinner: Spinner, step: Step },
 }
 
-/// What the halted screen offers for setup at the next boot, and how a person's request went.
+/// The halted screen's last request, for setup at the next boot or for the updater, and how it
+/// went.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Restart {
-    Asked(Joining),
-    /// Wi-Fi is shown, untapped.
+    /// Nothing asked since the halt.
+    Idle(Wifi),
+    /// Setup asked for from a screen that showed Wi-Fi (spec 02).
+    Setup(Joining),
+    /// The updater asked for (spec 04).
+    Update { update: Updating, wifi: Wifi },
+}
+
+impl Restart {
+    /// After another halt report: a request kept, but one for setup on a halt that withholds it.
+    fn after(self, on: Halt) -> Self {
+        match (self, on) {
+            (asked @ Self::Setup(_), Halt::Other) => asked,
+            (Self::Idle(_) | Self::Setup(_), on) => Self::Idle(Wifi::from(on)),
+            (Self::Update { update, .. }, on) => Self::Update {
+                update,
+                wifi: Wifi::from(on),
+            },
+        }
+    }
+
+    /// Whether a request waits for its answer, which hides the screen's buttons.
+    pub(crate) const fn asking(&self) -> bool {
+        matches!(
+            self,
+            Self::Setup(Joining::Asking { .. })
+                | Self::Update {
+                    update: Updating::Asking { .. },
+                    ..
+                }
+        )
+    }
+
+    /// Whether the screen shows Wi-Fi beside Update.
+    pub(crate) const fn wifi(&self) -> Wifi {
+        match self {
+            Self::Idle(wifi) | Self::Update { wifi, .. } => *wifi,
+            Self::Setup(_) => Wifi::Offered,
+        }
+    }
+}
+
+/// Whether the halted screen shows Wi-Fi beside Update.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Wifi {
     Offered,
     /// No Wi-Fi button, so no request for setup (specs 03 and 04).
     Withheld,
 }
 
-impl Restart {
-    /// After another halt report: a request kept, unless the halt withholds it.
-    fn after(self, on: Halt) -> Self {
-        match (self, on) {
-            (asked @ Self::Asked(_), Halt::Other) => asked,
-            (_, on) => Self::from(on),
-        }
-    }
-}
-
-impl From<Halt> for Restart {
+impl From<Halt> for Wifi {
     fn from(on: Halt) -> Self {
         match on {
             Halt::Floor | Halt::Seed => Self::Withheld,
@@ -441,7 +506,7 @@ impl Phase {
         match report {
             Report::Halted { error, on } => Self::Halted {
                 error,
-                restart: Restart::from(on),
+                restart: Restart::Idle(Wifi::from(on)),
             },
             Report::Running(readings) => Self::Running {
                 age: Synced::at(readings.synced, now),
@@ -474,10 +539,14 @@ pub enum Screen {
         receive: Receive,
         amount: Option<Typed>,
     },
-    /// Setup a person opened, and what the status screen kept, for Back.
+    /// The settings screen, and what the status screen kept, for Back.
+    Settings(Kept),
+    /// Setup a person opened from the settings screen, which Back returns to.
     Setup { setup: Setup, kept: Kept },
     /// The status screen, and what it keeps of the receive screen for the next visit.
     Status(Kept),
+    /// The updater asked for from the settings screen, which Back returns to once it failed.
+    Update { update: Updating, kept: Kept },
     /// Why `invoice` costs `fee`, its own, in place of its code. The invoice is still followed.
     Why {
         ticket: Ticket,
@@ -514,14 +583,19 @@ impl Screen {
                     receive: right,
                 },
             ) => left_amount == right_amount && left == right,
+            (Self::Settings(_), Self::Settings(_)) => true,
             (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
+            (Self::Update { update: left, .. }, Self::Update { update: right, .. }) => {
+                left == right
+            }
             (Self::Why { fee: left, .. }, Self::Why { fee: right, .. }) => left == right,
             (left, right) => left == right,
         }
     }
 
     /// The screen once an address request is answered at `now`: shown if the receive screen
-    /// waits for it then, kept if the status, amount, invoice, explanation or setup screen does.
+    /// waits for it then, kept if the status, amount, invoice, explanation, settings, setup or
+    /// update screen does.
     /// An invoice answer is shown only by the invoice screen waiting for its ticket then, and an
     /// invoice's end only by the screen of that ticket and payment hash, or its explanation.
     fn answered(self, answer: Answer, now: Time) -> Self {
@@ -568,6 +642,10 @@ impl Screen {
                     kept,
                 }
             }
+            (Answer::Update(error), Self::Update { update, kept }) => Self::Update {
+                update: update.answered(error, now),
+                kept,
+            },
             (
                 answer,
                 Self::Why {
@@ -615,6 +693,9 @@ impl Screen {
                 receive: address.into(),
                 amount,
             },
+            Self::Settings(Kept::Asking { since }) if waiting(since, now) => {
+                Self::Settings(address.map_or(Kept::Nothing, Kept::Address))
+            }
             Self::Setup {
                 setup,
                 kept: Kept::Asking { since },
@@ -625,6 +706,13 @@ impl Screen {
             Self::Status(Kept::Asking { since }) if waiting(since, now) => {
                 Self::Status(address.map_or(Kept::Nothing, Kept::Address))
             }
+            Self::Update {
+                update,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Update {
+                update,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
             Self::Why {
                 ticket,
                 invoice,
@@ -667,13 +755,16 @@ impl Screen {
             }
             (
                 Target::Button(Button::Back),
-                Self::Amount { kept, .. } | Self::Invoice { kept, .. },
+                Self::Amount { kept, .. } | Self::Invoice { kept, .. } | Self::Settings(kept),
             ) => (Self::Status(kept), None),
             (Target::Button(Button::Back), Self::Receive { receive, .. }) => {
                 (Self::Status(receive.kept()), None)
             }
             (Target::Button(Button::Back), Self::Setup { setup, kept }) if setup.leaves() => {
-                (Self::Status(kept), None)
+                (Self::Settings(kept), None)
+            }
+            (Target::Button(Button::Back), Self::Update { update, kept }) if !update.asking() => {
+                (Self::Settings(kept), None)
             }
             (
                 Target::Button(Button::Invoice),
@@ -720,7 +811,15 @@ impl Screen {
                 PayTap::Back => (Self::Status(kept), None),
                 PayTap::Stay(pay, request) => (Self::Pay { pay, kept }, request),
             },
-            (Target::Button(Button::Wifi), Self::Status(kept)) => (
+            (Target::Button(Button::Settings), Self::Status(kept)) => (Self::Settings(kept), None),
+            (Target::Button(Button::Update), Self::Settings(kept)) => (
+                Self::Update {
+                    update: Updating::asked(now),
+                    kept,
+                },
+                Some(Request::Update),
+            ),
+            (Target::Button(Button::Wifi), Self::Settings(kept)) => (
                 Self::Setup {
                     setup: Setup::by_hand(now),
                     kept,
@@ -760,11 +859,16 @@ impl Screen {
                 receive: receive.ticked(now),
                 amount,
             },
+            Self::Settings(kept) => Self::Settings(kept.ticked(now)),
             Self::Setup { setup, kept } => Self::Setup {
                 setup: setup.ticked(now),
                 kept: kept.ticked(now),
             },
             Self::Status(kept) => Self::Status(kept.ticked(now)),
+            Self::Update { update, kept } => Self::Update {
+                update: update.ticked(now),
+                kept: kept.ticked(now),
+            },
             Self::Why {
                 ticket,
                 invoice,
@@ -836,7 +940,12 @@ impl Kept {
 /// Whether a request made at `since` is still waited for at `now`; a clock that reads earlier
 /// than the request waits on.
 pub(crate) fn waiting(since: Time, now: Time) -> bool {
-    now.0.saturating_sub(since.0) < ANSWER_WITHIN
+    within(ANSWER_WITHIN, since, now)
+}
+
+/// Whether `now` is less than `limit` after `since`; a clock that reads earlier is within it.
+pub(crate) fn within(limit: Duration, since: Time, now: Time) -> bool {
+    now.0.saturating_sub(since.0) < limit
 }
 
 /// The address the node handed out for the receive screen, the wait for it, or why it did not.
@@ -1039,7 +1148,7 @@ impl fmt::Display for Synced {
 mod tests {
     use super::*;
     use crate::amount::{Msat, Sats};
-    use crate::boundary::NoJoin;
+    use crate::boundary::{NoJoin, NoUpdate, Unsent};
     use crate::button::Bar;
     use crate::keyboard::Key;
     use crate::sample::{NOW, address, samples};
@@ -1248,7 +1357,7 @@ mod tests {
         assert!(matches!(
             asking.answered(refusal(), in_time).phase,
             Phase::Halted {
-                restart: Restart::Asked(Joining::Failed {
+                restart: Restart::Setup(Joining::Failed {
                     error: NoJoin::Showing
                 }),
                 ..
@@ -1365,9 +1474,76 @@ mod tests {
         ));
     }
 
+    /// The settings screen keeping what the status screen `model` keeps.
+    fn settings_of(model: Model) -> Model {
+        let mut model = model;
+        if let Phase::Running { screen, .. } = &mut model.phase
+            && let Screen::Status(kept) = screen
+        {
+            *screen = Screen::Settings(core::mem::take(kept));
+        }
+        model
+    }
+
     #[test]
-    fn wi_fi_on_the_status_screen_opens_setup_and_back_returns_with_what_it_kept() {
+    fn settings_on_the_status_screen_opens_the_settings_screen_and_back_returns() {
         let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
+        let (opened, request) = away.clone().tapped(Button::Settings, NOW);
+        assert_eq!(request, None);
+        assert_eq!(opened, settings_of(away.clone()));
+        assert_eq!(opened.tapped(Button::Back, NOW), (away, None));
+    }
+
+    #[test]
+    fn update_on_the_settings_screen_asks_and_back_returns_only_once_it_failed() {
+        let settings = sample("settings").unwrap();
+        let (asking, request) = settings.clone().tapped(Button::Update, NOW);
+        assert_eq!(request, Some(Request::Update));
+        assert_eq!(asking, sample("update-restarting").unwrap());
+        assert_eq!(Bar::on(&asking), Bar::Empty);
+        assert_eq!(
+            asking.clone().tapped(Button::Back, NOW),
+            (asking.clone(), None)
+        );
+        let error = NoUpdate::Erase {
+            reason: "ESP_ERR_FLASH_OP_FAIL".to_owned(),
+        };
+        let failed = asking.clone().answered(Answer::Update(error), NOW);
+        assert_eq!(failed, sample("update-not-done").unwrap());
+        assert_eq!(failed.tapped(Button::Back, NOW), (settings.clone(), None));
+        let waits = asking.clone().ticked(Time(NOW.0 + ANSWER_WITHIN));
+        assert_eq!(Bar::on(&waits), Bar::Empty);
+        let later = Time(NOW.0 + RESTART_WITHIN);
+        let unanswered = asking.ticked(later);
+        assert_eq!(
+            unanswered,
+            sample("update-unanswered").unwrap().ticked(later)
+        );
+        assert_eq!(
+            unanswered.tapped(Button::Back, later),
+            (settings.ticked(later), None)
+        );
+    }
+
+    #[test]
+    fn the_status_screen_takes_neither_wi_fi_nor_update() {
+        let status = status();
+        for button in [Button::Update, Button::Wifi] {
+            assert_eq!(status.clone().tapped(button, NOW), (status.clone(), None));
+        }
+    }
+
+    #[test]
+    fn wi_fi_on_the_settings_screen_opens_setup_and_back_returns_with_what_it_kept() {
+        let (away, _) = taps(
+            status(),
+            &[
+                Button::Receive,
+                Button::Address,
+                Button::Back,
+                Button::Settings,
+            ],
+        );
         let (opened, request) = away.clone().tapped(Button::Wifi, NOW);
         assert_eq!(request, Some(Request::Scan));
         assert!(matches!(
@@ -1392,22 +1568,68 @@ mod tests {
         assert!(matches!(
             refused.phase,
             Phase::Halted {
-                restart: Restart::Asked(Joining::Failed { error: shown }),
+                restart: Restart::Setup(Joining::Failed { error: shown }),
                 ..
             } if shown == error
         ));
     }
 
     #[test]
-    fn a_halt_on_the_seed_or_the_version_withholds_wi_fi() {
+    fn update_on_the_halted_screen_asks_and_a_refusal_shows_its_buttons_again() {
+        let halted = sample("status-halted").unwrap();
+        let (asking, request) = halted.clone().tapped(Button::Update, NOW);
+        assert_eq!(request, Some(Request::Update));
+        assert_eq!(asking, sample("status-halted-updating").unwrap());
+        assert_eq!(Bar::on(&asking), Bar::Empty);
+        for button in [Button::Update, Button::Wifi] {
+            assert_eq!(asking.clone().tapped(button, NOW), (asking.clone(), None));
+        }
+        let refused = sample("status-halted-not-updated").unwrap();
+        assert_eq!(Bar::on(&refused), Bar::on(&halted));
+        let (again, request) = refused.tapped(Button::Wifi, NOW);
+        assert_eq!(request, Some(Request::Setup));
+        assert_eq!(again, halted.tapped(Button::Wifi, NOW).0);
+    }
+
+    #[test]
+    fn a_repeated_halt_report_keeps_a_request_for_the_updater() {
+        let (asking, _) = sample("status-halted").unwrap().tapped(Button::Update, NOW);
+        for on in [Halt::Floor, Halt::Other, Halt::Seed] {
+            let report = Report::Halted {
+                error: String::new(),
+                on,
+            };
+            let kept = asking.clone().reported(report, NOW);
+            assert!(matches!(
+                kept.phase,
+                Phase::Halted {
+                    restart: Restart::Update {
+                        update: Updating::Asking { .. },
+                        wifi,
+                    },
+                    ..
+                } if wifi == Wifi::from(on)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_halt_on_the_seed_or_the_version_withholds_wi_fi_but_offers_update() {
         for on in [Halt::Floor, Halt::Seed] {
             let report = Report::Halted {
                 error: "halted".to_owned(),
                 on,
             };
             let halted = Model::new(Network::Mutinynet, report, NOW);
-            assert_eq!(Bar::on(&halted), Bar::Empty);
-            assert_eq!(halted.clone().tapped(Button::Wifi, NOW), (halted, None));
+            assert_eq!(Bar::on(&halted), Bar::one(Button::Update));
+            assert_eq!(
+                halted.clone().tapped(Button::Wifi, NOW),
+                (halted.clone(), None)
+            );
+            let (asking, request) = halted.tapped(Button::Update, NOW);
+            assert_eq!(request, Some(Request::Update));
+            let refused = asking.answered(Answer::Update(NoUpdate::Unsent(Unsent::Full)), NOW);
+            assert_eq!(Bar::on(&refused), Bar::one(Button::Update));
         }
     }
 
@@ -1433,9 +1655,9 @@ mod tests {
         };
         assert!(matches!(
             restart(Halt::Other),
-            Some(Restart::Asked(Joining::Asking { .. }))
+            Some(Restart::Setup(Joining::Asking { .. }))
         ));
-        assert_eq!(restart(Halt::Seed), Some(Restart::Withheld));
+        assert_eq!(restart(Halt::Seed), Some(Restart::Idle(Wifi::Withheld)));
     }
 
     fn sample(name: &str) -> Option<Model> {
@@ -1540,9 +1762,7 @@ mod tests {
             )
         };
         let waiting = |model: &Model| match &model.phase {
-            Phase::Halted { restart, .. } => {
-                matches!(restart, Restart::Asked(Joining::Asking { .. }))
-            }
+            Phase::Halted { restart, .. } => restart.asking(),
             Phase::Running {
                 screen: Screen::Invoice { invoicing, .. },
                 ..
@@ -1561,9 +1781,14 @@ mod tests {
             }
             | Phase::Setup(setup) => setup_waits(setup),
             Phase::Running {
-                screen: Screen::Amount { .. } | Screen::Status(_) | Screen::Why { .. },
+                screen:
+                    Screen::Amount { .. } | Screen::Settings(_) | Screen::Status(_) | Screen::Why { .. },
                 ..
             } => false,
+            Phase::Running {
+                screen: Screen::Update { update, .. },
+                ..
+            } => update.asking(),
             Phase::Seed(seed) => matches!(
                 seed,
                 Seed::Creating { .. }

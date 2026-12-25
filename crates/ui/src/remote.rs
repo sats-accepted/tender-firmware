@@ -81,7 +81,9 @@ const fn capture_running(network: Network, screen: &Screen) -> Permission {
             receive: _,
             amount: _,
         }
+        | Screen::Settings(_)
         | Screen::Status(_)
+        | Screen::Update { update: _, kept: _ }
         | Screen::Why {
             ticket: _,
             invoice: _,
@@ -148,6 +150,7 @@ const fn act_running(network: Network, screen: &Screen) -> Permission {
             receive: _,
             amount: _,
         }
+        | Screen::Settings(_)
         | Screen::Status(_)
         | Screen::Why {
             ticket: _,
@@ -201,10 +204,11 @@ const fn act_running(network: Network, screen: &Screen) -> Permission {
             | PayScreen::Sent { amount: _, fee: _ } => send_network(network),
         },
         Screen::Setup { setup, kept: _ } => wifi(setup),
+        Screen::Update { update: _, kept: _ } => Permission::Withheld,
     }
 }
 
-/// Wi-Fi opened from the running status screen: its list is open, what a choice leads to is not.
+/// Wi-Fi opened from the settings screen: its list is open, what a choice leads to is not.
 const fn wifi(Setup { networks, view }: &Setup) -> Permission {
     match view {
         View::Networks => match networks {
@@ -235,7 +239,9 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
         | (Screen::Status(_), Target::Button(Button::Send)) => send_network(network),
-        (
+        (Screen::Settings(_), Target::Button(Button::Wifi))
+        | (Screen::Status(_), Target::Button(Button::Settings))
+        | (
             _,
             Target::Button(
                 Button::Address
@@ -244,8 +250,7 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
                 | Button::Invoice
                 | Button::More
                 | Button::Receive
-                | Button::Scan
-                | Button::Wifi,
+                | Button::Scan,
             )
             | Target::Fee
             | Target::Key(Key::Backspace | Key::Char(_)),
@@ -264,9 +269,12 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
                 | Button::Restore
                 | Button::ScanAgain
                 | Button::Send
+                | Button::Settings
                 | Button::TryAgain
                 | Button::TwelveWords
                 | Button::TwentyFourWords
+                | Button::Update
+                | Button::Wifi
                 | Button::Written,
             )
             | Target::Key(Key::Layer | Key::Shift | Key::Show | Key::Space)
@@ -349,15 +357,19 @@ mod tests {
             .collect();
         let expected = [
             ("status-starting", Withheld, ""),
-            ("status-running", Open, "Receive Send Wifi blank"),
-            ("status-held", Open, "Receive Send Wifi blank"),
-            ("status-never-synced", Open, "Receive Send Wifi blank"),
-            ("status-supply", Open, "Receive Send Wifi blank"),
+            ("status-running", Open, "Receive Send Settings blank"),
+            ("status-held", Open, "Receive Send Settings blank"),
+            ("status-never-synced", Open, "Receive Send Settings blank"),
+            ("status-supply", Open, "Receive Send Settings blank"),
             ("status-halted", Open, ""),
             ("receive", Open, "Back blank"),
             ("receive-failed", Open, "Back blank"),
             ("receive-asking", Open, "Back blank"),
             ("receive-unanswered", Open, "Back blank"),
+            ("settings", Open, "Back Wifi blank"),
+            ("update-restarting", Open, ""),
+            ("update-not-done", Open, ""),
+            ("update-unanswered", Open, ""),
             ("amount-empty", Open, "Address Back blank key"),
             ("amount-typed", Open, "Address Back Invoice blank key"),
             ("amount-full", Open, "Address Back Invoice blank key"),
@@ -407,6 +419,8 @@ mod tests {
             ("setup-not-stored", Withheld, ""),
             ("setup-by-hand", Open, "Back More Scan blank"),
             ("status-halted-restarting", Open, ""),
+            ("status-halted-updating", Open, ""),
+            ("status-halted-not-updated", Open, ""),
             ("seed-start", Withheld, ""),
             ("seed-create-count", Withheld, ""),
             ("seed-creating", Withheld, ""),
@@ -467,10 +481,11 @@ mod tests {
             Request::Scan => "scan",
             Request::Send { .. } => "send",
             Request::Setup => "setup",
+            Request::Update => "update",
         }
     }
 
-    /// None of these stores a seed or a network.
+    /// None of these stores a seed or a network, or asks for the updater.
     #[test]
     fn a_scripts_taps_ask_only_for_an_address_an_invoice_a_scan_and_a_send() {
         let models = samples()
@@ -518,13 +533,15 @@ mod tests {
             Target::Button(Button::More),
             Target::Button(Button::Receive),
             Target::Button(Button::Scan),
-            Target::Button(Button::Wifi),
             Target::Fee,
             Target::Key(Key::Backspace),
             Target::Key(Key::Char('1')),
         ];
-        assert_eq!(open_common.map(on_status), [Open; 11]);
+        assert_eq!(open_common.map(on_status), [Open; 10]);
         assert_eq!(on_status(Target::Button(Button::Send)), Open);
+        assert_eq!(on_status(Target::Button(Button::Settings)), Open);
+        assert_eq!(on_status(Target::Button(Button::Update)), Withheld);
+        assert_eq!(on_status(Target::Button(Button::Wifi)), Withheld);
         assert_eq!(on_status(Target::Button(Button::Cancel)), Withheld);
         assert_eq!(on_status(Target::Button(Button::Next)), Withheld);
 
@@ -564,5 +581,39 @@ mod tests {
             Target::Word(0),
         ];
         assert_eq!(withheld.map(on_setup), [Withheld; 20]);
+    }
+
+    #[test]
+    fn a_script_reaches_wi_fi_through_settings_and_never_update() {
+        let screen = |name: &str| {
+            samples()
+                .into_iter()
+                .find(|sample| sample.name == name)
+                .unwrap()
+                .model
+        };
+        let act = |model: &Model, button| {
+            points()
+                .find(|&point| Target::at(model, point) == Some(Target::Button(button)))
+                .map(|point| model.act(point))
+        };
+        let settings = screen("settings");
+        assert_eq!(act(&settings, Button::Back), Some(Open));
+        assert_eq!(act(&settings, Button::Wifi), Some(Open));
+        assert_eq!(act(&settings, Button::Update), Some(Withheld));
+        assert_eq!(
+            act(&screen("update-not-done"), Button::Back),
+            Some(Withheld)
+        );
+        assert_eq!(
+            act(&screen("status-halted"), Button::Update),
+            Some(Withheld)
+        );
+        let Phase::Running { screen, .. } = screen("update-restarting").phase else {
+            panic!("not running");
+        };
+        let update = Target::Button(Button::Update);
+        assert_eq!(on(Network::Mutinynet, &screen, update), Withheld);
+        assert_eq!(act_running(Network::Mutinynet, &screen), Withheld);
     }
 }

@@ -6,7 +6,7 @@ use emlit_boot::stacks::Thread;
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_ui::{
     Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan, NoSend, NoStore,
-    Request,
+    NoUpdate, Request,
 };
 use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
@@ -150,6 +150,7 @@ pub fn wait(
                 ticket,
             },
             Request::Setup => Answer::Setup(NoJoin::Showing),
+            Request::Update => Answer::Update(NoUpdate::Elsewhere(Elsewhere::WifiSetup)),
         };
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");

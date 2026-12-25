@@ -298,8 +298,8 @@ impl Fake {
     /// The fake once the UI asks for `request` at `elapsed` since the image first started. A
     /// request while one of its kind is out is the same request, but an invoice's, which is busy.
     /// An address or an invoice goes unanswered
-    /// before the node runs, a scan or a join unless setup or the node shows, and a request for
-    /// setup unless halted.
+    /// before the node runs, a scan or a join unless setup or the node shows, a request for
+    /// setup unless halted, and an update unless the node runs or halted.
     #[must_use]
     pub fn asked(self, request: &Request, elapsed: Duration) -> Self {
         let elapsed = elapsed.saturating_sub(self.origin);
@@ -308,10 +308,9 @@ impl Fake {
         let halted = matches!(report, Report::Halted { .. });
         let seed = matches!(report, Report::Seed { .. });
         match request {
-            Request::Acknowledge(_) | Request::Import(_) => Self {
-                restart: self.restart.or(seed.then_some((elapsed, Scenario::Boot))),
-                ..self
-            },
+            Request::Acknowledge(_) | Request::Import(_) => {
+                self.restarting(seed, elapsed, Scenario::Boot)
+            }
             Request::Address => Self {
                 pending: self
                     .pending
@@ -335,10 +334,7 @@ impl Fake {
                 }
             }
             Request::Invoice { .. } => self,
-            Request::Join(_) => Self {
-                restart: self.restart.or(setup.then_some((elapsed, Scenario::Boot))),
-                ..self
-            },
+            Request::Join(_) => self.restarting(setup, elapsed, Scenario::Boot),
             Request::ParseInvoice { raw, ticket } => match self.parsing {
                 None => Self {
                     parsing: Some((elapsed, *ticket, raw.clone())),
@@ -389,18 +385,25 @@ impl Fake {
                     ..self
                 }
             }
-            Request::Setup => Self {
-                restart: self
-                    .restart
-                    .or(halted.then_some((elapsed, Scenario::Setup))),
-                ..self
-            },
+            Request::Setup => self.restarting(halted, elapsed, Scenario::Setup),
+            Request::Update => {
+                let taken = halted || matches!(report, Report::Running(_));
+                self.restarting(taken, elapsed, Scenario::Boot)
+            }
+        }
+    }
+
+    /// The fake set to restart into `scenario` if the request is `taken` and none is set already.
+    fn restarting(self, taken: bool, elapsed: Duration, scenario: Scenario) -> Self {
+        Self {
+            restart: self.restart.or(taken.then_some((elapsed, scenario))),
+            ..self
         }
     }
 
     /// The fake at `elapsed` since the image first started: its report then, and an answer due
-    /// by then, if any, a scan's before an address's. A Join, or a request for setup, restarts
-    /// it [`RESTARTED`] later, into a boot that joins or one that opens setup.
+    /// by then, if any, a scan's before an address's. A Join, a request for setup or an update
+    /// restarts it [`RESTARTED`] later, into a boot that joins or one that opens setup.
     #[must_use]
     pub fn at(self, elapsed: Duration) -> (Self, Report, Option<Answer>) {
         let since = elapsed.saturating_sub(self.origin);
@@ -1197,6 +1200,26 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn an_update_while_running_or_halted_restarts_into_the_boot() {
+        let halted = WIFI + CLOCK + VSS_DOWN;
+        let running = ms(40_000);
+        for (scenario, asked) in [(Scenario::Halted, halted), (Scenario::Boot, running)] {
+            let fake = Fake::new(scenario, BOOT).asked(&Request::Update, asked);
+            let restart = asked + RESTARTED;
+            assert_eq!(
+                fake.clone().at(just_before(restart)).1,
+                Fake::new(scenario, BOOT).at(just_before(restart)).1
+            );
+            assert_eq!(
+                fake.at(restart + STARTED).1,
+                Fake::new(Scenario::Boot, BOOT).at(STARTED).1
+            );
+        }
+        let setup = Fake::new(Scenario::Setup, BOOT).asked(&Request::Update, SCANNED);
+        assert_eq!(setup, Fake::new(Scenario::Setup, BOOT));
     }
 
     #[test]

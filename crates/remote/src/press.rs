@@ -283,25 +283,25 @@ mod tests {
             [
                 NOTHING,
                 (None, Some(answer(1, Status::Busy))),
-                (Some(button(Button::Wifi)), None)
+                (Some(button(Button::Settings)), None)
             ]
         );
     }
 
     #[test]
     fn a_screen_turning_withheld_mid_press_takes_no_release() {
-        let status = screen("status-running");
-        let halted = screen("status-halted");
-        // A finger held across the same change taps Wi-Fi there, so a release would too.
+        let settings = screen("settings");
+        let failed = screen("update-not-done");
+        // LEFT is on the lone Back too: a finger held across the same change taps it there.
         assert_eq!(
-            run(&[(&status, Some(LEFT), None), (&halted, None, None)]),
-            [NOTHING, (Some(button(Button::Wifi)), None)]
+            run(&[(&settings, Some(LEFT), None), (&failed, None, None)]),
+            [NOTHING, (Some(button(Button::Back)), None)]
         );
         assert_eq!(
             run(&[
-                (&status, None, Some(tap(1, LEFT))),
-                (&halted, None, None),
-                (&status, None, None),
+                (&settings, None, Some(tap(1, LEFT))),
+                (&failed, None, None),
+                (&settings, None, None),
             ]),
             [NOTHING, (None, Some(answer(1, Status::Withheld))), NOTHING]
         );

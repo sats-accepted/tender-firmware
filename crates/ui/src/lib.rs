@@ -22,6 +22,7 @@ mod receive;
 mod remote;
 mod sample;
 mod seed;
+mod settings;
 mod setup;
 mod spinner;
 mod status;
@@ -37,8 +38,8 @@ pub use amount::{Msat, PositiveSats, Sats};
 pub use amount_entry::{Typed, Untypable};
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoAddress, NoCreate,
-    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, Paid, REASON_MAX, ROOM, Readings, Reason,
-    Report, Request, Ticket, Unsent, Withheld,
+    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, REASON_MAX, ROOM, Readings,
+    Reason, Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{
@@ -68,6 +69,7 @@ pub use updater::{
 };
 
 use model::{ANSWER_WITHIN, Restart};
+use settings::Updating;
 use setup::Joining;
 
 /// Draws the model's screen, and its button, over the whole frame.
@@ -75,24 +77,36 @@ pub fn draw(model: &Model, frame: &mut Frame) {
     let body = layout::screen(&model.network.to_string(), Bar::on(model), frame);
     match &model.phase {
         Phase::Halted {
-            restart: Restart::Asked(restart @ Joining::Asking { .. }),
+            restart: Restart::Setup(restart @ Joining::Asking { .. }),
             ..
         } => setup::draw_joining(restart, body, frame),
+        Phase::Halted {
+            restart:
+                Restart::Update {
+                    update: update @ Updating::Asking { .. },
+                    ..
+                },
+            ..
+        }
+        | Phase::Running {
+            screen: Screen::Update { update, .. },
+            ..
+        } => update.draw(body, frame),
         Phase::Halted { error, restart } => {
             let why = match restart {
-                Restart::Asked(Joining::Failed { error }) => Some(chain(error)),
-                Restart::Asked(Joining::Unanswered) => Some(format!(
-                    "no answer from the board in {} s",
+                Restart::Idle(_) | Restart::Setup(Joining::Asking { .. }) => None,
+                Restart::Setup(Joining::Failed { error }) => {
+                    Some(format!("asking for setup: {}", chain(error)))
+                }
+                Restart::Setup(Joining::Unanswered) => Some(format!(
+                    "asking for setup: no answer from the board in {} s",
                     ANSWER_WITHIN.as_secs()
                 )),
-                Restart::Asked(Joining::Asking { .. }) | Restart::Offered | Restart::Withheld => {
-                    None
-                }
+                Restart::Update { update, .. } => update
+                    .why()
+                    .map(|why| format!("asking for the updater: {why}")),
             };
-            let shown = why.map_or_else(
-                || error.clone(),
-                |why| format!("{error}; asking for setup: {why}"),
-            );
+            let shown = why.map_or_else(|| error.clone(), |why| format!("{error}; {why}"));
             status::halted(&shown, body, frame);
         }
         Phase::Running {
@@ -121,6 +135,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         }
         | Phase::Setup(setup) => setup::draw(setup, body, frame),
         Phase::Seed(seed) => seed::draw(seed, body, frame),
+        Phase::Running {
+            screen: Screen::Settings(_),
+            ..
+        } => settings::draw(frame),
         Phase::Running {
             age,
             readings,

@@ -373,7 +373,8 @@ impl Setup {
             | Answer::Invoiced { .. }
             | Answer::Parsed { .. }
             | Answer::Sent { .. }
-            | Answer::Setup(_) => self,
+            | Answer::Setup(_)
+            | Answer::Update(_) => self,
         }
     }
 

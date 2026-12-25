@@ -104,6 +104,8 @@ pub enum Request {
     /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
     /// it cannot.
     Setup,
+    /// Restart into the updater (spec 04); answered only if it cannot.
+    Update,
 }
 
 /// The backer's answer to a [`Request`], or why it has none.
@@ -137,6 +139,7 @@ pub enum Answer {
         ticket: Ticket,
     },
     Setup(NoJoin),
+    Update(NoUpdate),
 }
 
 /// The number an invoice request and every answer to it carry. The screen takes a new one for
@@ -360,6 +363,22 @@ pub enum NoStore {
     /// ESP-IDF's error, as its text (spec 02, Boundaries).
     #[error("writing the seed to NVS: {reason}")]
     Write { reason: String },
+}
+
+/// Why an update request did not restart the board into the updater, which leaves the node as
+/// it was (spec 04, The update).
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoUpdate {
+    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    #[error("clearing the count of boot restarts: {reason}")]
+    Count { reason: String },
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    /// The firmware's error, as its text.
+    #[error("erasing otadata: {reason}")]
+    Erase { reason: String },
+    #[error("asking for the updater")]
+    Unsent(#[source] Unsent),
 }
 
 /// Why a scan has no result.

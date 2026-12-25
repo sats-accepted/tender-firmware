@@ -20,7 +20,7 @@ use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
     Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
-    NoSend, NoStore, Report, Request, Step, chain,
+    NoSend, NoStore, NoUpdate, Report, Request, Step, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -987,6 +987,7 @@ fn serve(
                 })
         }
         Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
+        Request::Update => Some(Answer::Update(NoUpdate::Elsewhere(Elsewhere::Running))),
     };
     if let Some(answer) = answer {
         answer_or_retain(backer, send_outbox, answer);
@@ -1048,6 +1049,7 @@ fn halted_answer(
             },
             |(namespace, stored)| setup::ask(namespace, stored, || boot.zero()),
         ),
+        Request::Update => Answer::Update(NoUpdate::Elsewhere(Elsewhere::Halted)),
     }
 }
 

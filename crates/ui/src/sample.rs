@@ -11,21 +11,22 @@ use crate::amount_entry::Typed;
 use emlit_seed::words::Letter;
 
 use crate::boundary::{
-    Answer, Filled, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Paid, Readings,
-    Report, Ticket,
+    Answer, Filled, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, NoUpdate, Paid,
+    Readings, Report, Ticket,
 };
 use crate::button::Button;
 use crate::fake::{Route, made, paid};
 use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
 use crate::model::{
-    Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time,
+    Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
 };
 use crate::pay::{
     CONFIRM_GUARD, CameraError, CameraFail, NoParse, NoSend, ParsedInvoice, PayScreen,
     SendFailReason, SendFee, default_routing_fee,
 };
 use crate::seed::Seed;
+use crate::settings::Updating;
 use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
 use crate::target::Target;
@@ -89,8 +90,18 @@ pub fn samples() -> Vec<Sample> {
     };
     let found = || Found::from(access_points());
 
+    let update = |update| {
+        running_on(
+            running(),
+            Screen::Update {
+                update,
+                kept: Kept::Nothing,
+            },
+        )
+    };
+
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(73);
+    let mut list = Vec::with_capacity(79);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -149,6 +160,16 @@ pub fn samples() -> Vec<Sample> {
         }),
     );
     push("receive-unanswered", receive(Receive::Unanswered));
+    push(
+        "settings",
+        running_on(running(), Screen::Settings(Kept::Nothing)),
+    );
+    push("update-restarting", update(Updating::asked(NOW)));
+    push(
+        "update-not-done",
+        update(Updating::Failed { error: erase() }),
+    );
+    push("update-unanswered", update(Updating::Unanswered));
     push("amount-empty", amount(None));
     push("amount-typed", amount(Typed::try_from(Sats(20_000)).ok()));
     push(
@@ -460,6 +481,17 @@ pub fn samples() -> Vec<Sample> {
         "status-halted-restarting",
         halted().tapped(Button::Wifi, NOW).0,
     );
+    push(
+        "status-halted-updating",
+        halted().tapped(Button::Update, NOW).0,
+    );
+    push(
+        "status-halted-not-updated",
+        halted()
+            .tapped(Button::Update, NOW)
+            .0
+            .answered(Answer::Update(erase()), NOW),
+    );
     push("seed-start", restoring(&[], &[]));
     push("seed-create-count", restoring(&[Button::Create], &[]));
     push(
@@ -527,7 +559,7 @@ pub fn samples() -> Vec<Sample> {
             error: "reading the seed: the seed in NVS key \"emlit\"/\"seed0\" does not \
                     parse: the stored seed is format version 2, 18 bytes, not version 1"
                 .to_owned(),
-            restart: Restart::Withheld,
+            restart: Restart::Idle(Wifi::Withheld),
         }),
     );
     list
@@ -599,12 +631,19 @@ fn halted() -> Model {
             error: "building the node with its state in VSS at http://192.0.2.1:8080: \
                     KVStoreSetupFailed"
                 .to_owned(),
-            restart: Restart::Offered,
+            restart: Restart::Idle(Wifi::Offered),
         },
     }
 }
 
-/// The running status sample after a tap on Wi-Fi and the sample scan's answer.
+/// A failed erase of `otadata`, as ESP-IDF names its error.
+fn erase() -> NoUpdate {
+    NoUpdate::Erase {
+        reason: "ESP_ERR_FLASH_OP_FAIL".to_owned(),
+    }
+}
+
+/// The running status sample after taps on Settings and Wi-Fi and the sample scan's answer.
 fn by_hand() -> Model {
     let status = Model {
         tickets: Ticket::default(),
@@ -615,7 +654,8 @@ fn by_hand() -> Model {
             screen: Screen::Status(Kept::Nothing),
         },
     };
-    let (asking, _) = status.tapped(Button::Wifi, NOW);
+    let (settings, _) = status.tapped(Button::Settings, NOW);
+    let (asking, _) = settings.tapped(Button::Wifi, NOW);
     asking.answered(Answer::Scan(Ok(access_points())), NOW)
 }
 

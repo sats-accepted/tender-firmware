@@ -1,4 +1,4 @@
-//! Specs 01, 02 and 03, Screens: what a tap lands on, a button, a key, a row, a word or a fee.
+//! Specs 01, 02, 03 and 04, Screens: what a tap lands on, a button, a key, a row, a word or a fee.
 
 use embedded_graphics::prelude::Point;
 use emlit_seed::words::Letter;
@@ -9,6 +9,7 @@ use crate::keyboard::Key;
 use crate::model::{Invoicing, Model, Phase, Screen};
 use crate::pay::PayScreen;
 use crate::receive;
+use crate::settings;
 
 /// What a tap on the model's screen acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +69,10 @@ impl Target {
                     ..
                 }
                 | Phase::Setup(setup) => setup.at(point),
+                Phase::Running {
+                    screen: Screen::Settings(_),
+                    ..
+                } => settings::at(point).map(Self::Button),
                 Phase::Seed(seed) => seed.at(point),
                 Phase::Halted { .. } | Phase::Running { .. } | Phase::Starting { .. } => None,
             })

@@ -11,8 +11,8 @@ use emlit_board::i2c::Bus;
 use emlit_board::touch::Controller;
 use emlit_ui::{
     Answer, Frame, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
-    NoSend, NoStore, PayScreen, Phase, ROOM, Region, Report, Request, Screen, Time, Unsent, draw,
-    draw_roi_guide,
+    NoSend, NoStore, NoUpdate, PayScreen, Phase, ROOM, Region, Report, Request, Screen, Time,
+    Unsent, draw, draw_roi_guide,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
@@ -174,6 +174,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
             ticket: *ticket,
         },
         Request::Setup => Answer::Setup(NoJoin::Unsent(error)),
+        Request::Update => Answer::Update(NoUpdate::Unsent(error)),
     }
 }
 

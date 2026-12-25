@@ -1,6 +1,6 @@
-//! Specs 01, 02 and 03, Screens and Rendering: arbitrary sequences of touches, reports, answers
-//! and time drive the view model on the host, as the shell's loop does, behind an arbitrary
-//! backer or the fake node, and the rules below hold after every step.
+//! Specs 01, 02, 03 and 04, Screens and Rendering: arbitrary sequences of touches, reports,
+//! answers and time drive the view model on the host, as the shell's loop does, behind an
+//! arbitrary backer or the fake node, and the rules below hold after every step.
 
 use core::time::Duration;
 
@@ -11,23 +11,26 @@ use proptest::prelude::*;
 use crate::amount_entry;
 use crate::fake::{Route, made};
 use crate::invoice::{Invoice, PaymentHash};
-use crate::model::{Invoicing, Restart};
+use crate::model::{Invoicing, Restart, Wifi};
 use crate::pay::{
     CONFIRM_GUARD, CameraError, NoParse, NoSend, PARSE_TIMEOUT, ParsedInvoice, PayScreen,
     SCAN_TIMEOUT, ScanText, SendFailReason, SendFee, SentPayment, UnsupportedMethod,
 };
 use crate::seed::{Seed, Stored, Uncreated};
+use crate::settings::{self, Updating};
 use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
 use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
-    NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, Paid, Phase, Point,
-    Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time, Touch, Typed,
-    Unsent, WIDTH, draw, sample_address,
+    NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Phase,
+    Point, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time, Touch,
+    Typed, Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
+/// Spec 01: "the board has not restarted within 105 s".
+const RESTART_WITHIN: Duration = Duration::from_secs(105);
 /// Spec 01: "Without an answer in 90 s the invoice screen gives up".
 const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 /// Spec 01: "An invoice states its expiry, an hour after it is made".
@@ -44,10 +47,15 @@ fn text() -> impl Strategy<Value = String> {
 }
 
 /// Anywhere on the panel and a little past it, on the bar's buttons, where the taps in
-/// crates/ui-png/tests/taps.rs land, or on the amount screen's keys, so amounts get typed.
+/// crates/ui-png/tests/taps.rs land, on the settings screen's, or on the amount screen's keys, so
+/// amounts get typed.
 fn point() -> impl Strategy<Value = Point> {
     let (width, height) = (WIDTH.cast_signed(), HEIGHT.cast_signed());
     let keypad: Vec<_> = amount_entry::keys()
+        .map(|(_, area)| area.center())
+        .collect();
+    let stacked: Vec<_> = settings::BUTTONS
+        .iter()
         .map(|(_, area)| area.center())
         .collect();
     prop_oneof![
@@ -55,6 +63,7 @@ fn point() -> impl Strategy<Value = Point> {
         (prop::sample::select(vec![57, 80, 160, 237, 263]), 430..460)
             .prop_map(|(x, y)| Point::new(x, y)),
         prop::sample::select(keypad),
+        prop::sample::select(stacked),
         (0..width, 356..420).prop_map(|(x, y)| Point::new(x, y)),
     ]
 }
@@ -131,6 +140,15 @@ fn no_create() -> impl Strategy<Value = NoCreate> {
         Just(NoCreate::Stored),
         unsent().prop_map(NoCreate::Unsent),
         text().prop_map(|reason| NoCreate::Write { reason }),
+    ]
+}
+
+fn no_update() -> impl Strategy<Value = NoUpdate> {
+    prop_oneof![
+        text().prop_map(|reason| NoUpdate::Count { reason }),
+        elsewhere().prop_map(NoUpdate::Elsewhere),
+        text().prop_map(|reason| NoUpdate::Erase { reason }),
+        unsent().prop_map(NoUpdate::Unsent),
     ]
 }
 
@@ -237,6 +255,7 @@ fn answer() -> BoxedStrategy<Answer> {
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
         sent_answer(),
         no_join().prop_map(Answer::Setup),
+        no_update().prop_map(Answer::Update),
     ]
     .boxed()
 }
@@ -349,6 +368,9 @@ fn gap() -> impl Strategy<Value = Duration> {
         ANSWER_WITHIN.saturating_sub(ms),
         ANSWER_WITHIN,
         ANSWER_WITHIN + ms,
+        RESTART_WITHIN.saturating_sub(ms),
+        RESTART_WITHIN,
+        RESTART_WITHIN + ms,
         PARSE_TIMEOUT,
         SCAN_TIMEOUT,
         INVOICE_WITHIN.saturating_sub(ms),
@@ -376,11 +398,14 @@ struct Ui {
     /// When a request for setup went out that no setup answer, nor any report but a halt off the
     /// seed, has followed.
     setup: Option<Time>,
+    /// When a request for the updater went out that no update answer, nor any report of another
+    /// phase, has followed.
+    update: Option<Time>,
     /// The ticket and time of the latest invoice request.
     invoice: Option<(Ticket, Time)>,
 }
 
-/// The phases each request comes from (specs 01, 02 and 03, Screens).
+/// The phases each request comes from (specs 01, 02, 03 and 04, Screens).
 fn asks_from(request: &Request, phase: &Phase) -> bool {
     match request {
         Request::Acknowledge(_) | Request::Create(_) | Request::Import(_) => {
@@ -423,7 +448,7 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
         Request::Scan => matches!(
             phase,
             Phase::Running {
-                screen: Screen::Setup { .. } | Screen::Status(_),
+                screen: Screen::Settings(_) | Screen::Setup { .. },
                 ..
             } | Phase::Setup(_)
         ),
@@ -440,8 +465,27 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
         Request::Setup => matches!(
             phase,
             Phase::Halted {
-                restart: Restart::Asked(Joining::Failed { .. } | Joining::Unanswered)
-                    | Restart::Offered,
+                restart: Restart::Idle(Wifi::Offered)
+                    | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered)
+                    | Restart::Update {
+                        update: Updating::Failed { .. } | Updating::Unanswered,
+                        wifi: Wifi::Offered,
+                    },
+                ..
+            }
+        ),
+        Request::Update => matches!(
+            phase,
+            Phase::Halted {
+                restart: Restart::Idle(_)
+                    | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered)
+                    | Restart::Update {
+                        update: Updating::Failed { .. } | Updating::Unanswered,
+                        ..
+                    },
+                ..
+            } | Phase::Running {
+                screen: Screen::Settings(_),
                 ..
             }
         ),
@@ -496,7 +540,26 @@ fn takes(answer: &Answer, model: &Model) -> bool {
         (
             Answer::Setup(_),
             Phase::Halted {
-                restart: Restart::Asked(Joining::Asking { .. }),
+                restart: Restart::Setup(Joining::Asking { .. }),
+                ..
+            },
+        )
+        | (
+            Answer::Update(_),
+            Phase::Halted {
+                restart:
+                    Restart::Update {
+                        update: Updating::Asking { .. },
+                        ..
+                    },
+                ..
+            }
+            | Phase::Running {
+                screen:
+                    Screen::Update {
+                        update: Updating::Asking { .. },
+                        ..
+                    },
                 ..
             },
         ) => true,
@@ -526,7 +589,8 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Invoiced { .. }
         | Answer::Parsed { .. }
         | Answer::Sent { .. }
-        | Answer::Setup(_) => false,
+        | Answer::Setup(_)
+        | Answer::Update(_) => false,
     }
 }
 
@@ -547,7 +611,16 @@ fn seed_takes(answer: &Answer, seed: &Seed) -> bool {
 
 /// Whether a request made at `since` has gone `ANSWER_WITHIN` unanswered by `now`.
 fn given_up(since: Time, now: Time) -> bool {
-    now.0.saturating_sub(since.0) >= ANSWER_WITHIN
+    gone(ANSWER_WITHIN, since, now)
+}
+
+/// Whether a request for the updater made at `since` has gone `RESTART_WITHIN` without a restart.
+fn restart_given_up(since: Time, now: Time) -> bool {
+    gone(RESTART_WITHIN, since, now)
+}
+
+fn gone(limit: Duration, since: Time, now: Time) -> bool {
+    now.0.saturating_sub(since.0) >= limit
 }
 
 fn waits_for_an_address(model: &Model) -> bool {
@@ -566,10 +639,16 @@ fn waits_for_an_address(model: &Model) -> bool {
             } | Screen::Pay {
                 kept: Kept::Asking { .. },
                 ..
-            } | Screen::Setup {
-                kept: Kept::Asking { .. },
-                ..
-            } | Screen::Status(Kept::Asking { .. })
+            } | Screen::Settings(Kept::Asking { .. })
+                | Screen::Setup {
+                    kept: Kept::Asking { .. },
+                    ..
+                }
+                | Screen::Status(Kept::Asking { .. })
+                | Screen::Update {
+                    kept: Kept::Asking { .. },
+                    ..
+                }
                 | Screen::Why {
                     kept: Kept::Asking { .. },
                     ..
@@ -705,22 +784,31 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
     let before = ui.model.phase.clone();
     let (model, request) = ui.model.tapped(target, ui.now);
     let ended = |since| given_up(since, ui.now);
-    let (asked, setup, invoice) = match &request {
-        None => (ui.asked, ui.setup, ui.invoice),
+    let (asked, setup, update, invoice) = match &request {
+        None => (ui.asked, ui.setup, ui.update, ui.invoice),
         Some(request) => {
             prop_assert!(asks_from(request, &before), "{request:?} from {before:?}");
             match request {
                 Request::Address => {
                     prop_assert!(ui.asked.is_none_or(ended), "asked again at {:?}", ui.now);
-                    (Some(ui.now), ui.setup, ui.invoice)
+                    (Some(ui.now), ui.setup, ui.update, ui.invoice)
                 }
                 Request::Invoice { ticket, .. } => {
                     prop_assert_eq!(*ticket, previous.tickets);
-                    (ui.asked, ui.setup, Some((*ticket, ui.now)))
+                    (ui.asked, ui.setup, ui.update, Some((*ticket, ui.now)))
                 }
                 Request::Setup => {
                     prop_assert!(ui.setup.is_none_or(ended), "setup again at {:?}", ui.now);
-                    (ui.asked, Some(ui.now), ui.invoice)
+                    (ui.asked, Some(ui.now), ui.update, ui.invoice)
+                }
+                Request::Update => {
+                    let restart_ended = |since| restart_given_up(since, ui.now);
+                    prop_assert!(
+                        ui.update.is_none_or(restart_ended),
+                        "update again at {:?}",
+                        ui.now
+                    );
+                    (ui.asked, ui.setup, Some(ui.now), ui.invoice)
                 }
                 Request::Acknowledge(_)
                 | Request::Create(_)
@@ -728,7 +816,7 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
                 | Request::Join(_)
                 | Request::ParseInvoice { .. }
                 | Request::Scan
-                | Request::Send { .. } => (ui.asked, ui.setup, ui.invoice),
+                | Request::Send { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
             }
         }
     };
@@ -764,6 +852,7 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
             touch,
             asked,
             setup,
+            update,
             invoice,
             ..ui
         },
@@ -774,6 +863,7 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
 fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     let address = matches!(answer, Answer::Address(_));
     let setup = ui.setup.filter(|_| !matches!(answer, Answer::Setup(_)));
+    let update = ui.update.filter(|_| !matches!(answer, Answer::Update(_)));
     let before = ui.model.clone();
     let takes = takes(&answer, &before.clone().ticked(ui.now));
     let waited_on = takes.then(|| answer.clone());
@@ -789,6 +879,7 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
         model,
         asked,
         setup,
+        update,
         ..ui
     })
 }
@@ -801,6 +892,13 @@ fn reported(ui: Ui, report: Report) -> Result<Ui, TestCaseError> {
                 on: Halt::Other,
                 ..
             }
+        )
+    });
+    let update = ui.update.filter(|_| {
+        matches!(
+            (&ui.model.phase, &report),
+            (Phase::Halted { .. }, Report::Halted { .. })
+                | (Phase::Running { .. }, Report::Running(_))
         )
     });
     let before = ui.model.clone();
@@ -819,6 +917,7 @@ fn reported(ui: Ui, report: Report) -> Result<Ui, TestCaseError> {
         model,
         asked,
         setup,
+        update,
         ..ui
     })
 }
@@ -859,11 +958,31 @@ fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
     let asking = matches!(
         model.phase,
         Phase::Halted {
-            restart: Restart::Asked(Joining::Asking { .. }),
+            restart: Restart::Setup(Joining::Asking { .. }),
             ..
         }
     );
     prop_assert_eq!(asking, waiting(ui.setup));
+    let updating = matches!(
+        model.phase,
+        Phase::Halted {
+            restart: Restart::Update {
+                update: Updating::Asking { .. },
+                ..
+            },
+            ..
+        } | Phase::Running {
+            screen: Screen::Update {
+                update: Updating::Asking { .. },
+                ..
+            },
+            ..
+        }
+    );
+    let restarting = ui
+        .update
+        .is_some_and(|since| !restart_given_up(since, ui.now));
+    prop_assert_eq!(updating, restarting);
     if let Phase::Setup(_) = model.phase {
         // Spec 02, When setup opens: setup opened by the boot has no Back.
         let back = model.clone().tapped(Button::Back, ui.now);
@@ -917,6 +1036,7 @@ fn first(report: Report) -> Ui {
         now: BOOT,
         asked: None,
         setup: None,
+        update: None,
         invoice: None,
     }
 }

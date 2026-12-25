@@ -2,8 +2,8 @@
 
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
-use crate::model::{Model, Phase, Restart, Screen};
-use crate::setup::{Joining, Opened};
+use crate::model::{Model, Phase, Screen, Wifi};
+use crate::setup::Opened;
 use crate::style::{ACCENT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -48,10 +48,14 @@ pub enum Button {
     ScanAgain,
     /// Opens the camera scan screen to send a Lightning payment.
     Send,
+    /// Opens the settings screen.
+    Settings,
     /// Retries a retryable definitive send failure.
     TryAgain,
     TwelveWords,
     TwentyFourWords,
+    /// Restarts into the updater (spec 04).
+    Update,
     /// Opens setup.
     Wifi,
     /// Acknowledges the shown seed's backup and restarts (spec 03).
@@ -75,7 +79,7 @@ pub enum Bar {
     Two(Shown, Shown),
 }
 
-const HEIGHT: u32 = 48;
+pub(crate) const HEIGHT: u32 = 48;
 /// Where a lone button is drawn and a tap on it lands.
 pub const AREA: Rectangle = Rectangle::new(
     Point::new(MARGIN, BOTTOM - HEIGHT.cast_signed()),
@@ -117,12 +121,11 @@ pub const ABOVE: i32 = AREA.top_left.y - MARGIN;
 impl Bar {
     pub(crate) fn on(model: &Model) -> Self {
         match &model.phase {
-            Phase::Halted {
-                restart: Restart::Asked(Joining::Asking { .. }) | Restart::Withheld,
-                ..
-            }
-            | Phase::Starting { .. } => Self::Empty,
-            Phase::Halted { .. } => Self::one(Button::Wifi),
+            Phase::Halted { restart, .. } if restart.asking() => Self::Empty,
+            Phase::Halted { restart, .. } => match restart.wifi() {
+                Wifi::Offered => Self::two(Button::Wifi, Button::Update),
+                Wifi::Withheld => Self::one(Button::Update),
+            },
             Phase::Running {
                 screen: Screen::Amount { amount, .. },
                 ..
@@ -140,7 +143,7 @@ impl Bar {
                 ..
             } => Self::one(Button::Code),
             Phase::Running {
-                screen: Screen::Invoice { .. } | Screen::Receive { .. },
+                screen: Screen::Invoice { .. } | Screen::Receive { .. } | Screen::Settings(_),
                 ..
             } => Self::one(Button::Back),
             Phase::Running {
@@ -153,10 +156,21 @@ impl Bar {
             } => setup.bar(Opened::Hand),
             Phase::Setup(setup) => setup.bar(Opened::Boot),
             Phase::Seed(seed) => seed.bar(),
+            Phase::Starting { .. } => Self::Empty,
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
-            } => Self::three(Button::Wifi, Button::Receive, Button::Send),
+            } => Self::three(Button::Settings, Button::Receive, Button::Send),
+            Phase::Running {
+                screen: Screen::Update { update, .. },
+                ..
+            } => {
+                if update.asking() {
+                    Self::Empty
+                } else {
+                    Self::one(Button::Back)
+                }
+            }
         }
     }
 
@@ -207,7 +221,7 @@ impl Bar {
 
 impl Button {
     /// Its outline, inside `area`, and its label, in `color`.
-    fn draw(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
+    pub(crate) fn draw(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
         let outline = PrimitiveStyleBuilder::new()
             .stroke_color(color)
             .stroke_width(2)
@@ -249,9 +263,11 @@ impl Button {
             Self::Scan => "Scan",
             Self::ScanAgain => "Scan again",
             Self::Send => "Send",
+            Self::Settings => "Settings",
             Self::TryAgain => "Try again",
             Self::TwelveWords => "12 words",
             Self::TwentyFourWords => "24 words",
+            Self::Update => "Update",
             Self::Wifi => "Wi-Fi",
             Self::Written => "Written down",
         }
@@ -270,7 +286,8 @@ mod tests {
             .into_iter()
             .map(|sample| (sample.name, Bar::on(&sample.model)))
             .collect();
-        let status = Bar::three(Button::Wifi, Button::Receive, Button::Send);
+        let status = Bar::three(Button::Settings, Button::Receive, Button::Send);
+        let halted = Bar::two(Button::Wifi, Button::Update);
         let back = Bar::one(Button::Back);
         let amount = Bar::three(Button::Back, Button::Address, Button::Invoice);
         let empty = Bar::Three(
@@ -295,11 +312,15 @@ mod tests {
                 ("status-held", status),
                 ("status-never-synced", status),
                 ("status-supply", status),
-                ("status-halted", Bar::one(Button::Wifi)),
+                ("status-halted", halted),
                 ("receive", back),
                 ("receive-failed", back),
                 ("receive-asking", back),
                 ("receive-unanswered", back),
+                ("settings", back),
+                ("update-restarting", Bar::Empty),
+                ("update-not-done", back),
+                ("update-unanswered", back),
                 ("amount-empty", empty),
                 ("amount-typed", amount),
                 ("amount-full", amount),
@@ -355,6 +376,8 @@ mod tests {
                     Bar::three(Button::Back, Button::More, Button::Scan)
                 ),
                 ("status-halted-restarting", Bar::Empty),
+                ("status-halted-updating", Bar::Empty),
+                ("status-halted-not-updated", halted),
                 ("seed-start", Bar::two(Button::Create, Button::Restore)),
                 (
                     "seed-create-count",
@@ -381,7 +404,7 @@ mod tests {
                 ("seed-not-stored", back),
                 ("seed-backup", Bar::one(Button::Written)),
                 ("seed-backup-more", Bar::two(Button::More, Button::Written)),
-                ("seed-halted", Bar::Empty),
+                ("seed-halted", Bar::one(Button::Update)),
             ]
         );
     }

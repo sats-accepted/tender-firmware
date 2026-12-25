@@ -9,7 +9,7 @@ use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use emlit_ui::{
     Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan, NoSend, NoStore,
-    Request, chain,
+    NoUpdate, Request, chain,
 };
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
@@ -87,6 +87,7 @@ pub fn wait(
                 ticket,
             },
             Request::Setup => Answer::Setup(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
+            Request::Update => Answer::Update(NoUpdate::Elsewhere(Elsewhere::SeedSetup)),
         };
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");
