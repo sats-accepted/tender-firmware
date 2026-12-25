@@ -1,0 +1,173 @@
+//! Spec 04, The partition table and The update: the node's slot and `otadata`, each held by at
+//! most one value at a time.
+
+use core::ops::Range;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use esp_idf_svc::handle::RawHandle;
+use esp_idf_svc::partition::{
+    EspAppPartitionSubtype, EspDataPartitionSubtype, EspPartition, EspPartitionType,
+};
+use esp_idf_svc::sys::esp_partition_t;
+
+/// A partition could not be had.
+#[derive(Debug, thiserror::Error)]
+pub enum Unfound {
+    #[error("ESP-IDF finds no {0} in the partition table")]
+    Absent(&'static str),
+    #[error("{0} is already held")]
+    Held(&'static str),
+}
+
+/// Whether a `Partition` for the node's slot is alive.
+static SLOT: AtomicBool = AtomicBool::new(false);
+/// Whether a `Partition` for `otadata` is alive.
+static OTADATA: AtomicBool = AtomicBool::new(false);
+
+/// A failed access to a partition's flash, `length` bytes at `at` within it.
+#[derive(Debug, thiserror::Error)]
+pub enum Flash {
+    #[error("erasing {length} B of {partition} at {at:#x}")]
+    Erase {
+        partition: &'static str,
+        at: usize,
+        length: usize,
+        #[source]
+        source: esp_idf_svc::sys::EspError,
+    },
+    #[error("reading {length} B of {partition} at {at:#x}")]
+    Read {
+        partition: &'static str,
+        at: usize,
+        length: usize,
+        #[source]
+        source: esp_idf_svc::sys::EspError,
+    },
+    #[error("writing {length} B of {partition} at {at:#x}")]
+    Write {
+        partition: &'static str,
+        at: usize,
+        length: usize,
+        #[source]
+        source: esp_idf_svc::sys::EspError,
+    },
+}
+
+/// A claim on a partition's flag, cleared on drop.
+struct Hold(&'static AtomicBool);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// A partition of the table, named for errors.
+pub struct Partition {
+    name: &'static str,
+    flash: EspPartition,
+    // Must stay after `flash`: fields drop in order, and the flag must outlive the handle.
+    _hold: Hold,
+}
+
+impl Partition {
+    /// The node's slot, `ota_0`.
+    pub fn slot() -> Result<Self, Unfound> {
+        Self::find(
+            "the node's slot",
+            EspPartitionType::App(EspAppPartitionSubtype::Ota(0)),
+            &SLOT,
+        )
+    }
+
+    fn find(
+        name: &'static str,
+        kind: EspPartitionType,
+        held: &'static AtomicBool,
+    ) -> Result<Self, Unfound> {
+        if held.swap(true, Ordering::Acquire) {
+            return Err(Unfound::Held(name));
+        }
+        let claim = Hold(held);
+        #[expect(unsafe_code, reason = "esp-idf-svc's wrapper is itself unsafe")]
+        // SAFETY: `held` admits one `Partition` per kind until it drops, so no two
+        // `EspPartition`s for one partition are alive at once, as the wrapper requires.
+        let found = unsafe { EspPartition::find_first(kind) };
+        // esp-idf-svc 0.53.0 never returns Err here (src/partition.rs:310-321).
+        let partition = found.ok().flatten().map(|flash| Self {
+            name,
+            flash,
+            _hold: claim,
+        });
+        partition.ok_or(Unfound::Absent(name))
+    }
+
+    /// Its offset in flash, in bytes.
+    pub fn address(&self) -> usize {
+        self.flash.address()
+    }
+
+    /// ESP-IDF's entry for it, in the partition table loaded while the app runs.
+    pub fn handle(&self) -> *const esp_partition_t {
+        self.flash.handle()
+    }
+
+    /// In bytes.
+    pub fn size(&self) -> usize {
+        self.flash.size()
+    }
+
+    pub fn erase(&mut self, range: Range<usize>) -> Result<(), Flash> {
+        let erased = self.flash.erase(range.start, range.len());
+        erased.map_err(|source| Flash::Erase {
+            partition: self.name,
+            at: range.start,
+            length: range.len(),
+            source,
+        })
+    }
+
+    pub fn read(&mut self, at: usize, into: &mut [u8]) -> Result<(), Flash> {
+        let length = into.len();
+        self.flash.read(at, into).map_err(|source| Flash::Read {
+            partition: self.name,
+            at,
+            length,
+            source,
+        })
+    }
+
+    pub fn write(&mut self, at: usize, bytes: &[u8]) -> Result<(), Flash> {
+        self.flash.write(at, bytes).map_err(|source| Flash::Write {
+            partition: self.name,
+            at,
+            length: bytes.len(),
+            source,
+        })
+    }
+}
+
+/// The bootloader's selection, whose erasure has it boot the updater.
+pub struct Otadata(Partition);
+
+impl Otadata {
+    pub fn find() -> Result<Self, Unfound> {
+        Partition::find(
+            "otadata",
+            EspPartitionType::Data(EspDataPartitionSubtype::Ota),
+            &OTADATA,
+        )
+        .map(Self)
+    }
+
+    /// Erases it, unless every byte of it reads erased.
+    pub fn erase(&mut self) -> Result<(), Flash> {
+        let size = self.0.size();
+        let mut bytes = vec![0; size];
+        self.0.read(0, &mut bytes)?;
+        if bytes.iter().all(|&byte| byte == 0xFF) {
+            return Ok(());
+        }
+        self.0.erase(0..size)
+    }
+}

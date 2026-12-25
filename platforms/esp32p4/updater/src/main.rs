@@ -14,6 +14,7 @@ use emlit_board::card::{self, Card};
 use emlit_board::display::{self, Panel};
 use emlit_board::floor;
 use emlit_board::nvs::NAMESPACE;
+use emlit_board::partition;
 use emlit_board::touch::{self, Controller};
 use emlit_ui::{
     CONFIRM_WITHIN, Choice, Confirm, Found, Frames, Read, Touch, Updater, chain, draw_updater,
@@ -47,7 +48,7 @@ enum Error {
     #[error("starting the node")]
     Start(#[source] slot::Error),
     #[error(transparent)]
-    Unfound(#[from] slot::Unfound),
+    Unfound(#[from] partition::Unfound),
 }
 
 /// Nothing to install, or nothing that can be.

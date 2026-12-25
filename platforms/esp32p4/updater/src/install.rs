@@ -3,11 +3,12 @@
 use std::time::Instant;
 
 use emlit_board::dma;
+use emlit_board::partition::{self, Flash, Otadata};
 use emlit_ui::{Installing, Stage};
 use emlit_update::{HEADER, Miswritten, Refused, SECTOR, Signed, Version, erased, keep, rechecked};
 
 use crate::sha256::{self, Sha256};
-use crate::slot::{self, Flash, Otadata, Slot};
+use crate::slot::Slot;
 use crate::update::{self, CHUNK, CardRead, Chunks, Update};
 
 /// Erased at a time.
@@ -28,7 +29,7 @@ pub enum Error {
     #[error("opening the update on the card again")]
     Reopen(#[source] update::Error),
     #[error(transparent)]
-    Unfound(#[from] slot::Unfound),
+    Unfound(#[from] partition::Unfound),
 }
 
 /// The image of `image` bytes, signed as `signed`, to put in `slot` from the mounted card.

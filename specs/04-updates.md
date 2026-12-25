@@ -538,9 +538,12 @@ point a reset can come at:
   read, write and erase of any partition. Checked 2026-12-07: esp-idf-svc
   0.53.0 `src/ota.rs:541-561`, `src/partition.rs:299-553`. Every way to make
   an `EspPartition`, `find_first` included, is an unsafe fn, as two for one
-  partition must not be alive at once, so the updater's lookup of a
-  partition is an unsafe block. Checked 2026-12-13: esp-idf-svc 0.53.0
-  `src/partition.rs:196`, `:255`, `:270`, `:286`, `:310`.
+  partition must not be alive at once, so the lookup of a partition is an
+  unsafe block, behind a flag per partition that refuses a second holder.
+  Checked 2026-12-13: esp-idf-svc 0.53.0 `src/partition.rs:196`, `:255`,
+  `:270`, `:286`, `:310`. `find_first` returns `Ok(None)` or `Ok(Some)`,
+  never `Err`. Checked 2026-12-20: esp-idf-svc 0.53.0
+  `src/partition.rs:310-321`.
 - espflash 4.4.0 writes the bootloader at `0x2000` on the P4, the table at
   `--partition-table-offset` or else the lowest partition's offset less
   `0x1000`, and the app into `--target-app-partition`, else the partition
