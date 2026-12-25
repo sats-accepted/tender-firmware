@@ -8,11 +8,11 @@ screen. The board includes a MIPI-CSI connector wired to an OV5647 sensor and
 shares `I2C0` with the FT6336 touch controller.
 
 The camera runs only while the scan screen is open. Keeping the pipeline alive
-for the whole boot would hold roughly 2.45 MB of PSRAM, 24 to 28 KB of
+for the whole boot would hold roughly 2.6 MB of PSRAM, 24 to 28 KB of
 internal DRAM, and the MIPI D-PHY LDO continuously for a screen most boots
 never open.
 
-**Rejected: permanent camera initialization.** Holds ~2.45 MB PSRAM, 24 to
+**Rejected: permanent camera initialization.** Holds ~2.6 MB PSRAM, 24 to
 28 KB internal DRAM, and continuous LDO power even when no scan is active. A
 transient RAII session keeps steady-state camera RAM at zero.
 
@@ -70,7 +70,7 @@ inversion on `i2c_master`'s binary semaphore against priority-5 UI touch reads
 - **PSRAM stack flash rule:** Because its stack lives in PSRAM, the camera
   thread must call no NVS or SPI-flash API (spec 00, Constraints). Its driver
   boundary is limited to `i2c_master`, `esp_cam_sensor`, `esp_cam_ctlr`,
-  `esp_isp`, `esp_ldo`, and `quirc` (Open Questions).
+  `esp_isp`, `esp_ldo`, and `quirc` (Evidence).
 - **Single-owner panel and non-blocking reap:** The UI thread retains
   exclusive ownership of the panel and touch controller. Leaving
   `PayScreen::Camera` sets the stop flag and moves the `CameraHandle` into a
@@ -100,7 +100,11 @@ BOLT 11 and BIP 321 parsing (Tender).
 
 Shares: `I2C0` on GPIO 7 (SDA) and GPIO 8 (SCL) with the FT6336 touch
 controller (`0x38`) through `driver/i2c_master.h` with a 100 ms transaction
-timeout. ESP-IDF serializes transactions on the bus handle internally.
+timeout. `emlit_board::i2c::BusInner::io_lock` serializes `sccb_new_i2c_io` and
+`esp_sccb_del_i2c_io` (via `Bus::with_bus_idle`) against FT6336 touch transfers
+because `i2c_master_bus_rm_device` checks bus status before taking
+`bus_lock_mux` (Evidence). SCCB register transfers rely on ESP-IDF's internal
+`bus_lock_mux` with `CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT=100`.
 
 Assumes: an OV5647 MIPI-CSI camera module, internal LDO channel 3 at 2,500 mV
 supplying `VDD_MIPI_DPHY`, and no concurrent SPI-flash call from the camera
@@ -134,6 +138,11 @@ separate crate and links no camera components.
 - **Sensor missing or init failure:** Returns a structured `CameraError` and
   moves the UI to `CameraFailed` (`"Can't scan"`) with `Back` and `Scan again`
   (spec 01).
+- **Frame timeout (`FRAME_TIMEOUT = 1 s`):** If a frame does not arrive within
+  1 s, the capture loop keeps the CSI receive transaction in flight and never
+  requeues `frame_buf` until `FRAME_COUNT` advances, preventing DMA from
+  overwriting memory the CPU is reading. A stalled sensor retries until the
+  60 s scan timeout.
 - **Scan timeout (60 s):** Stops the camera thread non-blockingly and moves to
   `CameraFailed` (`"No QR code found"`).
 - **Oversized or non-UTF-8 QR:** Tears down the session and moves to
@@ -144,8 +153,8 @@ separate crate and links no camera components.
 ## Constraints
 
 - Steady-state RAM when not scanning: 0 B.
-- Estimated transient RAM while scanning (Open Questions): ~2.45 MB PSRAM (1.02 MB DMA buffer, 1.02 MB CSI backup buffer,
-  ~0.27 MB `quirc` 512x512 state, 0.08 MB preview slot, 0.06 MB thread stack)
+- Estimated transient RAM while scanning (Open Questions): ~2.6 MB PSRAM (1.02 MB DMA buffer, 1.02 MB CSI backup buffer,
+  ~0.27 MB `quirc` 512x512 state, 0.25 MB three preview buffers (slot, staging, worker), 0.06 MB thread stack)
   and ~24 to 28 KB internal DRAM (`quirc` struct ~12 KB, flood-fill ~5.5 KB,
   CSI, ISP, and LDO handles ~6 to 10 KB).
 - Camera thread stack: 64 KiB in PSRAM, zero SPI-flash calls. `just frames`
@@ -159,7 +168,8 @@ separate crate and links no camera components.
   - `espressif/quirc` `1.2.*` (ISC)
 - Required `sdkconfig.defaults` entries: `CONFIG_CAMERA_OV5647=y`,
   `CONFIG_CAMERA_OV5647_MIPI_RAW8_800X640_50FPS=y`,
-  `CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X640_50FPS=y`.
+  `CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X640_50FPS=y`,
+  `CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT=100`.
 
 ## Evidence
 
@@ -211,6 +221,25 @@ separate crate and links no camera components.
   `1.2.0~1` (pin `1.2.*`, ISC) from `espressif/idf-extra-components` commit
   `1d9be763` (`idf_component.yml`, `LICENSE`, `quirc/LICENSE`). Checked
   2026-12-25: ESP Component Registry archives.
+- Flash-call audit: zero SPI-flash, NVS, partition, mmap, or
+  flash-cache-suspend calls exist on any runtime camera init, capture, AE,
+  decode, or teardown path across `components/esp_driver_i2c/{i2c_master.c,i2c_common.c}`,
+  `components/esp_driver_cam/{esp_cam_ctlr.c,csi/src/esp_cam_ctlr_csi.c}`,
+  `components/esp_driver_isp/src/`, `components/esp_hw_support/ldo/esp_ldo_regulator.c`,
+  `espressif/esp_sccb_intf` `1.1.0` (`src/sccb.c`, `sccb_i2c/src/sccb_i2c.c`),
+  `espressif/esp_cam_sensor` `2.7.0` (`src/esp_cam_sensor.c`, `sensors/ov5647/ov5647.c`),
+  and `espressif/quirc` `1.2.0~1` (`CMakeLists.txt:1-5`, compiling only
+  `quirc/lib/{decode.c,identify.c,quirc.c,version_db.c}`).
+  `esp_cache_msync` only invalidates or writes back the DMA buffer range
+  (`components/esp_mm/esp_cache_msync.c:95-158`). Checked 2026-12-25:
+  ESP-IDF v5.5.6 and managed component sources.
+- `i2c_master_bus_rm_device` checks `status > I2C_STATUS_START` before
+  acquiring `bus_lock_mux` (`components/esp_driver_i2c/i2c_master.c:1218,1222`),
+  and `s_sccb_i2c_destroy` returns early without freeing `io_i2c` if removal
+  fails (`espressif/esp_sccb_intf` `1.1.0` `sccb_i2c/src/sccb_i2c.c:193-201`).
+  `CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT` defaults to 500 ms
+  (`espressif/esp_sccb_intf` `1.1.0` `Kconfig:5-6`). Checked 2026-12-25:
+  ESP-IDF v5.5.6 and managed component sources.
 
 ## Open Questions
 
@@ -221,7 +250,3 @@ separate crate and links no camera components.
   PSRAM peak, camera thread `uxTaskGetStackHighWaterMark`, Wi-Fi coexistence
   across repeated scan open/close cycles, and lens decode times on the running
   node image. Settled by board measurement.
-- **Flash-call audit of camera drivers:** whether `esp_sccb_intf`,
-  `esp_cam_sensor`, `esp_cam_ctlr`, `esp_isp`, `esp_ldo`, and `quirc` call any
-  SPI-flash API while running on a PSRAM stack (Behavior, Constraints).
-  Settled by auditing their sources.

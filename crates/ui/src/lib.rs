@@ -1,11 +1,12 @@
-//! Specs 01, 02, 03, 04 and 05: the user interface's pure core. A view model and the screens drawn
-//! from it into a 320x480 RGB565 frame, the same on the host and on the device.
+//! Specs 01, 02, 03, 04, 05 and 06: the user interface's pure core. A view model and the screens
+//! drawn from it into a 320x480 RGB565 frame, the same on the host and on the device.
 
 mod address;
 mod amount;
 mod amount_entry;
 mod boundary;
 mod button;
+mod camera;
 mod causes;
 pub mod dump;
 mod fake;
@@ -40,6 +41,10 @@ pub use boundary::{
     Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
+pub use camera::{
+    DecodedPayload, PREVIEW_PIXELS, PREVIEW_TOP, ROI_SIZE, classify_qr_payload, copy_center_roi_y,
+    downscale_preview_y,
+};
 pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};

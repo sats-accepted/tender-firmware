@@ -92,6 +92,7 @@ fn main() -> Result<(), Error> {
                     let Err(error) = ui::run_observed(
                         panel,
                         controller,
+                        None,
                         &ui,
                         Network::Mutinynet,
                         trial::pass,

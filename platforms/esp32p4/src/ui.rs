@@ -1,4 +1,4 @@
-//! Spec 01, Rendering: the UI loop and its boundary with whatever backs it.
+//! Specs 01 and 06, Rendering: the UI loop and its boundary with whatever backs it.
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -7,14 +7,17 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_board::display::{self, Panel};
+use emlit_board::i2c::Bus;
 use emlit_board::touch::Controller;
 use emlit_ui::{
-    Answer, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
-    NoSend, NoStore, ROOM, Region, Report, Request, Time, Unsent, draw,
+    Answer, Frame, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
+    NoSend, NoStore, PayScreen, Phase, ROOM, Region, Report, Request, Screen, Time, Unsent, draw,
+    draw_roi_guide,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
 
+use crate::camera::{self, CameraHandle};
 #[cfg(feature = "remote")]
 use crate::remote::{Desk, Hands};
 
@@ -22,6 +25,8 @@ use crate::remote::{Desk, Hands};
 pub const STACK: usize = 16 * 1024;
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
+/// Caps viewfinder panel blits at 4 fps to avoid interfering with C6 Wi-Fi (spec 06, Behavior).
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The report the UI has not read yet, each replacing the last.
 #[derive(Default)]
@@ -223,11 +228,162 @@ pub struct Redraw {
 pub fn run(
     panel: Panel,
     controller: Option<Controller>,
+    bus: Option<Bus>,
     ui: &Ui,
     network: Network,
     first_shown: impl FnOnce(),
 ) -> Result<Infallible, display::Error> {
-    run_observed(panel, controller, ui, network, first_shown, |_| {})
+    run_observed(panel, controller, bus, ui, network, first_shown, |_| {})
+}
+
+const fn is_camera_open(model: &Model) -> bool {
+    matches!(
+        model.phase,
+        Phase::Running {
+            screen: Screen::Pay {
+                pay: PayScreen::Camera { .. },
+                ..
+            },
+            ..
+        }
+    )
+}
+
+#[inline(never)]
+fn send_request(ui: &Ui, model: Model, request: Option<Request>, now: Time) -> Model {
+    match request {
+        None => model,
+        Some(request) => match ui.requests.try_send(request) {
+            Ok(()) => model,
+            Err(error) => {
+                let unsent = unsent(&error);
+                let (TrySendError::Disconnected(request) | TrySendError::Full(request)) = error;
+                model.answered(unanswerable(&request, unsent), now)
+            }
+        },
+    }
+}
+
+#[inline(never)]
+fn apply_answers(ui: &Ui, model: &mut Option<Model>, now: Time) {
+    if let Some(current) = model.take() {
+        *model = Some(
+            ui.answers
+                .try_iter()
+                .fold(current, |acc, answer| acc.answered(answer, now)),
+        );
+    }
+}
+
+#[cfg(not(feature = "remote"))]
+#[inline(never)]
+fn step_finger(ui: &Ui, finger: &mut Finger, model: &mut Option<Model>, now: Time) {
+    if let Some(current) = model.take() {
+        let (next, request) = finger.read(current, now);
+        *model = Some(send_request(ui, next, request, now));
+    }
+}
+
+#[cfg(feature = "remote")]
+#[inline(never)]
+fn step_hands(ui: &Ui, hands: &mut Hands<'_>, model: &mut Option<Model>, now: Time) {
+    if let Some(current) = model.take() {
+        let (next, request) = hands.read(current, now);
+        *model = Some(send_request(ui, next, request, now));
+    }
+}
+
+#[inline(never)]
+fn sync_camera(ui: &Ui, camera: &mut CameraState, model: &mut Option<Model>, now: Time) {
+    if let Some(current) = model.take() {
+        let (next, request) = camera.sync(current, now);
+        *model = Some(send_request(ui, next, request, now));
+    }
+}
+
+struct CameraState {
+    active: Option<CameraHandle>,
+    bus: Option<Bus>,
+    last_preview_draw: Option<Instant>,
+    reaping: Option<CameraHandle>,
+    shown_preview_seq: u32,
+}
+
+impl CameraState {
+    const fn new(bus: Option<Bus>) -> Self {
+        Self {
+            active: None,
+            bus,
+            last_preview_draw: None,
+            reaping: None,
+            shown_preview_seq: 0,
+        }
+    }
+
+    fn begin_reap(&mut self) {
+        if let Some(handle) = self.active.take() {
+            handle.signal_stop();
+            self.reaping = Some(handle);
+            self.shown_preview_seq = 0;
+            self.last_preview_draw = None;
+        }
+    }
+
+    #[inline(never)]
+    fn sync(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
+        if self.reaping.as_ref().is_some_and(CameraHandle::is_finished) {
+            self.reaping = None;
+        }
+        if !is_camera_open(&model) {
+            self.begin_reap();
+            return (model, None);
+        }
+        if self.active.is_none()
+            && self.reaping.is_none()
+            && let Some(bus) = self.bus.clone()
+        {
+            match CameraHandle::spawn(bus) {
+                Ok(handle) => self.active = Some(handle),
+                Err(error) => return (model.camera_failed(error), None),
+            }
+        }
+        match self.active.as_ref().and_then(CameraHandle::try_event) {
+            Some(camera::Event::Decoded(raw)) => {
+                self.begin_reap();
+                model.scanned(raw, now)
+            }
+            Some(camera::Event::Failed(error)) => {
+                self.begin_reap();
+                (model.camera_failed(error), None)
+            }
+            None => (model, None),
+        }
+    }
+
+    fn preview_due(&self) -> bool {
+        let Some(handle) = &self.active else {
+            return false;
+        };
+        let seq = handle.preview_seq();
+        seq != 0
+            && seq != self.shown_preview_seq
+            && self
+                .last_preview_draw
+                .is_none_or(|drawn| drawn.elapsed() >= PREVIEW_INTERVAL)
+    }
+
+    #[inline(never)]
+    fn overlay_preview(&mut self, frame: &mut Frame) {
+        let Some(handle) = &mut self.active else {
+            return;
+        };
+        let seq = handle.blit_preview(frame);
+        if seq != 0 {
+            draw_roi_guide(frame);
+            self.shown_preview_seq = seq;
+            self.last_preview_draw = Some(Instant::now());
+        }
+    }
 }
 
 // Kept out of `run_observed` so `Report` does not sit on its frame (`just frames`).
@@ -245,6 +401,7 @@ fn take_report(ui: &Ui, network: Network, model: Option<Model>, now: Time) -> Op
 pub fn run_observed(
     mut panel: Panel,
     controller: Option<Controller>,
+    bus: Option<Bus>,
     ui: &Ui,
     network: Network,
     first_shown: impl FnOnce(),
@@ -258,6 +415,8 @@ pub fn run_observed(
     });
     #[cfg(feature = "remote")]
     let mut hands = Hands::new(controller, ui.desk.as_ref());
+    // Declared after `finger`/`hands` so an early panel error stops the camera before touch drops.
+    let mut camera = Box::new(CameraState::new(bus));
     let mut first_shown = Some(first_shown);
     let mut frames = Frames::default();
     let mut model: Option<Model> = None;
@@ -265,40 +424,36 @@ pub fn run_observed(
     loop {
         std::thread::sleep(POLL);
         let now = now();
-        let Some(current) = take_report(ui, network, model.take(), now) else {
+        model = take_report(ui, network, model.take(), now);
+        if model.is_none() {
             #[cfg(feature = "remote")]
             hands.unshown();
             continue;
-        };
-        let current = ui
-            .answers
-            .try_iter()
-            .fold(current, |model, answer| model.answered(answer, now));
+        }
+        apply_answers(ui, &mut model, now);
         #[cfg(not(feature = "remote"))]
-        let (current, request) = match &mut finger {
-            None => (current, None),
-            Some(finger) => finger.read(current, now),
-        };
+        if let Some(finger) = &mut finger {
+            step_finger(ui, finger, &mut model, now);
+        }
         #[cfg(feature = "remote")]
-        let (current, request) = hands.read(current, now);
-        let current = match request {
-            None => current,
-            Some(request) => match ui.requests.try_send(request) {
-                Ok(()) => current,
-                Err(error) => {
-                    let unsent = unsent(&error);
-                    let (TrySendError::Disconnected(request) | TrySendError::Full(request)) = error;
-                    current.answered(unanswerable(&request, unsent), now)
-                }
-            },
+        step_hands(ui, &mut hands, &mut model, now);
+        if let Some(current) = model.take() {
+            model = Some(current.ticked(now));
+        }
+        sync_camera(ui, &mut camera, &mut model, now);
+        let Some(current) = &model else {
+            continue;
         };
-        let current = current.ticked(now);
-        if !shown
+        let model_changed = !shown
             .as_ref()
-            .is_some_and(|shown| shown.same_shown(&current))
-        {
+            .is_some_and(|shown| shown.same_shown(current));
+        let preview_due = is_camera_open(current) && camera.preview_due();
+        if model_changed || preview_due {
             let draw_start = Instant::now();
-            draw(&current, frames.drawn());
+            draw(current, frames.drawn());
+            if is_camera_open(current) {
+                camera.overlay_preview(frames.drawn());
+            }
             let drawn = draw_start.elapsed();
             let diff_start = Instant::now();
             let update = frames.update();
@@ -328,6 +483,5 @@ pub fn run_observed(
         if let Some(shown) = &shown {
             hands.passed(shown, frames.sent());
         }
-        model = Some(current);
     }
 }

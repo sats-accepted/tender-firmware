@@ -524,13 +524,14 @@ fn start_ui(
     first_shown: SyncSender<()>,
 ) -> Taps {
     let pins = emlit_board::Pins::from(pins);
-    let (panel, controller) = match emlit_board::devices(spi, i2c, pins.display, pins.touch) {
-        Ok(devices) => devices,
-        Err(error) => {
-            log::warn!("no screen: {}", chain(&error));
-            return Taps::Unread;
-        }
-    };
+    let (panel, controller, bus) =
+        match emlit_board::devices_with_bus(spi, i2c, pins.display, pins.touch) {
+            Ok(devices) => devices,
+            Err(error) => {
+                log::warn!("no screen: {}", chain(&error));
+                return Taps::Unread;
+            }
+        };
     let taps = if controller.is_some() {
         Taps::Read
     } else {
@@ -549,6 +550,7 @@ fn start_ui(
             let Err(error) = ui::run_observed(
                 panel,
                 controller,
+                bus,
                 &ui,
                 node::SCREEN_NETWORK,
                 first_shown,

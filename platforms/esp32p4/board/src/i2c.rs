@@ -1,7 +1,7 @@
 //! Spec 01, Boundaries: I2C0 master bus on GPIO 7 and 8 through ESP-IDF's `driver/i2c_master.h`.
 
 use core::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use embedded_hal::i2c::{ErrorKind, ErrorType, I2c, Operation, SevenBitAddress};
 use esp_idf_svc::hal::gpio::{Gpio7, Gpio8};
@@ -61,6 +61,8 @@ impl embedded_hal::i2c::Error for Error {
 
 struct BusInner {
     handle: i2c_master_bus_handle_t,
+    /// Serializes `Device` I/O and removal against `Bus::with_bus_idle` (`i2c_master.c:1218`).
+    io_lock: Mutex<()>,
 }
 
 // SAFETY: bus_lock_mux is a binary semaphore with no owning thread (i2c_master.c:1099).
@@ -117,8 +119,21 @@ impl Bus {
         let status = unsafe { i2c_new_master_bus(&raw const config, &raw mut handle) };
         esp!(status)?;
         Ok(Self {
-            inner: Arc::new(BusInner { handle }),
+            inner: Arc::new(BusInner {
+                handle,
+                io_lock: Mutex::new(()),
+            }),
         })
+    }
+
+    /// Runs `f` with the raw bus handle while no [`Device`] transfer or removal is in flight.
+    pub fn with_bus_idle<R>(&self, f: impl FnOnce(i2c_master_bus_handle_t) -> R) -> R {
+        let _guard = self
+            .inner
+            .io_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        f(self.inner.handle)
     }
 
     pub fn add_device(
@@ -127,6 +142,11 @@ impl Bus {
         scl_speed_hz: u32,
         timeout_ms: i32,
     ) -> Result<Device, EspError> {
+        let _guard = self
+            .inner
+            .io_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let config = i2c_device_config_t {
             dev_addr_length: i2c_addr_bit_len_t_I2C_ADDR_BIT_LEN_7,
             device_address: u16::from(address),
@@ -143,7 +163,7 @@ impl Bus {
         esp!(status)?;
         Ok(Device {
             address,
-            _bus: Arc::clone(&self.inner),
+            bus: Arc::clone(&self.inner),
             handle,
             timeout_ms,
         })
@@ -152,7 +172,7 @@ impl Bus {
 
 pub struct Device {
     address: u8,
-    _bus: Arc<BusInner>,
+    bus: Arc<BusInner>,
     handle: i2c_master_dev_handle_t,
     timeout_ms: i32,
 }
@@ -163,7 +183,12 @@ unsafe impl Send for Device {}
 
 impl Drop for Device {
     fn drop(&mut self) {
-        // SAFETY: self.handle belongs to _bus, which Rust drops only after Drop::drop returns.
+        let _guard = self
+            .bus
+            .io_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: self.handle belongs to bus, which Rust drops only after Drop::drop returns.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         let status = unsafe { i2c_master_bus_rm_device(self.handle) };
         if let Err(error) = esp!(status) {
@@ -174,6 +199,11 @@ impl Drop for Device {
 
 impl Device {
     fn write_bytes(&self, bytes: &[u8]) -> Result<(), Error> {
+        let _guard = self
+            .bus
+            .io_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `self.handle` is live and `bytes` is readable for `bytes.len()`.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         let status = unsafe {
@@ -187,6 +217,11 @@ impl Device {
     }
 
     fn read_bytes(&self, buf: &mut [u8]) -> Result<(), Error> {
+        let _guard = self
+            .bus
+            .io_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `self.handle` is live and `buf` is writable for `buf.len()`.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         let status = unsafe {
@@ -200,6 +235,11 @@ impl Device {
     }
 
     fn write_read_bytes(&self, write: &[u8], read: &mut [u8]) -> Result<(), Error> {
+        let _guard = self
+            .bus
+            .io_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // SAFETY: `self.handle` is live and both slices are valid for their lengths.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         let status = unsafe {

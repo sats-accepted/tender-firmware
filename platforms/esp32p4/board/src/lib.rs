@@ -63,13 +63,23 @@ pub fn devices(
     display: display::Pins,
     touch: touch::Pins,
 ) -> Result<(Panel, Option<Controller>), display::Error> {
-    let controller = i2c::Bus::new(i2c, touch.sda, touch.scl)
+    let (panel, controller, _bus) = devices_with_bus(spi, i2c, display, touch)?;
+    Ok((panel, controller))
+}
+
+pub fn devices_with_bus(
+    spi: SPI2<'static>,
+    i2c: I2C0<'static>,
+    display: display::Pins,
+    touch: touch::Pins,
+) -> Result<(Panel, Option<Controller>, Option<i2c::Bus>), display::Error> {
+    let bus = i2c::Bus::new(i2c, touch.sda, touch.scl)
         .inspect_err(|error| log::warn!("no I2C0 bus: {error}"))
-        .ok()
-        .and_then(|bus| {
-            Controller::new(&bus, touch.reset)
-                .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
-                .ok()
-        });
-    Ok((Panel::new(spi, display)?, controller))
+        .ok();
+    let controller = bus.as_ref().and_then(|bus| {
+        Controller::new(bus, touch.reset)
+            .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
+            .ok()
+    });
+    Ok((Panel::new(spi, display)?, controller, bus))
 }

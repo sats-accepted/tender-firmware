@@ -97,6 +97,20 @@ impl Frame {
         self.pixels.copy_from_slice(&from.pixels);
     }
 
+    /// Writes packed RGB565 grayscale pixels for `luma` rows starting at `top`, clipping to the
+    /// frame.
+    pub fn blit_luma_rows(&mut self, top: usize, luma: &[u8]) {
+        let start = top.saturating_mul(WIDTH as usize);
+        let Some(dst) = self.pixels.get_mut(start..) else {
+            return;
+        };
+        dst.iter_mut()
+            .zip(luma.iter().copied())
+            .for_each(|(pixel, y)| {
+                *pixel = crate::camera::luma_to_rgb565(y);
+            });
+    }
+
     /// The smallest region holding every pixel that differs from `sent`'s, if any does.
     pub fn changed(&self, sent: &Self) -> Option<Region> {
         self.rows()
