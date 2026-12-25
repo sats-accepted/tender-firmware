@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use emlit_boot::outbox::{Outbox, Sent};
 use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
@@ -569,7 +570,9 @@ fn start_ui(
 
 const fn halt_cause(error: &Error) -> HaltCause {
     match error {
-        Error::Node(node::Error::FailStopped(_)) => HaltCause::FailStop,
+        Error::Node(node::Error::FailStopped(_) | node::Error::FailStoppedUnrecorded) => {
+            HaltCause::FailStop
+        }
         _ => HaltCause::Other,
     }
 }
@@ -714,6 +717,8 @@ enum HaltOutcome {
     Unheld(Error),
 }
 
+// Kept out of `main` so its frame stays under `bring_up`'s allowlist entry (`just frames`).
+#[inline(never)]
 fn bring_up(
     modem: Modem<'static>,
     boot: &Arc<Boot>,
@@ -852,13 +857,22 @@ fn run(
         })
         .map_err(Error::Spawn)?;
     let mut checked = Instant::now();
+    let mut send_outbox = Outbox::default();
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
         stacks::measure(Thread::Main);
         if checked.elapsed() >= LINK_CHECK {
             keep_up(wifi);
             checked = Instant::now();
         }
-        serve(wifi, backer, &forward, namespace, kept.as_ref(), boot);
+        serve(
+            wifi,
+            backer,
+            &forward,
+            &mut send_outbox,
+            namespace,
+            kept.as_ref(),
+            boot,
+        );
     }
     let token = node
         .join()
@@ -866,17 +880,40 @@ fn run(
     Err(Error::Reported(token))
 }
 
+#[inline(never)]
+fn flush_send_outbox(backer: &Backer, outbox: &mut Outbox<Answer>) {
+    if let Some(answer) = outbox.head() {
+        outbox.sent(Sent::from(backer.answer(answer.clone())));
+    }
+}
+
+#[inline(never)]
+fn answer_or_retain(backer: &Backer, outbox: &mut Outbox<Answer>, answer: Answer) {
+    if let Answer::Sent { ticket, .. } = answer {
+        outbox.supersede(ticket);
+        if let Err(error) = outbox.offer(ticket, answer) {
+            log::warn!("holding a send's answer: {error}");
+        }
+        flush_send_outbox(backer, outbox);
+    } else if let Err(error) = backer.answer(answer) {
+        log::warn!("answering the UI: {error}");
+    }
+}
+
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
-/// address or invoice from the node, the rest from main, which owns Wi-Fi and NVS (spec 02). Once
-/// the boot has halted, as [`halted_answer`] does, so none reaches a node that is stopping.
+/// address, invoice, parse, or send from the node, the rest from main, which owns Wi-Fi and NVS
+/// (spec 02). Once the boot has halted, as [`halted_answer`] does, so none reaches a stopping node.
+#[inline(never)]
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
     forward: &Asker<node::NodeAsk>,
+    send_outbox: &mut Outbox<Answer>,
     namespace: &EspNvs<NvsDefault>,
     stored: Option<&Stored>,
     boot: &Boot,
 ) {
+    flush_send_outbox(backer, send_outbox);
     let request = match backer.request(POLL) {
         Ok(Some(request)) => request,
         Ok(None) => return,
@@ -886,10 +923,11 @@ fn serve(
         }
     };
     if !boot.goes_on() {
-        if let Err(error) = backer.answer(halted_answer(&request, Some((namespace, stored)), boot))
-        {
-            log::warn!("answering the UI: {error}");
-        }
+        answer_or_retain(
+            backer,
+            send_outbox,
+            halted_answer(&request, Some((namespace, stored)), boot),
+        );
         return;
     }
     let answer = match request {
@@ -912,10 +950,13 @@ fn serve(
         Request::Join(credentials) => {
             Some(setup::join(namespace, credentials, stored, || boot.zero()))
         }
-        Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
-            parsed: Err(NoParse::NotServing),
-            ticket,
-        }),
+        Request::ParseInvoice { raw, ticket } => forward
+            .ask(node::NodeAsk::ParseInvoice { raw, ticket })
+            .err()
+            .map(|error| Answer::Parsed {
+                parsed: Err(NoParse::Unsent(error)),
+                ticket,
+            }),
         Request::Scan => {
             // ESP-IDF refuses a scan while the station connects (spec 02, Evidence).
             if !wifi.driver().is_sta_connected().unwrap_or(false)
@@ -925,23 +966,39 @@ fn serve(
             }
             Some(Answer::Scan(setup::scan(wifi)))
         }
-        Request::Send { ticket, .. } => Some(Answer::Sent {
-            outcome: Err(NoSend::NotServing),
+        Request::Send {
+            amount,
+            max_fee,
+            parse_ticket,
             ticket,
-        }),
+        } => {
+            send_outbox.supersede(ticket);
+            forward
+                .ask(node::NodeAsk::Send {
+                    amount,
+                    max_fee,
+                    parse_ticket,
+                    ticket,
+                })
+                .err()
+                .map(|error| Answer::Sent {
+                    outcome: Err(NoSend::Unsent(error)),
+                    ticket,
+                })
+        }
         Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
     };
-    if let Some(answer) = answer
-        && let Err(error) = backer.answer(answer)
-    {
-        log::warn!("answering the UI: {error}");
+    if let Some(answer) = answer {
+        answer_or_retain(backer, send_outbox, answer);
     }
 }
 
 /// Answers the UI after a halt: the halted screen's Wi-Fi button, and nothing else (spec 02).
 fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
     let held = held.map(|held| (&held.namespace, held.stored.as_ref()));
+    let mut send_outbox = Outbox::default();
     loop {
+        flush_send_outbox(backer, &mut send_outbox);
         let request = match backer.request(POLL) {
             Ok(Some(request)) => request,
             Ok(None) => continue,
@@ -949,9 +1006,11 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
                 std::thread::park();
             },
         };
-        if let Err(error) = backer.answer(halted_answer(&request, held, boot)) {
-            log::warn!("answering the UI: {error}");
-        }
+        answer_or_retain(
+            backer,
+            &mut send_outbox,
+            halted_answer(&request, held, boot),
+        );
     }
 }
 

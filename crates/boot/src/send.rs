@@ -1,0 +1,1421 @@
+//! Spec 01, Screens: pure QR-parse, Lightning-send, and follow classification and pending-invoice slot.
+
+use core::fmt;
+
+use emlit_ui::{
+    Msat, NoParse, NoSend, SendFailReason, SendFee, SentPayment, Ticket, Typed, UnsupportedMethod,
+    default_routing_fee,
+};
+
+/// 1:1 mirror of Tender's `SendState`, free of payloads and `Display` strings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawSendState {
+    Failed,
+    Pending,
+    Succeeded,
+}
+
+/// 1:1 mirror of Tender's `ScanError` variants, stripped of raw scanned text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawScanError {
+    Bolt12,
+    Expired,
+    ExpiredByParser,
+    Inconsistent,
+    Malformed,
+    OnChainOnly,
+    Parser,
+    RequiredParameter,
+    UnsupportedMethod(UnsupportedMethod),
+    WrongNetwork,
+}
+
+/// Subset of `ldk_node::NodeError` distinguished at `PayError::Send`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawSendNodeError {
+    FailStopped,
+    Other,
+    RouteNotFound,
+}
+
+/// 1:1 mirror of all 22 Tender `PayError` variants, stripped of raw input and inner causes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawPayError {
+    AmountGiven,
+    AmountMissing,
+    AmountOverLimit { limit: Msat },
+    AmountZero,
+    Duplicate { state: RawSendState },
+    DuplicateRaced,
+    Expired,
+    FailStopped,
+    Kv,
+    NoChannel,
+    NoSnapshot,
+    NotRunning,
+    OtherNetwork,
+    OwnInvoice,
+    Payment,
+    ReadShutdown,
+    RecordFailed,
+    Send { source: RawSendNodeError },
+    SendOverLimit { limit: Msat },
+    SentToAnother { state: RawSendState },
+    Shutdown,
+    Unusable,
+}
+
+/// 1:1 mirror of all 6 Tender `ParseInvoiceError` variants, stripped of raw input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawParseError {
+    Clock,
+    Duplicate { state: RawSendState },
+    Scan(RawScanError),
+    SentToAnother { state: RawSendState },
+    Shutdown,
+    Unchecked { source: RawPayError },
+}
+
+/// 1:1 mirror of all 5 Tender `FollowError` variants, stripped of inner causes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawFollowError {
+    Ended,
+    Invoice,
+    NoInvoice,
+    NoSend,
+    Payment(RawPayError),
+}
+
+/// 1:1 mirror of both Tender `SendEnd` variants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawSendEnd {
+    Failed { reason: Option<SendFailReason> },
+    Succeeded { fee: Option<Msat> },
+}
+
+/// Outcome of awaiting the node's `follow_send` task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawFollowOutcome {
+    End(RawSendEnd),
+    Error(RawFollowError),
+    Joined,
+}
+
+/// Halt cause raised by the send path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SendHalt {
+    EventsEnded,
+    FailStopped,
+}
+
+/// Disposition of a failed QR parse.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParseOutcome {
+    Halt,
+    Refused(NoParse),
+}
+
+/// Disposition of a failed `Wallet::send` hand-over.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PayOutcome {
+    Halt,
+    Refused(NoSend),
+}
+
+/// Disposition of a completed `follow_send` task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FollowOutcome {
+    Halt(SendHalt),
+    Refused(NoSend),
+    Sent(SentPayment),
+}
+
+const fn is_pay_fail_stop(error: RawPayError) -> bool {
+    matches!(
+        error,
+        RawPayError::FailStopped
+            | RawPayError::Send {
+                source: RawSendNodeError::FailStopped
+            }
+    )
+}
+
+const fn classify_scan(error: RawScanError) -> NoParse {
+    match error {
+        RawScanError::Bolt12 => NoParse::UnsupportedBolt12,
+        RawScanError::Expired | RawScanError::ExpiredByParser => NoParse::Expired,
+        RawScanError::Inconsistent => NoParse::Inconsistent,
+        RawScanError::Malformed => NoParse::Malformed,
+        RawScanError::OnChainOnly => NoParse::UnsupportedOnChain,
+        RawScanError::Parser => NoParse::Parser,
+        RawScanError::RequiredParameter => NoParse::RequiredParameter,
+        RawScanError::UnsupportedMethod(method) => NoParse::UnsupportedMethod(method),
+        RawScanError::WrongNetwork => NoParse::WrongNetwork,
+    }
+}
+
+/// Maps a raw parse error with fail-stop precedence.
+#[must_use]
+pub const fn classify_parse(error: RawParseError, fail_stopped: bool) -> ParseOutcome {
+    if fail_stopped {
+        return ParseOutcome::Halt;
+    }
+    match error {
+        RawParseError::Clock => ParseOutcome::Refused(NoParse::Clock),
+        RawParseError::Duplicate { state } => ParseOutcome::Refused(match state {
+            RawSendState::Failed => NoParse::Expired,
+            RawSendState::Pending => NoParse::AlreadyPending,
+            RawSendState::Succeeded => NoParse::AlreadyPaid,
+        }),
+        RawParseError::Scan(scan) => ParseOutcome::Refused(classify_scan(scan)),
+        RawParseError::SentToAnother { state } => ParseOutcome::Refused(match state {
+            RawSendState::Failed => NoParse::Expired,
+            RawSendState::Pending => NoParse::OtherAlreadyPending,
+            RawSendState::Succeeded => NoParse::OtherAlreadyPaid,
+        }),
+        RawParseError::Shutdown => ParseOutcome::Refused(NoParse::Stopping),
+        RawParseError::Unchecked { source } => {
+            if is_pay_fail_stop(source) {
+                ParseOutcome::Halt
+            } else {
+                ParseOutcome::Refused(NoParse::Unchecked)
+            }
+        }
+    }
+}
+
+/// Maps a raw pay error with fail-stop precedence over every variant.
+#[must_use]
+pub const fn classify_pay(error: RawPayError, fail_stopped: bool) -> PayOutcome {
+    if fail_stopped {
+        return PayOutcome::Halt;
+    }
+    match error {
+        RawPayError::AmountGiven => PayOutcome::Refused(NoSend::AmountGiven),
+        RawPayError::AmountMissing => PayOutcome::Refused(NoSend::AmountMissing),
+        RawPayError::AmountOverLimit { limit } => {
+            PayOutcome::Refused(NoSend::AmountOverLimit { limit })
+        }
+        RawPayError::AmountZero => PayOutcome::Refused(NoSend::AmountZero),
+        RawPayError::Duplicate { state } => PayOutcome::Refused(match state {
+            RawSendState::Failed => NoSend::AlreadyRecorded,
+            RawSendState::Pending => NoSend::AlreadyPending,
+            RawSendState::Succeeded => NoSend::AlreadyPaid,
+        }),
+        RawPayError::DuplicateRaced => PayOutcome::Refused(NoSend::DuplicateRaced),
+        RawPayError::Expired => PayOutcome::Refused(NoSend::Expired),
+        RawPayError::FailStopped => PayOutcome::Halt,
+        RawPayError::Kv => PayOutcome::Refused(NoSend::Kv),
+        RawPayError::NoChannel => PayOutcome::Refused(NoSend::NoChannel),
+        RawPayError::NoSnapshot => PayOutcome::Refused(NoSend::NoSnapshot),
+        RawPayError::NotRunning => PayOutcome::Refused(NoSend::NotRunning),
+        RawPayError::OtherNetwork => PayOutcome::Refused(NoSend::OtherNetwork),
+        RawPayError::OwnInvoice => PayOutcome::Refused(NoSend::OwnInvoice),
+        RawPayError::Payment => PayOutcome::Refused(NoSend::PaymentRead),
+        RawPayError::ReadShutdown | RawPayError::Shutdown => PayOutcome::Refused(NoSend::Stopping),
+        RawPayError::RecordFailed => PayOutcome::Refused(NoSend::RecordFailed),
+        RawPayError::Send { source } => match source {
+            RawSendNodeError::FailStopped => PayOutcome::Halt,
+            RawSendNodeError::Other => PayOutcome::Refused(NoSend::SendFailed),
+            RawSendNodeError::RouteNotFound => PayOutcome::Refused(NoSend::NoRoute),
+        },
+        RawPayError::SendOverLimit { limit } => {
+            PayOutcome::Refused(NoSend::SendOverLimit { limit })
+        }
+        RawPayError::SentToAnother { state } => PayOutcome::Refused(match state {
+            RawSendState::Failed => NoSend::AlreadyRecorded,
+            RawSendState::Pending => NoSend::OtherAlreadyPending,
+            RawSendState::Succeeded => NoSend::OtherAlreadyPaid,
+        }),
+        RawPayError::Unusable => PayOutcome::Refused(NoSend::Unusable),
+    }
+}
+
+/// Maps a raw follow outcome with fail-stop precedence over every variant.
+#[must_use]
+pub fn classify_follow(
+    outcome: RawFollowOutcome,
+    amount: Msat,
+    fail_stopped: bool,
+) -> FollowOutcome {
+    if fail_stopped {
+        return FollowOutcome::Halt(SendHalt::FailStopped);
+    }
+    match outcome {
+        RawFollowOutcome::End(RawSendEnd::Failed { reason }) => {
+            FollowOutcome::Refused(NoSend::Failed { reason })
+        }
+        RawFollowOutcome::End(RawSendEnd::Succeeded { fee }) => FollowOutcome::Sent(SentPayment {
+            amount,
+            fee: SendFee::from(fee),
+        }),
+        RawFollowOutcome::Error(RawFollowError::Ended) => {
+            FollowOutcome::Halt(SendHalt::EventsEnded)
+        }
+        RawFollowOutcome::Error(
+            RawFollowError::Invoice | RawFollowError::NoInvoice | RawFollowError::NoSend,
+        )
+        | RawFollowOutcome::Joined => FollowOutcome::Refused(NoSend::Unknown),
+        RawFollowOutcome::Error(RawFollowError::Payment(pay)) => {
+            if is_pay_fail_stop(pay) {
+                FollowOutcome::Halt(SendHalt::FailStopped)
+            } else {
+                FollowOutcome::Refused(NoSend::Unknown)
+            }
+        }
+    }
+}
+
+/// Translates Tender's `Reason::code()` string without retaining raw node text.
+#[must_use]
+pub fn send_fail_reason_from_code(code: &str) -> Option<SendFailReason> {
+    match code {
+        "blinded_path_creation_failed" => Some(SendFailReason::BlindedPathCreationFailed),
+        "invoice_request_expired" => Some(SendFailReason::InvoiceRequestExpired),
+        "invoice_request_rejected" => Some(SendFailReason::InvoiceRequestRejected),
+        "payment_expired" => Some(SendFailReason::PaymentExpired),
+        "recipient_rejected" => Some(SendFailReason::RecipientRejected),
+        "retries_exhausted" => Some(SendFailReason::RetriesExhausted),
+        "route_not_found" => Some(SendFailReason::RouteNotFound),
+        "unexpected_error" => Some(SendFailReason::UnexpectedError),
+        "unknown_required_features" => Some(SendFailReason::UnknownRequiredFeatures),
+        "user_abandoned" => Some(SendFailReason::UserAbandoned),
+        _ => None,
+    }
+}
+
+/// Redacted static label for `send parse refused: <variant>`.
+#[must_use]
+pub const fn parse_refusal_tag(error: NoParse) -> &'static str {
+    match error {
+        NoParse::AlreadyPaid => "AlreadyPaid",
+        NoParse::AlreadyPending => "AlreadyPending",
+        NoParse::Busy => "Busy",
+        NoParse::Clock => "Clock",
+        NoParse::Expired => "Expired",
+        NoParse::Inconsistent => "Inconsistent",
+        NoParse::Malformed => "Malformed",
+        NoParse::NotServing => "NotServing",
+        NoParse::OtherAlreadyPaid => "OtherAlreadyPaid",
+        NoParse::OtherAlreadyPending => "OtherAlreadyPending",
+        NoParse::Parser => "Parser",
+        NoParse::RequiredParameter => "RequiredParameter",
+        NoParse::Stopping => "Stopping",
+        NoParse::Unchecked => "Unchecked",
+        NoParse::Unsent(_) => "Unsent",
+        NoParse::UnsupportedBolt12 => "UnsupportedBolt12",
+        NoParse::UnsupportedMethod(method) => match method {
+            UnsupportedMethod::Bark => "UnsupportedBark",
+            UnsupportedMethod::Cashu => "UnsupportedCashu",
+            UnsupportedMethod::HumanReadableName => "UnsupportedHumanReadableName",
+            UnsupportedMethod::Lnurl => "UnsupportedLnurl",
+        },
+        NoParse::UnsupportedOnChain => "UnsupportedOnChain",
+        NoParse::WrongNetwork => "WrongNetwork",
+        NoParse::ZeroAmount => "ZeroAmount",
+    }
+}
+
+/// Redacted static label for `send refused: <variant> retryable=<bool>`.
+#[must_use]
+pub const fn send_refusal_tag(error: NoSend) -> &'static str {
+    match error {
+        NoSend::AlreadyPaid => "AlreadyPaid",
+        NoSend::AlreadyPending => "AlreadyPending",
+        NoSend::AlreadyRecorded => "AlreadyRecorded",
+        NoSend::AmountGiven => "AmountGiven",
+        NoSend::AmountMissing => "AmountMissing",
+        NoSend::AmountOverLimit { .. } => "AmountOverLimit",
+        NoSend::AmountZero => "AmountZero",
+        NoSend::Busy => "Busy",
+        NoSend::DuplicateRaced => "DuplicateRaced",
+        NoSend::Expired => "Expired",
+        NoSend::Failed { .. } => "Failed",
+        NoSend::Kv => "Kv",
+        NoSend::NoChannel => "NoChannel",
+        NoSend::NoRoute => "NoRoute",
+        NoSend::NoSnapshot => "NoSnapshot",
+        NoSend::NotRunning => "NotRunning",
+        NoSend::NotServing => "NotServing",
+        NoSend::OtherAlreadyPaid => "OtherAlreadyPaid",
+        NoSend::OtherAlreadyPending => "OtherAlreadyPending",
+        NoSend::OtherNetwork => "OtherNetwork",
+        NoSend::OwnInvoice => "OwnInvoice",
+        NoSend::PaymentRead => "PaymentRead",
+        NoSend::RecordFailed => "RecordFailed",
+        NoSend::SendFailed => "SendFailed",
+        NoSend::SendOverLimit { .. } => "SendOverLimit",
+        NoSend::Stale => "Stale",
+        NoSend::Stopping => "Stopping",
+        NoSend::Unknown => "Unknown",
+        NoSend::Unsent(_) => "Unsent",
+        NoSend::Unusable => "Unusable",
+    }
+}
+
+/// Redacted static label for `send failed: reason=<variant|none>`.
+#[must_use]
+pub const fn fail_reason_tag(reason: Option<SendFailReason>) -> &'static str {
+    match reason {
+        None => "none",
+        Some(SendFailReason::BlindedPathCreationFailed) => "BlindedPathCreationFailed",
+        Some(SendFailReason::InvoiceRequestExpired) => "InvoiceRequestExpired",
+        Some(SendFailReason::InvoiceRequestRejected) => "InvoiceRequestRejected",
+        Some(SendFailReason::PaymentExpired) => "PaymentExpired",
+        Some(SendFailReason::RecipientRejected) => "RecipientRejected",
+        Some(SendFailReason::RetriesExhausted) => "RetriesExhausted",
+        Some(SendFailReason::RouteNotFound) => "RouteNotFound",
+        Some(SendFailReason::UnexpectedError) => "UnexpectedError",
+        Some(SendFailReason::UnknownRequiredFeatures) => "UnknownRequiredFeatures",
+        Some(SendFailReason::UserAbandoned) => "UserAbandoned",
+    }
+}
+
+/// Parsed invoice held while the user confirms or retries a send.
+#[derive(Clone, Eq, PartialEq)]
+pub struct PendingPayable<P> {
+    pub invoice_amount: Option<Msat>,
+    pub parse_ticket: Ticket,
+    pub payable: P,
+}
+
+impl<P> fmt::Debug for PendingPayable<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingPayable")
+            .field("invoice_amount", &self.invoice_amount)
+            .field("parse_ticket", &self.parse_ticket)
+            .field("payable", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Validated parameters ready to pass to `Wallet::send`.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct PreparedSend<P> {
+    pub amount: Msat,
+    pub max_fee: Msat,
+    pub override_amount: Option<Msat>,
+    pub payable: P,
+}
+
+impl<P> fmt::Debug for PreparedSend<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedSend")
+            .field("amount", &self.amount)
+            .field("max_fee", &self.max_fee)
+            .field("override_amount", &self.override_amount)
+            .field("payable", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Single-slot guard binding a send request to the active parsed invoice, amount, and fee cap.
+#[derive(Clone, Eq, PartialEq)]
+pub struct SendSlot<P> {
+    pending: Option<PendingPayable<P>>,
+}
+
+impl<P> fmt::Debug for SendSlot<P> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendSlot")
+            .field("pending", &self.pending)
+            .finish()
+    }
+}
+
+impl<P> Default for SendSlot<P> {
+    fn default() -> Self {
+        Self { pending: None }
+    }
+}
+
+impl<P> SendSlot<P> {
+    /// Stores a parsed invoice unless its fixed amount is zero millisatoshis.
+    pub fn store(
+        &mut self,
+        parse_ticket: Ticket,
+        invoice_amount: Option<Msat>,
+        payable: P,
+    ) -> Result<(), NoParse> {
+        if invoice_amount == Some(Msat(0)) {
+            return Err(NoParse::ZeroAmount);
+        }
+        self.pending = Some(PendingPayable {
+            invoice_amount,
+            parse_ticket,
+            payable,
+        });
+        Ok(())
+    }
+
+    /// Validates busy state, ticket binding, fixed/amountless amount, and exact default fee cap.
+    pub fn prepare(
+        &self,
+        busy: bool,
+        parse_ticket: Ticket,
+        amount: Option<Typed>,
+        max_fee: Msat,
+    ) -> Result<PreparedSend<&P>, NoSend> {
+        if busy {
+            return Err(NoSend::Busy);
+        }
+        let Some(pending) = &self.pending else {
+            return Err(NoSend::Stale);
+        };
+        if pending.parse_ticket != parse_ticket {
+            return Err(NoSend::Stale);
+        }
+        let (resolved, override_amount) = match (pending.invoice_amount, amount) {
+            (Some(invoice_msat), None) if invoice_msat.0 > 0 => (invoice_msat, None),
+            (None, Some(typed)) => {
+                let resolved = Msat::from(typed);
+                (resolved, Some(resolved))
+            }
+            _ => return Err(NoSend::Stale),
+        };
+        if max_fee != default_routing_fee(resolved) {
+            return Err(NoSend::Stale);
+        }
+        Ok(PreparedSend {
+            amount: resolved,
+            max_fee,
+            override_amount,
+            payable: &pending.payable,
+        })
+    }
+
+    /// Clears the slot on a terminal outcome only if it still holds `finished_parse_ticket`.
+    pub fn finish(&mut self, finished_parse_ticket: Ticket, outcome: &Result<SentPayment, NoSend>) {
+        let terminal = match outcome {
+            Ok(_) => true,
+            Err(error) => !error.retryable(),
+        };
+        if terminal
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|slot| slot.parse_ticket == finished_parse_ticket)
+        {
+            self.pending = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use emlit_ui::{PositiveSats, Sats, Unsent};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    const ALL_STATES: [RawSendState; 3] = [
+        RawSendState::Failed,
+        RawSendState::Pending,
+        RawSendState::Succeeded,
+    ];
+
+    const ALL_METHODS: [UnsupportedMethod; 4] = [
+        UnsupportedMethod::Bark,
+        UnsupportedMethod::Cashu,
+        UnsupportedMethod::HumanReadableName,
+        UnsupportedMethod::Lnurl,
+    ];
+
+    const ALL_FAIL_REASONS: [SendFailReason; 10] = [
+        SendFailReason::BlindedPathCreationFailed,
+        SendFailReason::InvoiceRequestExpired,
+        SendFailReason::InvoiceRequestRejected,
+        SendFailReason::PaymentExpired,
+        SendFailReason::RecipientRejected,
+        SendFailReason::RetriesExhausted,
+        SendFailReason::RouteNotFound,
+        SendFailReason::UnexpectedError,
+        SendFailReason::UnknownRequiredFeatures,
+        SendFailReason::UserAbandoned,
+    ];
+
+    fn typed(sats: u64) -> Typed {
+        Typed::try_from(Sats(sats)).expect("valid typed amount")
+    }
+
+    fn all_scan_errors() -> Vec<(RawScanError, NoParse)> {
+        let mut cases = vec![
+            (RawScanError::Bolt12, NoParse::UnsupportedBolt12),
+            (RawScanError::Expired, NoParse::Expired),
+            (RawScanError::ExpiredByParser, NoParse::Expired),
+            (RawScanError::Inconsistent, NoParse::Inconsistent),
+            (RawScanError::Malformed, NoParse::Malformed),
+            (RawScanError::OnChainOnly, NoParse::UnsupportedOnChain),
+            (RawScanError::Parser, NoParse::Parser),
+            (RawScanError::RequiredParameter, NoParse::RequiredParameter),
+            (RawScanError::WrongNetwork, NoParse::WrongNetwork),
+        ];
+        for method in ALL_METHODS {
+            cases.push((
+                RawScanError::UnsupportedMethod(method),
+                NoParse::UnsupportedMethod(method),
+            ));
+        }
+        cases
+    }
+
+    fn pay_state_cases() -> Vec<(RawPayError, PayOutcome, Option<bool>)> {
+        vec![
+            (
+                RawPayError::Duplicate {
+                    state: RawSendState::Failed,
+                },
+                PayOutcome::Refused(NoSend::AlreadyRecorded),
+                Some(false),
+            ),
+            (
+                RawPayError::Duplicate {
+                    state: RawSendState::Pending,
+                },
+                PayOutcome::Refused(NoSend::AlreadyPending),
+                Some(false),
+            ),
+            (
+                RawPayError::Duplicate {
+                    state: RawSendState::Succeeded,
+                },
+                PayOutcome::Refused(NoSend::AlreadyPaid),
+                Some(false),
+            ),
+            (
+                RawPayError::Send {
+                    source: RawSendNodeError::FailStopped,
+                },
+                PayOutcome::Halt,
+                None,
+            ),
+            (
+                RawPayError::Send {
+                    source: RawSendNodeError::Other,
+                },
+                PayOutcome::Refused(NoSend::SendFailed),
+                Some(true),
+            ),
+            (
+                RawPayError::Send {
+                    source: RawSendNodeError::RouteNotFound,
+                },
+                PayOutcome::Refused(NoSend::NoRoute),
+                Some(true),
+            ),
+            (
+                RawPayError::SentToAnother {
+                    state: RawSendState::Failed,
+                },
+                PayOutcome::Refused(NoSend::AlreadyRecorded),
+                Some(false),
+            ),
+            (
+                RawPayError::SentToAnother {
+                    state: RawSendState::Pending,
+                },
+                PayOutcome::Refused(NoSend::OtherAlreadyPending),
+                Some(false),
+            ),
+            (
+                RawPayError::SentToAnother {
+                    state: RawSendState::Succeeded,
+                },
+                PayOutcome::Refused(NoSend::OtherAlreadyPaid),
+                Some(false),
+            ),
+        ]
+    }
+
+    fn all_pay_cases() -> Vec<(RawPayError, PayOutcome, Option<bool>)> {
+        let limit = Msat(12_999);
+        let mut cases = vec![
+            (
+                RawPayError::AmountGiven,
+                PayOutcome::Refused(NoSend::AmountGiven),
+                Some(false),
+            ),
+            (
+                RawPayError::AmountMissing,
+                PayOutcome::Refused(NoSend::AmountMissing),
+                Some(false),
+            ),
+            (
+                RawPayError::AmountOverLimit { limit },
+                PayOutcome::Refused(NoSend::AmountOverLimit { limit }),
+                Some(false),
+            ),
+            (
+                RawPayError::AmountZero,
+                PayOutcome::Refused(NoSend::AmountZero),
+                Some(false),
+            ),
+            (
+                RawPayError::DuplicateRaced,
+                PayOutcome::Refused(NoSend::DuplicateRaced),
+                Some(false),
+            ),
+            (
+                RawPayError::Expired,
+                PayOutcome::Refused(NoSend::Expired),
+                Some(false),
+            ),
+            (RawPayError::FailStopped, PayOutcome::Halt, None),
+            (RawPayError::Kv, PayOutcome::Refused(NoSend::Kv), Some(true)),
+            (
+                RawPayError::NoChannel,
+                PayOutcome::Refused(NoSend::NoChannel),
+                Some(false),
+            ),
+            (
+                RawPayError::NoSnapshot,
+                PayOutcome::Refused(NoSend::NoSnapshot),
+                Some(true),
+            ),
+            (
+                RawPayError::NotRunning,
+                PayOutcome::Refused(NoSend::NotRunning),
+                Some(false),
+            ),
+            (
+                RawPayError::OtherNetwork,
+                PayOutcome::Refused(NoSend::OtherNetwork),
+                Some(false),
+            ),
+            (
+                RawPayError::OwnInvoice,
+                PayOutcome::Refused(NoSend::OwnInvoice),
+                Some(false),
+            ),
+            (
+                RawPayError::Payment,
+                PayOutcome::Refused(NoSend::PaymentRead),
+                Some(true),
+            ),
+            (
+                RawPayError::ReadShutdown,
+                PayOutcome::Refused(NoSend::Stopping),
+                Some(false),
+            ),
+            (
+                RawPayError::RecordFailed,
+                PayOutcome::Refused(NoSend::RecordFailed),
+                Some(true),
+            ),
+            (
+                RawPayError::SendOverLimit { limit },
+                PayOutcome::Refused(NoSend::SendOverLimit { limit }),
+                Some(true),
+            ),
+            (
+                RawPayError::Shutdown,
+                PayOutcome::Refused(NoSend::Stopping),
+                Some(false),
+            ),
+            (
+                RawPayError::Unusable,
+                PayOutcome::Refused(NoSend::Unusable),
+                Some(true),
+            ),
+        ];
+        cases.extend(pay_state_cases());
+        cases
+    }
+
+    #[test]
+    fn every_parse_and_scan_variant_maps_exhaustively() {
+        for (scan, expected) in all_scan_errors() {
+            assert_eq!(
+                classify_parse(RawParseError::Scan(scan), false),
+                ParseOutcome::Refused(expected)
+            );
+            assert_eq!(
+                classify_parse(RawParseError::Scan(scan), true),
+                ParseOutcome::Halt
+            );
+        }
+        let non_scan = [
+            (RawParseError::Clock, ParseOutcome::Refused(NoParse::Clock)),
+            (
+                RawParseError::Duplicate {
+                    state: RawSendState::Failed,
+                },
+                ParseOutcome::Refused(NoParse::Expired),
+            ),
+            (
+                RawParseError::Duplicate {
+                    state: RawSendState::Pending,
+                },
+                ParseOutcome::Refused(NoParse::AlreadyPending),
+            ),
+            (
+                RawParseError::Duplicate {
+                    state: RawSendState::Succeeded,
+                },
+                ParseOutcome::Refused(NoParse::AlreadyPaid),
+            ),
+            (
+                RawParseError::SentToAnother {
+                    state: RawSendState::Failed,
+                },
+                ParseOutcome::Refused(NoParse::Expired),
+            ),
+            (
+                RawParseError::SentToAnother {
+                    state: RawSendState::Pending,
+                },
+                ParseOutcome::Refused(NoParse::OtherAlreadyPending),
+            ),
+            (
+                RawParseError::SentToAnother {
+                    state: RawSendState::Succeeded,
+                },
+                ParseOutcome::Refused(NoParse::OtherAlreadyPaid),
+            ),
+            (
+                RawParseError::Shutdown,
+                ParseOutcome::Refused(NoParse::Stopping),
+            ),
+            (
+                RawParseError::Unchecked {
+                    source: RawPayError::Payment,
+                },
+                ParseOutcome::Refused(NoParse::Unchecked),
+            ),
+            (
+                RawParseError::Unchecked {
+                    source: RawPayError::FailStopped,
+                },
+                ParseOutcome::Halt,
+            ),
+            (
+                RawParseError::Unchecked {
+                    source: RawPayError::Send {
+                        source: RawSendNodeError::FailStopped,
+                    },
+                },
+                ParseOutcome::Halt,
+            ),
+        ];
+        for (raw, expected) in non_scan {
+            assert_eq!(classify_parse(raw, false), expected);
+            assert_eq!(classify_parse(raw, true), ParseOutcome::Halt);
+        }
+    }
+
+    #[test]
+    fn every_pay_variant_maps_with_exact_retryability_and_fail_stop_precedence() {
+        for (raw, expected, expected_retryable) in all_pay_cases() {
+            let actual = classify_pay(raw, false);
+            assert_eq!(actual, expected);
+            match (actual, expected_retryable) {
+                (PayOutcome::Refused(error), Some(retryable)) => {
+                    assert_eq!(error.retryable(), retryable, "{error:?}");
+                }
+                (PayOutcome::Halt, None) => {}
+                (other, want) => panic!("unexpected ({other:?}, {want:?})"),
+            }
+            assert_eq!(classify_pay(raw, true), PayOutcome::Halt);
+        }
+    }
+
+    #[test]
+    fn every_follow_outcome_maps_exhaustively() {
+        let amount = Msat(500_000);
+        let one_sat = PositiveSats::new(Sats(1)).expect("non-zero");
+        for (fee, expected_fee) in [
+            (None, SendFee::Unknown),
+            (Some(Msat(0)), SendFee::Zero),
+            (Some(Msat(500)), SendFee::UnderOneSat),
+            (Some(Msat(1_000)), SendFee::Sats(one_sat)),
+        ] {
+            let outcome = RawFollowOutcome::End(RawSendEnd::Succeeded { fee });
+            assert_eq!(
+                classify_follow(outcome, amount, false),
+                FollowOutcome::Sent(SentPayment {
+                    amount,
+                    fee: expected_fee,
+                })
+            );
+            assert_eq!(
+                classify_follow(outcome, amount, true),
+                FollowOutcome::Halt(SendHalt::FailStopped)
+            );
+        }
+        for reason in std::iter::once(None).chain(ALL_FAIL_REASONS.into_iter().map(Some)) {
+            let outcome = RawFollowOutcome::End(RawSendEnd::Failed { reason });
+            let mapped = classify_follow(outcome, amount, false);
+            assert_eq!(mapped, FollowOutcome::Refused(NoSend::Failed { reason }));
+            assert!(matches!(mapped, FollowOutcome::Refused(err) if err.retryable()));
+            assert_eq!(
+                classify_follow(outcome, amount, true),
+                FollowOutcome::Halt(SendHalt::FailStopped)
+            );
+        }
+        assert_eq!(
+            classify_follow(
+                RawFollowOutcome::Error(RawFollowError::Ended),
+                amount,
+                false
+            ),
+            FollowOutcome::Halt(SendHalt::EventsEnded)
+        );
+        assert_eq!(
+            classify_follow(RawFollowOutcome::Error(RawFollowError::Ended), amount, true),
+            FollowOutcome::Halt(SendHalt::FailStopped)
+        );
+        for error in [
+            RawFollowError::Invoice,
+            RawFollowError::NoInvoice,
+            RawFollowError::NoSend,
+            RawFollowError::Payment(RawPayError::Payment),
+            RawFollowError::Payment(RawPayError::Kv),
+        ] {
+            let mapped = classify_follow(RawFollowOutcome::Error(error), amount, false);
+            assert_eq!(mapped, FollowOutcome::Refused(NoSend::Unknown));
+            assert!(matches!(mapped, FollowOutcome::Refused(err) if !err.retryable()));
+            assert_eq!(
+                classify_follow(RawFollowOutcome::Error(error), amount, true),
+                FollowOutcome::Halt(SendHalt::FailStopped)
+            );
+        }
+        for fail_stop_pay in [
+            RawPayError::FailStopped,
+            RawPayError::Send {
+                source: RawSendNodeError::FailStopped,
+            },
+        ] {
+            assert_eq!(
+                classify_follow(
+                    RawFollowOutcome::Error(RawFollowError::Payment(fail_stop_pay)),
+                    amount,
+                    false
+                ),
+                FollowOutcome::Halt(SendHalt::FailStopped)
+            );
+        }
+        let joined = classify_follow(RawFollowOutcome::Joined, amount, false);
+        assert_eq!(joined, FollowOutcome::Refused(NoSend::Unknown));
+        assert!(matches!(joined, FollowOutcome::Refused(err) if !err.retryable()));
+        assert_eq!(
+            classify_follow(RawFollowOutcome::Joined, amount, true),
+            FollowOutcome::Halt(SendHalt::FailStopped)
+        );
+    }
+
+    #[test]
+    fn reason_codes_and_fail_reason_tags_match_all_variants() {
+        let codes = [
+            (
+                "blinded_path_creation_failed",
+                Some(SendFailReason::BlindedPathCreationFailed),
+                "BlindedPathCreationFailed",
+            ),
+            (
+                "invoice_request_expired",
+                Some(SendFailReason::InvoiceRequestExpired),
+                "InvoiceRequestExpired",
+            ),
+            (
+                "invoice_request_rejected",
+                Some(SendFailReason::InvoiceRequestRejected),
+                "InvoiceRequestRejected",
+            ),
+            (
+                "payment_expired",
+                Some(SendFailReason::PaymentExpired),
+                "PaymentExpired",
+            ),
+            (
+                "recipient_rejected",
+                Some(SendFailReason::RecipientRejected),
+                "RecipientRejected",
+            ),
+            (
+                "retries_exhausted",
+                Some(SendFailReason::RetriesExhausted),
+                "RetriesExhausted",
+            ),
+            (
+                "route_not_found",
+                Some(SendFailReason::RouteNotFound),
+                "RouteNotFound",
+            ),
+            (
+                "unexpected_error",
+                Some(SendFailReason::UnexpectedError),
+                "UnexpectedError",
+            ),
+            (
+                "unknown_required_features",
+                Some(SendFailReason::UnknownRequiredFeatures),
+                "UnknownRequiredFeatures",
+            ),
+            (
+                "user_abandoned",
+                Some(SendFailReason::UserAbandoned),
+                "UserAbandoned",
+            ),
+            ("unknown", None, "none"),
+            ("something_else", None, "none"),
+        ];
+        for (code, expected, tag) in codes {
+            assert_eq!(send_fail_reason_from_code(code), expected);
+            assert_eq!(fail_reason_tag(expected), tag);
+        }
+    }
+
+    #[test]
+    fn parse_and_send_refusal_tags_match_exact_names() {
+        let parse_tags = [
+            (NoParse::AlreadyPaid, "AlreadyPaid"),
+            (NoParse::AlreadyPending, "AlreadyPending"),
+            (NoParse::Busy, "Busy"),
+            (NoParse::Clock, "Clock"),
+            (NoParse::Expired, "Expired"),
+            (NoParse::Inconsistent, "Inconsistent"),
+            (NoParse::Malformed, "Malformed"),
+            (NoParse::NotServing, "NotServing"),
+            (NoParse::OtherAlreadyPaid, "OtherAlreadyPaid"),
+            (NoParse::OtherAlreadyPending, "OtherAlreadyPending"),
+            (NoParse::Parser, "Parser"),
+            (NoParse::RequiredParameter, "RequiredParameter"),
+            (NoParse::Stopping, "Stopping"),
+            (NoParse::Unchecked, "Unchecked"),
+            (NoParse::Unsent(Unsent::Closed), "Unsent"),
+            (NoParse::Unsent(Unsent::Full), "Unsent"),
+            (NoParse::UnsupportedBolt12, "UnsupportedBolt12"),
+            (
+                NoParse::UnsupportedMethod(UnsupportedMethod::Bark),
+                "UnsupportedBark",
+            ),
+            (
+                NoParse::UnsupportedMethod(UnsupportedMethod::Cashu),
+                "UnsupportedCashu",
+            ),
+            (
+                NoParse::UnsupportedMethod(UnsupportedMethod::HumanReadableName),
+                "UnsupportedHumanReadableName",
+            ),
+            (
+                NoParse::UnsupportedMethod(UnsupportedMethod::Lnurl),
+                "UnsupportedLnurl",
+            ),
+            (NoParse::UnsupportedOnChain, "UnsupportedOnChain"),
+            (NoParse::WrongNetwork, "WrongNetwork"),
+            (NoParse::ZeroAmount, "ZeroAmount"),
+        ];
+        for (error, tag) in parse_tags {
+            assert_eq!(parse_refusal_tag(error), tag);
+        }
+        let limit = Msat(12_999);
+        let send_tags = [
+            (NoSend::AlreadyPaid, "AlreadyPaid"),
+            (NoSend::AlreadyPending, "AlreadyPending"),
+            (NoSend::AlreadyRecorded, "AlreadyRecorded"),
+            (NoSend::AmountGiven, "AmountGiven"),
+            (NoSend::AmountMissing, "AmountMissing"),
+            (NoSend::AmountOverLimit { limit }, "AmountOverLimit"),
+            (NoSend::AmountZero, "AmountZero"),
+            (NoSend::Busy, "Busy"),
+            (NoSend::DuplicateRaced, "DuplicateRaced"),
+            (NoSend::Expired, "Expired"),
+            (NoSend::Failed { reason: None }, "Failed"),
+            (
+                NoSend::Failed {
+                    reason: Some(SendFailReason::RouteNotFound),
+                },
+                "Failed",
+            ),
+            (NoSend::Kv, "Kv"),
+            (NoSend::NoChannel, "NoChannel"),
+            (NoSend::NoRoute, "NoRoute"),
+            (NoSend::NoSnapshot, "NoSnapshot"),
+            (NoSend::NotRunning, "NotRunning"),
+            (NoSend::NotServing, "NotServing"),
+            (NoSend::OtherAlreadyPaid, "OtherAlreadyPaid"),
+            (NoSend::OtherAlreadyPending, "OtherAlreadyPending"),
+            (NoSend::OtherNetwork, "OtherNetwork"),
+            (NoSend::OwnInvoice, "OwnInvoice"),
+            (NoSend::PaymentRead, "PaymentRead"),
+            (NoSend::RecordFailed, "RecordFailed"),
+            (NoSend::SendFailed, "SendFailed"),
+            (NoSend::SendOverLimit { limit }, "SendOverLimit"),
+            (NoSend::Stale, "Stale"),
+            (NoSend::Stopping, "Stopping"),
+            (NoSend::Unknown, "Unknown"),
+            (NoSend::Unsent(Unsent::Closed), "Unsent"),
+            (NoSend::Unsent(Unsent::Full), "Unsent"),
+            (NoSend::Unusable, "Unusable"),
+        ];
+        for (error, tag) in send_tags {
+            assert_eq!(send_refusal_tag(error), tag);
+        }
+    }
+
+    #[test]
+    fn slot_debug_redacts_payable_payload() {
+        let secret = "lnbc1secretpayload";
+        let pending = PendingPayable {
+            invoice_amount: Some(Msat(500_000)),
+            parse_ticket: Ticket(3),
+            payable: secret,
+        };
+        let prepared = PreparedSend {
+            amount: Msat(500_000),
+            max_fee: default_routing_fee(Msat(500_000)),
+            override_amount: None,
+            payable: secret,
+        };
+        let mut slot = SendSlot::default();
+        assert_eq!(slot.store(Ticket(3), Some(Msat(500_000)), secret), Ok(()));
+        for rendered in [
+            format!("{pending:?}"),
+            format!("{prepared:?}"),
+            format!("{slot:?}"),
+        ] {
+            assert!(!rendered.contains(secret));
+            assert!(rendered.contains("<redacted>"));
+        }
+    }
+
+    #[test]
+    fn limit_copy_floors_msat_and_never_overstates_capacity() {
+        for (msat, expected) in [
+            (0, Sats(0)),
+            (1, Sats(0)),
+            (999, Sats(0)),
+            (1_000, Sats(1)),
+            (1_001, Sats(1)),
+            (1_999, Sats(1)),
+            (12_999, Sats(12)),
+            (u64::MAX, Sats(u64::MAX / 1_000)),
+        ] {
+            let limit = Msat(msat);
+            assert_eq!(limit.floored(), expected);
+            assert_eq!(
+                NoSend::AmountOverLimit { limit }.to_string(),
+                format!("Over the {expected} this wallet can send now, fees included")
+            );
+            assert_eq!(
+                NoSend::SendOverLimit { limit }.to_string(),
+                format!("No route found; at most {expected} can be sent now, fees included")
+            );
+        }
+    }
+
+    #[test]
+    fn send_slot_guards_zero_msat_ticket_amount_fee_and_busy() {
+        let mut slot = SendSlot::default();
+        let t1 = Ticket(1);
+        let t2 = Ticket(2);
+        let fixed = Msat(500_000);
+        let fixed_fee = default_routing_fee(fixed);
+
+        assert_eq!(slot.prepare(false, t1, None, fixed_fee), Err(NoSend::Stale));
+        assert_eq!(
+            slot.store(t1, Some(Msat(0)), "zero"),
+            Err(NoParse::ZeroAmount)
+        );
+        assert_eq!(slot.prepare(false, t1, None, fixed_fee), Err(NoSend::Stale));
+
+        assert_eq!(slot.store(t1, Some(fixed), "fixed"), Ok(()));
+        assert_eq!(
+            slot.store(t2, Some(Msat(0)), "zero"),
+            Err(NoParse::ZeroAmount)
+        );
+        assert_eq!(slot.prepare(true, t2, None, Msat(1)), Err(NoSend::Busy));
+        assert_eq!(slot.prepare(false, t2, None, fixed_fee), Err(NoSend::Stale));
+        assert_eq!(
+            slot.prepare(false, t1, Some(typed(500)), fixed_fee),
+            Err(NoSend::Stale)
+        );
+        assert_eq!(
+            slot.prepare(false, t1, None, Msat(fixed_fee.0 + 1)),
+            Err(NoSend::Stale)
+        );
+        assert_eq!(
+            slot.prepare(false, t1, None, fixed_fee),
+            Ok(PreparedSend {
+                amount: fixed,
+                max_fee: fixed_fee,
+                override_amount: None,
+                payable: &"fixed",
+            })
+        );
+
+        slot.finish(t1, &Err(NoSend::NoRoute));
+        assert!(slot.prepare(false, t1, None, fixed_fee).is_ok());
+        slot.finish(t2, &Err(NoSend::Unknown));
+        assert!(slot.prepare(false, t1, None, fixed_fee).is_ok());
+
+        slot.finish(t1, &Err(NoSend::AlreadyPaid));
+        assert_eq!(slot.prepare(false, t1, None, fixed_fee), Err(NoSend::Stale));
+
+        let typed_amt = typed(300);
+        let msat_amt = Msat::from(typed_amt);
+        let amountless_fee = default_routing_fee(msat_amt);
+        assert_eq!(slot.store(t2, None, "open"), Ok(()));
+        assert_eq!(
+            slot.prepare(false, t2, None, amountless_fee),
+            Err(NoSend::Stale)
+        );
+        assert_eq!(
+            slot.prepare(false, t2, Some(typed_amt), Msat(amountless_fee.0 - 1)),
+            Err(NoSend::Stale)
+        );
+        assert_eq!(
+            slot.prepare(false, t2, Some(typed_amt), amountless_fee),
+            Ok(PreparedSend {
+                amount: msat_amt,
+                max_fee: amountless_fee,
+                override_amount: Some(msat_amt),
+                payable: &"open",
+            })
+        );
+        slot.finish(
+            t2,
+            &Ok(SentPayment {
+                amount: msat_amt,
+                fee: SendFee::Zero,
+            }),
+        );
+        assert_eq!(
+            slot.prepare(false, t2, Some(typed_amt), amountless_fee),
+            Err(NoSend::Stale)
+        );
+    }
+
+    fn arb_state() -> impl Strategy<Value = RawSendState> {
+        prop_oneof![
+            Just(ALL_STATES[0]),
+            Just(ALL_STATES[1]),
+            Just(ALL_STATES[2]),
+        ]
+    }
+
+    fn arb_method() -> impl Strategy<Value = UnsupportedMethod> {
+        prop_oneof![
+            Just(ALL_METHODS[0]),
+            Just(ALL_METHODS[1]),
+            Just(ALL_METHODS[2]),
+            Just(ALL_METHODS[3]),
+        ]
+    }
+
+    fn arb_scan_error() -> impl Strategy<Value = RawScanError> {
+        prop_oneof![
+            Just(RawScanError::Bolt12),
+            Just(RawScanError::Expired),
+            Just(RawScanError::ExpiredByParser),
+            Just(RawScanError::Inconsistent),
+            Just(RawScanError::Malformed),
+            Just(RawScanError::OnChainOnly),
+            Just(RawScanError::Parser),
+            Just(RawScanError::RequiredParameter),
+            arb_method().prop_map(RawScanError::UnsupportedMethod),
+            Just(RawScanError::WrongNetwork),
+        ]
+    }
+
+    fn arb_send_node_error() -> impl Strategy<Value = RawSendNodeError> {
+        prop_oneof![
+            Just(RawSendNodeError::FailStopped),
+            Just(RawSendNodeError::Other),
+            Just(RawSendNodeError::RouteNotFound),
+        ]
+    }
+
+    fn arb_pay_error() -> impl Strategy<Value = RawPayError> {
+        prop_oneof![
+            Just(RawPayError::AmountGiven),
+            Just(RawPayError::AmountMissing),
+            any::<u64>().prop_map(|v| RawPayError::AmountOverLimit { limit: Msat(v) }),
+            Just(RawPayError::AmountZero),
+            arb_state().prop_map(|state| RawPayError::Duplicate { state }),
+            Just(RawPayError::DuplicateRaced),
+            Just(RawPayError::Expired),
+            Just(RawPayError::FailStopped),
+            Just(RawPayError::Kv),
+            Just(RawPayError::NoChannel),
+            Just(RawPayError::NoSnapshot),
+            Just(RawPayError::NotRunning),
+            Just(RawPayError::OtherNetwork),
+            Just(RawPayError::OwnInvoice),
+            Just(RawPayError::Payment),
+            Just(RawPayError::ReadShutdown),
+            Just(RawPayError::RecordFailed),
+            arb_send_node_error().prop_map(|source| RawPayError::Send { source }),
+            any::<u64>().prop_map(|v| RawPayError::SendOverLimit { limit: Msat(v) }),
+            arb_state().prop_map(|state| RawPayError::SentToAnother { state }),
+            Just(RawPayError::Shutdown),
+            Just(RawPayError::Unusable),
+        ]
+    }
+
+    fn arb_parse_error() -> impl Strategy<Value = RawParseError> {
+        prop_oneof![
+            Just(RawParseError::Clock),
+            arb_state().prop_map(|state| RawParseError::Duplicate { state }),
+            arb_scan_error().prop_map(RawParseError::Scan),
+            arb_state().prop_map(|state| RawParseError::SentToAnother { state }),
+            Just(RawParseError::Shutdown),
+            arb_pay_error().prop_map(|source| RawParseError::Unchecked { source }),
+        ]
+    }
+
+    fn arb_fail_reason() -> impl Strategy<Value = Option<SendFailReason>> {
+        prop_oneof![
+            Just(None),
+            Just(Some(ALL_FAIL_REASONS[0])),
+            Just(Some(ALL_FAIL_REASONS[1])),
+            Just(Some(ALL_FAIL_REASONS[2])),
+            Just(Some(ALL_FAIL_REASONS[3])),
+            Just(Some(ALL_FAIL_REASONS[4])),
+            Just(Some(ALL_FAIL_REASONS[5])),
+            Just(Some(ALL_FAIL_REASONS[6])),
+            Just(Some(ALL_FAIL_REASONS[7])),
+            Just(Some(ALL_FAIL_REASONS[8])),
+            Just(Some(ALL_FAIL_REASONS[9])),
+        ]
+    }
+
+    fn arb_follow_outcome() -> impl Strategy<Value = RawFollowOutcome> {
+        prop_oneof![
+            arb_fail_reason()
+                .prop_map(|reason| RawFollowOutcome::End(RawSendEnd::Failed { reason })),
+            any::<Option<u64>>().prop_map(|fee| RawFollowOutcome::End(RawSendEnd::Succeeded {
+                fee: fee.map(Msat),
+            })),
+            Just(RawFollowOutcome::Error(RawFollowError::Ended)),
+            Just(RawFollowOutcome::Error(RawFollowError::Invoice)),
+            Just(RawFollowOutcome::Error(RawFollowError::NoInvoice)),
+            Just(RawFollowOutcome::Error(RawFollowError::NoSend)),
+            arb_pay_error().prop_map(|pay| RawFollowOutcome::Error(RawFollowError::Payment(pay))),
+            Just(RawFollowOutcome::Joined),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn fail_stopped_always_halts_parse(error in arb_parse_error()) {
+            prop_assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
+        }
+
+        #[test]
+        fn fail_stopped_always_halts_pay(error in arb_pay_error(), flag: bool) {
+            prop_assert_eq!(classify_pay(error, true), PayOutcome::Halt);
+            if is_pay_fail_stop(error) {
+                prop_assert_eq!(classify_pay(error, flag), PayOutcome::Halt);
+            }
+        }
+
+        #[test]
+        fn fail_stopped_halts_follow_and_non_halt_errors_are_terminal_unknown(
+            outcome in arb_follow_outcome(),
+            amount: u64,
+        ) {
+            let amount = Msat(amount);
+            prop_assert_eq!(
+                classify_follow(outcome, amount, true),
+                FollowOutcome::Halt(SendHalt::FailStopped)
+            );
+            match (outcome, classify_follow(outcome, amount, false)) {
+                (RawFollowOutcome::Error(RawFollowError::Ended), actual) => {
+                    prop_assert_eq!(actual, FollowOutcome::Halt(SendHalt::EventsEnded));
+                }
+                (RawFollowOutcome::Error(RawFollowError::Payment(pay)), actual)
+                    if is_pay_fail_stop(pay) =>
+                {
+                    prop_assert_eq!(actual, FollowOutcome::Halt(SendHalt::FailStopped));
+                }
+                (RawFollowOutcome::Error(_) | RawFollowOutcome::Joined, actual) => {
+                    prop_assert_eq!(actual, FollowOutcome::Refused(NoSend::Unknown));
+                    prop_assert!(!NoSend::Unknown.retryable());
+                }
+                (RawFollowOutcome::End(_), _) => {}
+            }
+        }
+
+        #[test]
+        fn floored_limit_sats_satisfies_floor_bounds(msat: u64) {
+            let limit = Msat(msat);
+            let sats = limit.floored();
+            let lower = u128::from(sats.0) * 1_000;
+            let upper = u128::from(sats.0 + 1) * 1_000;
+            prop_assert!(lower <= u128::from(msat));
+            prop_assert!(u128::from(msat) < upper);
+            let expected = Sats(msat / 1_000);
+            let amount_over = NoSend::AmountOverLimit { limit }.to_string();
+            let send_over = NoSend::SendOverLimit { limit }.to_string();
+            prop_assert_eq!(
+                amount_over,
+                format!("Over the {expected} this wallet can send now, fees included")
+            );
+            prop_assert_eq!(
+                send_over,
+                format!("No route found; at most {expected} can be sent now, fees included")
+            );
+        }
+
+        #[test]
+        fn send_slot_rejects_mismatched_ticket_amount_or_fee(
+            stored_ticket: u32,
+            asked_ticket: u32,
+            invoice_sats in 0..=999_999_999_u64,
+            override_sats in prop::option::of(1..=999_999_999_u64),
+            fee_delta in -2_i64..=2_i64,
+            busy: bool,
+            finish_ticket: u32,
+            terminal in any::<bool>(),
+        ) {
+            let stored_ticket = Ticket(stored_ticket);
+            let asked_ticket = Ticket(asked_ticket);
+            let finish_ticket = Ticket(finish_ticket);
+            let invoice_amount = (invoice_sats > 0).then(|| Msat(invoice_sats * 1_000));
+            let mut slot = SendSlot::default();
+            prop_assert_eq!(slot.store(stored_ticket, invoice_amount, 7_u8), Ok(()));
+
+            let typed_override = override_sats.map(typed);
+            let resolved = match (invoice_amount, typed_override) {
+                (Some(amt), None) => Some(amt),
+                (None, Some(t)) => Some(Msat::from(t)),
+                _ => None,
+            };
+            let base_fee = resolved.map_or(Msat(50_000), default_routing_fee);
+            let fee = Msat(base_fee.0.saturating_add_signed(fee_delta));
+            let prepared = slot.prepare(busy, asked_ticket, typed_override, fee);
+            if busy {
+                prop_assert_eq!(prepared, Err(NoSend::Busy));
+            } else if asked_ticket != stored_ticket || resolved.is_none() || fee != base_fee {
+                prop_assert_eq!(prepared, Err(NoSend::Stale));
+            } else {
+                let amt = resolved.expect("checked Some");
+                prop_assert_eq!(
+                    prepared,
+                    Ok(PreparedSend {
+                        amount: amt,
+                        max_fee: base_fee,
+                        override_amount: typed_override.map(Msat::from),
+                        payable: &7_u8,
+                    })
+                );
+            }
+
+            let outcome = if terminal {
+                Err(NoSend::AlreadyPaid)
+            } else {
+                Err(NoSend::NoRoute)
+            };
+            slot.finish(finish_ticket, &outcome);
+            let check_amt = invoice_amount.unwrap_or(Msat(1_000));
+            let check_override = invoice_amount.is_none().then(|| typed(1));
+            let check = slot.prepare(false, stored_ticket, check_override, default_routing_fee(check_amt));
+            if terminal && finish_ticket == stored_ticket {
+                prop_assert_eq!(check, Err(NoSend::Stale));
+            } else {
+                prop_assert!(check.is_ok());
+            }
+        }
+    }
+}

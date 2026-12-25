@@ -16,11 +16,17 @@ use emlit_boot::node::{
 };
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
+use emlit_boot::send::{
+    FollowOutcome, ParseOutcome, PayOutcome, RawFollowError, RawFollowOutcome, RawParseError,
+    RawPayError, RawScanError, RawSendEnd, RawSendNodeError, RawSendState, SendHalt, SendSlot,
+    classify_follow, classify_parse, classify_pay, fail_reason_tag, parse_refusal_tag,
+    send_fail_reason_from_code, send_refusal_tag,
+};
 use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoPayment, Paid, Report,
-    Sats, Ticket, Time, Typed, chain,
+    Answer, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoParse, NoPayment, NoSend,
+    Paid, ParsedInvoice, Report, Sats, ScanText, Ticket, Time, Typed, UnsupportedMethod, chain,
 };
 
 use esp_idf_svc::io::vfs::MountedEventfs;
@@ -28,13 +34,14 @@ use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use tender_node::bitcoin::secp256k1;
 use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
-    BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits, EsploraSyncConcurrency,
-    EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LockReportError,
-    LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxSpliceInFeeShare, Mnemonic, Network,
-    NetworkGraphCapacity, Next, PaymentHash, PendingPart, Receivable, ReceiveError, Settings,
-    SettingsError, SocketAddressParseError, StartError, StatusError, StopError, StuckSendAfter,
-    Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent,
-    WalletStatus, ldk_network, receive_qr,
+    Attempt, BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits,
+    EsploraSyncConcurrency, EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd,
+    InvoiceError, LockReportError, LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee,
+    MaxSpliceInFeeShare, Method, Mnemonic, Network, NetworkGraphCapacity, Next, NodeError,
+    ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart, Receivable, ReceiveError,
+    ScanError, SendEnd, SendState, Settings, SettingsError, SocketAddressParseError, StartError,
+    StatusError, StopError, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId,
+    VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -85,8 +92,8 @@ const MAX_TX_PREVOUTS: u32 = 1024 * 1024;
 const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
 
 const WORKERS: usize = 1;
-/// Fewer lets lookups stopped followers leave, one an invoice, fill the pool and stall the node.
-const BLOCKING_THREADS: usize = 4 + INVOICES_PER_BOOT as usize;
+/// Fewer lets lookups stopped followers leave, one an invoice, or send work fill the pool and stall.
+const BLOCKING_THREADS: usize = 7 + INVOICES_PER_BOOT as usize;
 /// One frame of LDK's peer handler takes 166,176 B (spec 00, Evidence).
 pub const WORKER_STACK: usize = 384 * 1024;
 /// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver needs (spec 00, Evidence).
@@ -96,13 +103,26 @@ const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 /// How long dropping the runtime waits for its blocking work (spec 00, Failure Modes).
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
-/// How long a halt waits for an invoice being made (spec 00, Failure Modes).
+/// Shared deadline a halt gives in-flight receive, send, and parse tasks (spec 00, Failure Modes).
 const HALT_DRAIN: Duration = Duration::from_secs(60);
 
 /// What main forwards from the UI to the node.
 pub enum NodeAsk {
     Address,
-    Invoice { ticket: Ticket, amount: Typed },
+    Invoice {
+        amount: Typed,
+        ticket: Ticket,
+    },
+    ParseInvoice {
+        raw: ScanText,
+        ticket: Ticket,
+    },
+    Send {
+        amount: Option<Typed>,
+        max_fee: Msat,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
 }
 
 /// Why a receive gave no invoice.
@@ -131,6 +151,8 @@ pub enum Error {
     EventsEnded(#[source] EventsEnded),
     #[error("fail-stop")]
     FailStopped(#[source] FailStop),
+    #[error("fail-stop")]
+    FailStoppedUnrecorded,
     #[error("the node started after the boot had halted, so it is stopped again")]
     Halted,
     #[error("reading the initial balance from VSS store {store_id} at {vss_url}")]
@@ -360,7 +382,13 @@ const fn wake(event: &WalletEvent) -> Option<Wake> {
     })
 }
 
-type Stop = StopReason<EventsEnded, ReadBalanceError, StatusError, FailStop>;
+#[derive(Clone, Debug)]
+enum FailStopReason {
+    Recorded(FailStop),
+    Unrecorded,
+}
+
+type Stop = StopReason<EventsEnded, ReadBalanceError, StatusError, FailStopReason>;
 
 struct FailStopInner {
     /// `Boot`'s condvar, woken without acquiring `Boot`'s phase lock.
@@ -458,8 +486,11 @@ struct BalanceReader {
 /// Every task on the runtime that holds the wallet or wakes one that does.
 struct WalletTasks {
     follow: Option<Following>,
+    follow_send: Option<FollowingSend>,
+    parse: Option<Parsing>,
     reader: JoinHandle<()>,
     receive: Option<Receiving>,
+    send: Option<Sending>,
     slot: Arc<BalanceSlot>,
     waker: JoinHandle<()>,
 }
@@ -471,6 +502,20 @@ struct Following {
     ticket: Ticket,
 }
 
+/// The one send followed, bound to `parse_ticket`; `ui_ticket` is `None` once superseded.
+struct FollowingSend {
+    amount: Msat,
+    handle: JoinHandle<Result<SendEnd, FollowError>>,
+    parse_ticket: Ticket,
+    ui_ticket: Option<Ticket>,
+}
+
+/// The single-slot QR parse under way, for the request that took `ticket`.
+struct Parsing {
+    handle: JoinHandle<Result<Payable, ParseInvoiceError>>,
+    ticket: Ticket,
+}
+
 /// The one receive under way, for the request that took `ticket`.
 struct Receiving {
     amount: Typed,
@@ -478,7 +523,28 @@ struct Receiving {
     ticket: Ticket,
 }
 
-/// Whether a halt's wait for the receive under way ran out.
+/// The one send hand-over under way, bound to `parse_ticket` and `ticket`.
+struct Sending {
+    amount: Msat,
+    handle: JoinHandle<Result<Attempt, PayError>>,
+    parse_ticket: Ticket,
+    payment_hash: PaymentHash,
+    ticket: Ticket,
+}
+
+enum FollowHalt {
+    EventsEnded(EventsEnded),
+    FailStopped(FailStopReason),
+}
+
+#[derive(Default)]
+struct SendLoop {
+    latest: Option<Ticket>,
+    outbox: Outbox<Answer>,
+    slot: SendSlot<Payable>,
+}
+
+/// Whether a halt's shared drain of in-flight receive, send, and parse tasks ran out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Drained {
     Abandoned,
@@ -552,8 +618,11 @@ impl BalanceReader {
         });
         let tasks = WalletTasks {
             follow: None,
+            follow_send: None,
+            parse: None,
             reader,
             receive: None,
+            send: None,
             slot: Arc::clone(&slot),
             waker,
         };
@@ -603,11 +672,10 @@ fn waited<T>(
     (runtime.block_on(handle), Drained::Abandoned)
 }
 
-/// Waits at most [`HALT_DRAIN`] for the receive under way and logs its result, abandoning it past
-/// that.
+/// Waits at most `within` for the receive under way and logs its result, abandoning it past that.
 // Kept out of `stop_wallet` so `stop_wallet` stays under its 2048 B frame limit (`just frames`).
 #[inline(never)]
-fn drain(runtime: &Runtime, receive: Option<Receiving>) -> Drained {
+fn drain_receive(runtime: &Runtime, receive: Option<Receiving>, within: Duration) -> Drained {
     let Some(Receiving {
         amount,
         handle,
@@ -616,7 +684,7 @@ fn drain(runtime: &Runtime, receive: Option<Receiving>) -> Drained {
     else {
         return Drained::Clear;
     };
-    let (joined, drained) = waited(runtime, handle, HALT_DRAIN);
+    let (joined, drained) = waited(runtime, handle, within);
     match (flattened(joined), drained) {
         (Err(error @ ReceiveFailed::Joined(_)), Drained::Abandoned) => log::warn!(
             "abandoned the receive of {} for ticket {} after {HALT_DRAIN:?}, which Tender may \
@@ -635,27 +703,106 @@ fn drain(runtime: &Runtime, receive: Option<Receiving>) -> Drained {
     drained
 }
 
+/// Waits at most `within` for the send under way, logging only redacted tags.
+#[inline(never)]
+fn drain_send(
+    runtime: &Runtime,
+    send: Option<Sending>,
+    within: Duration,
+    fail_stop: &FailStopCell,
+) -> Drained {
+    let Some(Sending { handle, ticket, .. }) = send else {
+        return Drained::Clear;
+    };
+    let (joined, drained) = waited(runtime, handle, within);
+    match (joined, drained) {
+        (Err(_), Drained::Abandoned) => {
+            log::warn!(
+                "abandoned send for ticket {} after {HALT_DRAIN:?}",
+                ticket.0
+            );
+        }
+        (Err(_), Drained::Clear) => {
+            log::warn!(
+                "send for ticket {} ended without result while stopping",
+                ticket.0
+            );
+        }
+        (Ok(Err(error)), _) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
+            PayOutcome::Halt => {
+                log::warn!("send for ticket {} hit fail-stop while stopping", ticket.0);
+            }
+            PayOutcome::Refused(refusal) => log::warn!(
+                "send refused: {} retryable={}",
+                send_refusal_tag(refusal),
+                refusal.retryable()
+            ),
+        },
+        (Ok(Ok(_)), _) => log::info!("send for ticket {} handed over while stopping", ticket.0),
+    }
+    drained
+}
+
+/// Waits at most `within` for the QR parse under way, logging only redacted tags.
+#[inline(never)]
+fn drain_parse(
+    runtime: &Runtime,
+    parse: Option<Parsing>,
+    within: Duration,
+    fail_stop: &FailStopCell,
+) -> Drained {
+    let Some(Parsing { handle, ticket }) = parse else {
+        return Drained::Clear;
+    };
+    let (joined, drained) = waited(runtime, handle, within);
+    match (joined, drained) {
+        (Err(_), Drained::Abandoned) => {
+            log::warn!(
+                "abandoned parse for ticket {} after {HALT_DRAIN:?}",
+                ticket.0
+            );
+        }
+        (Err(_), Drained::Clear) => {
+            log::warn!(
+                "parse for ticket {} ended without result while stopping",
+                ticket.0
+            );
+        }
+        (Ok(Err(error)), _) => match classify_parse(raw_parse_error(&error), fail_stop.is_set()) {
+            ParseOutcome::Halt => {
+                log::warn!("parse for ticket {} hit fail-stop while stopping", ticket.0);
+            }
+            ParseOutcome::Refused(refusal) => {
+                log::warn!("send parse refused: {}", parse_refusal_tag(refusal));
+            }
+        },
+        (Ok(Ok(_)), _) => log::info!("parse for ticket {} finished while stopping", ticket.0),
+    }
+    drained
+}
+
 /// Returns only once the follower has dropped its wallet, which `Wallet::stop` needs unshared.
-fn unfollow(runtime: &Runtime, follow: Option<Following>) {
-    if let Some(Following { handle, .. }) = follow {
+fn unfollow<T, R>(runtime: &Runtime, follow: Option<T>, handle: impl FnOnce(T) -> JoinHandle<R>) {
+    if let Some(follow) = follow {
+        let handle = handle(follow);
         handle.abort();
         let _ = runtime.block_on(handle);
     }
 }
 
 /// Leaves `slot` filled when cancelled mid-flight so `stop_wallet` still joins it before unwrap.
-fn unfollow_or_fail_stop(
+fn unfollow_or_fail_stop<T, R>(
     runtime: &Runtime,
-    slot: &mut Option<Following>,
+    slot: &mut Option<T>,
+    handle: impl FnOnce(&mut T) -> &mut JoinHandle<R>,
     fail_stop: &FailStopCell,
 ) -> Result<(), FailStop> {
     let Some(following) = slot.as_mut() else {
         return Ok(());
     };
-    following.handle.abort();
-    if let Err(Stopped { cause, finished }) =
-        block_on_or_fail_stop(runtime, fail_stop, &mut following.handle)
-    {
+    let handle = handle(following);
+    handle.abort();
+    if let Err(Stopped { cause, finished }) = block_on_or_fail_stop(runtime, fail_stop, handle) {
         if finished.is_some() {
             *slot = None;
         }
@@ -681,21 +828,46 @@ fn status_or_fail_stop(
     )
 }
 
-/// Drains the receive, then stops the other tasks and the wallet, in that order (spec 00, Failure
-/// Modes).
+/// Drains receive, send, and parse within one shared deadline, then stops the rest (spec 00).
 fn stop_wallet(
     runtime: &Runtime,
     WalletTasks {
         follow,
+        follow_send,
+        parse,
         reader,
         receive,
+        send,
         slot,
         waker,
     }: WalletTasks,
     wallet: Arc<Wallet>,
+    fail_stop: &FailStopCell,
 ) -> Drained {
-    let drained = drain(runtime, receive);
-    unfollow(runtime, follow);
+    let deadline = Instant::now() + HALT_DRAIN;
+    let receive_drained = drain_receive(
+        runtime,
+        receive,
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    let send_drained = drain_send(
+        runtime,
+        send,
+        deadline.saturating_duration_since(Instant::now()),
+        fail_stop,
+    );
+    let parse_drained = drain_parse(
+        runtime,
+        parse,
+        deadline.saturating_duration_since(Instant::now()),
+        fail_stop,
+    );
+    let drained = match (receive_drained, send_drained, parse_drained) {
+        (Drained::Clear, Drained::Clear, Drained::Clear) => Drained::Clear,
+        _ => Drained::Abandoned,
+    };
+    unfollow(runtime, follow, |following| following.handle);
+    unfollow(runtime, follow_send, |following| following.handle);
     reader.abort();
     waker.abort();
     let _ = runtime.block_on(reader);
@@ -735,11 +907,16 @@ fn stop(
     tasks: WalletTasks,
     wallet: Arc<Wallet>,
     error: Error,
+    fail_stop: &FailStopCell,
     halting: impl FnOnce(Error),
 ) -> (Reported, Drained) {
     let stopped = reported(halting, error);
-    let drained = stop_wallet(runtime, tasks, wallet);
+    let drained = stop_wallet(runtime, tasks, wallet, fail_stop);
     (stopped, drained)
+}
+
+const fn is_fail_stop_error(error: &Error) -> bool {
+    matches!(error, Error::FailStopped(_) | Error::FailStoppedUnrecorded)
 }
 
 /// The error to halt on for `reason`, a fail-stop first, logging the reason it replaced.
@@ -751,7 +928,10 @@ fn halt_error(
 ) -> Error {
     let error = |reason| match reason {
         StopReason::EventsEnded(source) => Error::EventsEnded(source),
-        StopReason::FailStopped(source) => Error::FailStopped(source),
+        StopReason::FailStopped(FailStopReason::Recorded(source)) => Error::FailStopped(source),
+        StopReason::FailStopped(FailStopReason::Unrecorded) => fail_stop
+            .get()
+            .map_or(Error::FailStoppedUnrecorded, Error::FailStopped),
         StopReason::Halted => Error::Halted,
         StopReason::InitialBalanceFailed(source) => Error::InitialBalance {
             source,
@@ -760,7 +940,7 @@ fn halt_error(
         },
         StopReason::StatusFailed(source) => Error::Status(source),
     };
-    let (reason, replaced) = reason.outranked_by(fail_stop.get());
+    let (reason, replaced) = reason.outranked_by(fail_stop.get().map(FailStopReason::Recorded));
     if let Some(replaced) = replaced {
         log::warn!(
             "halting on the fail-stop, not on: {}",
@@ -797,14 +977,14 @@ fn wait_for_initial_balance(
     let state = AwaitingInitial::new();
     loop {
         if let Some(cause) = fail_stop.get() {
-            return Err(state.on_fail_stopped(cause));
+            return Err(state.on_fail_stopped(FailStopReason::Recorded(cause)));
         }
         if let Some(ended) = wallet.events_ended() {
             return Err(state.on_events_ended(ended));
         }
         if halted() {
             if let Some(cause) = fail_stop.get() {
-                return Err(state.on_fail_stopped(cause));
+                return Err(state.on_fail_stopped(FailStopReason::Recorded(cause)));
             }
             return Err(state.on_halted());
         }
@@ -822,10 +1002,10 @@ fn finish_start(
     fail_stop: &FailStopCell,
 ) -> Result<(Running, emlit_ui::Readings, WalletStatus), Stop> {
     if let Some(cause) = fail_stop.get() {
-        return Err(starting.on_fail_stopped(cause));
+        return Err(starting.on_fail_stopped(FailStopReason::Recorded(cause)));
     }
     let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
-        Err(cause) => return Err(starting.on_fail_stopped(cause)),
+        Err(cause) => return Err(starting.on_fail_stopped(FailStopReason::Recorded(cause))),
         Ok(Err(error)) => return Err(starting.on_status_failed(error)),
         Ok(Ok(status)) => status,
     };
@@ -834,7 +1014,7 @@ fn finish_start(
     }
     let accepted = started();
     if !accepted && let Some(cause) = fail_stop.get() {
-        return Err(starting.on_fail_stopped(cause));
+        return Err(starting.on_fail_stopped(FailStopReason::Recorded(cause)));
     }
     starting
         .on_started(accepted, status_sample(&status))
@@ -843,6 +1023,8 @@ fn finish_start(
 
 /// Stops the wallet cleanly if `halted` becomes true while waiting for the first balance or
 /// `started` returns false once it arrives. Every stop hands its error to `halting` first.
+// Kept out of `run::{closure#0}` so its frame stays under `node::run`'s allowlist entry (`just frames`).
+#[inline(never)]
 pub fn run<S, H, E>(
     provision: Provision,
     reporter: &Reporter,
@@ -865,12 +1047,13 @@ where
         Err(error) => return reported(halting, error),
     };
     fail_stop.set_loop_wake(asks.waker());
-    let (stopped, drained) = 'run: {
+    let (stopped, drained, fail_stopped) = 'run: {
         let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
             Err(error) => {
                 let error = start_error(error, &fail_stop);
-                break 'run (reported(halting, error), Drained::Clear);
+                let fail_stopped = is_fail_stop_error(&error);
+                break 'run (reported(halting, error), Drained::Clear, fail_stopped);
             }
         };
         let wallet = Arc::new(wallet);
@@ -882,7 +1065,9 @@ where
             Ok(starting) => starting,
             Err(reason) => {
                 let error = halt_error(reason, &fail_stop, &store_id, vss_url);
-                break 'run stop(&runtime, tasks, wallet, error, halting);
+                let fail_stopped = is_fail_stop_error(&error);
+                let (stopped, drained) = stop(&runtime, tasks, wallet, error, &fail_stop, halting);
+                break 'run (stopped, drained, fail_stopped);
             }
         };
         let (running, initial, initial_status) =
@@ -890,7 +1075,10 @@ where
                 Ok(started) => started,
                 Err(reason) => {
                     let error = halt_error(reason, &fail_stop, &store_id, vss_url);
-                    break 'run stop(&runtime, tasks, wallet, error, halting);
+                    let fail_stopped = is_fail_stop_error(&error);
+                    let (stopped, drained) =
+                        stop(&runtime, tasks, wallet, error, &fail_stop, halting);
+                    break 'run (stopped, drained, fail_stopped);
                 }
             };
 
@@ -902,15 +1090,17 @@ where
             &runtime, &wallet, &reader, &mut tasks, running, reporter, asks, answerer, &fail_stop,
         );
         let error = halt_error(reason, &fail_stop, &store_id, vss_url);
-        stop(&runtime, tasks, wallet, error, halting)
+        let fail_stopped = is_fail_stop_error(&error);
+        let (stopped, drained) = stop(&runtime, tasks, wallet, error, &fail_stop, halting);
+        (stopped, drained, fail_stopped)
     };
     // ldk-node's own stop still runs on it: a shutdown cancels its background processor, and that
     // stop panics on the cancelled join (ldk-node 45974b5 `src/runtime.rs:258-270`).
-    let stopping = fail_stop.get().is_some();
-    // The receive's ldk-node half still runs on it: a shutdown stops the time driver, and the
-    // half's next timer panics (tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
-    let receiving = drained == Drained::Abandoned;
-    if stopping || receiving {
+    let stopping = fail_stop.is_set() || fail_stopped;
+    // A detached receive, send, or parse half still runs on it: a shutdown stops the time driver,
+    // and its next timer panics (tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
+    let abandoned = drained == Drained::Abandoned;
+    if stopping || abandoned {
         core::mem::forget(runtime);
     } else {
         drop_runtime(runtime);
@@ -1094,11 +1284,12 @@ fn serve_loop(
 ) -> Stop {
     let mut logged = Instant::now();
     let mut outbox = Outbox::default();
+    let mut send_loop = SendLoop::default();
     let mut issued = Issued::default();
     let waker = asks.waker();
     loop {
         if let Some(cause) = fail_stop.get() {
-            return running.on_fail_stopped(cause);
+            return running.on_fail_stopped(FailStopReason::Recorded(cause));
         }
         // Before the follower, so one started here is looked at, and its end wakes, this round.
         if let Err(cause) = finish_receive(
@@ -1110,13 +1301,27 @@ fn serve_loop(
             &waker,
             fail_stop,
         ) {
-            return running.on_fail_stopped(cause);
+            return running.on_fail_stopped(FailStopReason::Recorded(cause));
         }
         if let Some((following, joined)) =
             take_ended(&mut tasks.follow, |following| &mut following.handle, &waker)
         {
             let answer = end(following.ticket, following.payment_hash, joined);
             offer(&mut outbox, following.ticket, answer);
+        }
+        if let Err(halt) = poll_send_tasks(
+            runtime,
+            wallet,
+            tasks,
+            &mut send_loop,
+            answerer,
+            &waker,
+            fail_stop,
+        ) {
+            return match halt {
+                FollowHalt::EventsEnded(ended) => running.on_events_ended(ended),
+                FollowHalt::FailStopped(cause) => running.on_fail_stopped(cause),
+            };
         }
         if let Some(answer) = outbox.head() {
             outbox.sent(Sent::from(answerer.answer(answer.clone())));
@@ -1125,7 +1330,7 @@ fn serve_loop(
             return running.on_events_ended(ended);
         }
         let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
-            Err(cause) => return running.on_fail_stopped(cause),
+            Err(cause) => return running.on_fail_stopped(FailStopReason::Recorded(cause)),
             Ok(Err(error)) => return running.on_status_failed(error),
             Ok(Ok(status)) => status,
         };
@@ -1147,51 +1352,439 @@ fn serve_loop(
             log_status(wallet, &status, running.last_balance());
             logged = Instant::now();
         }
-        match asks.next(POLL) {
-            None => {}
-            Some(NodeAsk::Address) => {
-                if let Some(cause) = fail_stop.get() {
-                    return running.on_fail_stopped(cause);
+        if let Some(ask) = asks.next(POLL)
+            && let Err(cause) = handle_ask(
+                runtime,
+                wallet,
+                tasks,
+                &mut outbox,
+                &mut send_loop,
+                &mut issued,
+                answerer,
+                fail_stop,
+                ask,
+            )
+        {
+            return running.on_fail_stopped(FailStopReason::Recorded(cause));
+        }
+    }
+}
+
+#[inline(never)]
+fn poll_send_tasks(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    answerer: &Answerer,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+) -> Result<(), FollowHalt> {
+    finish_parse(tasks, send_loop, answerer, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
+    // Before `follow_send`, so a follower spawned here registers its waker on this round.
+    finish_send(runtime, wallet, tasks, send_loop, waker, fail_stop)
+        .map_err(FollowHalt::FailStopped)?;
+    finish_follow_send(wallet, tasks, send_loop, waker, fail_stop)?;
+    if let Some(answer) = send_loop.outbox.head() {
+        send_loop
+            .outbox
+            .sent(Sent::from(answerer.answer(answer.clone())));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches one UI ask across the loop's task slots, outboxes, and fail-stop cell"
+)]
+#[inline(never)]
+fn handle_ask(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    outbox: &mut Outbox<Answer>,
+    send_loop: &mut SendLoop,
+    issued: &mut Issued,
+    answerer: &Answerer,
+    fail_stop: &FailStopCell,
+    ask: NodeAsk,
+) -> Result<(), FailStop> {
+    match ask {
+        NodeAsk::Address => {
+            if let Some(cause) = fail_stop.get() {
+                return Err(cause);
+            }
+            let address = address(runtime, wallet, fail_stop)?;
+            if let Some(cause) = fail_stop.get() {
+                if let Err(error) = address {
+                    log::warn!("halting on the fail-stop, not on: {}", chain(&error));
                 }
-                let address = match address(runtime, wallet, fail_stop) {
-                    Err(cause) => return running.on_fail_stopped(cause),
-                    Ok(address) => address,
-                };
-                if let Some(cause) = fail_stop.get() {
-                    if let Err(error) = address {
-                        log::warn!("halting on the fail-stop, not on: {}", chain(&error));
+                return Err(cause);
+            }
+            if let Err(error) = answerer.answer(Answer::Address(address)) {
+                log::warn!("answering the UI: {error}");
+            }
+        }
+        NodeAsk::Invoice { ticket, amount } => {
+            if let Some(cause) = fail_stop.get() {
+                return Err(cause);
+            }
+            outbox.supersede(ticket);
+            let refusal = if tasks.receive.is_some() {
+                Some(NoInvoice::Busy)
+            } else {
+                issued.refusal()
+            };
+            match refusal {
+                Some(refusal) => {
+                    let answer = Answer::Invoice {
+                        ticket,
+                        invoice: Err(refusal),
+                    };
+                    if let Err(error) = answerer.answer(answer) {
+                        log::warn!("answering the UI: {error}");
                     }
-                    return running.on_fail_stopped(cause);
                 }
-                if let Err(error) = answerer.answer(Answer::Address(address)) {
-                    log::warn!("answering the UI: {error}");
+                None => tasks.receive = Some(receive(runtime, wallet, ticket, amount)),
+            }
+        }
+        NodeAsk::ParseInvoice { raw, ticket } => {
+            ask_parse(runtime, wallet, tasks, answerer, fail_stop, ticket, &raw)?;
+        }
+        NodeAsk::Send {
+            amount,
+            max_fee,
+            parse_ticket,
+            ticket,
+        } => {
+            ask_send(
+                runtime,
+                wallet,
+                tasks,
+                send_loop,
+                fail_stop,
+                parse_ticket,
+                ticket,
+                amount,
+                max_fee,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn ask_parse(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    answerer: &Answerer,
+    fail_stop: &FailStopCell,
+    ticket: Ticket,
+    raw: &ScanText,
+) -> Result<(), FailStop> {
+    if let Some(cause) = fail_stop.get() {
+        return Err(cause);
+    }
+    unfollow_or_fail_stop(
+        runtime,
+        &mut tasks.follow_send,
+        |following| &mut following.handle,
+        fail_stop,
+    )?;
+    if tasks.parse.is_some() {
+        let refusal = NoParse::Busy;
+        log::warn!("send parse refused: {}", parse_refusal_tag(refusal));
+        if let Err(error) = answerer.answer(Answer::Parsed {
+            parsed: Err(refusal),
+            ticket,
+        }) {
+            log::warn!("answering the UI: {error}");
+        }
+    } else {
+        tasks.parse = Some(spawn_parse(runtime, wallet, ticket, raw));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "send ask handler takes the loop's task slots, send state, fail-stop cell, and ask fields"
+)]
+#[inline(never)]
+fn ask_send(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    fail_stop: &FailStopCell,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+    amount: Option<Typed>,
+    max_fee: Msat,
+) -> Result<(), FailStop> {
+    if let Some(cause) = fail_stop.get() {
+        return Err(cause);
+    }
+    send_loop.latest = Some(ticket);
+    send_loop.outbox.supersede(ticket);
+    if tasks
+        .follow_send
+        .as_ref()
+        .is_some_and(|following| following.parse_ticket != parse_ticket)
+    {
+        unfollow_or_fail_stop(
+            runtime,
+            &mut tasks.follow_send,
+            |following| &mut following.handle,
+            fail_stop,
+        )?;
+    }
+    match send_loop
+        .slot
+        .prepare(tasks.send.is_some(), parse_ticket, amount, max_fee)
+    {
+        Err(refusal) => {
+            log::warn!(
+                "send refused: {} retryable={}",
+                send_refusal_tag(refusal),
+                refusal.retryable()
+            );
+            offer_send(
+                &mut send_loop.outbox,
+                ticket,
+                Answer::Sent {
+                    outcome: Err(refusal),
+                    ticket,
+                },
+            );
+        }
+        Ok(prepared) => {
+            log::info!(
+                "send attempt: amount={} msat max_fee={} msat",
+                prepared.amount.0,
+                prepared.max_fee.0
+            );
+            let payable = prepared.payable.clone();
+            let payment_hash = payable.invoice().payment_hash();
+            tasks.send = Some(spawn_send(
+                runtime,
+                wallet,
+                payable,
+                payment_hash,
+                prepared.amount,
+                prepared.override_amount,
+                prepared.max_fee,
+                parse_ticket,
+                ticket,
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn finish_parse(
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    answerer: &Answerer,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    let Some((Parsing { ticket, .. }, joined)) =
+        take_ended(&mut tasks.parse, |parsing| &mut parsing.handle, waker)
+    else {
+        return Ok(());
+    };
+    if let Some(cause) = fail_stop.get() {
+        return Err(FailStopReason::Recorded(cause));
+    }
+    let parsed = match joined {
+        Err(_) => match classify_parse(RawParseError::Shutdown, fail_stop.is_set()) {
+            ParseOutcome::Halt => return Err(fail_stop_cause(fail_stop, None)),
+            ParseOutcome::Refused(refusal) => Err(refusal),
+        },
+        Ok(Err(error)) => match classify_parse(raw_parse_error(&error), fail_stop.is_set()) {
+            ParseOutcome::Halt => {
+                let pay_source = match &error {
+                    ParseInvoiceError::Unchecked { source, .. } => Some(source.as_ref()),
+                    _ => None,
+                };
+                return Err(fail_stop_cause(fail_stop, pay_source));
+            }
+            ParseOutcome::Refused(refusal) => Err(refusal),
+        },
+        Ok(Ok(payable)) => {
+            let parsed_invoice = parsed_invoice(&payable);
+            match send_loop.slot.store(ticket, parsed_invoice.amount, payable) {
+                Ok(()) => Ok(parsed_invoice),
+                Err(refusal) => Err(refusal),
+            }
+        }
+    };
+    match &parsed {
+        Ok(invoice) => match invoice.amount {
+            Some(amount) => log::info!("send parse ok: amount={} msat", amount.0),
+            None => log::info!("send parse ok: amount=none msat"),
+        },
+        Err(refusal) => log::warn!("send parse refused: {}", parse_refusal_tag(*refusal)),
+    }
+    if let Err(error) = answerer.answer(Answer::Parsed { parsed, ticket }) {
+        log::warn!("answering the UI: {error}");
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn finish_send(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    let Some((sending, joined)) = take_ended(&mut tasks.send, |task| &mut task.handle, waker)
+    else {
+        return Ok(());
+    };
+    if let Some(cause) = fail_stop.get() {
+        return Err(FailStopReason::Recorded(cause));
+    }
+    let is_latest = send_loop.latest == Some(sending.ticket);
+    match joined {
+        Err(_) => {
+            let refusal = NoSend::Unknown;
+            log::warn!(
+                "send refused: {} retryable={}",
+                send_refusal_tag(refusal),
+                refusal.retryable()
+            );
+            let outcome = Err(refusal);
+            send_loop.slot.finish(sending.parse_ticket, &outcome);
+            if is_latest {
+                offer_send(
+                    &mut send_loop.outbox,
+                    sending.ticket,
+                    Answer::Sent {
+                        outcome,
+                        ticket: sending.ticket,
+                    },
+                );
+            }
+        }
+        Ok(Err(error)) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
+            PayOutcome::Halt => return Err(fail_stop_cause(fail_stop, Some(&error))),
+            PayOutcome::Refused(refusal) => {
+                log::warn!(
+                    "send refused: {} retryable={}",
+                    send_refusal_tag(refusal),
+                    refusal.retryable()
+                );
+                let outcome = Err(refusal);
+                send_loop.slot.finish(sending.parse_ticket, &outcome);
+                if is_latest {
+                    offer_send(
+                        &mut send_loop.outbox,
+                        sending.ticket,
+                        Answer::Sent {
+                            outcome,
+                            ticket: sending.ticket,
+                        },
+                    );
                 }
             }
-            Some(NodeAsk::Invoice { ticket, amount }) => {
-                if let Some(cause) = fail_stop.get() {
-                    return running.on_fail_stopped(cause);
-                }
-                outbox.supersede(ticket);
-                let refusal = if tasks.receive.is_some() {
-                    Some(NoInvoice::Busy)
-                } else {
-                    issued.refusal()
-                };
-                match refusal {
-                    Some(refusal) => {
-                        let answer = Answer::Invoice {
-                            ticket,
-                            invoice: Err(refusal),
-                        };
-                        if let Err(error) = answerer.answer(answer) {
-                            log::warn!("answering the UI: {error}");
-                        }
-                    }
-                    None => tasks.receive = Some(receive(runtime, wallet, ticket, amount)),
-                }
+        },
+        Ok(Ok(_attempt)) => {
+            if is_latest {
+                unfollow_or_fail_stop(
+                    runtime,
+                    &mut tasks.follow_send,
+                    |following| &mut following.handle,
+                    fail_stop,
+                )
+                .map_err(FailStopReason::Recorded)?;
+                tasks.follow_send = Some(spawn_follow_send(
+                    runtime,
+                    wallet,
+                    sending.amount,
+                    sending.parse_ticket,
+                    sending.payment_hash,
+                    Some(sending.ticket),
+                ));
+            } else if tasks.follow_send.is_none() {
+                tasks.follow_send = Some(spawn_follow_send(
+                    runtime,
+                    wallet,
+                    sending.amount,
+                    sending.parse_ticket,
+                    sending.payment_hash,
+                    None,
+                ));
             }
         }
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn finish_follow_send(
+    wallet: &Wallet,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+) -> Result<(), FollowHalt> {
+    let Some((following, joined)) =
+        take_ended(&mut tasks.follow_send, |task| &mut task.handle, waker)
+    else {
+        return Ok(());
+    };
+    let raw = match &joined {
+        Err(_) => RawFollowOutcome::Joined,
+        Ok(Err(error)) => RawFollowOutcome::Error(raw_follow_error(error)),
+        Ok(Ok(end)) => RawFollowOutcome::End(raw_send_end(*end)),
+    };
+    let outcome = match classify_follow(raw, following.amount, fail_stop.is_set()) {
+        FollowOutcome::Halt(SendHalt::EventsEnded) => {
+            if let Ok(Err(FollowError::Ended { source, .. })) = joined {
+                return Err(FollowHalt::EventsEnded(source));
+            }
+            if let Some(ended) = wallet.events_ended() {
+                return Err(FollowHalt::EventsEnded(ended));
+            }
+            Err(NoSend::Unknown)
+        }
+        FollowOutcome::Halt(SendHalt::FailStopped) => {
+            let pay_source = match &joined {
+                Ok(Err(FollowError::Payment(pay))) => Some(pay),
+                _ => None,
+            };
+            return Err(FollowHalt::FailStopped(fail_stop_cause(
+                fail_stop, pay_source,
+            )));
+        }
+        FollowOutcome::Refused(refusal) => {
+            if !matches!(refusal, NoSend::Failed { .. }) {
+                log::warn!(
+                    "send refused: {} retryable={}",
+                    send_refusal_tag(refusal),
+                    refusal.retryable()
+                );
+            }
+            Err(refusal)
+        }
+        FollowOutcome::Sent(sent) => Ok(sent),
+    };
+    send_loop.slot.finish(following.parse_ticket, &outcome);
+    if let Some(ticket) = following.ui_ticket {
+        offer_send(
+            &mut send_loop.outbox,
+            ticket,
+            Answer::Sent { outcome, ticket },
+        );
+    }
+    Ok(())
 }
 
 fn finish_receive(
@@ -1215,10 +1808,235 @@ fn finish_receive(
     let shows = payment_hash.filter(|_| invoice.is_ok());
     let offered = offer(outbox, ticket, Answer::Invoice { ticket, invoice });
     if let (Some(payment_hash), Some(Offered::Held)) = (shows, offered) {
-        unfollow_or_fail_stop(runtime, &mut tasks.follow, fail_stop)?;
+        unfollow_or_fail_stop(
+            runtime,
+            &mut tasks.follow,
+            |following| &mut following.handle,
+            fail_stop,
+        )?;
         tasks.follow = Some(follow(runtime, wallet, ticket, payment_hash));
     }
     Ok(())
+}
+
+fn offer_send(outbox: &mut Outbox<Answer>, ticket: Ticket, answer: Answer) {
+    match outbox.offer(ticket, answer) {
+        Ok(Offered::Held) => {}
+        Ok(Offered::Superseded) => log::info!("send answer for ticket {} superseded", ticket.0),
+        Err(error) => log::warn!("holding a send's answer: {error}"),
+    }
+}
+
+fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &ScanText) -> Parsing {
+    let wallet = Arc::clone(wallet);
+    let raw = raw.as_str().to_owned();
+    let handle = runtime.spawn(async move { wallet.parse_invoice(raw).await });
+    Parsing { handle, ticket }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spawning Wallet::send needs runtime, wallet, validated send fields, and tickets"
+)]
+fn spawn_send(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    payable: Payable,
+    payment_hash: PaymentHash,
+    amount: Msat,
+    override_amount: Option<Msat>,
+    max_fee: Msat,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+) -> Sending {
+    let wallet = Arc::clone(wallet);
+    let amount_arg = override_amount.map(|msat| tender_node::Msat(msat.0));
+    let fee_arg = Some(MaxRoutingFee(tender_node::Msat(max_fee.0)));
+    let handle = runtime.spawn(async move { wallet.send(payable, amount_arg, fee_arg).await });
+    Sending {
+        amount,
+        handle,
+        parse_ticket,
+        payment_hash,
+        ticket,
+    }
+}
+
+fn spawn_follow_send(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    amount: Msat,
+    parse_ticket: Ticket,
+    payment_hash: PaymentHash,
+    ui_ticket: Option<Ticket>,
+) -> FollowingSend {
+    let wallet = Arc::clone(wallet);
+    let handle = runtime.spawn(async move {
+        let ended = wallet.follow_send(payment_hash).await;
+        match &ended {
+            Ok(SendEnd::Failed { reason }) => {
+                let mapped = reason.and_then(|r| send_fail_reason_from_code(r.code()));
+                log::warn!("send failed: reason={}", fail_reason_tag(mapped));
+            }
+            Ok(SendEnd::Succeeded { fee: Some(fee) }) => {
+                log::info!(
+                    "send succeeded: amount={} msat fee={} msat",
+                    amount.0,
+                    fee.0
+                );
+            }
+            Ok(SendEnd::Succeeded { fee: None }) => {
+                log::info!("send succeeded: amount={} msat fee=unknown msat", amount.0);
+            }
+            Err(_) => {}
+        }
+        ended
+    });
+    FollowingSend {
+        amount,
+        handle,
+        parse_ticket,
+        ui_ticket,
+    }
+}
+
+fn fail_stop_cause(fail_stop: &FailStopCell, pay_error: Option<&PayError>) -> FailStopReason {
+    fail_stop
+        .get()
+        .or_else(|| match pay_error {
+            Some(PayError::FailStopped { stop, .. }) => Some((**stop).clone()),
+            _ => None,
+        })
+        .map_or(FailStopReason::Unrecorded, FailStopReason::Recorded)
+}
+
+fn parsed_invoice(payable: &Payable) -> ParsedInvoice {
+    let invoice = payable.invoice();
+    let amount = invoice.amount_milli_satoshis().map(Msat);
+    let signed = invoice.clone().into_signed_raw();
+    let description = signed
+        .raw_invoice()
+        .description()
+        .map(|desc| desc.as_inner().0.as_str());
+    let expires = Time(invoice.expires_at().unwrap_or(Duration::MAX));
+    ParsedInvoice::new(amount, description, expires)
+}
+
+const fn raw_send_state(state: SendState) -> RawSendState {
+    match state {
+        SendState::Failed { .. } => RawSendState::Failed,
+        SendState::Pending => RawSendState::Pending,
+        SendState::Succeeded { .. } => RawSendState::Succeeded,
+    }
+}
+
+const fn raw_method(method: Method) -> UnsupportedMethod {
+    match method {
+        Method::Bark => UnsupportedMethod::Bark,
+        Method::Cashu => UnsupportedMethod::Cashu,
+        Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
+        Method::Lnurl => UnsupportedMethod::Lnurl,
+    }
+}
+
+const fn raw_scan_error(error: &ScanError) -> RawScanError {
+    match error {
+        ScanError::Bolt12 { .. } => RawScanError::Bolt12,
+        ScanError::Expired { .. } => RawScanError::Expired,
+        ScanError::ExpiredByParser { .. } => RawScanError::ExpiredByParser,
+        ScanError::Inconsistent { .. } => RawScanError::Inconsistent,
+        ScanError::Malformed { .. } => RawScanError::Malformed,
+        ScanError::OnChainOnly { .. } => RawScanError::OnChainOnly,
+        ScanError::Parser { .. } => RawScanError::Parser,
+        ScanError::RequiredParameter { .. } => RawScanError::RequiredParameter,
+        ScanError::UnsupportedMethod { method, .. } => {
+            RawScanError::UnsupportedMethod(raw_method(*method))
+        }
+        ScanError::WrongNetwork { .. } => RawScanError::WrongNetwork,
+    }
+}
+
+const fn raw_send_node_error(error: NodeError) -> RawSendNodeError {
+    match error {
+        NodeError::FailStopped => RawSendNodeError::FailStopped,
+        NodeError::RouteNotFound => RawSendNodeError::RouteNotFound,
+        _ => RawSendNodeError::Other,
+    }
+}
+
+const fn raw_pay_error(error: &PayError) -> RawPayError {
+    match error {
+        PayError::AmountGiven { .. } => RawPayError::AmountGiven,
+        PayError::AmountMissing { .. } => RawPayError::AmountMissing,
+        PayError::AmountOverLimit { limit, .. } => RawPayError::AmountOverLimit {
+            limit: Msat(limit.0),
+        },
+        PayError::AmountZero { .. } => RawPayError::AmountZero,
+        PayError::Duplicate { state, .. } => RawPayError::Duplicate {
+            state: raw_send_state(*state),
+        },
+        PayError::DuplicateRaced { .. } => RawPayError::DuplicateRaced,
+        PayError::Expired { .. } => RawPayError::Expired,
+        PayError::FailStopped { .. } => RawPayError::FailStopped,
+        PayError::Kv(_) => RawPayError::Kv,
+        PayError::NoChannel { .. } => RawPayError::NoChannel,
+        PayError::NoSnapshot { .. } => RawPayError::NoSnapshot,
+        PayError::NotRunning { .. } => RawPayError::NotRunning,
+        PayError::OtherNetwork { .. } => RawPayError::OtherNetwork,
+        PayError::OwnInvoice { .. } => RawPayError::OwnInvoice,
+        PayError::Payment { .. } => RawPayError::Payment,
+        PayError::ReadShutdown { .. } => RawPayError::ReadShutdown,
+        PayError::RecordFailed { .. } => RawPayError::RecordFailed,
+        PayError::Send { source, .. } => RawPayError::Send {
+            source: raw_send_node_error(*source),
+        },
+        PayError::SendOverLimit { limit, .. } => RawPayError::SendOverLimit {
+            limit: Msat(limit.0),
+        },
+        PayError::SentToAnother { state, .. } => RawPayError::SentToAnother {
+            state: raw_send_state(*state),
+        },
+        PayError::Shutdown { .. } => RawPayError::Shutdown,
+        PayError::Unusable { .. } => RawPayError::Unusable,
+    }
+}
+
+fn raw_parse_error(error: &ParseInvoiceError) -> RawParseError {
+    match error {
+        ParseInvoiceError::Clock(_) => RawParseError::Clock,
+        ParseInvoiceError::Duplicate { state, .. } => RawParseError::Duplicate {
+            state: raw_send_state(*state),
+        },
+        ParseInvoiceError::Scan(scan) => RawParseError::Scan(raw_scan_error(scan)),
+        ParseInvoiceError::SentToAnother { state, .. } => RawParseError::SentToAnother {
+            state: raw_send_state(*state),
+        },
+        ParseInvoiceError::Shutdown(_) => RawParseError::Shutdown,
+        ParseInvoiceError::Unchecked { source, .. } => RawParseError::Unchecked {
+            source: raw_pay_error(source.as_ref()),
+        },
+    }
+}
+
+const fn raw_follow_error(error: &FollowError) -> RawFollowError {
+    match error {
+        FollowError::Ended { .. } => RawFollowError::Ended,
+        FollowError::Invoice(_) => RawFollowError::Invoice,
+        FollowError::NoInvoice { .. } => RawFollowError::NoInvoice,
+        FollowError::NoSend { .. } => RawFollowError::NoSend,
+        FollowError::Payment(pay) => RawFollowError::Payment(raw_pay_error(pay)),
+    }
+}
+
+fn raw_send_end(end: SendEnd) -> RawSendEnd {
+    match end {
+        SendEnd::Failed { reason } => RawSendEnd::Failed {
+            reason: reason.and_then(|r| send_fail_reason_from_code(r.code())),
+        },
+        SendEnd::Succeeded { fee } => RawSendEnd::Succeeded {
+            fee: fee.map(|msat| Msat(msat.0)),
+        },
+    }
 }
 
 /// Offers `answer` to the outbox, logging one it does not hold; `None` if it had no room.
