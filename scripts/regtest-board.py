@@ -1,0 +1,1124 @@
+#!/usr/bin/env python3
+# Spec 05, Regtest board tests: drives the host program against a regtest stack.
+
+import argparse
+import functools
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+
+CONNECTED_S = 300
+ADDRESS_S = 60
+LOGGED_S = 10
+RECORDED_S = 90
+PAYMENT_S = 120
+PAID_S = 60
+SPLICE_S = 120
+MEMPOOL_S = 60
+BALANCE_S = 260
+POLL_S = 1.0
+SHOTS = 5
+
+EXPECTED_CLOSE_DELAY = 1440
+JIT_INVOICE_SATS = 2000
+JIT_FEE_MSAT = 20_000
+SPLICE_DEPOSIT_SATS = 50_000
+SPLICE_DEPOSIT_BTC = "0.0005"
+MAX_SPLICE_FEE_SATS = 10_000
+MAX_SWEEP_FEE_MSAT = 10_000_000
+
+# The centre of each button and key on the 320x480 panel.
+RECEIVE = (237, 444)
+ADDRESS = (160, 444)
+INVOICE = (260, 444)
+BACK = (160, 444)
+
+REQUIRED_ENV_KEYS = (
+    "REGTEST_BITCOIND_RPC",
+    "REGTEST_BITCOIND_RPC_USER",
+    "REGTEST_BITCOIND_RPC_PASSWORD",
+    "REGTEST_LSP_GRPC",
+    "REGTEST_LSP_TLS_CERT",
+    "REGTEST_LSP_MACAROON",
+    "REGTEST_PAYER_GRPC",
+    "REGTEST_PAYER_TLS_CERT",
+    "REGTEST_PAYER_MACAROON",
+)
+
+CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+BECH32_CONST = 1
+BECH32M_CONST = 0x2BC830A3
+# A signature's 65 bytes and the checksum, in 5-bit words (BOLT 11).
+SIGNATURE, CHECKSUM, TIMESTAMP = 104, 6, 7
+MSAT_PER = {"": 10**11, "m": 10**8, "u": 10**5, "n": 10**2}
+
+KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+PORT_RE = re.compile(r"[0-9]{1,5}")
+REPORT_RE = re.compile(r"(ok|failed) [a-z]+ at=([0-9]+) ms=[0-9]+(?:: | )?(.*)")
+STATUS_RE = re.compile(
+    r"node ([0-9a-f]{66}): running (true|false), lsp_connected (true|false), "
+    r".*?, spendable ([0-9]+) msat pending ([0-9]+) msat held ([0-9,]+) sat "
+    r"uncounted (true|false),"
+)
+RECORDED_RE = re.compile(
+    r"recorded: ([0-9,]+) sat, LSP fee ([0-9]+) msat, ([0-9]+) characters$"
+)
+PAID_RE = re.compile(r"paid: ([0-9]+) msat received, ([0-9]+) msat withheld$")
+PENDING_PARTS_RE = re.compile(r"balance read: pending [0-9]+ msat in [0-9]+ parts: (.*)$")
+PENDING_ITEM_RE = re.compile(r"([a-z_]+) ([0-9]+) msat")
+
+QR_PREFIX = "bitcoin:?lightning="
+# The boot ROM's line, one at every reset.
+ROM_RESET = "rst:0x"
+
+
+class DriverError(Exception):
+    pass
+
+
+class EnvError(DriverError):
+    pass
+
+
+class ProtocolError(DriverError):
+    pass
+
+
+class ChannelError(DriverError):
+    pass
+
+
+class BalanceError(DriverError):
+    pass
+
+
+class PollTimeoutError(DriverError):
+    pass
+
+
+class CaseFailed(DriverError):
+    pass
+
+
+class Stop(DriverError):
+    pass
+
+
+@dataclass(frozen=True)
+class RegtestEnv:
+    bitcoind_host: str
+    bitcoind_port: int
+    bitcoind_rpc_user: str
+    bitcoind_rpc_password: str
+    lsp_grpc: str
+    lsp_tls_cert: str
+    lsp_macaroon: str
+    payer_grpc: str
+    payer_tls_cert: str
+    payer_macaroon: str
+
+
+@dataclass(frozen=True)
+class Bolt11:
+    currency: str
+    msat: int
+    payment_hash: str
+
+
+@dataclass(frozen=True)
+class StatusSnapshot:
+    node_id: str
+    running: bool
+    lsp_connected: bool
+    spendable_msat: int
+    pending_msat: int
+    held_sats: int
+    uncounted: bool
+
+
+@dataclass(frozen=True)
+class ChannelInfo:
+    user_channel_id: str
+    counterparty_node_id: str
+    channel_id: str
+    confirmations: int
+    is_usable: bool
+    force_close_spend_delay: int | None
+
+
+@dataclass(frozen=True)
+class Codes:
+    """The texts of a screen's QR codes, and what a code that did not read says."""
+
+    texts: tuple
+    unreadable: str
+
+
+@dataclass(frozen=True)
+class Report:
+    ok: bool
+    at: int
+    rest: str
+
+
+def key(digit):
+    row, column = (3, 1) if digit == "0" else divmod(int(digit) - 1, 3)
+    return (59 + 101 * column, 216 + 56 * row)
+
+
+def _strip_comment(rest, line_no, source):
+    stripped = rest.lstrip(" \t")
+    if stripped and not stripped.startswith("#"):
+        raise EnvError(f"{source}:{line_no}: unexpected trailing characters")
+
+
+def _parse_env_value(raw, key_name, line_no, source):
+    raw = raw.lstrip(" \t")
+    if not raw:
+        return ""
+    if raw[0] == "'":
+        end = raw.find("'", 1)
+        if end == -1:
+            raise EnvError(f"{source}:{line_no}: unterminated single quote for {key_name}")
+        _strip_comment(raw[end + 1 :], line_no, source)
+        return raw[1:end]
+    if raw[0] == '"':
+        chars = []
+        i = 1
+        while i < len(raw):
+            ch = raw[i]
+            if ch in ("$", "`"):
+                raise EnvError(
+                    f"{source}:{line_no}: shell expansion rejected in {key_name}"
+                )
+            if ch == "\\":
+                if i + 1 >= len(raw):
+                    raise EnvError(
+                        f"{source}:{line_no}: trailing backslash in {key_name}"
+                    )
+                nxt = raw[i + 1]
+                chars.append({"n": "\n", "t": "\t"}.get(nxt, nxt))
+                i += 2
+                continue
+            if ch == '"':
+                _strip_comment(raw[i + 1 :], line_no, source)
+                return "".join(chars)
+            chars.append(ch)
+            i += 1
+        raise EnvError(f"{source}:{line_no}: unterminated double quote for {key_name}")
+    chars = []
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch in ("$", "`"):
+            raise EnvError(f"{source}:{line_no}: shell expansion rejected in {key_name}")
+        if ch == "\\":
+            if i + 1 >= len(raw):
+                raise EnvError(f"{source}:{line_no}: trailing backslash in {key_name}")
+            chars.append(raw[i + 1])
+            i += 2
+            continue
+        if ch in (" ", "\t"):
+            _strip_comment(raw[i:], line_no, source)
+            break
+        chars.append(ch)
+        i += 1
+    return "".join(chars)
+
+
+def parse_host_port(value, label):
+    """Parse host:port or [ipv6]:port with strict ASCII port validation."""
+    if any(ch.isspace() or ord(ch) < 0x20 for ch in value):
+        raise EnvError(f"{label}: whitespace or control character in host:port")
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1 or end + 2 >= len(value) or value[end + 1] != ":":
+            raise EnvError(f"{label}: malformed bracketed IPv6 host:port")
+        host, port_text = value[1:end], value[end + 2 :]
+    else:
+        host, sep, port_text = value.rpartition(":")
+        if not sep or ":" in host:
+            raise EnvError(f"{label}: expected host:port")
+    if not host:
+        raise EnvError(f"{label}: empty host")
+    if not PORT_RE.fullmatch(port_text):
+        raise EnvError(f"{label}: invalid port")
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        raise EnvError(f"{label}: port out of range 1..65535")
+    return host, port
+
+
+def parse_env_text(text, source="<env>"):
+    """Parse a dotenv/export file into a validated RegtestEnv."""
+    values = {}
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip(" \t\r")
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") or line.startswith("export\t"):
+            line = line[6:].lstrip(" \t")
+        name, sep, rest = line.partition("=")
+        if not sep:
+            raise EnvError(f"{source}:{line_no}: expected KEY=VALUE")
+        name = name.rstrip(" \t")
+        if not KEY_RE.fullmatch(name):
+            raise EnvError(f"{source}:{line_no}: invalid key name")
+        if name in values:
+            raise EnvError(f"{source}:{line_no}: duplicate key {name}")
+        values[name] = _parse_env_value(rest, name, line_no, source)
+    missing = [key_name for key_name in REQUIRED_ENV_KEYS if not values.get(key_name)]
+    if missing:
+        raise EnvError(f"{source}: missing or empty required keys: {', '.join(missing)}")
+    bitcoind_host, bitcoind_port = parse_host_port(
+        values["REGTEST_BITCOIND_RPC"], "REGTEST_BITCOIND_RPC"
+    )
+    parse_host_port(values["REGTEST_LSP_GRPC"], "REGTEST_LSP_GRPC")
+    parse_host_port(values["REGTEST_PAYER_GRPC"], "REGTEST_PAYER_GRPC")
+    return RegtestEnv(
+        bitcoind_host=bitcoind_host,
+        bitcoind_port=bitcoind_port,
+        bitcoind_rpc_user=values["REGTEST_BITCOIND_RPC_USER"],
+        bitcoind_rpc_password=values["REGTEST_BITCOIND_RPC_PASSWORD"],
+        lsp_grpc=values["REGTEST_LSP_GRPC"],
+        lsp_tls_cert=values["REGTEST_LSP_TLS_CERT"],
+        lsp_macaroon=values["REGTEST_LSP_MACAROON"],
+        payer_grpc=values["REGTEST_PAYER_GRPC"],
+        payer_tls_cert=values["REGTEST_PAYER_TLS_CERT"],
+        payer_macaroon=values["REGTEST_PAYER_MACAROON"],
+    )
+
+
+def parse_env_file(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            content = handle.read()
+    except UnicodeDecodeError as error:
+        raise EnvError(f"cannot decode env file {path}: invalid UTF-8") from error
+    except OSError as error:
+        raise EnvError(f"cannot read env file {path}: {error}") from error
+    return parse_env_text(content, source=path)
+
+
+def polymod(values):
+    """BIP-173/350 checksum."""
+    generator = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    check = 1
+    for value in values:
+        top = check >> 25
+        check = (check & 0x1FFFFFF) << 5 ^ value
+        for bit, term in enumerate(generator):
+            check ^= term if top >> bit & 1 else 0
+    return check
+
+
+def hrp_expand(hrp):
+    return [ord(ch) >> 5 for ch in hrp] + [0] + [ord(ch) & 31 for ch in hrp]
+
+
+def convert_bits(data, from_bits, to_bits, pad=False):
+    acc = 0
+    bits = 0
+    out = []
+    maxv = (1 << to_bits) - 1
+    for value in data:
+        if value < 0 or (value >> from_bits):
+            raise ProtocolError("bech32 value out of range")
+        acc = (acc << from_bits) | value
+        bits += from_bits
+        while bits >= to_bits:
+            bits -= to_bits
+            out.append((acc >> bits) & maxv)
+    if pad:
+        if bits:
+            out.append((acc << (to_bits - bits)) & maxv)
+    elif bits >= from_bits or ((acc << (to_bits - bits)) & maxv):
+        raise ProtocolError("invalid bech32 padding")
+    return bytes(out)
+
+
+def decode_bolt11(invoice):
+    """Decode currency, amount, and payment hash of a lowercase BOLT 11 invoice."""
+    hrp, separator, data = invoice.rpartition("1")
+    if (
+        not separator
+        or not hrp
+        or invoice != invoice.lower()
+        or any(character not in CHARSET for character in data)
+        or len(data) < TIMESTAMP + SIGNATURE + CHECKSUM
+    ):
+        raise ProtocolError(f"{invoice!r} is no lowercase bech32 invoice")
+    words = [CHARSET.index(character) for character in data]
+    if polymod(hrp_expand(hrp) + words) != BECH32_CONST:
+        raise ProtocolError(f"{invoice!r} fails its checksum")
+    prefix = re.fullmatch(r"ln([a-z]+)([0-9]+)([munp]?)", hrp)
+    if prefix is None:
+        raise ProtocolError(f"{invoice!r} names no amount")
+    currency, digits, multiplier = prefix.groups()
+    if multiplier == "p":
+        if not digits.endswith("0"):
+            raise ProtocolError(f"{invoice!r} names a fraction of a millisatoshi")
+        msat = int(digits) // 10
+    else:
+        msat = int(digits) * MSAT_PER[multiplier]
+    fields = words[TIMESTAMP : -(SIGNATURE + CHECKSUM)]
+    at, hashes = 0, []
+    while at + 3 <= len(fields):
+        kind, length = fields[at], fields[at + 1] * 32 + fields[at + 2]
+        value = fields[at + 3 : at + 3 + length]
+        # `p`, 52 words: the payment hash. A reader skips one of another length (BOLT 11).
+        if kind == 1 and length == 52 and len(value) == 52:
+            hashes.append(value)
+        at += 3 + length
+    if at != len(fields) or len(hashes) != 1:
+        raise ProtocolError(f"{invoice!r} has no one payment hash in whole fields")
+    bits = functools.reduce(lambda total, word: total << 5 | word, hashes[0], 0)
+    return Bolt11(currency, msat, f"{bits >> 4:064x}")
+
+
+def validate_regtest_invoice(codes, logged_bolt11, expected_sats):
+    """Validate an invoice QR payload against its console line and expected regtest amount."""
+    if len(codes) != 1 or not codes[0].startswith(QR_PREFIX):
+        raise ProtocolError(f"screen codes {codes!r} are not {QR_PREFIX}<INVOICE>")
+    payload = codes[0].removeprefix(QR_PREFIX)
+    if not payload or payload != payload.upper():
+        raise ProtocolError(f"QR invoice payload is not uppercase: {payload!r}")
+    bolt11 = payload.lower()
+    if bolt11 != logged_bolt11.lower():
+        raise ProtocolError("QR invoice does not match console invoice")
+    decoded = decode_bolt11(bolt11)
+    if decoded.currency != "bcrt":
+        raise ProtocolError(f"expected bcrt currency, got {decoded.currency!r}")
+    expected_msat = expected_sats * 1000
+    if decoded.msat != expected_msat:
+        raise ProtocolError(f"expected {expected_msat} msat, got {decoded.msat} msat")
+    return decoded
+
+
+def decode_segwit_address(address):
+    """Decode a lowercase BIP-173/350 segwit address into (hrp, version, program)."""
+    if not address or len(address) > 90 or address != address.lower():
+        raise ProtocolError(f"{address!r} is no lowercase segwit address")
+    hrp, separator, data = address.rpartition("1")
+    if not separator or not hrp or len(data) < 7:
+        raise ProtocolError(f"{address!r} is malformed")
+    if any(character not in CHARSET for character in data):
+        raise ProtocolError(f"{address!r} has invalid bech32 characters")
+    words = [CHARSET.index(character) for character in data]
+    version = words[0]
+    if not 0 <= version <= 16:
+        raise ProtocolError(f"{address!r} has invalid witness version {version}")
+    expected_const = BECH32_CONST if version == 0 else BECH32M_CONST
+    if polymod(hrp_expand(hrp) + words) != expected_const:
+        raise ProtocolError(f"{address!r} fails its bech32 checksum")
+    program = convert_bits(words[1:-6], 5, 8, pad=False)
+    if not 2 <= len(program) <= 40:
+        raise ProtocolError(f"{address!r} has invalid witness program length")
+    if version == 0 and len(program) not in (20, 32):
+        raise ProtocolError(f"{address!r} has invalid v0 witness program length")
+    return hrp, version, program
+
+
+def validate_regtest_address(codes, logged_address):
+    """Validate an on-chain address QR payload against its console line on regtest."""
+    hrp, _, _ = decode_segwit_address(logged_address)
+    if hrp != "bcrt":
+        raise ProtocolError(f"expected bcrt address HRP, got {hrp!r}")
+    expected_qr = (f"bitcoin:{logged_address.upper()}",)
+    if codes != expected_qr:
+        raise ProtocolError(f"screen codes {codes!r} do not match {expected_qr!r}")
+    return logged_address
+
+
+def parse_status_line(line):
+    match = STATUS_RE.search(line)
+    if match is None:
+        raise ProtocolError(f"no status snapshot in {line!r}")
+    return StatusSnapshot(
+        node_id=match[1],
+        running=match[2] == "true",
+        lsp_connected=match[3] == "true",
+        spendable_msat=int(match[4]),
+        pending_msat=int(match[5]),
+        held_sats=int(match[6].replace(",", "")),
+        uncounted=match[7] == "true",
+    )
+
+
+def parse_recorded_line(line):
+    match = RECORDED_RE.search(line)
+    if match is None:
+        raise ProtocolError(f"no recorded invoice fields in {line!r}")
+    return int(match[1].replace(",", "")), int(match[2]), int(match[3])
+
+
+def parse_paid_line(line):
+    match = PAID_RE.search(line)
+    if match is None:
+        raise ProtocolError(f"no paid invoice fields in {line!r}")
+    return int(match[1]), int(match[2])
+
+
+def parse_pending_parts(line):
+    match = PENDING_PARTS_RE.search(line)
+    if match is None:
+        raise ProtocolError(f"no pending parts in {line!r}")
+    body = match[1].strip()
+    if body == "none":
+        return {}
+    parts = {}
+    for item in body.split(", "):
+        parsed = PENDING_ITEM_RE.fullmatch(item)
+        if parsed is None:
+            raise ProtocolError(f"malformed pending part {item!r} in {line!r}")
+        reason, amount = parsed[1], int(parsed[2])
+        parts[reason] = parts.get(reason, 0) + amount
+    return parts
+
+
+def parse_channel(raw):
+    if not isinstance(raw, dict):
+        raise ChannelError(f"channel entry is not an object: {raw!r}")
+    confirmations = raw.get("confirmations")
+    if confirmations is None:
+        confirmations = 0
+    if isinstance(confirmations, bool) or not isinstance(confirmations, int):
+        raise ChannelError(f"channel field confirmations must be an integer, got {confirmations!r}")
+    delay = raw.get("force_close_spend_delay")
+    if delay is not None and (isinstance(delay, bool) or not isinstance(delay, int)):
+        raise ChannelError(
+            f"channel field force_close_spend_delay must be an integer or null, got {delay!r}"
+        )
+    user_channel_id = raw.get("user_channel_id")
+    counterparty_node_id = raw.get("counterparty_node_id")
+    channel_id = raw.get("channel_id")
+    is_usable = raw.get("is_usable", False)
+    if not all(isinstance(v, str) and v for v in (user_channel_id, counterparty_node_id, channel_id)):
+        raise ChannelError(f"channel missing required string IDs: {raw!r}")
+    if not isinstance(is_usable, bool):
+        raise ChannelError(f"channel is_usable must be boolean: {raw!r}")
+    return ChannelInfo(
+        user_channel_id=user_channel_id,
+        counterparty_node_id=counterparty_node_id.lower(),
+        channel_id=channel_id,
+        confirmations=confirmations,
+        is_usable=is_usable,
+        force_close_spend_delay=delay,
+    )
+
+
+def select_confirmed_channel(channels, board_node_id, expected_delay=EXPECTED_CLOSE_DELAY):
+    target = board_node_id.lower()
+    matches = [ch for ch in channels if ch.counterparty_node_id.lower() == target]
+    if not matches:
+        raise ChannelError(f"no channel found for board node {target}")
+    if len(matches) > 1:
+        raise ChannelError(f"expected 1 channel for board node {target}, found {len(matches)}")
+    channel = matches[0]
+    if channel.confirmations < 1:
+        raise ChannelError(f"channel {channel.channel_id} is unconfirmed ({channel.confirmations})")
+    if channel.force_close_spend_delay != expected_delay:
+        raise ChannelError(
+            f"channel {channel.channel_id} has force_close_spend_delay "
+            f"{channel.force_close_spend_delay}, expected {expected_delay}"
+        )
+    return channel
+
+
+def check_jit_receive(received_msat, withheld_msat, invoice_msat, quoted_fee_msat):
+    if quoted_fee_msat <= 0:
+        raise BalanceError(f"expected positive JIT fee, got {quoted_fee_msat} msat")
+    if received_msat <= 0:
+        raise BalanceError(f"expected positive received amount, got {received_msat} msat")
+    if received_msat + withheld_msat != invoice_msat:
+        raise BalanceError(
+            f"received {received_msat} + withheld {withheld_msat} != invoice {invoice_msat} msat"
+        )
+    if withheld_msat != quoted_fee_msat:
+        raise BalanceError(
+            f"withheld {withheld_msat} msat != quoted fee {quoted_fee_msat} msat"
+        )
+
+
+def check_splice_balance(before_msat, after_msat, deposit_sats, max_fee_sats):
+    """Return splice fee in msat after checking deposit and fee bounds."""
+    deposit_msat = deposit_sats * 1000
+    max_fee_msat = max_fee_sats * 1000
+    gained = after_msat - before_msat
+    if gained <= 0:
+        raise BalanceError(
+            f"splice did not increase spendable balance: {before_msat} -> {after_msat} msat"
+        )
+    if gained > deposit_msat:
+        raise BalanceError(
+            f"splice gained {gained} msat, above deposit {deposit_msat} msat"
+        )
+    fee_msat = deposit_msat - gained
+    if fee_msat > max_fee_msat:
+        raise BalanceError(
+            f"splice fee {fee_msat} msat exceeds bound {max_fee_msat} msat"
+        )
+    return fee_msat
+
+
+def check_sweep_balance(pre_close_msat, recovered_msat, max_sweep_fee_msat):
+    """Return sweep fee in msat after checking recovered balance bounds."""
+    if pre_close_msat <= 0:
+        raise BalanceError(f"expected positive pre-close balance, got {pre_close_msat} msat")
+    if recovered_msat <= 0:
+        raise BalanceError(f"expected positive recovered balance, got {recovered_msat} msat")
+    if recovered_msat > pre_close_msat:
+        raise BalanceError(
+            f"recovered {recovered_msat} msat exceeds pre-close {pre_close_msat} msat"
+        )
+    fee_msat = pre_close_msat - recovered_msat
+    if fee_msat > max_sweep_fee_msat:
+        raise BalanceError(
+            f"sweep fee {fee_msat} msat exceeds bound {max_sweep_fee_msat} msat"
+        )
+    return fee_msat
+
+
+def bitcoin_cli_cmd(bin_path, env, wallet, *args):
+    cmd = [
+        bin_path,
+        "-regtest",
+        f"-rpcconnect={env.bitcoind_host}",
+        f"-rpcport={env.bitcoind_port}",
+        f"-rpcuser={env.bitcoind_rpc_user}",
+        "-stdinrpcpass",
+    ]
+    if wallet:
+        cmd.append(f"-rpcwallet={wallet}")
+    cmd.extend(args)
+    return cmd
+
+
+def ldk_cli_cmd(bin_path, grpc, tls_cert, macaroon_hex, *args):
+    return [bin_path, "-b", grpc, "-t", tls_cert, "-m", macaroon_hex, *args]
+
+
+def poll_until(check, timeout_s, interval_s, label, clock=time.monotonic, sleep=time.sleep):
+    deadline = clock() + timeout_s
+    while True:
+        result = check()
+        if result:
+            return result
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise PollTimeoutError(f"timed out after {timeout_s} s waiting for {label}")
+        sleep(min(interval_s, remaining))
+
+
+def _common_parser():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--env-file", default=argparse.SUPPRESS)
+    parser.add_argument("--port", default=argparse.SUPPRESS)
+    parser.add_argument("--bitcoin-cli", default=argparse.SUPPRESS)
+    parser.add_argument("--ldk-server-cli", default=argparse.SUPPRESS)
+    parser.add_argument("--wallet", default=argparse.SUPPRESS)
+    parser.add_argument("--shots", default=argparse.SUPPRESS)
+    parser.add_argument("--log", default=argparse.SUPPRESS)
+    return parser
+
+
+def parse_args(argv):
+    if "--" in argv:
+        split = argv.index("--")
+        words, remote = argv[:split], argv[split + 1 :]
+    else:
+        words, remote = list(argv), []
+    shared = _common_parser()
+    parser = argparse.ArgumentParser(
+        description="Regtest board tests for emlit (spec 05).",
+        parents=[shared],
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("smoke", parents=[shared], help="JIT receive, splice-in, and restart")
+    sub.add_parser(
+        "force-close", parents=[shared], help="LSP-initiated force-close and sweep"
+    )
+    args = parser.parse_args(words)
+    defaults = {
+        "env_file": None,
+        "port": "/dev/ttyACM0",
+        "bitcoin_cli": "bitcoin-cli",
+        "ldk_server_cli": "ldk-server-cli",
+        "wallet": "harness",
+        "shots": "target/regtest-board",
+        "log": "target/regtest-board.log",
+    }
+    for attr, value in defaults.items():
+        if not hasattr(args, attr):
+            setattr(args, attr, value)
+    if not args.env_file:
+        parser.error("--env-file is required")
+    args.remote = remote if remote else ["just", "remote", args.port, args.log]
+    return args
+
+
+class Board:
+    """The host program, a step at a time (spec 05, The host program)."""
+
+    def __init__(self, command, shots):
+        self.shots = shots
+        self.process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    def step(self, line):
+        try:
+            self.process.stdin.write(line + "\n")
+            self.process.stdin.flush()
+            answer = self.process.stdout.readline()
+        except OSError as error:
+            raise Stop(f"the host program, at {line!r}: {error}") from error
+        report = REPORT_RE.fullmatch(answer.rstrip("\n"))
+        if report is None:
+            raise Stop(f"the host program answered {line!r} with {answer!r}")
+        return Report(report[1] == "ok", int(report[2]), report[3])
+
+    def done(self, line):
+        report = self.step(line)
+        if not report.ok:
+            raise CaseFailed(f"{line!r}: {report.rest}")
+        return report
+
+    def tap(self, point):
+        return self.done(f"tap {point[0]} {point[1]}").at
+
+    def find(self, seconds, since, needle):
+        line = f"wait {seconds} {since} {needle}"
+        report = self.step(line)
+        if not report.ok:
+            if report.rest.startswith("no line holding "):
+                return None
+            raise CaseFailed(f"{line!r}: {report.rest}")
+        found = re.fullmatch(r"next=([0-9]+) line=(.*)", report.rest)
+        if found is None:
+            raise Stop(f"the host program answered {line!r} with {report.rest!r}")
+        return found[2].rstrip(), int(found[1])
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise CaseFailed(f"no line holding {needle!r} in {seconds} s")
+        return found[0]
+
+    def shot(self, name):
+        report = self.done(f"shot {os.path.join(self.shots, name)}.png")
+        texts, mark, unreadable = report.rest.partition("qr-error=")
+        return Codes(
+            tuple(word[3:] for word in texts.split(" ") if word.startswith("qr=")),
+            mark + unreadable,
+        )
+
+    def shoot_until(self, name, wanted):
+        for _ in range(SHOTS):
+            codes = self.shot(name)
+            if wanted(codes):
+                return codes
+            time.sleep(1)
+        raise CaseFailed(f"the {name} screen still shows {codes} after {SHOTS} shots")
+
+    def shoot_until_no_code(self, name):
+        self.shoot_until(name, lambda codes: codes == Codes((), ""))
+
+    def close(self):
+        try:
+            self.process.stdin.close()
+        except OSError as error:
+            print(f"closing the host program's input: {error}", file=sys.stderr)
+        self.process.wait()
+
+
+class BoardSession:
+    def __init__(self, board):
+        self.board = board
+        self.booted = None
+
+    def unasked_reset(self):
+        if self.booted is None:
+            return
+        found = self.board.find(0, self.booted, ROM_RESET)
+        if found is not None:
+            self.booted = found[1]
+            raise CaseFailed(f"the board reset unasked: {found[0]!r}")
+
+    def home(self):
+        self.unasked_reset()
+        self.booted = None
+        self.board.done("reset")
+        rom = self.board.find(LOGGED_S, "-", ROM_RESET)
+        if rom is None:
+            raise CaseFailed(f"no {ROM_RESET!r} line after the reset")
+        self.booted = rom[1]
+        found = self.board.find(CONNECTED_S, self.booted, ", lsp_connected true, ")
+        if found is None:
+            raise CaseFailed(f"node did not connect to LSP within {CONNECTED_S} s")
+        line, cursor = found
+        return parse_status_line(line), cursor
+
+    def wait_status(self, since, predicate, label, timeout_s=BALANCE_S):
+        cursor = since
+        deadline = time.monotonic() + timeout_s
+        while (left := int(deadline - time.monotonic())) > 0:
+            found = self.board.find(left, cursor, ", spendable ")
+            if found is None:
+                break
+            line, cursor = found
+            snapshot = parse_status_line(line)
+            if predicate(snapshot):
+                return snapshot, cursor
+        raise CaseFailed(f"timed out after {timeout_s} s waiting for status: {label}")
+
+    def wait_pending_parts(self, since, predicate, label, timeout_s=BALANCE_S):
+        cursor = since
+        deadline = time.monotonic() + timeout_s
+        while (left := int(deadline - time.monotonic())) > 0:
+            found = self.board.find(left, cursor, "balance read: pending ")
+            if found is None:
+                break
+            line, cursor = found
+            parts = parse_pending_parts(line)
+            if predicate(parts):
+                return parts, cursor
+        raise CaseFailed(f"timed out after {timeout_s} s waiting for pending parts: {label}")
+
+
+def _read_macaroon(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            value = handle.read().strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise EnvError(f"cannot read macaroon {path}: {type(error).__name__}") from error
+    if not value:
+        raise EnvError(f"macaroon file {path} is empty")
+    return value
+
+
+class RegtestClients:
+    def __init__(self, env, bitcoin_cli, ldk_server_cli, wallet):
+        self.env = env
+        self.bitcoin_cli = bitcoin_cli
+        self.ldk_server_cli = ldk_server_cli
+        self.wallet = wallet
+        self.lsp_macaroon = _read_macaroon(env.lsp_macaroon)
+        self.payer_macaroon = _read_macaroon(env.payer_macaroon)
+
+    def _run(self, cmd, label, input_text=None):
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=input_text,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as error:
+            raise Stop(f"{label} failed to execute: {error}") from error
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()
+            raise Stop(f"{label} exited {proc.returncode}: {detail}")
+        return proc.stdout.strip()
+
+    def _json(self, text, label):
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as error:
+            raise Stop(f"{label} returned invalid JSON: {error}") from error
+
+    def _btc(self, *args, use_wallet=True):
+        wallet = self.wallet if use_wallet else None
+        return self._run(
+            bitcoin_cli_cmd(self.bitcoin_cli, self.env, wallet, *args),
+            f"bitcoin-cli {args[0]}",
+            input_text=f"{self.env.bitcoind_rpc_password}\n",
+        )
+
+    def _ldk(self, grpc, cert, macaroon, *args, label="ldk-server-cli"):
+        return self._run(
+            ldk_cli_cmd(self.ldk_server_cli, grpc, cert, macaroon, *args),
+            label,
+        )
+
+    def mine(self, blocks):
+        address = self._btc("getnewaddress")
+        self._btc("generatetoaddress", str(blocks), address)
+
+    def send_to_address(self, address, btc_amount):
+        return self._btc("sendtoaddress", address, btc_amount)
+
+    def get_raw_mempool(self):
+        data = self._json(self._btc("getrawmempool", use_wallet=False), "getrawmempool")
+        if not isinstance(data, list) or not all(isinstance(item, str) for item in data):
+            raise Stop(f"getrawmempool returned unexpected payload: {data!r}")
+        return data
+
+    def payer_bolt11_send(self, invoice):
+        data = self._json(
+            self._ldk(
+                self.env.payer_grpc,
+                self.env.payer_tls_cert,
+                self.payer_macaroon,
+                "bolt11-send",
+                invoice,
+                label="payer bolt11-send",
+            ),
+            "payer bolt11-send",
+        )
+        try:
+            payment_id = data["payment_id"]
+        except (KeyError, TypeError) as error:
+            raise Stop(f"payer bolt11-send missing payment_id: {data!r}") from error
+        if not isinstance(payment_id, str) or not payment_id:
+            raise Stop(f"payer bolt11-send invalid payment_id: {payment_id!r}")
+        return payment_id
+
+    def payer_payment_status(self, payment_id):
+        data = self._json(
+            self._ldk(
+                self.env.payer_grpc,
+                self.env.payer_tls_cert,
+                self.payer_macaroon,
+                "get-payment-details",
+                payment_id,
+                label="payer get-payment-details",
+            ),
+            "payer get-payment-details",
+        )
+        try:
+            status = data["payment"]["status"]
+        except (KeyError, TypeError) as error:
+            raise Stop(f"payer get-payment-details missing payment.status: {data!r}") from error
+        if not isinstance(status, str) or not status:
+            raise Stop(f"payer get-payment-details invalid payment.status: {status!r}")
+        return status
+
+    def lsp_list_channels(self):
+        data = self._json(
+            self._ldk(
+                self.env.lsp_grpc,
+                self.env.lsp_tls_cert,
+                self.lsp_macaroon,
+                "list-channels",
+                label="lsp list-channels",
+            ),
+            "lsp list-channels",
+        )
+        try:
+            channels = data["channels"]
+        except (KeyError, TypeError) as error:
+            raise Stop(f"lsp list-channels missing channels: {data!r}") from error
+        if not isinstance(channels, list):
+            raise Stop(f"lsp list-channels returned non-list channels: {channels!r}")
+        return [parse_channel(item) for item in channels]
+
+    def lsp_force_close(self, user_channel_id, counterparty_node_id):
+        self._ldk(
+            self.env.lsp_grpc,
+            self.env.lsp_tls_cert,
+            self.lsp_macaroon,
+            "force-close-channel",
+            user_channel_id,
+            counterparty_node_id,
+            label="lsp force-close-channel",
+        )
+
+
+def _wait_payer_succeeded(clients, payment_id):
+    def check():
+        status = clients.payer_payment_status(payment_id)
+        if status == "FAILED":
+            raise CaseFailed(f"payer payment {payment_id} failed")
+        return status == "SUCCEEDED"
+
+    poll_until(check, PAYMENT_S, POLL_S, f"payer payment {payment_id}")
+
+
+def run_smoke(session, clients):
+    initial, cursor = session.home()
+    if not initial.lsp_connected:
+        raise CaseFailed(f"initial status is not connected: {initial}")
+    session.board.shoot_until_no_code("smoke-status-initial")
+
+    session.board.tap(RECEIVE)
+    for digit in str(JIT_INVOICE_SATS):
+        session.board.tap(key(digit))
+    since = session.board.tap(INVOICE)
+    session.board.wait(RECORDED_S, since, " recorded: ")
+    codes = session.board.shoot_until("smoke-invoice", lambda c: c.texts).texts
+    created = session.board.wait(LOGGED_S, since, "nvoice created: ")
+    bolt11 = created.rsplit("nvoice created: ", 1)[1].strip()
+    decoded = validate_regtest_invoice(codes, bolt11, JIT_INVOICE_SATS)
+    recorded_line = session.board.wait(
+        LOGGED_S, since, f"invoice {decoded.payment_hash} recorded: "
+    )
+    sats, fee_msat, char_len = parse_recorded_line(recorded_line)
+    if (sats, fee_msat, char_len) != (JIT_INVOICE_SATS, JIT_FEE_MSAT, len(bolt11)):
+        raise CaseFailed(
+            f"unexpected recorded line: sats={sats} fee_msat={fee_msat} len={char_len}"
+        )
+
+    payment_id = clients.payer_bolt11_send(bolt11)
+    _wait_payer_succeeded(clients, payment_id)
+    session.board.wait(PAYMENT_S, since, f"PaymentReceived {decoded.payment_hash}")
+    paid_line = session.board.wait(PAID_S, since, f"invoice {decoded.payment_hash} paid: ")
+    received_msat, withheld_msat = parse_paid_line(paid_line)
+    check_jit_receive(received_msat, withheld_msat, JIT_INVOICE_SATS * 1000, JIT_FEE_MSAT)
+    session.board.shoot_until_no_code("smoke-received")
+    session.board.tap(BACK)
+    expected_post_jit = initial.spendable_msat + received_msat
+    post_jit, cursor = session.wait_status(
+        cursor,
+        lambda snap: snap.spendable_msat == expected_post_jit,
+        f"spendable {expected_post_jit} msat after JIT receive",
+    )
+
+    clients.mine(1)
+    session.board.tap(RECEIVE)
+    addr_since = session.board.tap(ADDRESS)
+    addr_line = session.board.wait(ADDRESS_S, addr_since, "new on-chain address ")
+    address = addr_line.split()[-1]
+    addr_codes = session.board.shoot_until("smoke-address", lambda c: c.texts).texts
+    validate_regtest_address(addr_codes, address)
+    session.board.tap(BACK)
+
+    before_splice = set(clients.get_raw_mempool())
+    clients.send_to_address(address, SPLICE_DEPOSIT_BTC)
+    clients.mine(1)
+    session.board.wait(SPLICE_S, cursor, "SpliceInStarted")
+    poll_until(
+        lambda: set(clients.get_raw_mempool()) - before_splice,
+        MEMPOOL_S,
+        POLL_S,
+        "splice transaction in mempool",
+    )
+    clients.mine(1)
+    session.board.wait(SPLICE_S, cursor, "SpliceInConfirmed")
+    post_splice, _ = session.wait_status(
+        cursor,
+        lambda snap: snap.spendable_msat > post_jit.spendable_msat,
+        "spendable increase after splice-in",
+    )
+    splice_fee_msat = check_splice_balance(
+        post_jit.spendable_msat,
+        post_splice.spendable_msat,
+        SPLICE_DEPOSIT_SATS,
+        MAX_SPLICE_FEE_SATS,
+    )
+
+    restarted, _ = session.home()
+    if restarted.node_id != initial.node_id:
+        raise CaseFailed("node id changed across restart")
+    if restarted.spendable_msat != post_splice.spendable_msat:
+        raise CaseFailed(
+            f"spendable changed across restart: {post_splice.spendable_msat} -> "
+            f"{restarted.spendable_msat} msat"
+        )
+    session.board.shoot_until_no_code("smoke-status-restarted")
+    session.unasked_reset()
+    print(
+        f"PASS smoke: jit_received={received_msat} msat jit_fee={withheld_msat} msat "
+        f"splice_fee={splice_fee_msat} msat spendable={restarted.spendable_msat} msat",
+        flush=True,
+    )
+
+
+def run_force_close(session, clients):
+    initial, cursor = session.home()
+    if initial.spendable_msat <= 0:
+        raise CaseFailed(f"expected positive spendable balance, got {initial.spendable_msat}")
+    session.board.shoot_until_no_code("force-close-initial")
+
+    channel = select_confirmed_channel(
+        clients.lsp_list_channels(), initial.node_id, expected_delay=EXPECTED_CLOSE_DELAY
+    )
+    before_fc = set(clients.get_raw_mempool())
+    clients.lsp_force_close(channel.user_channel_id, initial.node_id)
+    poll_until(
+        lambda: set(clients.get_raw_mempool()) - before_fc,
+        MEMPOOL_S,
+        POLL_S,
+        "force-close transaction in mempool",
+    )
+    clients.mine(1)
+    closing, cursor = session.wait_status(
+        cursor,
+        lambda snap: snap.spendable_msat == 0 and (snap.pending_msat > 0 or snap.uncounted),
+        "spendable 0 msat and closing/uncounted",
+    )
+    session.board.shoot_until_no_code("force-close-closing")
+
+    before_sweep = set(clients.get_raw_mempool())
+    clients.mine(6)
+    poll_until(
+        lambda: set(clients.get_raw_mempool()) - before_sweep,
+        MEMPOOL_S,
+        POLL_S,
+        "sweep transaction in mempool",
+    )
+    clients.mine(1)
+    parts, cursor = session.wait_pending_parts(
+        cursor,
+        lambda pending: pending.get("no_channel", 0) > 0,
+        "no_channel pending part after sweep",
+    )
+    recovered_msat = parts["no_channel"]
+    sweep_fee_msat = check_sweep_balance(
+        initial.spendable_msat, recovered_msat, MAX_SWEEP_FEE_MSAT
+    )
+    swept, _ = session.wait_status(
+        cursor,
+        lambda snap: (
+            snap.spendable_msat == 0
+            and snap.pending_msat == recovered_msat
+            and not snap.uncounted
+        ),
+        f"recovered pending balance {recovered_msat} msat after sweep",
+    )
+    session.board.shoot_until_no_code("force-close-swept")
+    session.unasked_reset()
+    print(
+        f"PASS force-close: channel={channel.channel_id} pre_close={initial.spendable_msat} msat "
+        f"closing_pending={closing.pending_msat} msat no_channel={recovered_msat} msat "
+        f"recovered={swept.pending_msat} msat sweep_fee={sweep_fee_msat} msat",
+        flush=True,
+    )
+
+
+def main(argv):
+    args = parse_args(argv)
+    board = None
+    try:
+        os.makedirs(args.shots, exist_ok=True)
+        env = parse_env_file(args.env_file)
+        clients = RegtestClients(env, args.bitcoin_cli, args.ldk_server_cli, args.wallet)
+        board = Board(args.remote, args.shots)
+        session = BoardSession(board)
+        if args.command == "smoke":
+            run_smoke(session, clients)
+        else:
+            run_force_close(session, clients)
+        return 0
+    except DriverError as error:
+        print(f"FAIL {args.command}: {error}", file=sys.stderr, flush=True)
+        return 1
+    except OSError as error:
+        print(f"FAIL {args.command}: {error}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        if board is not None:
+            board.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

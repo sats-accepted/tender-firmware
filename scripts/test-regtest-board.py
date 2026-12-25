@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+# Spec 05, Unit tests for scripts/regtest-board.py pure helpers.
+
+import importlib.util
+import pathlib
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(__file__).with_name("regtest-board.py")
+SPEC = importlib.util.spec_from_file_location("regtest_board", SCRIPT)
+MOD = importlib.util.module_from_spec(SPEC)
+assert SPEC.loader is not None
+SPEC.loader.exec_module(MOD)
+
+
+def encode_bech32(hrp, words, const):
+    checksum_words = words + [0] * 6
+    mod = MOD.polymod(MOD.hrp_expand(hrp) + checksum_words) ^ const
+    checksum = [(mod >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + "1" + "".join(MOD.CHARSET[w] for w in words + checksum)
+
+
+def convert_8_to_5(raw):
+    acc = 0
+    bits = 0
+    out = []
+    for byte in raw:
+        acc = (acc << 8) | byte
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            out.append((acc >> bits) & 31)
+    if bits:
+        out.append((acc << (5 - bits)) & 31)
+    return out
+
+
+def make_segwit_address(hrp, version, program, const=None):
+    if const is None:
+        const = MOD.BECH32_CONST if version == 0 else MOD.BECH32M_CONST
+    return encode_bech32(hrp, [version] + convert_8_to_5(program), const)
+
+
+def make_bolt11(currency, amount_part, payment_hash_hex=None):
+    if payment_hash_hex is None:
+        payment_hash_hex = "11" * 32
+    timestamp = [0, 0, 0, 0, 0, 0, 1]
+    hash_words = convert_8_to_5(bytes.fromhex(payment_hash_hex))
+    assert len(hash_words) == 52
+    tagged = [1, 1, 20] + hash_words
+    sig = [0] * MOD.SIGNATURE
+    return encode_bech32(f"ln{currency}{amount_part}", timestamp + tagged + sig, MOD.BECH32_CONST)
+
+
+def valid_env_text(**overrides):
+    data = {
+        "REGTEST_BITCOIND_RPC": "192.0.2.1:11111",
+        "REGTEST_BITCOIND_RPC_USER": "testuser",
+        "REGTEST_BITCOIND_RPC_PASSWORD": "testpassword",
+        "REGTEST_LSP_GRPC": "192.0.2.1:11112",
+        "REGTEST_LSP_TLS_CERT": "/tmp/lsp.crt",
+        "REGTEST_LSP_MACAROON": "/tmp/lsp.mac",
+        "REGTEST_PAYER_GRPC": "198.51.100.1:22221",
+        "REGTEST_PAYER_TLS_CERT": "/tmp/payer.crt",
+        "REGTEST_PAYER_MACAROON": "/tmp/payer.mac",
+    }
+    data.update(overrides)
+    lines = ["# sample regtest env", ""]
+    for key, value in data.items():
+        if value is not None:
+            lines.append(f"export {key}={value}")
+    return "\n".join(lines) + "\n"
+
+
+def sample_channel(**overrides):
+    data = {
+        "user_channel_id": "01" * 16,
+        "counterparty_node_id": "03" + "bb" * 32,
+        "channel_id": "cc" * 32,
+        "confirmations": 1,
+        "is_usable": True,
+        "force_close_spend_delay": 1440,
+    }
+    data.update(overrides)
+    return MOD.ChannelInfo(**data)
+
+
+class TestEnvParsing(unittest.TestCase):
+    def test_valid_env_with_quotes_escapes_and_comments(self):
+        text = (
+            "# header\n"
+            "export REGTEST_BITCOIND_RPC='[2001:db8::1]:11111' # v6\n"
+            'REGTEST_BITCOIND_RPC_USER="user_1"\n'
+            "export REGTEST_BITCOIND_RPC_PASSWORD=pa\\ ss\\$word\n"
+            "export REGTEST_LSP_GRPC=192.0.2.1:11112\n"
+            "export REGTEST_LSP_TLS_CERT=/tmp/lsp.crt\n"
+            "export REGTEST_LSP_MACAROON=/tmp/lsp.mac\n"
+            "export REGTEST_PAYER_GRPC=198.51.100.1:22221\n"
+            "export REGTEST_PAYER_TLS_CERT=/tmp/payer.crt\n"
+            "export REGTEST_PAYER_MACAROON=/tmp/payer.mac\n"
+        )
+        env = MOD.parse_env_text(text)
+        self.assertEqual(env.bitcoind_host, "2001:db8::1")
+        self.assertEqual(env.bitcoind_port, 11111)
+        self.assertEqual(env.bitcoind_rpc_user, "user_1")
+        self.assertEqual(env.bitcoind_rpc_password, "pa ss$word")
+
+    def test_missing_each_required_key_rejected(self):
+        for key in MOD.REQUIRED_ENV_KEYS:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(MOD.EnvError, key):
+                    MOD.parse_env_text(valid_env_text(**{key: None}))
+
+    def test_duplicate_key_rejected(self):
+        text = valid_env_text() + "export REGTEST_LSP_GRPC=192.0.2.1:11113\n"
+        with self.assertRaisesRegex(MOD.EnvError, "duplicate key REGTEST_LSP_GRPC"):
+            MOD.parse_env_text(text)
+
+    def test_shell_expansion_rejected_outside_single_quotes(self):
+        with self.assertRaisesRegex(MOD.EnvError, "shell expansion"):
+            MOD.parse_env_text(valid_env_text(REGTEST_BITCOIND_RPC_PASSWORD="$SECRET"))
+        with self.assertRaisesRegex(MOD.EnvError, "shell expansion"):
+            MOD.parse_env_text(valid_env_text(REGTEST_BITCOIND_RPC_PASSWORD='"$SECRET"'))
+
+    def test_bad_host_port_variants_rejected(self):
+        for bad, pattern in (
+            ("192.0.2.1", "expected host:port"),
+            ("192.0.2.1:0", "port out of range"),
+            ("192.0.2.1:65536", "port out of range"),
+            ("192.0.2.1:\u0661\u0662", "invalid port"),
+            (":11111", "empty host"),
+            ("[2001:db8::1:11111", "malformed bracketed IPv6"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(MOD.EnvError, pattern):
+                    MOD.parse_host_port(bad, "TEST")
+
+    def test_missing_file_and_invalid_utf8(self):
+        with self.assertRaisesRegex(MOD.EnvError, "No such file or directory"):
+            MOD.parse_env_file("/nonexistent/regtest-board-test.env")
+        with tempfile.NamedTemporaryFile(delete=True) as tmp:
+            tmp.write(b"\xff\xfe\xfd")
+            tmp.flush()
+            with self.assertRaisesRegex(MOD.EnvError, "invalid UTF-8"):
+                MOD.parse_env_file(tmp.name)
+
+
+class TestBolt11AndAddressValidation(unittest.TestCase):
+    def test_valid_regtest_invoice_multipliers(self):
+        payment_hash = "ab" * 32
+        for amount_part, sats in (("20u", 2000), ("2m", 200_000), ("20000n", 2000)):
+            with self.subTest(amount_part=amount_part):
+                invoice = make_bolt11("bcrt", amount_part, payment_hash)
+                decoded = MOD.validate_regtest_invoice(
+                    (f"bitcoin:?lightning={invoice.upper()}",), invoice, sats
+                )
+                self.assertEqual(decoded.currency, "bcrt")
+                self.assertEqual(decoded.msat, sats * 1000)
+                self.assertEqual(decoded.payment_hash, payment_hash)
+
+    def test_wrong_currency_invoices_rejected(self):
+        for currency in ("tbs", "tb", "bc"):
+            with self.subTest(currency=currency):
+                invoice = make_bolt11(currency, "20u")
+                with self.assertRaisesRegex(MOD.ProtocolError, "expected bcrt currency"):
+                    MOD.validate_regtest_invoice(
+                        (f"bitcoin:?lightning={invoice.upper()}",), invoice, 2000
+                    )
+
+    def test_invoice_checksum_amount_case_and_mismatch_rejected(self):
+        invoice = make_bolt11("bcrt", "20u")
+        damaged = invoice[:-1] + ("q" if invoice[-1] != "q" else "p")
+        with self.assertRaisesRegex(MOD.ProtocolError, "checksum"):
+            MOD.decode_bolt11(damaged)
+        with self.assertRaisesRegex(MOD.ProtocolError, "expected 3000000 msat"):
+            MOD.validate_regtest_invoice(
+                (f"bitcoin:?lightning={invoice.upper()}",), invoice, 3000
+            )
+        with self.assertRaisesRegex(MOD.ProtocolError, "uppercase"):
+            MOD.validate_regtest_invoice((f"bitcoin:?lightning={invoice}",), invoice, 2000)
+        other = make_bolt11("bcrt", "20u", "22" * 32)
+        with self.assertRaisesRegex(MOD.ProtocolError, "does not match console"):
+            MOD.validate_regtest_invoice(
+                (f"bitcoin:?lightning={invoice.upper()}",), other, 2000
+            )
+
+    def test_valid_regtest_addresses(self):
+        for version, program in (
+            (0, bytes(range(20))),
+            (0, bytes(range(32))),
+            (1, bytes(range(32))),
+        ):
+            with self.subTest(version=version, length=len(program)):
+                address = make_segwit_address("bcrt", version, program)
+                self.assertEqual(
+                    MOD.validate_regtest_address((f"bitcoin:{address.upper()}",), address),
+                    address,
+                )
+
+    def test_wrong_hrp_const_checksum_and_mismatch_rejected(self):
+        for hrp in ("tb", "bc"):
+            addr = make_segwit_address(hrp, 0, bytes(range(20)))
+            with self.assertRaisesRegex(MOD.ProtocolError, "expected bcrt address HRP"):
+                MOD.validate_regtest_address((f"bitcoin:{addr.upper()}",), addr)
+        wrong_v0 = make_segwit_address("bcrt", 0, bytes(range(20)), const=MOD.BECH32M_CONST)
+        with self.assertRaisesRegex(MOD.ProtocolError, "checksum"):
+            MOD.decode_segwit_address(wrong_v0)
+        wrong_v1 = make_segwit_address("bcrt", 1, bytes(range(32)), const=MOD.BECH32_CONST)
+        with self.assertRaisesRegex(MOD.ProtocolError, "checksum"):
+            MOD.decode_segwit_address(wrong_v1)
+        valid = make_segwit_address("bcrt", 0, bytes(range(20)))
+        with self.assertRaisesRegex(MOD.ProtocolError, "do not match"):
+            MOD.validate_regtest_address(("bitcoin:BCRT1QWRONG",), valid)
+
+
+class TestLogParsers(unittest.TestCase):
+    def test_parse_status_line(self):
+        node_id = "03" + "ab" * 32
+        line = (
+            f"I (1234) emlit: node {node_id}: running true, lsp_connected true, "
+            "graph 2 nodes and 1 channels, RGS snapshot of Some(100), "
+            "lightning synced at Some(100), onchain synced at Some(100), "
+            "spendable 1980000 msat pending 5000 msat held 0 sat uncounted false, "
+            "balance synced at Some(100)"
+        )
+        snap = MOD.parse_status_line(line)
+        self.assertEqual(snap.node_id, node_id)
+        self.assertTrue(snap.running)
+        self.assertTrue(snap.lsp_connected)
+        self.assertEqual(snap.spendable_msat, 1_980_000)
+        self.assertEqual(snap.pending_msat, 5_000)
+        self.assertEqual(snap.held_sats, 0)
+        self.assertFalse(snap.uncounted)
+        held_line = (
+            f"I (1235) emlit: node {node_id}: running true, lsp_connected true, "
+            "graph 2 nodes and 1 channels, RGS snapshot of Some(100), "
+            "lightning synced at Some(100), onchain synced at Some(100), "
+            "spendable 0 msat pending 0 msat held 1,000 sat uncounted false, "
+            "balance synced at Some(100)"
+        )
+        self.assertEqual(MOD.parse_status_line(held_line).held_sats, 1000)
+
+    def test_parse_recorded_paid_and_pending_parts(self):
+        self.assertEqual(
+            MOD.parse_recorded_line(
+                "invoice abcd recorded: 2,000 sat, LSP fee 20000 msat, 387 characters"
+            ),
+            (2000, 20_000, 387),
+        )
+        self.assertEqual(
+            MOD.parse_paid_line("invoice abcd paid: 1980000 msat received, 20000 msat withheld"),
+            (1_980_000, 20_000),
+        )
+        self.assertEqual(
+            MOD.parse_pending_parts("balance read: pending 0 msat in 0 parts: none"), {}
+        )
+        self.assertEqual(
+            MOD.parse_pending_parts(
+                "balance read: pending 51000 msat in 2 parts: closing 1000 msat, no_channel 50000 msat"
+            ),
+            {"closing": 1000, "no_channel": 50_000},
+        )
+        with self.assertRaisesRegex(MOD.ProtocolError, "no status snapshot"):
+            MOD.parse_status_line("not a status line")
+        with self.assertRaisesRegex(MOD.ProtocolError, "malformed pending part 'broken'"):
+            MOD.parse_pending_parts("balance read: pending 1 msat in 1 parts: broken")
+
+
+class TestChannelsAndAccounting(unittest.TestCase):
+    def test_select_confirmed_channel(self):
+        board = "03" + "bb" * 32
+        ch = sample_channel(counterparty_node_id=board)
+        unrelated = sample_channel(
+            user_channel_id="02" * 16,
+            counterparty_node_id="02" + "ee" * 32,
+            channel_id="ee" * 32,
+            confirmations=0,
+            is_usable=False,
+            force_close_spend_delay=None,
+        )
+        self.assertEqual(MOD.select_confirmed_channel([unrelated, ch], board), ch)
+        with self.assertRaisesRegex(MOD.ChannelError, "no channel found"):
+            MOD.select_confirmed_channel([], board)
+        with self.assertRaisesRegex(MOD.ChannelError, "expected 1 channel"):
+            MOD.select_confirmed_channel([ch, sample_channel(channel_id="dd" * 32)], board)
+        with self.assertRaisesRegex(MOD.ChannelError, "unconfirmed"):
+            MOD.select_confirmed_channel([sample_channel(confirmations=0)], board)
+        with self.assertRaisesRegex(MOD.ChannelError, "force_close_spend_delay 144, expected 1440"):
+            MOD.select_confirmed_channel(
+                [sample_channel(force_close_spend_delay=144)], board
+            )
+
+    def test_parse_channel_valid_null_delay_and_rejects_bool_int(self):
+        parsed = MOD.parse_channel(
+            {
+                "user_channel_id": "01" * 16,
+                "counterparty_node_id": "03" + "BB" * 32,
+                "channel_id": "cc" * 32,
+                "confirmations": 3,
+                "is_usable": True,
+                "force_close_spend_delay": 1440,
+            }
+        )
+        self.assertEqual(parsed.counterparty_node_id, "03" + "bb" * 32)
+        self.assertEqual(parsed.confirmations, 3)
+        self.assertEqual(parsed.force_close_spend_delay, 1440)
+        unaccepted = MOD.parse_channel(
+            {
+                "user_channel_id": "02" * 16,
+                "counterparty_node_id": "02" + "ee" * 32,
+                "channel_id": "ee" * 32,
+                "confirmations": None,
+                "is_usable": False,
+                "force_close_spend_delay": None,
+            }
+        )
+        self.assertEqual(unaccepted.confirmations, 0)
+        self.assertIsNone(unaccepted.force_close_spend_delay)
+        raw = {
+            "user_channel_id": "01",
+            "counterparty_node_id": "02",
+            "channel_id": "03",
+            "confirmations": True,
+            "is_usable": True,
+            "force_close_spend_delay": 1440,
+        }
+        with self.assertRaisesRegex(MOD.ChannelError, "confirmations"):
+            MOD.parse_channel(raw)
+
+    def test_accounting_checks(self):
+        MOD.check_jit_receive(1_980_000, 20_000, 2_000_000, 20_000)
+        with self.assertRaisesRegex(MOD.BalanceError, "withheld"):
+            MOD.check_jit_receive(1_990_000, 10_000, 2_000_000, 20_000)
+        with self.assertRaisesRegex(MOD.BalanceError, "positive JIT fee"):
+            MOD.check_jit_receive(2_000_000, 0, 2_000_000, 0)
+
+        self.assertEqual(
+            MOD.check_splice_balance(1_980_000, 51_480_000, 50_000, 10_000), 500_000
+        )
+        with self.assertRaisesRegex(MOD.BalanceError, "did not increase"):
+            MOD.check_splice_balance(1_980_000, 1_980_000, 50_000, 10_000)
+        with self.assertRaisesRegex(MOD.BalanceError, "above deposit"):
+            MOD.check_splice_balance(1_980_000, 52_000_000, 50_000, 10_000)
+        with self.assertRaisesRegex(MOD.BalanceError, "exceeds bound"):
+            MOD.check_splice_balance(1_980_000, 40_000_000, 50_000, 10_000)
+
+        parts = MOD.parse_pending_parts(
+            "balance read: pending 51100000 msat in 1 parts: no_channel 51100000 msat"
+        )
+        self.assertEqual(
+            MOD.check_sweep_balance(51_480_000, parts["no_channel"], 10_000_000), 380_000
+        )
+        with self.assertRaisesRegex(MOD.BalanceError, "positive recovered"):
+            MOD.check_sweep_balance(51_480_000, 0, 10_000_000)
+        with self.assertRaisesRegex(MOD.BalanceError, "exceeds pre-close"):
+            MOD.check_sweep_balance(51_480_000, 52_000_000, 10_000_000)
+        with self.assertRaisesRegex(MOD.BalanceError, "exceeds bound"):
+            MOD.check_sweep_balance(51_480_000, 40_000_000, 10_000_000)
+
+
+class TestPollingAndCommands(unittest.TestCase):
+    def test_poll_until_succeeds_and_times_out(self):
+        now = [0.0]
+        sleeps = []
+        calls = [0]
+
+        def clock():
+            return now[0]
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        def eventually():
+            calls[0] += 1
+            return "tx1" if calls[0] == 3 else None
+
+        result = MOD.poll_until(eventually, 5.0, 1.0, "sweep", clock=clock, sleep=sleep)
+        self.assertEqual(result, "tx1")
+        self.assertEqual(sleeps, [1.0, 1.0])
+
+        now[0] = 0.0
+        sleeps.clear()
+        with self.assertRaisesRegex(MOD.PollTimeoutError, "waiting for sweep"):
+            MOD.poll_until(lambda: None, 2.5, 1.0, "sweep", clock=clock, sleep=sleep)
+        self.assertEqual(sleeps, [1.0, 1.0, 0.5])
+
+    def test_command_builders_and_parse_args(self):
+        env = MOD.parse_env_text(valid_env_text())
+        cmd = MOD.bitcoin_cli_cmd("/bin/bitcoin-cli", env, "harness", "getblockcount")
+        self.assertEqual(
+            cmd,
+            [
+                "/bin/bitcoin-cli",
+                "-regtest",
+                "-rpcconnect=192.0.2.1",
+                "-rpcport=11111",
+                "-rpcuser=testuser",
+                "-stdinrpcpass",
+                "-rpcwallet=harness",
+                "getblockcount",
+            ],
+        )
+        self.assertNotIn("testpassword", " ".join(cmd))
+        self.assertEqual(
+            MOD.ldk_cli_cmd("/bin/ldk-server-cli", "192.0.2.1:11112", "/tmp/c", "deadbeef", "list-channels"),
+            [
+                "/bin/ldk-server-cli",
+                "-b",
+                "192.0.2.1:11112",
+                "-t",
+                "/tmp/c",
+                "-m",
+                "deadbeef",
+                "list-channels",
+            ],
+        )
+        args_before = MOD.parse_args(
+            ["--env-file", "stack.env", "--port", "/dev/ttyACM9", "smoke"]
+        )
+        self.assertEqual(args_before.command, "smoke")
+        self.assertEqual(args_before.env_file, "stack.env")
+        self.assertEqual(args_before.remote, ["just", "remote", "/dev/ttyACM9", "target/regtest-board.log"])
+        args_after = MOD.parse_args(
+            ["force-close", "--env-file", "stack.env", "--", "just", "remote", "/dev/ttyACM1", "out.log"]
+        )
+        self.assertEqual(args_after.command, "force-close")
+        self.assertEqual(args_after.remote, ["just", "remote", "/dev/ttyACM1", "out.log"])
+
+
+if __name__ == "__main__":
+    unittest.main()

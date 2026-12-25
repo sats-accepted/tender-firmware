@@ -221,6 +221,7 @@ lint:
 test:
     PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}}
     scripts/test-regtest-env.sh
+    python3 -B scripts/test-regtest-board.py
 
 # Run tests matching a name (e.g. just test-one password)
 test-one name:
@@ -421,6 +422,14 @@ remote port="/dev/ttyACM0" log="target/remote.log":
 # The receive test on the board, paid by mutinynet's faucet; a fee_amount above the room adds the case with an LSP fee (spec 05)
 receive-test amount="1000" fee_amount="0" port="/dev/ttyACM0" log="target/remote.log":
     python3 scripts/receive-test.py --amount {{quote(amount)}} --fee-amount {{quote(fee_amount)}} --ledger receive-test.paid --shots target/receive-test -- just remote {{quote(port)}} {{quote(log)}}
+
+# Regtest board smoke test: JIT receive, splice-in, and clean restart (spec 05)
+regtest-smoke env_file port="/dev/ttyACM0" log="target/regtest-board.log":
+    python3 scripts/regtest-board.py smoke --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
+# Regtest board force-close test: LSP-initiated close, delay, and sweep (spec 05)
+regtest-force-close env_file port="/dev/ttyACM0" log="target/regtest-board.log":
+    python3 scripts/regtest-board.py force-close --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
 
 # Format code
 fmt:

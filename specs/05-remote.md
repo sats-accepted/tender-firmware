@@ -241,6 +241,25 @@ and espflash locks that already (Evidence).
 - A `rst:` line it did not ask for fails the case. After Back, and on the
   screen after a payment, no code may be left, whether it reads or not.
 
+### Regtest board tests
+
+- `scripts/regtest-board.py` drives the host program against a regtest stack
+  described by a `REGTEST_*` env file, using `bitcoin-cli` and
+  `ldk-server-cli`. It reads nine required keys: `REGTEST_BITCOIND_RPC`,
+  `REGTEST_BITCOIND_RPC_USER`, `REGTEST_BITCOIND_RPC_PASSWORD`,
+  `REGTEST_LSP_GRPC`, `REGTEST_LSP_TLS_CERT`, `REGTEST_LSP_MACAROON`,
+  `REGTEST_PAYER_GRPC`, `REGTEST_PAYER_TLS_CERT`, and
+  `REGTEST_PAYER_MACAROON`.
+- Preconditions: a fresh wallet, a 1% JIT opening fee (20,000 msat on 2,000
+  sat), no client reserve, and a `bitcoind` wallet named `harness`
+  (overridable with `--wallet`).
+- `smoke` checks a `bcrt` JIT invoice receive, a confirmed on-chain splice-in
+  within its fee bound, and balance preservation across a reset.
+- `force-close` confirms the LSP channel has `force_close_spend_delay` 1440,
+  triggers an LSP-initiated force-close, mines `ANTI_REORG_DELAY` blocks, then
+  waits for the sweep transaction in the mempool before confirming it, and
+  checks the recovered balance is within the sweep fee bound.
+
 ## Boundaries
 
 Owns: the protocol, both permissions, the remote thread, the host program and
