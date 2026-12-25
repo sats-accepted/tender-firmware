@@ -318,10 +318,10 @@ handler once, in the thread whose write failed, which may hold a payment
 lock or the one on the lock records, or be in a `Drop` (Evidence). Lock
 records change as a deposit is spliced in, and can as the node starts and
 after an on-chain sync, so a node that never sends can fail-stop too. The
-handler only keeps the cause: it neither logs, blocks nor calls the wallet,
-as a log line there would hold that lock through the console's. The node's
-thread checks
-for it before its other checks, about once a second, and before and after it
+handler only keeps the cause and wakes the boot deadline's thread without
+taking the boot phase's lock: it neither logs, blocks nor calls the wallet,
+as a log line there would hold ldk-node's lock through the console's. The
+node's thread checks for it before its other checks, about once a second, and before and after it
 asks the wallet for an address, so it answers no request after it has seen
 one; a status read or an address's VSS write still running delays the check,
 the latter for as long as VSS's retries, and a status read can still report
@@ -350,9 +350,14 @@ new one starts: ldk-node requires the server to fence an old session's
 writes, and VSS writes are unconditional (Evidence), so this rests on the
 same unguarded rule as one board per seed (inferred). The halt does not
 restart the board, so a store that fail-stops at every start halts every
-boot and never loops. A fail-stop as the start nears the boot deadline can
-lose to it: the deadline sees no fail-stop, so it may restart the board, or
-halt with its own cause and leave the fail-stop only logged (inferred).
+boot and never loops. The boot deadline shares the fail-stop cell and checks
+it before failing a boot as late: a fail-stop recorded before the deadline
+commits halts the boot on the fail-stop with no restart and no duplicate halt
+log, and a fail-stop recorded before the boot accepts the node as running
+refuses to transition to running or clear the restart count (once running is
+committed, the deadline still clears the count). Only a fail-stop recorded
+after the deadline has already committed loses to it, restarting if restarts
+remain or logging after the deadline's halt if they are spent.
 
 If a read of the record of who holds each locked coin, or of the mark that it
 was ever written, still fails after `VssStore`'s retries as the node starts,

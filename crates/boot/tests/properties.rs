@@ -2,7 +2,7 @@
 //! sequences of boots; and spec 02, When setup opens: what the boot's station does with the
 //! credentials NVS holds, over any stored value.
 
-use emlit_boot::{Deadline, LIMIT, Next, Phase, Reset, Station, after};
+use emlit_boot::{Deadline, HaltAction, HaltCause, LIMIT, Next, Phase, Reset, Station, after};
 use emlit_wifi::{Credentials, Proof, Setup, Stored};
 use proptest::prelude::*;
 
@@ -36,10 +36,15 @@ fn stored() -> impl Strategy<Value = Stored> {
         })
 }
 
+fn halt_cause() -> impl Strategy<Value = HaltCause> {
+    prop_oneof![Just(HaltCause::FailStop), Just(HaltCause::Other)]
+}
+
 fn phase() -> impl Strategy<Value = Phase> {
     prop_oneof![
         Just(Phase::Booting),
-        Just(Phase::Halted),
+        Just(Phase::Halted(HaltCause::FailStop)),
+        Just(Phase::Halted(HaltCause::Other)),
         Just(Phase::Running),
         Just(Phase::Setup),
     ]
@@ -88,7 +93,7 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 
 fn stepped(phase: Phase, step: Step) -> Phase {
     match step {
-        Step::Ran => phase.ran(),
+        Step::Ran => phase.ran(false),
         Step::Waits => phase.waits(),
     }
 }
@@ -142,9 +147,9 @@ fn booted(board: Board, boot: Boot) -> Result<Board, TestCaseError> {
             }
         },
         Ends::Runs => {
-            let stored = match Phase::Running.deadline(Some(((), board.stored))) {
+            let stored = match Phase::Running.deadline(Some(((), board.stored)), None::<()>) {
                 Deadline::Clear(()) => 0,
-                Deadline::Fail | Deadline::Nothing => board.stored,
+                Deadline::Fail | Deadline::FailStopped(()) | Deadline::Nothing => board.stored,
             };
             prop_assert_eq!(stored, 0);
             Ok(Board {
@@ -199,23 +204,76 @@ proptest! {
         });
         prop_assert_eq!(phases.first().copied(), left);
         prop_assert!(phases.windows(2).all(|pair| pair[0] == pair[1]));
-        prop_assert!(!phases.contains(&Phase::Halted));
+        prop_assert!(!phases.iter().any(|phase| matches!(phase, Phase::Halted(_))));
     }
 
     #[test]
-    fn a_halted_boot_stays_halted_and_goes_no_further(steps in steps()) {
-        let halted = steps.iter().fold(Phase::Halted, |phase, &step| stepped(phase, step));
-        prop_assert_eq!(halted, Phase::Halted);
+    fn a_halted_boot_stays_halted_and_goes_no_further(
+        cause in halt_cause(),
+        steps in steps(),
+    ) {
+        let initial = Phase::Halted(cause);
+        let halted = steps.iter().fold(initial, |phase, &step| stepped(phase, step));
+        prop_assert_eq!(halted, initial);
         prop_assert!(!halted.goes_on());
     }
 
     #[test]
-    fn the_deadline_fails_only_a_booting_boot_and_clears_only_a_running_ones_count(
+    fn a_fail_stopped_booting_boot_never_transitions_to_running(
+        phase in phase(),
+        fail_stopped in any::<bool>(),
+    ) {
+        let next = phase.ran(fail_stopped);
+        if phase == Phase::Booting && fail_stopped {
+            prop_assert_eq!(next, Phase::Booting);
+        }
+        if matches!(phase, Phase::Halted(_)) {
+            prop_assert_eq!(next, phase);
+        }
+    }
+
+    #[test]
+    fn halt_reports_once_and_suppresses_only_duplicate_fail_stops(
+        phase in phase(),
+        cause in halt_cause(),
+    ) {
+        let (next, action) = phase.halt(cause);
+        match (phase, cause) {
+            (Phase::Halted(first), incoming) => {
+                prop_assert_eq!(next, Phase::Halted(first));
+                let expected = if first == HaltCause::FailStop && incoming == HaltCause::FailStop {
+                    HaltAction::AlreadyReported
+                } else {
+                    HaltAction::LogAfter
+                };
+                prop_assert_eq!(action, expected);
+            }
+            (_, incoming) => {
+                prop_assert_eq!(next, Phase::Halted(incoming));
+                prop_assert_eq!(action, HaltAction::Report);
+            }
+        }
+    }
+
+    #[test]
+    fn the_deadline_arbitrates_fail_stop_boot_late_and_clearing(
         phase in phase(),
         count in prop::option::of(count()),
+        fail_stop in prop::option::of(Just(())),
     ) {
-        let deadline = phase.deadline(count.map(|stored| ((), stored)));
-        prop_assert_eq!(deadline == Deadline::Fail, phase == Phase::Booting);
+        let deadline = phase.deadline(count.map(|stored| ((), stored)), fail_stop);
+        prop_assert_eq!(
+            phase.still_booting(fail_stop.is_some()),
+            phase == Phase::Booting && fail_stop.is_none()
+        );
+        prop_assert_eq!(
+            deadline == Deadline::Fail,
+            phase == Phase::Booting && fail_stop.is_none()
+        );
+        prop_assert_eq!(
+            deadline == Deadline::FailStopped(()),
+            phase == Phase::Booting && fail_stop.is_some()
+        );
         prop_assert_eq!(
             deadline == Deadline::Clear(()),
             phase == Phase::Running && count.is_some_and(|stored| stored != 0)

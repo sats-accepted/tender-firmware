@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use emlit_boot::{Deadline, Next, Phase, Reset, Station};
+use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
@@ -343,20 +343,24 @@ fn main() -> Result<Infallible, Error> {
 
 struct Boot {
     phase: Mutex<Phase>,
-    /// Woken as the phase leaves [`Phase::Booting`].
-    left: Condvar,
+    /// Woken as the phase leaves [`Phase::Booting`] or when a fail-stop is recorded.
+    left: Arc<Condvar>,
     reporter: Reporter,
     /// Unset until `bring_up` has read it, and for good if it could not.
     count: OnceLock<Count>,
+    fail_stop: node::FailStopCell,
 }
 
 impl Boot {
     fn new(reporter: Reporter) -> Self {
+        let left = Arc::new(Condvar::new());
+        let fail_stop = node::FailStopCell::new(Arc::clone(&left));
         Self {
             phase: Mutex::new(Phase::Booting),
-            left: Condvar::new(),
+            left,
             reporter,
             count: OnceLock::new(),
+            fail_stop,
         }
     }
 
@@ -418,22 +422,25 @@ impl Boot {
     }
 
     fn halt_in(&self, phase: &mut Phase, error: &Error) {
-        let on = halted_on(error);
-        let error = chain(error);
-        if phase.goes_on() {
-            log::error!("halted: {error}");
-            self.reporter.report(Report::Halted { error, on });
-        } else {
-            log::error!("after the halt: {error}");
+        let (next, action) = phase.halt(halt_cause(error));
+        *phase = next;
+        match action {
+            HaltAction::AlreadyReported => return,
+            HaltAction::LogAfter => log::error!("after the halt: {}", chain(error)),
+            HaltAction::Report => {
+                let on = halted_on(error);
+                let error = chain(error);
+                log::error!("halted: {error}");
+                self.reporter.report(Report::Halted { error, on });
+            }
         }
-        *phase = Phase::Halted;
         self.left.notify_all();
     }
 
-    /// False if the boot had halted first.
+    /// False if the boot had halted or fail-stopped first.
     fn ran(&self) -> bool {
         let mut phase = self.phase();
-        *phase = phase.ran();
+        *phase = phase.ran(self.fail_stop.is_set());
         self.left.notify_all();
         *phase == Phase::Running
     }
@@ -442,10 +449,13 @@ impl Boot {
         let (mut phase, _) = self
             .left
             .wait_timeout_while(self.phase(), BOOT_DEADLINE, |phase| {
-                *phase == Phase::Booting
+                phase.still_booting(self.fail_stop.is_set())
             })
             .unwrap_or_else(PoisonError::into_inner);
-        match phase.deadline(self.count.get().map(|count| (count, count.stored))) {
+        match phase.deadline(
+            self.count.get().map(|count| (count, count.stored)),
+            self.fail_stop.get(),
+        ) {
             // Here, not on the node's thread: a flash write from a stack in PSRAM can fail ESP-IDF's
             // assert (v5.5.6 `components/spi_flash/cache_utils.c:141`).
             Deadline::Clear(count) => count.clear(),
@@ -456,6 +466,10 @@ impl Boot {
                         waited: BOOT_DEADLINE,
                     },
                 );
+                self.halt_in(&mut phase, &error);
+            }
+            Deadline::FailStopped(cause) => {
+                let error = Error::Node(node::Error::FailStopped(cause));
                 self.halt_in(&mut phase, &error);
             }
             Deadline::Nothing => {}
@@ -547,6 +561,13 @@ fn start_ui(
             log::warn!("no screen: starting the UI's thread: {error}");
             Taps::Unread
         }
+    }
+}
+
+const fn halt_cause(error: &Error) -> HaltCause {
+    match error {
+        Error::Node(node::Error::FailStopped(_)) => HaltCause::FailStop,
+        _ => HaltCause::Other,
     }
 }
 
@@ -802,6 +823,7 @@ fn run(
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let (forward, asks) = asks::line();
+    let fail_stop = boot.fail_stop.clone();
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
     let halting = Arc::clone(boot);
@@ -817,9 +839,12 @@ fn run(
                 &reporter,
                 &asks,
                 &answerer,
-                || ran.ran(),
-                || !halted_boot.goes_on(),
-                |error| halting.halt_node(error),
+                node::Hooks {
+                    fail_stop,
+                    halted: || !halted_boot.goes_on(),
+                    halting: |error| halting.halt_node(error),
+                    started: || ran.ran(),
+                },
             )
         })
         .map_err(Error::Spawn)?;

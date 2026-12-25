@@ -352,23 +352,48 @@ const fn wake(event: &WalletEvent) -> Option<Wake> {
 
 type Stop = StopReason<EventsEnded, ReadBalanceError, StatusError, FailStop>;
 
-/// The node's fail-stop, kept by its handler for the node's thread to halt on.
-#[derive(Clone, Default)]
-struct FailStopCell(Arc<OnceLock<FailStop>>);
+struct FailStopInner {
+    /// `Boot`'s condvar, woken without acquiring `Boot`'s phase lock.
+    boot_left: Arc<Condvar>,
+    cause: OnceLock<FailStop>,
+}
+
+/// The node's fail-stop, kept by its handler for the node's thread and boot deadline to halt on.
+#[derive(Clone)]
+pub struct FailStopCell(Arc<FailStopInner>);
 
 impl FailStopCell {
-    /// Tender calls it once, maybe in a `Drop` or under an ldk-node lock, so it only stores: a log
-    /// line there would hold that lock through the console's (Tender `Wallet::start_with_store`).
+    pub fn new(boot_left: Arc<Condvar>) -> Self {
+        Self(Arc::new(FailStopInner {
+            boot_left,
+            cause: OnceLock::new(),
+        }))
+    }
+
+    /// Tender calls it once, maybe in a `Drop` or under an ldk-node lock, so it only stores and
+    /// notifies without taking `Boot`'s lock or logging (Tender `Wallet::start_with_store`).
     fn handler(&self) -> impl Fn(&FailStop) + Send + Sync + 'static {
-        let cell = Arc::clone(&self.0);
+        let inner = Arc::clone(&self.0);
         move |stop| {
-            let _ = cell.set(stop.clone());
+            let _ = inner.cause.set(stop.clone());
+            inner.boot_left.notify_all();
         }
     }
 
-    fn get(&self) -> Option<FailStop> {
-        self.0.get().cloned()
+    pub fn get(&self) -> Option<FailStop> {
+        self.0.cause.get().cloned()
     }
+
+    pub fn is_set(&self) -> bool {
+        self.0.cause.get().is_some()
+    }
+}
+
+pub struct Hooks<S, H, E> {
+    pub fail_stop: FailStopCell,
+    pub halted: H,
+    pub halting: E,
+    pub started: S,
 }
 
 #[derive(Default)]
@@ -699,6 +724,9 @@ fn wait_for_initial_balance(
             return Err(state.on_events_ended(ended));
         }
         if halted() {
+            if let Some(cause) = fail_stop.get() {
+                return Err(state.on_fail_stopped(cause));
+            }
             return Err(state.on_halted());
         }
         if let Some(read) = reader.wait_initial(POLL) {
@@ -724,27 +752,38 @@ fn finish_start(
     if let Some(ended) = wallet.events_ended() {
         return Err(starting.on_events_ended(ended));
     }
+    let accepted = started();
+    if !accepted && let Some(cause) = fail_stop.get() {
+        return Err(starting.on_fail_stopped(cause));
+    }
     starting
-        .on_started(started(), status_sample(&status))
+        .on_started(accepted, status_sample(&status))
         .map(|(running, initial)| (running, initial, status))
 }
 
 /// Stops the wallet cleanly if `halted` becomes true while waiting for the first balance or
 /// `started` returns false once it arrives. Every stop hands its error to `halting` first.
-pub fn run(
+pub fn run<S, H, E>(
     provision: Provision,
     reporter: &Reporter,
     asks: &Asks<NodeAsk>,
     answerer: &Answerer,
-    started: impl FnOnce() -> bool,
-    halted: impl Fn() -> bool,
-    halting: impl FnOnce(Error),
-) -> Reported {
+    Hooks {
+        fail_stop,
+        halted,
+        halting,
+        started,
+    }: Hooks<S, H, E>,
+) -> Reported
+where
+    S: FnOnce() -> bool,
+    H: Fn() -> bool,
+    E: FnOnce(Error),
+{
     let (node_started, runtime) = match prepare() {
         Ok(prepared) => prepared,
         Err(error) => return reported(halting, error),
     };
-    let fail_stop = FailStopCell::default();
     let (stopped, drained) = 'run: {
         let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
