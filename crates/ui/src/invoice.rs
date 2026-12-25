@@ -460,4 +460,63 @@ mod tests {
             prop_assert_eq!(charged(msat, lsp_fee), oracle(msat.0, lsp_fee));
         }
     }
+
+    #[test]
+    fn a_regtest_invoice_is_accepted_and_other_networks_are_rejected() {
+        let regtest_bolt11 = "lnbcrt200u1pqqqqqqqqqqq";
+        let regtest_qr = format!("bitcoin:?lightning={}", regtest_bolt11.to_ascii_uppercase());
+        let parse = |bolt11: &str, qr: &str, network: Network| {
+            Invoice::new(
+                InvoiceText { bolt11, qr },
+                Some(Msat(20_000_000)),
+                typed(20_000),
+                Msat(0),
+                Time(Duration::ZERO),
+                PaymentHash([7; 32]),
+                network,
+            )
+        };
+        let accepted = parse(regtest_bolt11, &regtest_qr, Network::Regtest);
+        assert_eq!(accepted.as_ref().map(AsRef::as_ref), Ok(regtest_bolt11));
+        assert_eq!(accepted.as_ref().map(Invoice::uri), Ok(regtest_qr.as_str()));
+        assert_eq!(
+            parse(
+                &regtest_bolt11.to_ascii_uppercase(),
+                &regtest_qr,
+                Network::Regtest
+            )
+            .as_ref()
+            .map(AsRef::as_ref),
+            Ok(regtest_bolt11)
+        );
+        assert_eq!(
+            parse(regtest_bolt11, &regtest_qr, Network::Mutinynet),
+            Err(NoInvoice::Invalid(InvalidInvoice::Network {
+                network: Network::Mutinynet,
+                prefix: "lnbcrt200u".to_owned(),
+            }))
+        );
+        for (other, prefix) in [
+            (BOLT11, "lntbs200u"),
+            ("lntb200u1pqqqqqqqqqqq", "lntb200u"),
+            ("lnbc200u1pqqqqqqqqqqq", "lnbc200u"),
+        ] {
+            let qr = format!("bitcoin:?lightning={}", other.to_ascii_uppercase());
+            assert_eq!(
+                parse(other, &qr, Network::Regtest),
+                Err(NoInvoice::Invalid(InvalidInvoice::Network {
+                    network: Network::Regtest,
+                    prefix: prefix.to_owned(),
+                }))
+            );
+        }
+        let signet_error = InvalidInvoice::Network {
+            network: Network::Regtest,
+            prefix: "lntbs200u".to_owned(),
+        };
+        assert_eq!(
+            signet_error.to_string(),
+            "an invoice starting \"lntbs200u\", not regtest's \"lnbcrt\""
+        );
+    }
 }

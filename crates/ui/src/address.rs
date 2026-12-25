@@ -26,7 +26,7 @@ impl Address {
             Err(ParseAddressError::Network {
                 address: owned(),
                 network,
-                prefix: segwit.hrp(),
+                prefix: Box::new(segwit.hrp()),
             })
         }
     }
@@ -60,7 +60,7 @@ pub enum ParseAddressError {
     Network {
         address: String,
         network: Network,
-        prefix: Hrp,
+        prefix: Box<Hrp>,
     },
     #[error("decoding {address:?} as a segwit address")]
     Segwit {
@@ -126,5 +126,52 @@ mod tests {
             )
         );
         assert!(matches!(error, Some(ParseAddressError::Network { .. })));
+    }
+
+    #[test]
+    fn a_regtest_address_is_accepted_and_other_networks_are_rejected() {
+        let p2wpkh = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+        let taproot = "bcrt1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqc8gma6";
+        assert_eq!(
+            Address::new(p2wpkh, Network::Regtest).map(|address| address.uri()),
+            Ok("bitcoin:BCRT1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KYGT080".to_owned())
+        );
+        assert!(Address::new(taproot, Network::Regtest).is_ok());
+        assert_eq!(
+            Address::new(&taproot.to_ascii_uppercase(), Network::Regtest),
+            Address::new(taproot, Network::Regtest)
+        );
+        assert_eq!(
+            Address::new(p2wpkh, Network::Mutinynet),
+            Err(ParseAddressError::Network {
+                address: p2wpkh.to_owned(),
+                network: Network::Mutinynet,
+                prefix: Box::new(bech32::hrp::BCRT),
+            })
+        );
+        let signet_err = Address::new(ADDRESS, Network::Regtest).err();
+        assert_eq!(
+            signet_err.as_ref().map(ToString::to_string),
+            Some(format!(
+                "the address {ADDRESS:?} starts \"tb1\", not regtest's \"bcrt1\""
+            ))
+        );
+        assert_eq!(
+            signet_err,
+            Some(ParseAddressError::Network {
+                address: ADDRESS.to_owned(),
+                network: Network::Regtest,
+                prefix: Box::new(bech32::hrp::TB),
+            })
+        );
+        let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+        assert_eq!(
+            Address::new(mainnet, Network::Regtest),
+            Err(ParseAddressError::Network {
+                address: mainnet.to_owned(),
+                network: Network::Regtest,
+                prefix: Box::new(bech32::hrp::BC),
+            })
+        );
     }
 }

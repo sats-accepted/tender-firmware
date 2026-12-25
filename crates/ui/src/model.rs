@@ -264,21 +264,24 @@ pub struct Time(pub Duration);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Network {
     Mutinynet,
+    Regtest,
 }
 
 impl Network {
-    /// Its segwit addresses' human-readable part: mutinynet is a signet (specs 00, 01 Evidence).
+    /// Its segwit addresses' human-readable part (spec 01, Evidence).
     pub const fn hrp(self) -> Hrp {
         match self {
             Self::Mutinynet => hrp::TB,
+            Self::Regtest => hrp::BCRT,
         }
     }
 
-    /// Its invoices' prefix: BOLT 11's for a signet (spec 01, Evidence).
+    /// Its invoices' prefix, per BOLT 11 (spec 01, Evidence).
     #[must_use]
     pub const fn invoice_prefix(self) -> &'static str {
         match self {
             Self::Mutinynet => "lntbs",
+            Self::Regtest => "lnbcrt",
         }
     }
 }
@@ -287,6 +290,7 @@ impl fmt::Display for Network {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Mutinynet => "mutinynet",
+            Self::Regtest => "regtest",
         })
     }
 }
@@ -2215,5 +2219,18 @@ mod tests {
         let asking = sample("invoice-asking").unwrap();
         let stepped = asking.clone().ticked(Time(NOW.0 + STEP));
         assert!(!asking.same_shown(&stepped));
+    }
+
+    #[test]
+    fn a_regtest_network_has_its_prefixes_and_differs_from_mutinynet() {
+        assert_eq!(Network::Regtest.hrp(), hrp::BCRT);
+        assert_eq!(Network::Regtest.invoice_prefix(), "lnbcrt");
+        assert_eq!(Network::Regtest.to_string(), "regtest");
+        let mutinynet = sample("status-running").unwrap();
+        let regtest = Model {
+            network: Network::Regtest,
+            ..mutinynet.clone()
+        };
+        assert!(!mutinynet.same_shown(&regtest));
     }
 }

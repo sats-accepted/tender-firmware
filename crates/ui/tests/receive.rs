@@ -221,3 +221,111 @@ fn an_invoice_refused_or_ended_draws_no_qr_code() {
         assert_eq!(scanned(&frame), [], "{state:?}");
     }
 }
+
+#[test]
+fn a_regtest_address_qr_code_scans_back_to_its_uri() -> Result<(), Box<dyn Error>> {
+    let p2wpkh = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    let longest = segwit::encode(Network::Regtest.hrp(), VERSION_1, &[0; 40])?;
+    for (address, version) in [(p2wpkh, 3), (longest.as_str(), 4)] {
+        let mut frame = Frame::new();
+        let plain = Address::new(address, Network::Regtest)?;
+        draw(
+            &Model {
+                network: Network::Regtest,
+                ..receiving(Receive::Address(plain), None)
+            },
+            &mut frame,
+        );
+        assert_eq!(
+            scanned(&frame),
+            [Ok((
+                version,
+                LEVEL_M,
+                format!("bitcoin:{}", address.to_ascii_uppercase())
+            ))]
+        );
+    }
+    for (address, version) in [(p2wpkh, 4), (longest.as_str(), 5)] {
+        for (sats, btc) in [(1, "0.00000001"), (999_999_999, "9.99999999")] {
+            let shown = Address::new(address, Network::Regtest)?;
+            let mut frame = Frame::new();
+            draw(
+                &Model {
+                    network: Network::Regtest,
+                    ..receiving(Receive::Address(shown), Some(Typed::try_from(Sats(sats))?))
+                },
+                &mut frame,
+            );
+            let uri = format!("bitcoin:{}?amount={btc}", address.to_ascii_uppercase());
+            assert_eq!(scanned(&frame), [Ok((version, LEVEL_M, uri))]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_regtest_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
+    let amount = Typed::try_from(Sats(999_999_999))?;
+    let head = "lnbcrt9999999990n1";
+    for (length, version) in [(387, 12), (INVOICE_MAX, 13)] {
+        let bolt11 = format!(
+            "{head}{}",
+            "qpzry9x8"
+                .repeat(60)
+                .get(..length - head.len())
+                .unwrap_or("")
+        );
+        let uri = format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase());
+        let invoice = Invoice::new(
+            InvoiceText {
+                bolt11: &bolt11,
+                qr: &uri,
+            },
+            Some(Msat(999_999_999_000)),
+            amount,
+            Msat(10_000_000),
+            Time(Duration::ZERO),
+            PaymentHash([0; 32]),
+            Network::Regtest,
+        )?;
+        let mut frame = Frame::new();
+        draw(
+            &Model {
+                network: Network::Regtest,
+                ..invoicing(Invoicing::Shown {
+                    ticket: Ticket(0),
+                    invoice,
+                })
+            },
+            &mut frame,
+        );
+        assert_eq!(scanned(&frame), [Ok((version, LEVEL_M, uri))]);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_header_differs_between_mutinynet_and_regtest() {
+    let status = |network| Model {
+        network,
+        tickets: Ticket::default(),
+        phase: Phase::Running {
+            age: Synced::Never,
+            readings: Readings {
+                held: None,
+                peers: 0,
+                pending: None,
+                spendable: Sats(0),
+                synced: None,
+                uncounted: false,
+            },
+            screen: Screen::Status(Kept::Nothing),
+        },
+    };
+    let mut mutinynet_frame = Frame::new();
+    let mut regtest_frame = Frame::new();
+    draw(&status(Network::Mutinynet), &mut mutinynet_frame);
+    draw(&status(Network::Regtest), &mut regtest_frame);
+    let region = regtest_frame.changed(&mutinynet_frame);
+    assert!(region.is_some_and(|region| region.bottom() < 40));
+}
