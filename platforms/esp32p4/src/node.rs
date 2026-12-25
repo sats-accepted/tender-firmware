@@ -2,6 +2,7 @@
 //! graph from RGS.
 
 use core::fmt;
+use core::task::Waker;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -12,6 +13,7 @@ use emlit_boot::follow::{FollowStep, Followed, follow_step};
 use emlit_boot::locks::lock_warning;
 use emlit_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
+    Stopped, until_fail_stop,
 };
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
@@ -356,6 +358,9 @@ struct FailStopInner {
     /// `Boot`'s condvar, woken without acquiring `Boot`'s phase lock.
     boot_left: Arc<Condvar>,
     cause: OnceLock<FailStop>,
+    /// `Asks::waker()`, set once before starting the node.
+    loop_wake: OnceLock<Waker>,
+    notify: Notify,
 }
 
 /// The node's fail-stop, kept by its handler for the node's thread and boot deadline to halt on.
@@ -367,16 +372,22 @@ impl FailStopCell {
         Self(Arc::new(FailStopInner {
             boot_left,
             cause: OnceLock::new(),
+            loop_wake: OnceLock::new(),
+            notify: Notify::new(),
         }))
     }
 
     /// Tender calls it once, maybe in a `Drop` or under an ldk-node lock, so it only stores and
-    /// notifies without taking `Boot`'s lock or logging (Tender `Wallet::start_with_store`).
+    /// signals leaf primitives without taking `Boot`'s lock or logging (`Wallet::start_with_store`).
     fn handler(&self) -> impl Fn(&FailStop) + Send + Sync + 'static {
         let inner = Arc::clone(&self.0);
         move |stop| {
             let _ = inner.cause.set(stop.clone());
+            inner.notify.notify_waiters();
             inner.boot_left.notify_all();
+            if let Some(waker) = inner.loop_wake.get() {
+                waker.wake_by_ref();
+            }
         }
     }
 
@@ -387,6 +398,26 @@ impl FailStopCell {
     pub fn is_set(&self) -> bool {
         self.0.cause.get().is_some()
     }
+
+    fn notified(&self) -> impl Future<Output = ()> + '_ {
+        self.0.notify.notified()
+    }
+
+    fn set_loop_wake(&self, waker: Waker) {
+        let _ = self.0.loop_wake.set(waker);
+    }
+}
+
+// Kept out of callers so the polling state machine does not inflate their frames (`just frames`).
+#[inline(never)]
+fn block_on_or_fail_stop<F: Future>(
+    runtime: &Runtime,
+    fail_stop: &FailStopCell,
+    work: F,
+) -> Result<F::Output, Stopped<FailStop, F::Output>> {
+    // Construct `Notified` before the first `fail_stop.get()` inside `until_fail_stop`.
+    let wake = fail_stop.notified();
+    runtime.block_on(until_fail_stop(work, wake, || fail_stop.get()))
 }
 
 pub struct Hooks<S, H, E> {
@@ -566,6 +597,8 @@ fn waited<T>(
 
 /// Waits at most [`HALT_DRAIN`] for the receive under way and logs its result, abandoning it past
 /// that.
+// Kept out of `stop_wallet` so `stop_wallet` stays under its 2048 B frame limit (`just frames`).
+#[inline(never)]
 fn drain(runtime: &Runtime, receive: Option<Receiving>) -> Drained {
     let Some(Receiving {
         amount,
@@ -600,6 +633,44 @@ fn unfollow(runtime: &Runtime, follow: Option<Following>) {
         handle.abort();
         let _ = runtime.block_on(handle);
     }
+}
+
+/// Leaves `slot` filled when cancelled mid-flight so `stop_wallet` still joins it before unwrap.
+fn unfollow_or_fail_stop(
+    runtime: &Runtime,
+    slot: &mut Option<Following>,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStop> {
+    let Some(following) = slot.as_mut() else {
+        return Ok(());
+    };
+    following.handle.abort();
+    if let Err(Stopped { cause, finished }) =
+        block_on_or_fail_stop(runtime, fail_stop, &mut following.handle)
+    {
+        if finished.is_some() {
+            *slot = None;
+        }
+        Err(cause)
+    } else {
+        *slot = None;
+        Ok(())
+    }
+}
+
+fn status_or_fail_stop(
+    runtime: &Runtime,
+    wallet: &Wallet,
+    fail_stop: &FailStopCell,
+) -> Result<Result<WalletStatus, StatusError>, FailStop> {
+    block_on_or_fail_stop(runtime, fail_stop, wallet.status()).map_err(
+        |Stopped { cause, finished }| {
+            if let Some(Err(error)) = finished {
+                log::warn!("halting on the fail-stop, not on: {}", chain(&error));
+            }
+            cause
+        },
+    )
 }
 
 /// Drains the receive, then stops the other tasks and the wallet, in that order (spec 00, Failure
@@ -745,9 +816,10 @@ fn finish_start(
     if let Some(cause) = fail_stop.get() {
         return Err(starting.on_fail_stopped(cause));
     }
-    let status = match runtime.block_on(wallet.status()) {
-        Ok(status) => status,
-        Err(error) => return Err(starting.on_status_failed(error)),
+    let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
+        Err(cause) => return Err(starting.on_fail_stopped(cause)),
+        Ok(Err(error)) => return Err(starting.on_status_failed(error)),
+        Ok(Ok(status)) => status,
     };
     if let Some(ended) = wallet.events_ended() {
         return Err(starting.on_events_ended(ended));
@@ -784,6 +856,7 @@ where
         Ok(prepared) => prepared,
         Err(error) => return reported(halting, error),
     };
+    fail_stop.set_loop_wake(asks.waker());
     let (stopped, drained) = 'run: {
         let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
@@ -794,7 +867,7 @@ where
         };
         let wallet = Arc::new(wallet);
         // Kept out of `start`, which is near its frame limit (`just frames`).
-        warn_of_locks(&runtime, &wallet);
+        warn_of_locks(&runtime, &wallet, &fail_stop);
         let subscription = wallet.subscribe();
         let (reader, mut tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
         let starting = match wait_for_initial_balance(&wallet, &reader, &halted, &fail_stop) {
@@ -865,10 +938,10 @@ fn prepare() -> Result<(NodeStarted, Runtime), Error> {
 
 /// A start that fails after the node fail-stopped halts on the fail-stop, logging the start's error.
 fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
-    match fail_stop.get() {
-        None => error,
-        Some(cause) => {
-            log::warn!("halting on the fail-stop, not on: {}", chain(&error));
+    match (fail_stop.get(), error) {
+        (None, error) | (Some(_), error @ Error::FailStopped(_)) => error,
+        (Some(cause), replaced) => {
+            log::warn!("halting on the fail-stop, not on: {}", chain(&replaced));
             Error::FailStopped(cause)
         }
     }
@@ -895,6 +968,56 @@ fn build_vss_store(
     })
 }
 
+// Kept out of `start` so `start` stays under its 2048 B frame limit (`just frames`).
+#[inline(never)]
+fn start_wallet(
+    runtime: &Runtime,
+    settings: &Settings,
+    mnemonic: Mnemonic,
+    vss_store: VssStore,
+    store_id: &VssStoreId,
+    vss_url: &'static str,
+    fail_stop: &FailStopCell,
+) -> Result<Wallet, Error> {
+    // Boxed so the startup future sits in PSRAM instead of inflating this frame (`just frames`).
+    let started = Box::pin(Wallet::start_with_store(
+        settings,
+        mnemonic,
+        vss_store,
+        runtime.handle().clone(),
+        fail_stop.handler(),
+    ));
+    match block_on_or_fail_stop(runtime, fail_stop, started) {
+        Err(Stopped { cause, finished }) => {
+            match finished {
+                None => log::warn!(
+                    "abandoned starting the node on VSS store {store_id} at {vss_url} after a \
+                     fail-stop"
+                ),
+                Some(Err(source)) => {
+                    let replaced = Error::Start {
+                        source,
+                        store_id: store_id.clone(),
+                        vss_url,
+                    };
+                    log::warn!("halting on the fail-stop, not on: {}", chain(&replaced));
+                }
+                Some(Ok(_)) => log::warn!(
+                    "the node finished starting on VSS store {store_id} at {vss_url} alongside a \
+                     fail-stop; dropping the wallet"
+                ),
+            }
+            Err(Error::FailStopped(cause))
+        }
+        Ok(Err(source)) => Err(Error::Start {
+            source,
+            store_id: store_id.clone(),
+            vss_url,
+        }),
+        Ok(Ok(wallet)) => Ok(wallet),
+    }
+}
+
 // Kept out of `run` so `run` stays under its frame limit (`just frames`).
 #[inline(never)]
 fn start(
@@ -908,19 +1031,9 @@ fn start(
     fail_stop: &FailStopCell,
 ) -> Result<(Wallet, VssStoreId, &'static str), Error> {
     let vss_store = build_vss_store(&mnemonic, &store_id, vss_url)?;
-    let wallet = runtime
-        .block_on(Wallet::start_with_store(
-            &settings,
-            mnemonic,
-            vss_store,
-            runtime.handle().clone(),
-            fail_stop.handler(),
-        ))
-        .map_err(|source| Error::Start {
-            source,
-            store_id: store_id.clone(),
-            vss_url,
-        })?;
+    let wallet = start_wallet(
+        runtime, &settings, mnemonic, vss_store, &store_id, vss_url, fail_stop,
+    )?;
     log::info!(
         "node {} started through Tender, store {store_id} in VSS at {vss_url}, \
          chain from Esplora at {}, graph from RGS at {}, LSP {}",
@@ -934,8 +1047,16 @@ fn start(
 
 /// Warns of a lock record rebuilt at this start, and of coins held since this or an earlier one
 /// (spec 00, Failure Modes).
-fn warn_of_locks(runtime: &Runtime, wallet: &Wallet) {
-    let warning = match runtime.block_on(wallet.lock_report()) {
+fn warn_of_locks(runtime: &Runtime, wallet: &Wallet, fail_stop: &FailStopCell) {
+    let report = match block_on_or_fail_stop(runtime, fail_stop, wallet.lock_report()) {
+        Err(Stopped { finished: None, .. }) => return,
+        Err(Stopped {
+            finished: Some(report),
+            ..
+        })
+        | Ok(report) => report,
+    };
+    let warning = match report {
         Err(error) => Some(chain(&error)),
         Ok(report) => lock_warning(
             report.rebuilt.as_ref(),
@@ -972,21 +1093,16 @@ fn serve_loop(
             return running.on_fail_stopped(cause);
         }
         // Before the follower, so one started here is looked at, and its end wakes, this round.
-        if let Some((Receiving { amount, ticket, .. }, joined)) = take_ended(
-            &mut tasks.receive,
-            |receiving| &mut receiving.handle,
+        if let Err(cause) = finish_receive(
+            runtime,
+            wallet,
+            tasks,
+            &mut outbox,
+            &mut issued,
             &waker,
+            fail_stop,
         ) {
-            let made = flattened(joined);
-            issued = issued.after(&made);
-            let payment_hash = made.as_ref().ok().map(|made| made.invoice.payment_hash());
-            let invoice = invoice(made, amount, ticket);
-            let shows = payment_hash.filter(|_| invoice.is_ok());
-            let offered = offer(&mut outbox, ticket, Answer::Invoice { ticket, invoice });
-            if let (Some(payment_hash), Some(Offered::Held)) = (shows, offered) {
-                unfollow(runtime, tasks.follow.take());
-                tasks.follow = Some(follow(runtime, wallet, ticket, payment_hash));
-            }
+            return running.on_fail_stopped(cause);
         }
         if let Some((following, joined)) =
             take_ended(&mut tasks.follow, |following| &mut following.handle, &waker)
@@ -1000,9 +1116,10 @@ fn serve_loop(
         if let Some(ended) = wallet.events_ended() {
             return running.on_events_ended(ended);
         }
-        let status = match runtime.block_on(wallet.status()) {
-            Ok(status) => status,
-            Err(error) => return running.on_status_failed(error),
+        let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
+            Err(cause) => return running.on_fail_stopped(cause),
+            Ok(Err(error)) => return running.on_status_failed(error),
+            Ok(Ok(status)) => status,
         };
         let balance_update = reader.take().map(|read| match read {
             Ok(balance) => BalanceRead::Read(balance),
@@ -1028,8 +1145,14 @@ fn serve_loop(
                 if let Some(cause) = fail_stop.get() {
                     return running.on_fail_stopped(cause);
                 }
-                let address = address(runtime, wallet);
+                let address = match address(runtime, wallet, fail_stop) {
+                    Err(cause) => return running.on_fail_stopped(cause),
+                    Ok(address) => address,
+                };
                 if let Some(cause) = fail_stop.get() {
+                    if let Err(error) = address {
+                        log::warn!("halting on the fail-stop, not on: {}", chain(&error));
+                    }
                     return running.on_fail_stopped(cause);
                 }
                 if let Err(error) = answerer.answer(Answer::Address(address)) {
@@ -1061,6 +1184,33 @@ fn serve_loop(
             }
         }
     }
+}
+
+fn finish_receive(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    outbox: &mut Outbox<Answer>,
+    issued: &mut Issued,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStop> {
+    let Some((Receiving { amount, ticket, .. }, joined)) =
+        take_ended(&mut tasks.receive, |receiving| &mut receiving.handle, waker)
+    else {
+        return Ok(());
+    };
+    let made = flattened(joined);
+    *issued = issued.after(&made);
+    let payment_hash = made.as_ref().ok().map(|made| made.invoice.payment_hash());
+    let invoice = invoice(made, amount, ticket);
+    let shows = payment_hash.filter(|_| invoice.is_ok());
+    let offered = offer(outbox, ticket, Answer::Invoice { ticket, invoice });
+    if let (Some(payment_hash), Some(Offered::Held)) = (shows, offered) {
+        unfollow_or_fail_stop(runtime, &mut tasks.follow, fail_stop)?;
+        tasks.follow = Some(follow(runtime, wallet, ticket, payment_hash));
+    }
+    Ok(())
 }
 
 /// Offers `answer` to the outbox, logging one it does not hold; `None` if it had no room.
@@ -1246,12 +1396,27 @@ fn invoice(
     )
 }
 
-fn address(runtime: &Runtime, wallet: &Wallet) -> Result<emlit_ui::Address, NoAddress> {
-    let address = runtime
-        .block_on(wallet.new_address())
+fn address(
+    runtime: &Runtime,
+    wallet: &Wallet,
+    fail_stop: &FailStopCell,
+) -> Result<Result<emlit_ui::Address, NoAddress>, FailStop> {
+    let address = match block_on_or_fail_stop(runtime, fail_stop, wallet.new_address()) {
+        Err(Stopped { cause, finished }) => {
+            if let Some(Err(error)) = finished {
+                log::warn!("halting on the fail-stop, not on: {}", chain(&error));
+            }
+            return Err(cause);
+        }
+        Ok(result) => result,
+    };
+    let result = address
         .map_err(|error| NoAddress::Node {
             reason: chain(&error).into(),
-        })?;
-    log::info!("new on-chain address {address}");
-    emlit_ui::Address::new(&address.to_string(), SCREEN_NETWORK).map_err(NoAddress::Invalid)
+        })
+        .and_then(|address| {
+            log::info!("new on-chain address {address}");
+            emlit_ui::Address::new(&address.to_string(), SCREEN_NETWORK).map_err(NoAddress::Invalid)
+        });
+    Ok(result)
 }

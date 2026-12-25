@@ -318,18 +318,23 @@ handler once, in the thread whose write failed, which may hold a payment
 lock or the one on the lock records, or be in a `Drop` (Evidence). Lock
 records change as a deposit is spliced in, and can as the node starts and
 after an on-chain sync, so a node that never sends can fail-stop too. The
-handler only keeps the cause and wakes the boot deadline's thread without
-taking the boot phase's lock: it neither logs, blocks nor calls the wallet,
-as a log line there would hold ldk-node's lock through the console's. The
-node's thread checks for it before its other checks, about once a second, and before and after it
-asks the wallet for an address, so it answers no request after it has seen
-one; a status read or an address's VSS write still running delays the check,
-the latter for as long as VSS's retries, and a status read can still report
-the node running in the turn before the halt (inferred). It halts with the
-fail-stop, the halt logging its cause, whatever else it sees stop, and logs
-the reason the fail-stop replaced. A start that fails after a fail-stop
-halts with the fail-stop too. `Wallet::stop` then lets Tender's event loop
-finish the event it is on, as for any stop, and answers that the node is not
+handler only keeps the cause and wakes the boot deadline's thread, the node's
+thread and its in-flight wallet calls, without taking the boot phase's lock: it
+neither logs, blocks nor calls the wallet, as a log line there would hold
+ldk-node's lock through the console's. The node's thread checks for it before
+its other checks, about once a second, and before and after it asks the wallet
+for an address, so it answers no request after it has seen one. In-flight wallet start, lock report, status read, follower join and address
+calls are cancelled on that wake, detaching their blocking tasks on the runtime
+that the fail-stop leaves running, so a slow status read or address VSS write
+does not delay the halt or answer a request after it (Evidence). While waiting
+for the first balance, the boot deadline's thread wakes at once to show the halt
+screen and the node's thread checks the cell within 1 s to stop the wallet. It
+halts with the fail-stop, logging its cause, whatever else it sees stop, and
+logs any replaced reason that finished on the same poll; a call cancelled
+mid-flight loses its own error, and an abandoned start is logged as such. A
+start that fails after a fail-stop halts with the fail-stop too. `Wallet::stop`
+then lets Tender's event loop finish the event it is on, as for any stop, and
+answers that the node is not
 running, while ldk-node's own stop runs on a thread of its own, detached,
 and nothing reports its end (Evidence). That stop still needs the runtime:
 shutting it down would cancel LDK's background processor, and the stop
@@ -1896,6 +1901,26 @@ rejoined without a restart.
   `crates/node/src/wait.rs:451-459`, `:811-813`; tokio 1.54.1
   `src/runtime/runtime.rs:457-460`, `src/runtime/task/harness.rs:240-250`,
   `:502-517`.
+- Cancelling in-flight wallet calls on fail-stop: `Wallet::status`,
+  `Wallet::new_address` and `Wallet::lock_report` delegate to
+  `Wallet::blocking`, which clones `Arc<Node>`, not `Arc<Wallet>`, and awaits
+  `spawn_blocking`, so dropping the outer future detaches the blocking task
+  without blocking `Arc::try_unwrap(wallet)`. Dropping `Wallet::start_with_store`
+  detaches `build_and_start`; `Node::drop` returns at once when
+  `fail_stop.is_set()`, and `Wallet::drop` runs `shut_down()` on the forgotten
+  runtime. `Node::stop` returns `NotRunning` immediately once fail-stopped.
+  `tokio::sync::Notify::notified` snapshots `notify_waiters_calls` with
+  `Acquire`, `notify_waiters` increments it with `AcqRel`/`Release` under the
+  waiter lock and unparks via `SeqCst`, and `Notified` is fused, so building
+  `notified()` before checking `OnceLock::get` loses no wakeup. In release
+  builds `Runtime::block_on` auto-boxes futures only above
+  `BOX_FUTURE_THRESHOLD` = 16,384 B, eight times the firmware's 2,048 B frame
+  limit, so `start_with_store` is boxed explicitly. Checked 2026-12-25: Tender
+  f8eb4b5 `crates/node/src/lib.rs:754-849`, `:929-934`, `status.rs:84-98`,
+  `address.rs:35-46`, `locks.rs:106-115`; ldk-node 0624eff `src/lib.rs:1071-1076`,
+  `:3639-3658`; tokio 1.54.1 `src/sync/notify.rs:377-378`, `:466-468`,
+  `:562-572`, `:740-830`, `:1116-1156`, `:1319-1325`, `src/runtime/park.rs:252-283`,
+  `src/runtime/mod.rs:635-657`.
 - ldk-node reads the record of who holds each locked coin, and then the mark
   that it was written, as it builds. A key that is missing and a value the
   store cannot decrypt or decode, which `VssStore` answers with `InvalidData`,

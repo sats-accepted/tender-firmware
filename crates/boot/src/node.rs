@@ -1,6 +1,8 @@
 //! Specs 00 and 01: exact millisatoshi balance conversion and the running node's background-reader
 //! coordinator.
 
+use core::task::Poll;
+
 use emlit_ui::{Msat, PositiveSats, Readings, Sats, Time};
 
 const MSAT_PER_SAT: u64 = 1_000;
@@ -204,6 +206,55 @@ impl Running {
             trigger_balance,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Stopped<C, O> {
+    pub cause: C,
+    /// `Some(output)` if `work` completed on the same poll that observed the fail-stop.
+    pub finished: Option<O>,
+}
+
+/// Polls `work`, returning `Err(Stopped)` once `cause()` is `Some`; `wake` must be fused and
+/// resolve on any notify after its creation, with `cause` stored (Release) before that notify.
+pub async fn until_fail_stop<F, W, C>(
+    work: F,
+    wake: W,
+    mut cause: impl FnMut() -> Option<C>,
+) -> Result<F::Output, Stopped<C, F::Output>>
+where
+    F: Future,
+    W: Future<Output = ()>,
+{
+    let mut work = core::pin::pin!(work);
+    let mut wake = core::pin::pin!(wake);
+    core::future::poll_fn(|cx| {
+        if let Some(stop) = cause() {
+            return Poll::Ready(Err(Stopped {
+                cause: stop,
+                finished: None,
+            }));
+        }
+        if wake.as_mut().poll(cx).is_ready()
+            && let Some(stop) = cause()
+        {
+            return Poll::Ready(Err(Stopped {
+                cause: stop,
+                finished: None,
+            }));
+        }
+        match work.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(output) => match cause() {
+                None => Poll::Ready(Ok(output)),
+                Some(stop) => Poll::Ready(Err(Stopped {
+                    cause: stop,
+                    finished: Some(output),
+                })),
+            },
+        }
+    })
+    .await
 }
 
 fn build_readings(balance: BalanceReading, status: StatusSample) -> Readings {
@@ -577,6 +628,285 @@ mod tests {
 
         let repeat_backward = state.on_tick(status(true, Some(150)), None);
         assert!(!repeat_backward.trigger_balance);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "multi-threaded test exercising until_fail_stop with Notify"
+    )]
+    #[test]
+    fn stalled_work_is_cancelled_immediately_on_fail_stop() {
+        use std::sync::{Arc, OnceLock, mpsc};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        let cause = Arc::new(OnceLock::new());
+        let notify = Arc::new(Notify::new());
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let setter = {
+            let cause = Arc::clone(&cause);
+            let notify = Arc::clone(&notify);
+            std::thread::spawn(move || {
+                started_rx.recv().expect("consumer started");
+                let _ = cause.set("fs");
+                notify.notify_waiters();
+            })
+        };
+
+        let consumer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let wake = notify.notified();
+            let mut signaled = false;
+            let work = core::future::poll_fn(|_| {
+                if !signaled {
+                    signaled = true;
+                    started_tx.send(()).expect("setter waiting");
+                }
+                Poll::Pending::<()>
+            });
+            let result = runtime.block_on(until_fail_stop(work, wake, || cause.get().copied()));
+            let _ = done_tx.send(result);
+        });
+
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("until_fail_stop must return immediately on fail-stop");
+        assert_eq!(
+            result,
+            Err(Stopped {
+                cause: "fs",
+                finished: None,
+            })
+        );
+        setter.join().expect("setter panicked");
+        consumer.join().expect("consumer panicked");
+    }
+
+    #[test]
+    fn fail_stop_set_before_notified_wins_over_ready_work() {
+        use std::sync::OnceLock;
+        use tokio::sync::Notify;
+
+        let cause = OnceLock::new();
+        let notify = Notify::new();
+        let _ = cause.set("fs");
+        notify.notify_waiters();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let wake = notify.notified();
+        let result = runtime.block_on(until_fail_stop(core::future::ready(42), wake, || {
+            cause.get().copied()
+        }));
+        assert_eq!(
+            result,
+            Err(Stopped {
+                cause: "fs",
+                finished: None,
+            })
+        );
+    }
+
+    #[test]
+    fn fail_stop_between_notified_and_first_poll_wakes_without_hanging() {
+        use std::sync::OnceLock;
+        use tokio::sync::Notify;
+
+        let cause = OnceLock::new();
+        let notify = Notify::new();
+        let wake = notify.notified();
+        let mut calls = 0_usize;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let result = runtime.block_on(until_fail_stop(core::future::pending::<()>(), wake, || {
+            calls += 1;
+            if calls == 1 {
+                let _ = cause.set("fs");
+                notify.notify_waiters();
+                return None;
+            }
+            cause.get().copied()
+        }));
+        assert_eq!(calls, 2);
+        assert_eq!(
+            result,
+            Err(Stopped {
+                cause: "fs",
+                finished: None,
+            })
+        );
+    }
+
+    #[test]
+    fn fail_stop_during_ready_work_poll_preserves_finished_error() {
+        use std::sync::OnceLock;
+        use tokio::sync::Notify;
+
+        let cause = OnceLock::new();
+        let notify = Notify::new();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let wake = notify.notified();
+        let work = core::future::poll_fn(|_| {
+            let _ = cause.set("fs");
+            notify.notify_waiters();
+            Poll::Ready(Err::<(), &str>("status failed"))
+        });
+        let result = runtime.block_on(until_fail_stop(work, wake, || cause.get().copied()));
+        assert_eq!(
+            result,
+            Err(Stopped {
+                cause: "fs",
+                finished: Some(Err("status failed")),
+            })
+        );
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "multi-threaded test exercising until_fail_stop with Notify"
+    )]
+    #[test]
+    fn detached_spawn_blocking_lets_wallet_unwrap_immediately() {
+        use std::sync::{Arc, OnceLock, mpsc};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        struct FakeWallet {
+            node: Arc<()>,
+        }
+
+        async fn blocking_call(
+            wallet: &FakeWallet,
+            handle: &tokio::runtime::Handle,
+            entered_tx: mpsc::Sender<()>,
+            release_rx: mpsc::Receiver<()>,
+        ) {
+            let node = Arc::clone(&wallet.node);
+            let _ = handle
+                .spawn_blocking(move || {
+                    entered_tx.send(()).expect("setter waiting");
+                    release_rx.recv().expect("test releases task");
+                    drop(node);
+                })
+                .await;
+        }
+
+        let cause = Arc::new(OnceLock::new());
+        let notify = Arc::new(Notify::new());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let setter = {
+            let cause = Arc::clone(&cause);
+            let notify = Arc::clone(&notify);
+            std::thread::spawn(move || {
+                entered_rx.recv().expect("blocking task entered");
+                let _ = cause.set("fs");
+                notify.notify_waiters();
+            })
+        };
+
+        let consumer = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            let wallet = Arc::new(FakeWallet { node: Arc::new(()) });
+            let wake = notify.notified();
+            let result = runtime.block_on(until_fail_stop(
+                blocking_call(&wallet, runtime.handle(), entered_tx, release_rx),
+                wake,
+                || cause.get().copied(),
+            ));
+            let unwrapped = Arc::try_unwrap(wallet).is_ok();
+            let _ = done_tx.send((result, unwrapped));
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        });
+
+        let (result, unwrapped) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("until_fail_stop must return immediately on fail-stop");
+        assert_eq!(
+            result,
+            Err(Stopped {
+                cause: "fs",
+                finished: None,
+            })
+        );
+        assert!(unwrapped);
+        release_tx.send(()).expect("blocking task still parked");
+        setter.join().expect("setter panicked");
+        consumer.join().expect("consumer panicked");
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "multi-threaded test exercising until_fail_stop with Notify"
+    )]
+    #[test]
+    fn concurrent_fail_stop_and_until_fail_stop_never_loses_a_wakeup() {
+        use std::sync::{Arc, Barrier, OnceLock, mpsc};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+
+        const ITERATIONS: usize = 500;
+        const JOIN_WAIT: Duration = Duration::from_secs(2);
+
+        for iter in 0..ITERATIONS {
+            let cause = Arc::new(OnceLock::new());
+            let notify = Arc::new(Notify::new());
+            let barrier = Arc::new(Barrier::new(2));
+            let (done_tx, done_rx) = mpsc::channel();
+
+            let setter = {
+                let cause = Arc::clone(&cause);
+                let notify = Arc::clone(&notify);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if iter % 2 == 0 {
+                        std::thread::yield_now();
+                    }
+                    let _ = cause.set("fs");
+                    notify.notify_waiters();
+                })
+            };
+
+            let consumer = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("runtime");
+                let wake = notify.notified();
+                barrier.wait();
+                let result =
+                    runtime.block_on(until_fail_stop(core::future::pending::<()>(), wake, || {
+                        cause.get().copied()
+                    }));
+                let _ = done_tx.send(result);
+            });
+
+            let result = done_rx
+                .recv_timeout(JOIN_WAIT)
+                .expect("lost wakeup in until_fail_stop");
+            assert_eq!(
+                result,
+                Err(Stopped {
+                    cause: "fs",
+                    finished: None,
+                })
+            );
+            setter.join().expect("setter panicked");
+            consumer.join().expect("consumer panicked");
+        }
     }
 
     proptest! {
