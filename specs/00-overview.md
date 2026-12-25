@@ -2571,6 +2571,15 @@ rejoined without a restart.
     sector erase while `XIP_FROM_PSRAM=y` does not.
   Checked 2026-12-25: throwaway probe flashed with `just flash`, not
   committed.
+- Linking the camera components (`espressif/esp_sccb_intf`,
+  `espressif/esp_cam_sensor`, `espressif/quirc`) into the node image gives
+  `9,402,416 B` (64.05% of the 14,680,064 B slot) for the normal image,
+  `9,438,928 B` for the `remote` image, and `9,439,184 B` (64.30%) for the
+  `regtest` image. `just frames` passes with `bring_up`
+  2,880 B (allowed 3,072 B), `node::run` 2,624 B (allowed 3,584 B), and
+  `start_ui::{closure#0}` 1,968 B on the normal image and 2,048 B on the
+  `remote` and `regtest` images (allowed 3,584 B). Checked 2026-12-26:
+  `just build`, `just build-remote`, `just build-regtest`, and `just frames`.
 
 ## Open Questions
 

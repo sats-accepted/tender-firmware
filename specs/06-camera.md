@@ -153,7 +153,7 @@ separate crate and links no camera components.
 ## Constraints
 
 - Steady-state RAM when not scanning: 0 B.
-- Estimated transient RAM while scanning (Open Questions): ~2.6 MB PSRAM (1.02 MB DMA buffer, 1.02 MB CSI backup buffer,
+- Estimated transient RAM while scanning (Evidence): ~2.6 MB PSRAM (1.02 MB DMA buffer, 1.02 MB CSI backup buffer,
   ~0.27 MB `quirc` 512x512 state, 0.25 MB three preview buffers (slot, staging, worker), 0.06 MB thread stack)
   and ~24 to 28 KB internal DRAM (`quirc` struct ~12 KB, flood-fill ~5.5 KB,
   CSI, ISP, and LDO handles ~6 to 10 KB).
@@ -241,12 +241,33 @@ separate crate and links no camera components.
   (`espressif/esp_sccb_intf` `1.1.0` `Kconfig:5-6`). Checked 2026-12-25:
   ESP-IDF v5.5.6 and managed component sources.
 
+- Live 5x 2.5 s-dwell camera open/close soak on the running mutinynet `remote`
+  node image (`9,438,928 B`, 64.30% of the 14,680,064 B slot): all 5 cycles
+  detected `OV5647 at 0x36`, opened `800x640 YUV422 (1024000 B)` in 70 to
+  90 ms from sensor detected to session open, and exited cleanly with
+  `uxTaskGetStackHighWaterMark` of `62,852` to `62,984 B` free of `65,536 B`
+  (2,552 to 2,684 B peak stack used) and zero CSI, I2C, touch, or Wi-Fi
+  warnings or errors. During the live `just regtest-send` run (over the first
+  5 camera sessions and 2 Lightning sends, with the node syncing and settling
+  payments over Wi-Fi), internal DRAM moved from `258,623 B` free (`212,484 B`
+  lowest) to `251,811 B` free (`200,808 B` lowest; low-water mark fell by
+  ~11.7 KB, 57.8 KB below starting free) and PSRAM moved from `20,691,964 B`
+  free (`20,627,524 B` lowest) to `20,341,984 B` free (`17,721,104 B` lowest;
+  low-water mark fell by ~2.91 MB, 2.97 MB below starting free), with camera
+  stack high-water marks of `62,856` to `62,988 B` free of `65,536 B`. No
+  session decoded a QR through the lens, so these stack figures exclude
+  `quirc_decode`, which holds an 8,896 B `struct datastream` buffer on the
+  stack (`espressif/quirc` `1.2.0~1` `lib/decode.c:406,887`, `lib/quirc.h:84`).
+  Checked 2026-12-26: board console logs (throwaway 5x open/close `just remote`
+  script, not committed, and `just regtest-send`).
+
 ## Open Questions
 
 - **Exposure bracket tuning:** whether `[20, 45, 80]` is the optimal
   `AE_TARGET` sequence across dim/bright phone displays and printed paper QRs.
   Settled by timed lens scans on the board.
-- **Live memory, stack, and Wi-Fi measurements:** actual internal DRAM low,
-  PSRAM peak, camera thread `uxTaskGetStackHighWaterMark`, Wi-Fi coexistence
-  across repeated scan open/close cycles, and lens decode times on the running
-  node image. Settled by board measurement.
+- **Live lens decode stack, latency, and streaming Wi-Fi coexistence:** camera
+  thread `uxTaskGetStackHighWaterMark` with `quirc_decode` active, end-to-end
+  lens-to-confirm decode latency across phone screens and paper QRs, and Wi-Fi
+  coexistence during sustained multi-second streaming. Settled by manual lens
+  scans on the board.
