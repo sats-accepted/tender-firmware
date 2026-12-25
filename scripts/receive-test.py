@@ -366,6 +366,8 @@ class Shown:
 RECORDED = re.compile(r"recorded: ([0-9,]+) sat, LSP fee ([0-9]+) msat, ([0-9]+) characters$")
 PAID = re.compile(r"paid: ([0-9]+) msat received, ([0-9]+) msat withheld$")
 SPENDABLE = re.compile(r", spendable ([0-9]+) msat ")
+# Not ", spendable ": LDK's channelmonitor logs "marked for spending, spendable at height N".
+STATUS_NEEDLE = ", balance synced at "
 QR_PREFIX = "bitcoin:?lightning="
 # The boot ROM's line, one at every reset.
 ROM_RESET = "rst:0x"
@@ -581,7 +583,7 @@ class Run:
         since, seen = self.paid_at, None
         deadline = time.monotonic() + BALANCE_S
         while (left := int(deadline - time.monotonic())) > 0:
-            found = self.board.find(left, since, ", spendable ")
+            found = self.board.find(left, since, STATUS_NEEDLE)
             if found is None:
                 break
             line, since = found

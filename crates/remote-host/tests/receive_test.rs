@@ -95,6 +95,8 @@ enum Fault {
     ResetsAfterAShot,
     /// The board crashes once it has logged a payment it no longer follows.
     ResetsAfterArrival,
+    /// LDK logs a spendable-output line containing ", spendable " before the status line.
+    SpendableOutputLog,
     /// A millisatoshi more than the fee is withheld.
     Withholds,
 }
@@ -423,6 +425,13 @@ impl Board<'_> {
             });
         }
         self.model = self.model.clone().reported(running(self.balance_msat), NOW);
+        if self.fault == Some(Fault::SpendableOutputLog) {
+            let ldk = Self::line(
+                "lightning::chain::channelmonitor",
+                "Received spendable output StaticPaymentOutput 0000:2 marked for spending, spendable at height 130",
+            );
+            write(self.master, ldk.as_bytes())?;
+        }
         self.status()
     }
 }
@@ -1022,6 +1031,24 @@ fn a_balance_that_grew_by_less_fails() -> Fallible {
     assert_eq!(
         ran.line("FAIL balance"),
         "FAIL balance: spendable 102999997 msat, not 100000000 + 3000000 = 103000000"
+    );
+    Ok(())
+}
+
+#[test]
+fn balance_skips_ldk_spendable_output_log() -> Fallible {
+    let ran = run(
+        "spendable-output-log",
+        &Setup {
+            fault: Some(Fault::SpendableOutputLog),
+            ..Setup::default()
+        },
+    )?;
+    assert_eq!(ran.verdicts(), ALL, "{}", ran.out());
+    assert_eq!(ran.code(), Some(0));
+    assert_eq!(
+        ran.line("PASS balance"),
+        "PASS balance: spendable 100000000 + 3000000 = 103000000 msat"
     );
     Ok(())
 }
