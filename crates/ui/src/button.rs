@@ -36,12 +36,20 @@ pub enum Button {
     More,
     /// Back to the networks screen.
     Networks,
-    /// On to the password screen.
+    /// On to the password screen or send confirmation.
     Next,
+    /// Confirms and initiates a Lightning send.
+    Pay,
     Receive,
     /// Restores a seed from its words (spec 03).
     Restore,
     Scan,
+    /// Reopens the camera scan screen after a scan or parse failure.
+    ScanAgain,
+    /// Opens the camera scan screen to send a Lightning payment.
+    Send,
+    /// Retries a retryable definitive send failure.
+    TryAgain,
     TwelveWords,
     TwentyFourWords,
     /// Opens setup.
@@ -136,6 +144,10 @@ impl Bar {
                 ..
             } => Self::one(Button::Back),
             Phase::Running {
+                screen: Screen::Pay { pay, .. },
+                ..
+            } => pay.bar(),
+            Phase::Running {
                 screen: Screen::Setup { setup, .. },
                 ..
             } => setup.bar(Opened::Hand),
@@ -144,7 +156,7 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
-            } => Self::two(Button::Wifi, Button::Receive),
+            } => Self::three(Button::Wifi, Button::Receive, Button::Send),
         }
     }
 
@@ -231,9 +243,13 @@ impl Button {
             Self::More => "More",
             Self::Networks => "Networks",
             Self::Next => "Next",
+            Self::Pay => "Pay",
             Self::Receive => "Receive",
             Self::Restore => "Restore",
             Self::Scan => "Scan",
+            Self::ScanAgain => "Scan again",
+            Self::Send => "Send",
+            Self::TryAgain => "Try again",
             Self::TwelveWords => "12 words",
             Self::TwentyFourWords => "24 words",
             Self::Wifi => "Wi-Fi",
@@ -248,12 +264,13 @@ mod tests {
     use crate::sample::samples;
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
     fn each_screen_shows_its_buttons() {
         let bars: Vec<_> = samples()
             .into_iter()
             .map(|sample| (sample.name, Bar::on(&sample.model)))
             .collect();
-        let status = Bar::two(Button::Wifi, Button::Receive);
+        let status = Bar::three(Button::Wifi, Button::Receive, Button::Send);
         let back = Bar::one(Button::Back);
         let amount = Bar::three(Button::Back, Button::Address, Button::Invoice);
         let empty = Bar::Three(
@@ -266,6 +283,10 @@ mod tests {
         let join = Bar::two(Button::Networks, Button::Join);
         let muted = Bar::Two(Shown::Live(Button::Networks), Shown::Muted(Button::Join));
         let networks = Bar::one(Button::Networks);
+        let pay_confirm = Bar::two(Button::Cancel, Button::Pay);
+        let pay_guarded = Bar::Two(Shown::Live(Button::Cancel), Shown::Muted(Button::Pay));
+        let pay_retry = Bar::two(Button::Back, Button::TryAgain);
+        let pay_scan_again = Bar::two(Button::Back, Button::ScanAgain);
         assert_eq!(
             bars,
             [
@@ -297,6 +318,23 @@ mod tests {
                 ("invoice-lapsed", back),
                 ("invoice-expired", back),
                 ("invoice-unwatched", back),
+                ("pay-camera", back),
+                ("pay-parsing", back),
+                (
+                    "pay-amount-empty",
+                    Bar::Two(Shown::Live(Button::Back), Shown::Muted(Button::Next))
+                ),
+                ("pay-amount-typed", Bar::two(Button::Back, Button::Next)),
+                ("pay-confirm", pay_confirm),
+                ("pay-confirm-guarded", pay_guarded),
+                ("pay-confirm-expired", back),
+                ("pay-sending", Bar::One(Shown::Muted(Button::Back))),
+                ("pay-sent", back),
+                ("pay-sent-under-1-sat", back),
+                ("pay-failed-retryable", pay_retry),
+                ("pay-failed-terminal", back),
+                ("pay-camera-failed", pay_scan_again),
+                ("pay-parse-failed", pay_scan_again),
                 ("setup-networks", paged),
                 ("setup-networks-more", paged),
                 ("setup-scanning", Bar::Empty),

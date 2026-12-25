@@ -12,6 +12,10 @@ use crate::amount_entry;
 use crate::fake::{Route, made};
 use crate::invoice::{Invoice, PaymentHash};
 use crate::model::{Invoicing, Restart};
+use crate::pay::{
+    CONFIRM_GUARD, CameraError, NoParse, NoSend, PARSE_TIMEOUT, ParsedInvoice, PayScreen,
+    SCAN_TIMEOUT, ScanText, SendFailReason, SendFee, SentPayment, UnsupportedMethod,
+};
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
@@ -48,7 +52,8 @@ fn point() -> impl Strategy<Value = Point> {
         .collect();
     prop_oneof![
         (-8..width + 8, -8..height + 8).prop_map(|(x, y)| Point::new(x, y)),
-        (prop::sample::select(vec![80, 160, 237]), 430..460).prop_map(|(x, y)| Point::new(x, y)),
+        (prop::sample::select(vec![57, 80, 160, 237, 263]), 430..460)
+            .prop_map(|(x, y)| Point::new(x, y)),
         prop::sample::select(keypad),
         (0..width, 356..420).prop_map(|(x, y)| Point::new(x, y)),
     ]
@@ -171,6 +176,46 @@ fn end_answer() -> impl Strategy<Value = Answer> {
     })
 }
 
+fn parsed_answer() -> impl Strategy<Value = Answer> {
+    let parsed = prop_oneof![
+        (prop::option::of(0_u64..100_000_000), text(), time()).prop_map(
+            |(amount, desc, expires)| Ok(ParsedInvoice::new(
+                amount.map(Msat),
+                Some(&desc),
+                expires
+            ))
+        ),
+        Just(Err(NoParse::Malformed)),
+        Just(Err(NoParse::Expired)),
+        Just(Err(NoParse::UnsupportedBolt12)),
+        Just(Err(NoParse::UnsupportedMethod(UnsupportedMethod::Lnurl))),
+        Just(Err(NoParse::ZeroAmount)),
+    ];
+    let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    (ticket, parsed).prop_map(|(ticket, parsed)| Answer::Parsed { parsed, ticket })
+}
+
+fn sent_answer() -> impl Strategy<Value = Answer> {
+    let outcome = prop_oneof![
+        (1_u64..100_000_000, prop::option::of(0_u64..50_000)).prop_map(|(amount, fee)| {
+            Ok(SentPayment {
+                amount: Msat(amount),
+                fee: SendFee::from(fee.map(Msat)),
+            })
+        }),
+        Just(Err(NoSend::AlreadyPaid)),
+        Just(Err(NoSend::Busy)),
+        Just(Err(NoSend::Failed {
+            reason: Some(SendFailReason::RouteNotFound),
+        })),
+        Just(Err(NoSend::RecordFailed)),
+        Just(Err(NoSend::SendFailed)),
+        Just(Err(NoSend::Unknown)),
+    ];
+    let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    (ticket, outcome).prop_map(|(ticket, outcome)| Answer::Sent { outcome, ticket })
+}
+
 fn answer() -> BoxedStrategy<Answer> {
     let address = prop_oneof![
         Just(sample_address()),
@@ -188,7 +233,9 @@ fn answer() -> BoxedStrategy<Answer> {
         invoice_answer(),
         end_answer(),
         no_join().prop_map(Answer::Join),
+        parsed_answer(),
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
+        sent_answer(),
         no_join().prop_map(Answer::Setup),
     ]
     .boxed()
@@ -242,12 +289,33 @@ fn report() -> BoxedStrategy<Report> {
 #[derive(Clone, Debug)]
 enum Input {
     Answer(Answer),
+    CameraFailed(CameraError),
     Press(Point),
     Release,
     Report(Report),
+    Scan(ScanText),
     /// The finger read down at the point, and lifted at the next read.
     Tap(Point),
     Wait,
+}
+
+fn scan_text() -> impl Strategy<Value = ScanText> {
+    prop_oneof![
+        Just("lntbs500n1test".to_owned()),
+        Just("amountless".to_owned()),
+        "[!-~]{1,64}",
+    ]
+    .prop_filter_map("scan text", |raw| ScanText::new(raw).ok())
+}
+
+fn camera_error() -> impl Strategy<Value = CameraError> {
+    prop::sample::select(vec![
+        CameraError::LatchedOff,
+        CameraError::NotUtf8,
+        CameraError::SensorMissing,
+        CameraError::StartFailed,
+        CameraError::TooLong,
+    ])
 }
 
 fn touch() -> impl Strategy<Value = Input> {
@@ -262,9 +330,11 @@ fn touch() -> impl Strategy<Value = Input> {
 fn input() -> impl Strategy<Value = Input> {
     prop_oneof![
         3 => answer().prop_map(Input::Answer),
+        1 => camera_error().prop_map(Input::CameraFailed),
         1 => point().prop_map(Input::Press),
         1 => Just(Input::Release),
         2 => report().prop_map(Input::Report),
+        1 => scan_text().prop_map(Input::Scan),
         4 => point().prop_map(Input::Tap),
         1 => Just(Input::Wait),
     ]
@@ -273,9 +343,14 @@ fn input() -> impl Strategy<Value = Input> {
 fn gap() -> impl Strategy<Value = Duration> {
     let ms = Duration::from_millis(1);
     let edges = vec![
+        CONFIRM_GUARD.saturating_sub(ms),
+        CONFIRM_GUARD,
+        CONFIRM_GUARD + ms,
         ANSWER_WITHIN.saturating_sub(ms),
         ANSWER_WITHIN,
         ANSWER_WITHIN + ms,
+        PARSE_TIMEOUT,
+        SCAN_TIMEOUT,
         INVOICE_WITHIN.saturating_sub(ms),
         INVOICE_WITHIN,
         INVOICE_WITHIN + ms,
@@ -335,12 +410,32 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             } | Phase::Setup(_)
         ),
+        Request::ParseInvoice { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Camera { .. },
+                    ..
+                },
+                ..
+            }
+        ),
         Request::Scan => matches!(
             phase,
             Phase::Running {
                 screen: Screen::Setup { .. } | Screen::Status(_),
                 ..
             } | Phase::Setup(_)
+        ),
+        Request::Send { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Confirm { .. } | PayScreen::SendFailed { .. },
+                    ..
+                },
+                ..
+            }
         ),
         Request::Setup => matches!(
             phase,
@@ -363,6 +458,28 @@ fn takes(answer: &Answer, model: &Model) -> bool {
                 screen:
                     Screen::Invoice {
                         invoicing: Invoicing::Asking { ticket: asked, .. },
+                        ..
+                    },
+                ..
+            },
+        )
+        | (
+            Answer::Parsed { ticket, .. },
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Parsing { ticket: asked, .. },
+                        ..
+                    },
+                ..
+            },
+        )
+        | (
+            Answer::Sent { ticket, .. },
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Sending { ticket: asked, .. },
                         ..
                     },
                 ..
@@ -407,6 +524,8 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Import(_)
         | Answer::Invoice { .. }
         | Answer::Invoiced { .. }
+        | Answer::Parsed { .. }
+        | Answer::Sent { .. }
         | Answer::Setup(_) => false,
     }
 }
@@ -442,6 +561,9 @@ fn waits_for_an_address(model: &Model) -> bool {
                 receive: Receive::Asking { .. },
                 ..
             } | Screen::Invoice {
+                kept: Kept::Asking { .. },
+                ..
+            } | Screen::Pay {
                 kept: Kept::Asking { .. },
                 ..
             } | Screen::Setup {
@@ -604,12 +726,16 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
                 | Request::Create(_)
                 | Request::Import(_)
                 | Request::Join(_)
-                | Request::Scan => (ui.asked, ui.setup, ui.invoice),
+                | Request::ParseInvoice { .. }
+                | Request::Scan
+                | Request::Send { .. } => (ui.asked, ui.setup, ui.invoice),
             }
         }
     };
     let tickets = match request {
-        Some(Request::Invoice { .. }) => previous.tickets.next(),
+        Some(Request::Invoice { .. } | Request::ParseInvoice { .. } | Request::Send { .. }) => {
+            previous.tickets.next()
+        }
         _ => previous.tickets,
     };
     prop_assert_eq!(model.tickets, tickets);
@@ -754,6 +880,13 @@ fn later(ui: Ui, gap: Duration) -> Ui {
 fn step(ui: Ui, input: Input) -> Result<(Ui, Vec<Request>), TestCaseError> {
     let (ui, requests) = match input {
         Input::Answer(answer) => (answered(ui, answer)?, vec![]),
+        Input::CameraFailed(error) => (
+            Ui {
+                model: ui.model.camera_failed(error),
+                ..ui
+            },
+            vec![],
+        ),
         Input::Press(at) => {
             let (ui, request) = sampled(ui, Some(at))?;
             (ui, request.into_iter().collect())
@@ -763,6 +896,10 @@ fn step(ui: Ui, input: Input) -> Result<(Ui, Vec<Request>), TestCaseError> {
             (ui, request.into_iter().collect())
         }
         Input::Report(report) => (reported(ui, report)?, vec![]),
+        Input::Scan(raw) => {
+            let (model, request) = ui.model.scanned(raw, ui.now);
+            (Ui { model, ..ui }, request.into_iter().collect())
+        }
         Input::Tap(at) => {
             let (ui, pressed) = sampled(ui, Some(at))?;
             let (ui, released) = sampled(ticked(ui)?, None)?;
@@ -834,8 +971,12 @@ fn asked() -> Result<Ui, TestCaseError> {
         synced: None,
         uncounted: false,
     };
-    let (key, invoice) = (Point::new(160, 216), Point::new(237, 444));
-    let asked = [invoice, key, invoice]
+    let (receive, key, invoice) = (
+        Point::new(160, 444),
+        Point::new(160, 216),
+        Point::new(263, 444),
+    );
+    let asked = [receive, key, invoice]
         .into_iter()
         .try_fold(first(Report::Running(readings)), |ui, at| {
             step(ui, Input::Tap(at)).map(|(ui, _)| ui)

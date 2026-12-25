@@ -371,6 +371,8 @@ impl Setup {
             | Answer::Import(_)
             | Answer::Invoice { .. }
             | Answer::Invoiced { .. }
+            | Answer::Parsed { .. }
+            | Answer::Sent { .. }
             | Answer::Setup(_) => self,
         }
     }

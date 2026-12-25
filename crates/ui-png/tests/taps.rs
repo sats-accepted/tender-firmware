@@ -10,7 +10,7 @@ mod common;
 
 /// Each tap's point in panel coordinates and the golden the frame after it matches.
 const SCRIPT: [(Point, &str); 4] = [
-    (Point::new(237, 444), "amount-empty"),
+    (Point::new(160, 444), "amount-empty"),
     (Point::new(160, 444), "receive"),
     (Point::new(160, 200), "receive"),
     (Point::new(160, 444), "status-running"),
@@ -31,7 +31,9 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::Import(_)
                     | Request::Invoice { .. }
                     | Request::Join(_)
+                    | Request::ParseInvoice { .. }
                     | Request::Scan
+                    | Request::Send { .. }
                     | Request::Setup,
                 ),
             ) => model,

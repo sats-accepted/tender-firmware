@@ -994,6 +994,7 @@ dependencies = [
  "proptest",
  "qrcode",
  "rqrr",
+ "tender-core",
  "thiserror 2.0.21",
 ]
 

@@ -15,6 +15,7 @@ use crate::boundary::{
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
+use crate::pay::{NoParse, NoSend, ParsedInvoice, ScanText, SendFee, SentPayment};
 use crate::sample;
 
 /// Joining Wi-Fi, from the image's start.
@@ -56,6 +57,10 @@ const BUILD_FAILED: &str =
 const PERSIST_FAILED: &str = "Failed to persist data.";
 /// Making and recording an invoice with VSS up: not measured on the board.
 const INVOICED: Duration = Duration::from_secs(4);
+/// Fake parse and send delays for UI-only testing.
+const PARSED: Duration = Duration::from_millis(500);
+const SENT: Duration = Duration::from_secs(2);
+const FAKE_SEND_FEE: Msat = Msat(1_000);
 /// From an invoice's answer to its payment, long enough to see its code (spec 01, the iteration
 /// loop).
 const INVOICE_PAID: Duration = Duration::from_secs(10);
@@ -218,6 +223,12 @@ struct Paying {
     ticket: Ticket,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingSend {
+    Amount(Msat),
+    Refuse(NoSend),
+}
+
 /// The fake node, as of its last request. Its times are since this run of the image started,
 /// `origin` after the first.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -242,6 +253,18 @@ pub struct Fake {
     paying: Option<Paying>,
     /// The ticket of a request that came while one was being made, to answer as busy.
     busy: Option<Ticket>,
+    /// The ticket of a parse request that came while one was in flight, to answer as busy.
+    parse_busy: Option<Ticket>,
+    /// Pending QR parse request in the fake node.
+    parsing: Option<(Duration, Ticket, ScanText)>,
+    /// Last parsed invoice amount for `Request::Send`.
+    parsed_invoice: Option<(Ticket, Option<Msat>)>,
+    /// The ticket of a send request that came while one was in flight, to answer as busy.
+    send_busy: Option<Ticket>,
+    /// Pending send request in the fake node.
+    sending: Option<(Duration, Ticket, PendingSend)>,
+    /// Total satoshis deducted by completed fake sends.
+    spent: u64,
     scenario: Scenario,
     /// When the scan not yet answered was asked for.
     scanning: Option<Duration>,
@@ -258,11 +281,17 @@ impl Fake {
             handed: None,
             invoicing: None,
             origin: Duration::ZERO,
+            parse_busy: None,
+            parsed_invoice: None,
+            parsing: None,
             paying: None,
             pending: None,
             restart: None,
             scenario,
             scanning: None,
+            send_busy: None,
+            sending: None,
+            spent: 0,
         }
     }
 
@@ -310,10 +339,56 @@ impl Fake {
                 restart: self.restart.or(setup.then_some((elapsed, Scenario::Boot))),
                 ..self
             },
+            Request::ParseInvoice { raw, ticket } => match self.parsing {
+                None => Self {
+                    parsing: Some((elapsed, *ticket, raw.clone())),
+                    ..self
+                },
+                Some(_) => Self {
+                    parse_busy: Some(*ticket),
+                    ..self
+                },
+            },
             Request::Scan => Self {
                 scanning: self.scanning.or(setup.then_some(elapsed)),
                 ..self
             },
+            Request::Send {
+                amount,
+                parse_ticket,
+                ticket,
+                ..
+            } => {
+                if self.sending.is_some() {
+                    return Self {
+                        send_busy: Some(*ticket),
+                        ..self
+                    };
+                }
+                let pending = match self.scenario {
+                    Scenario::AddressFails => PendingSend::Refuse(NoSend::RecordFailed),
+                    Scenario::Halted | Scenario::Setup => PendingSend::Refuse(NoSend::NotServing),
+                    Scenario::Boot | Scenario::Seed => match (self.parsed_invoice, amount) {
+                        (Some((pt, Some(fixed))), None) if pt == *parse_ticket => {
+                            PendingSend::Amount(fixed)
+                        }
+                        (Some((pt, Some(_))), Some(_)) if pt == *parse_ticket => {
+                            PendingSend::Refuse(NoSend::AmountGiven)
+                        }
+                        (Some((pt, None)), Some(typed)) if pt == *parse_ticket => {
+                            PendingSend::Amount(Msat::from(*typed))
+                        }
+                        (Some((pt, None)), None) if pt == *parse_ticket => {
+                            PendingSend::Refuse(NoSend::AmountMissing)
+                        }
+                        _ => PendingSend::Refuse(NoSend::Stale),
+                    },
+                };
+                Self {
+                    sending: Some((elapsed, *ticket, pending)),
+                    ..self
+                }
+            }
             Request::Setup => Self {
                 restart: self
                     .restart
@@ -354,46 +429,34 @@ impl Fake {
             let report = fake.report(elapsed);
             return (fake, report, Some(Answer::Create(Ok(created(count)))));
         }
-        if let Some(ticket) = self.busy {
-            let fake = Self { busy: None, ..self };
+        if let Some((fake, answer)) = self.take_busy() {
             let report = fake.report(elapsed);
-            let answer = Answer::Invoice {
-                ticket,
-                invoice: Err(NoInvoice::Busy),
-            };
             return (fake, report, Some(answer));
         }
         if let Some((asked, ticket, amount)) = self
             .invoicing
             .filter(|&(asked, _, _)| elapsed >= asked + self.invoicing_takes())
         {
-            let now = Time(self.boot.0 + asked + self.invoicing_takes());
-            let invoice = match self.scenario {
-                Scenario::AddressFails => Err(NoInvoice::Node {
-                    reason: PERSIST_FAILED.into(),
-                }),
-                Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => {
-                    made(amount, Route::Jit, now)
-                }
-            };
-            let fake = Self {
-                invoicing: None,
-                paying: invoice.as_ref().ok().map(|invoice| Paying {
-                    paid: paid(amount, Route::Jit),
-                    payment_hash: invoice.payment_hash(),
-                    shown: elapsed,
-                    ticket,
-                }),
-                ..self
-            };
-            let report = fake.report(elapsed);
-            return (fake, report, Some(Answer::Invoice { ticket, invoice }));
+            return self.finish_invoice(asked, ticket, amount, elapsed);
         }
         if let Some(paying) = self
             .paying
             .filter(|paying| elapsed >= paying.shown + INVOICE_PAID)
         {
             return self.pays(paying, elapsed);
+        }
+        if let Some((asked, ticket, raw)) = self
+            .parsing
+            .clone()
+            .filter(|(asked, _, _)| elapsed >= *asked + self.parse_takes())
+        {
+            return self.finish_parse(asked, ticket, &raw, elapsed);
+        }
+        if let Some((asked, ticket, pending)) = self
+            .sending
+            .filter(|&(asked, _, _)| elapsed >= asked + self.send_takes())
+        {
+            return self.finish_send(asked, ticket, pending, elapsed);
         }
         if self.scanning.is_some_and(|asked| elapsed >= asked + SCAN) {
             let fake = Self {
@@ -427,6 +490,142 @@ impl Fake {
         (fake, report, answer)
     }
 
+    fn take_busy(&self) -> Option<(Self, Answer)> {
+        if let Some(ticket) = self.busy {
+            return Some((
+                Self {
+                    busy: None,
+                    ..self.clone()
+                },
+                Answer::Invoice {
+                    ticket,
+                    invoice: Err(NoInvoice::Busy),
+                },
+            ));
+        }
+        if let Some(ticket) = self.parse_busy {
+            return Some((
+                Self {
+                    parse_busy: None,
+                    ..self.clone()
+                },
+                Answer::Parsed {
+                    ticket,
+                    parsed: Err(NoParse::Busy),
+                },
+            ));
+        }
+        if let Some(ticket) = self.send_busy {
+            return Some((
+                Self {
+                    send_busy: None,
+                    ..self.clone()
+                },
+                Answer::Sent {
+                    ticket,
+                    outcome: Err(NoSend::Busy),
+                },
+            ));
+        }
+        None
+    }
+
+    fn finish_invoice(
+        self,
+        asked: Duration,
+        ticket: Ticket,
+        amount: Typed,
+        elapsed: Duration,
+    ) -> (Self, Report, Option<Answer>) {
+        let now = Time(self.boot.0 + asked + self.invoicing_takes());
+        let invoice = match self.scenario {
+            Scenario::AddressFails => Err(NoInvoice::Node {
+                reason: PERSIST_FAILED.into(),
+            }),
+            Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => {
+                made(amount, Route::Jit, now)
+            }
+        };
+        let fake = Self {
+            invoicing: None,
+            paying: invoice.as_ref().ok().map(|invoice| Paying {
+                paid: paid(amount, Route::Jit),
+                payment_hash: invoice.payment_hash(),
+                shown: elapsed,
+                ticket,
+            }),
+            ..self
+        };
+        let report = fake.report(elapsed);
+        (fake, report, Some(Answer::Invoice { ticket, invoice }))
+    }
+
+    fn finish_parse(
+        self,
+        asked: Duration,
+        ticket: Ticket,
+        raw: &ScanText,
+        elapsed: Duration,
+    ) -> (Self, Report, Option<Answer>) {
+        let now = Time(self.boot.0 + asked + self.parse_takes());
+        let parsed = self.parse_answer(raw, now);
+        let parsed_invoice = parsed
+            .as_ref()
+            .ok()
+            .map(|invoice| (ticket, invoice.amount))
+            .or(self.parsed_invoice);
+        let fake = Self {
+            parsed_invoice,
+            parsing: None,
+            ..self
+        };
+        let report = fake.report(elapsed);
+        (fake, report, Some(Answer::Parsed { parsed, ticket }))
+    }
+
+    fn finish_send(
+        self,
+        asked: Duration,
+        ticket: Ticket,
+        pending: PendingSend,
+        elapsed: Duration,
+    ) -> (Self, Report, Option<Answer>) {
+        let (outcome, spent) = match pending {
+            PendingSend::Refuse(err) => (Err(err), self.spent),
+            PendingSend::Amount(amount) => match self.report(asked) {
+                Report::Running(readings) => {
+                    let spendable_msat = Msat(readings.spendable.0.saturating_mul(1_000));
+                    let total = amount.0.saturating_add(FAKE_SEND_FEE.0);
+                    if total > spendable_msat.0 {
+                        (
+                            Err(NoSend::AmountOverLimit {
+                                limit: spendable_msat,
+                            }),
+                            self.spent,
+                        )
+                    } else {
+                        let spent = self.spent.saturating_add(total.div_ceil(1_000));
+                        (
+                            Ok(SentPayment {
+                                amount,
+                                fee: SendFee::from(Some(FAKE_SEND_FEE)),
+                            }),
+                            spent,
+                        )
+                    }
+                }
+                _ => (Err(NoSend::NotServing), self.spent),
+            },
+        };
+        let fake = Self {
+            sending: None,
+            spent,
+            ..self
+        };
+        let report = fake.report(elapsed);
+        (fake, report, Some(Answer::Sent { outcome, ticket }))
+    }
+
     fn pays(self, paying: Paying, elapsed: Duration) -> (Self, Report, Option<Answer>) {
         let fake = Self {
             paying: None,
@@ -454,6 +653,43 @@ impl Fake {
         match self.scenario {
             Scenario::AddressFails => VSS_DOWN,
             Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => NEW_ADDRESS,
+        }
+    }
+
+    const fn parse_takes(&self) -> Duration {
+        match self.scenario {
+            Scenario::AddressFails => VSS_DOWN,
+            Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => PARSED,
+        }
+    }
+
+    const fn send_takes(&self) -> Duration {
+        match self.scenario {
+            Scenario::AddressFails => VSS_DOWN,
+            Scenario::Boot | Scenario::Halted | Scenario::Seed | Scenario::Setup => SENT,
+        }
+    }
+
+    fn parse_answer(&self, raw: &ScanText, now: Time) -> Result<ParsedInvoice, NoParse> {
+        match self.scenario {
+            Scenario::AddressFails => Err(NoParse::Unchecked),
+            Scenario::Halted | Scenario::Setup => Err(NoParse::NotServing),
+            Scenario::Boot | Scenario::Seed => {
+                let text = raw.as_str().trim().to_ascii_lowercase();
+                let expires = Time(now.0 + Duration::from_secs(3_600));
+                if text == "amountless" {
+                    Ok(ParsedInvoice::new(None, Some("Fake tip"), expires))
+                } else if text.starts_with("lntbs") || text.starts_with("bitcoin:?lightning=lntbs")
+                {
+                    Ok(ParsedInvoice::new(
+                        Some(Msat(500_000)),
+                        Some("Fake coffee"),
+                        expires,
+                    ))
+                } else {
+                    Err(NoParse::Malformed)
+                }
+            }
         }
     }
 
@@ -531,11 +767,14 @@ impl Fake {
             // Tender counts an unconfirmed payment as pending (spec 01, Evidence); the fake skips
             // the splice-in and counts it spendable once confirmed.
             pending: (seen(PAID) && !confirmed).then_some(PAYMENT),
-            spendable: if confirmed {
-                Sats(HELD.0.saturating_add(PAYMENT.0))
-            } else {
-                HELD
-            },
+            spendable: Sats(
+                if confirmed {
+                    HELD.0.saturating_add(PAYMENT.0)
+                } else {
+                    HELD.0
+                }
+                .saturating_sub(self.spent),
+            ),
             synced: Some(Time(self.boot.0 + synced)),
             uncounted: false,
         }
@@ -1027,6 +1266,296 @@ mod tests {
         assert_eq!(
             Some(frame(Scenario::Halted, halted, halted)),
             sample_frame("status-halted")
+        );
+    }
+
+    #[test]
+    fn parse_invoice_answers_fixed_amountless_and_malformed() {
+        let asked = STARTED + FIRST_SYNC;
+        let check = |text: &str| {
+            let raw = ScanText::new(text).expect("valid scan text");
+            let fake = Fake::new(Scenario::Boot, BOOT).asked(
+                &Request::ParseInvoice {
+                    raw,
+                    ticket: Ticket(1),
+                },
+                asked,
+            );
+            assert_eq!(fake.clone().at(just_before(asked + PARSED)).2, None);
+            fake.at(asked + PARSED).2
+        };
+
+        let fixed = check("lntbs5u1test");
+        assert!(matches!(
+            fixed,
+            Some(Answer::Parsed {
+                parsed: Ok(ref inv),
+                ticket: Ticket(1),
+            }) if inv.amount == Some(Msat(500_000))
+        ));
+
+        let amountless = check("amountless");
+        assert!(matches!(
+            amountless,
+            Some(Answer::Parsed {
+                parsed: Ok(ref inv),
+                ticket: Ticket(1),
+            }) if inv.amount.is_none()
+        ));
+
+        let malformed = check("not-an-invoice");
+        assert_eq!(
+            malformed,
+            Some(Answer::Parsed {
+                parsed: Err(NoParse::Malformed),
+                ticket: Ticket(1),
+            })
+        );
+    }
+
+    #[test]
+    fn send_deducts_spendable_and_refuses_over_limit() {
+        let synced = STARTED + FIRST_SYNC;
+        let raw = ScanText::new("lntbs5u1test").expect("valid scan text");
+        let fake = Fake::new(Scenario::Boot, BOOT).asked(
+            &Request::ParseInvoice {
+                raw,
+                ticket: Ticket(1),
+            },
+            synced,
+        );
+        let (fake, _, _) = fake.at(synced + PARSED);
+        let before = running(&fake, synced + PARSED).expect("running").spendable;
+        let send_at = synced + PARSED;
+        let fake = fake.asked(
+            &Request::Send {
+                amount: None,
+                max_fee: Msat(55_000),
+                parse_ticket: Ticket(1),
+                ticket: Ticket(2),
+            },
+            send_at,
+        );
+        assert_eq!(fake.clone().at(just_before(send_at + SENT)).2, None);
+        let (fake, _, answer) = fake.at(send_at + SENT);
+        assert_eq!(
+            answer,
+            Some(Answer::Sent {
+                outcome: Ok(SentPayment {
+                    amount: Msat(500_000),
+                    fee: SendFee::from(Some(FAKE_SEND_FEE)),
+                }),
+                ticket: Ticket(2),
+            })
+        );
+        let after = running(&fake, send_at + SENT).expect("running").spendable;
+        assert_eq!(after.0, before.0 - 501);
+
+        let amountless = ScanText::new("amountless").expect("valid scan text");
+        let fake = fake.asked(
+            &Request::ParseInvoice {
+                raw: amountless,
+                ticket: Ticket(3),
+            },
+            send_at + SENT,
+        );
+        let (fake, _, _) = fake.at(send_at + SENT + PARSED);
+
+        let too_much = Typed::try_from(Sats(HELD.0)).ok();
+        let over = fake.asked(
+            &Request::Send {
+                amount: too_much,
+                max_fee: Msat(55_000),
+                parse_ticket: Ticket(3),
+                ticket: Ticket(4),
+            },
+            send_at + SENT + PARSED,
+        );
+        assert_eq!(
+            over.at(send_at + SENT * 2 + PARSED).2,
+            Some(Answer::Sent {
+                outcome: Err(NoSend::AmountOverLimit {
+                    limit: Msat(after.0 * 1_000),
+                }),
+                ticket: Ticket(4),
+            })
+        );
+    }
+
+    #[test]
+    fn concurrent_parse_and_send_answer_busy_immediately() {
+        let synced = STARTED + FIRST_SYNC;
+        let first_raw = ScanText::new("lntbs5u1test").expect("valid scan text");
+        let second_raw = ScanText::new("amountless").expect("valid scan text");
+        let fake = Fake::new(Scenario::Boot, BOOT)
+            .asked(
+                &Request::ParseInvoice {
+                    raw: first_raw,
+                    ticket: Ticket(1),
+                },
+                synced,
+            )
+            .asked(
+                &Request::ParseInvoice {
+                    raw: second_raw,
+                    ticket: Ticket(2),
+                },
+                synced + ms(10),
+            );
+        let (fake, _, busy) = fake.at(synced + ms(10));
+        assert_eq!(
+            busy,
+            Some(Answer::Parsed {
+                parsed: Err(NoParse::Busy),
+                ticket: Ticket(2),
+            })
+        );
+        let (fake, _, first) = fake.at(synced + PARSED);
+        assert!(matches!(
+            first,
+            Some(Answer::Parsed {
+                parsed: Ok(_),
+                ticket: Ticket(1),
+            })
+        ));
+
+        let send_at = synced + PARSED;
+        let fake = fake
+            .asked(
+                &Request::Send {
+                    amount: None,
+                    max_fee: Msat(55_000),
+                    parse_ticket: Ticket(1),
+                    ticket: Ticket(3),
+                },
+                send_at,
+            )
+            .asked(
+                &Request::Send {
+                    amount: None,
+                    max_fee: Msat(55_000),
+                    parse_ticket: Ticket(1),
+                    ticket: Ticket(4),
+                },
+                send_at + ms(10),
+            );
+        let (fake, _, busy) = fake.at(send_at + ms(10));
+        assert_eq!(
+            busy,
+            Some(Answer::Sent {
+                outcome: Err(NoSend::Busy),
+                ticket: Ticket(4),
+            })
+        );
+        assert!(matches!(
+            fake.at(send_at + SENT).2,
+            Some(Answer::Sent {
+                outcome: Ok(_),
+                ticket: Ticket(3),
+            })
+        ));
+    }
+
+    #[test]
+    fn send_refuses_stale_ticket_and_mismatched_amounts() {
+        let synced = STARTED + FIRST_SYNC;
+        let stale = Fake::new(Scenario::Boot, BOOT).asked(
+            &Request::Send {
+                amount: Typed::try_from(Sats(100)).ok(),
+                max_fee: Msat(51_000),
+                parse_ticket: Ticket(99),
+                ticket: Ticket(1),
+            },
+            synced,
+        );
+        assert_eq!(
+            stale.at(synced + SENT).2,
+            Some(Answer::Sent {
+                outcome: Err(NoSend::Stale),
+                ticket: Ticket(1),
+            })
+        );
+
+        let fixed = ScanText::new("lntbs5u1test").expect("valid scan text");
+        let fake = Fake::new(Scenario::Boot, BOOT).asked(
+            &Request::ParseInvoice {
+                raw: fixed,
+                ticket: Ticket(2),
+            },
+            synced,
+        );
+        let (fake, _, _) = fake.at(synced + PARSED);
+        let given = fake.clone().asked(
+            &Request::Send {
+                amount: Typed::try_from(Sats(100)).ok(),
+                max_fee: Msat(51_000),
+                parse_ticket: Ticket(2),
+                ticket: Ticket(3),
+            },
+            synced + PARSED,
+        );
+        assert_eq!(
+            given.at(synced + PARSED + SENT).2,
+            Some(Answer::Sent {
+                outcome: Err(NoSend::AmountGiven),
+                ticket: Ticket(3),
+            })
+        );
+
+        let amountless = ScanText::new("amountless").expect("valid scan text");
+        let fake = fake.asked(
+            &Request::ParseInvoice {
+                raw: amountless,
+                ticket: Ticket(4),
+            },
+            synced + PARSED,
+        );
+        let (fake, _, _) = fake.at(synced + PARSED * 2);
+        let missing = fake.asked(
+            &Request::Send {
+                amount: None,
+                max_fee: Msat(51_000),
+                parse_ticket: Ticket(4),
+                ticket: Ticket(5),
+            },
+            synced + PARSED * 2,
+        );
+        assert_eq!(
+            missing.at(synced + PARSED * 2 + SENT).2,
+            Some(Answer::Sent {
+                outcome: Err(NoSend::AmountMissing),
+                ticket: Ticket(5),
+            })
+        );
+    }
+
+    #[test]
+    fn send_fails_after_vss_down_in_address_fails_and_not_serving_in_halted() {
+        let synced = STARTED + FIRST_SYNC;
+        let req = Request::Send {
+            amount: Typed::try_from(Sats(100)).ok(),
+            max_fee: Msat(51_000),
+            parse_ticket: Ticket(1),
+            ticket: Ticket(2),
+        };
+        let failing = Fake::new(Scenario::AddressFails, BOOT).asked(&req, synced);
+        assert_eq!(failing.clone().at(just_before(synced + VSS_DOWN)).2, None);
+        assert_eq!(
+            failing.at(synced + VSS_DOWN).2,
+            Some(Answer::Sent {
+                outcome: Err(NoSend::RecordFailed),
+                ticket: Ticket(2),
+            })
+        );
+
+        let halted = WIFI + CLOCK + VSS_DOWN;
+        let stopped = Fake::new(Scenario::Halted, BOOT).asked(&req, halted);
+        assert_eq!(
+            stopped.at(halted + SENT).2,
+            Some(Answer::Sent {
+                outcome: Err(NoSend::NotServing),
+                ticket: Ticket(2),
+            })
         );
     }
 }

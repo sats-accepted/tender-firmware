@@ -16,6 +16,7 @@ use crate::frame::Frame;
 use crate::keyboard::Key;
 use crate::layout::{BODY, LINE, MARGIN, figure, text, title};
 use crate::style::{BODY_FONT, KEY_FONT, MUTED, TEXT};
+use crate::text::{columns, cut};
 
 /// The most digits an amount takes.
 pub const AMOUNT_DIGITS: u32 = 9;
@@ -128,7 +129,16 @@ pub fn at(amount: Option<Typed>, point: Point) -> Option<Key> {
 
 /// The amount typed, a note once it is full, and the keypad, a key that is not live muted.
 pub fn draw(amount: Option<Typed>, frame: &mut Frame) {
+    draw_with_subtitle(amount, None, frame);
+}
+
+/// As [`draw`], with an optional one-line muted preview above the figure.
+pub fn draw_with_subtitle(amount: Option<Typed>, subtitle: Option<&str>, frame: &mut Frame) {
     title("Amount", TEXT, frame);
+    if let Some(subtitle) = subtitle {
+        let preview = cut(subtitle, columns(BODY_FONT, LINE));
+        text(&preview, BODY_FONT, MUTED, 76, frame);
+    }
     let font = match amount {
         None => figure("no amount", MUTED, FIGURE, frame),
         Some(typed) => figure(&Sats::from(typed).to_string(), TEXT, FIGURE, frame),

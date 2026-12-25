@@ -18,8 +18,8 @@ use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
-    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore,
-    Report, Request, Step, chain,
+    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
+    NoSend, NoStore, Report, Request, Step, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -910,6 +910,10 @@ fn serve(
         Request::Join(credentials) => {
             Some(setup::join(namespace, credentials, stored, || boot.zero()))
         }
+        Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
+            parsed: Err(NoParse::NotServing),
+            ticket,
+        }),
         Request::Scan => {
             // ESP-IDF refuses a scan while the station connects (spec 02, Evidence).
             if !wifi.driver().is_sta_connected().unwrap_or(false)
@@ -919,6 +923,10 @@ fn serve(
             }
             Some(Answer::Scan(setup::scan(wifi)))
         }
+        Request::Send { ticket, .. } => Some(Answer::Sent {
+            outcome: Err(NoSend::NotServing),
+            ticket,
+        }),
         Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
     };
     if let Some(answer) = answer
@@ -962,7 +970,15 @@ fn halted_answer(
             invoice: Err(NoInvoice::Elsewhere(Elsewhere::Halted)),
         },
         Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
+        Request::ParseInvoice { ticket, .. } => Answer::Parsed {
+            parsed: Err(NoParse::NotServing),
+            ticket: *ticket,
+        },
         Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
+        Request::Send { ticket, .. } => Answer::Sent {
+            outcome: Err(NoSend::NotServing),
+            ticket: *ticket,
+        },
         Request::Setup => held.map_or_else(
             || {
                 Answer::Setup(NoJoin::Store {

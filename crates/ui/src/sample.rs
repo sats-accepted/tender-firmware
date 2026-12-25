@@ -21,6 +21,10 @@ use crate::keyboard::Key;
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time,
 };
+use crate::pay::{
+    CONFIRM_GUARD, CameraError, CameraFail, NoParse, NoSend, ParsedInvoice, PayScreen,
+    SendFailReason, SendFee, default_routing_fee,
+};
 use crate::seed::Seed;
 use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
@@ -85,8 +89,8 @@ pub fn samples() -> Vec<Sample> {
     };
     let found = || Found::from(access_points());
 
-    // Push directly into `Vec` (not `vec![...]`) so `[Sample; 59]` is never built on the stack.
-    let mut list = Vec::with_capacity(59);
+    // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
+    let mut list = Vec::with_capacity(73);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -245,6 +249,160 @@ pub fn samples() -> Vec<Sample> {
         invoice(Invoicing::Unwatched {
             reason: "reading the invoice's record in the node's KV store: the request timed out"
                 .into(),
+        }),
+    );
+    let pay = |pay| {
+        running_on(
+            running(),
+            Screen::Pay {
+                pay,
+                kept: Kept::Nothing,
+            },
+        )
+    };
+    let sample_invoice = |amount| {
+        Box::new(ParsedInvoice::new(
+            amount,
+            Some("Coffee at corner cafe"),
+            Time(NOW.0 + Duration::from_hours(1)),
+        ))
+    };
+    let fixed_amount = Msat(500_500);
+    let fixed_fee = default_routing_fee(fixed_amount);
+    let guarded_done = Time(NOW.0.saturating_sub(CONFIRM_GUARD));
+    push("pay-camera", pay(PayScreen::Camera { started: NOW }));
+    push(
+        "pay-parsing",
+        pay(PayScreen::Parsing {
+            asked: NOW,
+            spinner: Spinner::at(NOW),
+            ticket: Ticket(1),
+        }),
+    );
+    push(
+        "pay-amount-empty",
+        pay(PayScreen::SendAmount {
+            amount: None,
+            invoice: sample_invoice(None),
+            parse_ticket: Ticket(1),
+        }),
+    );
+    push(
+        "pay-amount-typed",
+        pay(PayScreen::SendAmount {
+            amount: Typed::try_from(Sats(300)).ok(),
+            invoice: sample_invoice(None),
+            parse_ticket: Ticket(1),
+        }),
+    );
+    push(
+        "pay-confirm",
+        pay(PayScreen::Confirm {
+            amount: fixed_amount,
+            entered: None,
+            entered_at: guarded_done,
+            expired: false,
+            invoice: sample_invoice(Some(fixed_amount)),
+            max_fee: fixed_fee,
+            parse_ticket: Ticket(1),
+            ready: true,
+        }),
+    );
+    push(
+        "pay-confirm-guarded",
+        pay(PayScreen::Confirm {
+            amount: fixed_amount,
+            entered: None,
+            entered_at: NOW,
+            expired: false,
+            invoice: sample_invoice(Some(fixed_amount)),
+            max_fee: fixed_fee,
+            parse_ticket: Ticket(1),
+            ready: false,
+        }),
+    );
+    push(
+        "pay-confirm-expired",
+        pay(PayScreen::Confirm {
+            amount: fixed_amount,
+            entered: None,
+            entered_at: guarded_done,
+            expired: true,
+            invoice: Box::new(ParsedInvoice::new(
+                Some(fixed_amount),
+                Some("Coffee at corner cafe"),
+                NOW,
+            )),
+            max_fee: fixed_fee,
+            parse_ticket: Ticket(1),
+            ready: true,
+        }),
+    );
+    push(
+        "pay-sending",
+        pay(PayScreen::Sending {
+            amount: fixed_amount,
+            entered: None,
+            entered_at: NOW,
+            max_fee: fixed_fee,
+            parse_ticket: Ticket(1),
+            ready: false,
+            spinner: Spinner::at(NOW),
+            ticket: Ticket(2),
+        }),
+    );
+    push(
+        "pay-sent",
+        pay(PayScreen::Sent {
+            amount: Msat(500_000),
+            fee: SendFee::from(Some(Msat(2_000))),
+        }),
+    );
+    push(
+        "pay-sent-under-1-sat",
+        pay(PayScreen::Sent {
+            amount: Msat(500_000),
+            fee: SendFee::from(Some(Msat(400))),
+        }),
+    );
+    push(
+        "pay-failed-retryable",
+        pay(PayScreen::SendFailed {
+            amount: fixed_amount,
+            entered: None,
+            entered_at: guarded_done,
+            failure: NoSend::Failed {
+                reason: Some(SendFailReason::RouteNotFound),
+            },
+            max_fee: fixed_fee,
+            parse_ticket: Ticket(1),
+            ready: true,
+            ticket: Ticket(2),
+        }),
+    );
+    push(
+        "pay-failed-terminal",
+        pay(PayScreen::SendFailed {
+            amount: fixed_amount,
+            entered: None,
+            entered_at: guarded_done,
+            failure: NoSend::AlreadyPaid,
+            max_fee: fixed_fee,
+            parse_ticket: Ticket(1),
+            ready: true,
+            ticket: Ticket(2),
+        }),
+    );
+    push(
+        "pay-camera-failed",
+        pay(PayScreen::CameraFailed {
+            reason: CameraFail::Hardware(CameraError::SensorMissing),
+        }),
+    );
+    push(
+        "pay-parse-failed",
+        pay(PayScreen::CameraFailed {
+            reason: CameraFail::Refused(NoParse::UnsupportedBolt12),
         }),
     );
     push("setup-networks", setup(Networks::Found(found())));

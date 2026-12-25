@@ -5,7 +5,8 @@ use core::ffi::CStr;
 use emlit_boot::stacks::Thread;
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_ui::{
-    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Request,
+    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan, NoSend, NoStore,
+    Request,
 };
 use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
@@ -139,7 +140,15 @@ pub fn wait(
                 invoice: Err(NoInvoice::Elsewhere(Elsewhere::WifiSetup)),
             },
             Request::Join(credentials) => join(nvs, credentials, stored, &zero),
+            Request::ParseInvoice { ticket, .. } => Answer::Parsed {
+                parsed: Err(NoParse::NotServing),
+                ticket,
+            },
             Request::Scan => Answer::Scan(scan(wifi)),
+            Request::Send { ticket, .. } => Answer::Sent {
+                outcome: Err(NoSend::NotServing),
+                ticket,
+            },
             Request::Setup => Answer::Setup(NoJoin::Showing),
         };
         if let Err(error) = backer.answer(answer) {

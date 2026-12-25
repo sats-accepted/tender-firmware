@@ -32,6 +32,12 @@ impl fmt::Display for Sats {
 }
 
 impl Msat {
+    /// The whole satoshis in it, rounded up.
+    #[must_use]
+    pub const fn ceiled(self) -> Sats {
+        Sats(self.0.div_ceil(1_000))
+    }
+
     /// The whole satoshis in it, rounded down.
     #[must_use]
     pub const fn floored(self) -> Sats {
@@ -93,6 +99,14 @@ mod tests {
                 "40000000 msat",
                 "18446744073709551615 msat"
             ]
+        );
+    }
+
+    #[test]
+    fn msat_ceiled_rounds_fractional_sats_up() {
+        assert_eq!(
+            [0, 1, 999, 1_000, 1_001].map(|msat| Msat(msat).ceiled()),
+            [Sats(0), Sats(1), Sats(1), Sats(1), Sats(2)]
         );
     }
 }

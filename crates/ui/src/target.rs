@@ -7,6 +7,7 @@ use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
 use crate::model::{Invoicing, Model, Phase, Screen};
+use crate::pay::PayScreen;
 use crate::receive;
 
 /// What a tap on the model's screen acts on.
@@ -44,6 +45,14 @@ impl Target {
             .or_else(|| match &model.phase {
                 Phase::Running {
                     screen: Screen::Amount { amount, .. },
+                    ..
+                }
+                | Phase::Running {
+                    screen:
+                        Screen::Pay {
+                            pay: PayScreen::SendAmount { amount, .. },
+                            ..
+                        },
                     ..
                 } => amount_entry::at(*amount, point).map(Self::Key),
                 Phase::Running {

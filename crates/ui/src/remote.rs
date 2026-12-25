@@ -4,7 +4,8 @@ use embedded_graphics::prelude::Point;
 
 use crate::button::Button;
 use crate::keyboard::Key;
-use crate::model::{Model, Phase, Screen};
+use crate::model::{Model, Network, Phase, Screen};
+use crate::pay::PayScreen;
 use crate::setup::{Networks, Setup, View};
 use crate::target::Target;
 
@@ -20,7 +21,7 @@ impl Model {
     pub const fn capture(&self) -> Permission {
         match &self.phase {
             Phase::Halted { .. } => Permission::Open,
-            Phase::Running { screen, .. } => running(screen),
+            Phase::Running { screen, .. } => capture_running(self.network, screen),
             Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => Permission::Withheld,
         }
     }
@@ -28,21 +29,28 @@ impl Model {
     /// Whether a script may press or release at `point`, on what this model's screen has there.
     #[must_use]
     pub fn act(&self, point: Point) -> Permission {
-        let screen = match &self.phase {
-            Phase::Running { screen, .. } => running(screen),
+        match &self.phase {
+            Phase::Running { screen, .. } => match act_running(self.network, screen) {
+                Permission::Open => Target::at(self, point)
+                    .map_or(Permission::Open, |target| on(self.network, screen, target)),
+                Permission::Withheld => Permission::Withheld,
+            },
             Phase::Halted { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => {
                 Permission::Withheld
             }
-        };
-        match screen {
-            Permission::Open => Target::at(self, point).map_or(Permission::Open, on),
-            Permission::Withheld => Permission::Withheld,
         }
     }
 }
 
+/// Exhaustive network match so a future network variant fails to compile until decided.
+const fn send_network(network: Network) -> Permission {
+    match network {
+        Network::Mutinynet | Network::Regtest => Permission::Open,
+    }
+}
+
 /// Every field is named, so that a new one has to be decided here.
-const fn running(screen: &Screen) -> Permission {
+const fn capture_running(network: Network, screen: &Screen) -> Permission {
     match screen {
         Screen::Amount { amount: _, kept: _ }
         | Screen::Invoice {
@@ -60,6 +68,118 @@ const fn running(screen: &Screen) -> Permission {
             fee: _,
             kept: _,
         } => Permission::Open,
+        Screen::Pay { pay, kept: _ } => match pay {
+            PayScreen::Camera { started: _ } => Permission::Withheld,
+            PayScreen::CameraFailed { reason: _ }
+            | PayScreen::Confirm {
+                amount: _,
+                entered: _,
+                entered_at: _,
+                expired: _,
+                invoice: _,
+                max_fee: _,
+                parse_ticket: _,
+                ready: _,
+            }
+            | PayScreen::Parsing {
+                asked: _,
+                spinner: _,
+                ticket: _,
+            }
+            | PayScreen::SendAmount {
+                amount: _,
+                invoice: _,
+                parse_ticket: _,
+            }
+            | PayScreen::SendFailed {
+                amount: _,
+                entered: _,
+                entered_at: _,
+                failure: _,
+                max_fee: _,
+                parse_ticket: _,
+                ready: _,
+                ticket: _,
+            }
+            | PayScreen::Sending {
+                amount: _,
+                entered: _,
+                entered_at: _,
+                max_fee: _,
+                parse_ticket: _,
+                ready: _,
+                spinner: _,
+                ticket: _,
+            }
+            | PayScreen::Sent { amount: _, fee: _ } => send_network(network),
+        },
+        Screen::Setup { setup, kept: _ } => wifi(setup),
+    }
+}
+
+const fn act_running(network: Network, screen: &Screen) -> Permission {
+    match screen {
+        Screen::Amount { amount: _, kept: _ }
+        | Screen::Invoice {
+            invoicing: _,
+            kept: _,
+        }
+        | Screen::Receive {
+            receive: _,
+            amount: _,
+        }
+        | Screen::Status(_)
+        | Screen::Why {
+            ticket: _,
+            invoice: _,
+            fee: _,
+            kept: _,
+        } => Permission::Open,
+        Screen::Pay { pay, kept: _ } => match pay {
+            PayScreen::Camera { started: _ }
+            | PayScreen::CameraFailed { reason: _ }
+            | PayScreen::Confirm {
+                amount: _,
+                entered: _,
+                entered_at: _,
+                expired: _,
+                invoice: _,
+                max_fee: _,
+                parse_ticket: _,
+                ready: _,
+            }
+            | PayScreen::Parsing {
+                asked: _,
+                spinner: _,
+                ticket: _,
+            }
+            | PayScreen::SendAmount {
+                amount: _,
+                invoice: _,
+                parse_ticket: _,
+            }
+            | PayScreen::SendFailed {
+                amount: _,
+                entered: _,
+                entered_at: _,
+                failure: _,
+                max_fee: _,
+                parse_ticket: _,
+                ready: _,
+                ticket: _,
+            }
+            | PayScreen::Sending {
+                amount: _,
+                entered: _,
+                entered_at: _,
+                max_fee: _,
+                parse_ticket: _,
+                ready: _,
+                spinner: _,
+                ticket: _,
+            }
+            | PayScreen::Sent { amount: _, fee: _ } => send_network(network),
+        },
         Screen::Setup { setup, kept: _ } => wifi(setup),
     }
 }
@@ -80,39 +200,62 @@ const fn wifi(Setup { networks, view }: &Setup) -> Permission {
     }
 }
 
-const fn on(target: Target) -> Permission {
-    match target {
-        Target::Button(
-            Button::Address
-            | Button::Back
-            | Button::Code
-            | Button::Invoice
-            | Button::More
-            | Button::Receive
-            | Button::Scan
-            | Button::Wifi,
+const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
+    match (screen, target) {
+        (
+            Screen::Pay { .. },
+            Target::Button(
+                Button::Back
+                | Button::Cancel
+                | Button::Next
+                | Button::Pay
+                | Button::ScanAgain
+                | Button::TryAgain,
+            )
+            | Target::Key(Key::Backspace | Key::Char(_)),
         )
-        | Target::Fee
-        | Target::Key(Key::Backspace | Key::Char(_)) => Permission::Open,
-        Target::Button(
-            Button::Cancel
-            | Button::Create
-            | Button::Import
-            | Button::Install
-            | Button::Join
-            | Button::Networks
-            | Button::Next
-            | Button::Restore
-            | Button::TwelveWords
-            | Button::TwentyFourWords
-            | Button::Written,
-        )
-        | Target::Key(Key::Layer | Key::Shift | Key::Show | Key::Space)
-        | Target::Letter(_)
-        | Target::Offered(_)
-        | Target::Other
-        | Target::Row(_)
-        | Target::Word(_) => Permission::Withheld,
+        | (Screen::Status(_), Target::Button(Button::Send)) => send_network(network),
+        (
+            _,
+            Target::Button(
+                Button::Address
+                | Button::Back
+                | Button::Code
+                | Button::Invoice
+                | Button::More
+                | Button::Receive
+                | Button::Scan
+                | Button::Wifi,
+            )
+            | Target::Fee
+            | Target::Key(Key::Backspace | Key::Char(_)),
+        ) => Permission::Open,
+        (
+            _,
+            Target::Button(
+                Button::Cancel
+                | Button::Create
+                | Button::Import
+                | Button::Install
+                | Button::Join
+                | Button::Networks
+                | Button::Next
+                | Button::Pay
+                | Button::Restore
+                | Button::ScanAgain
+                | Button::Send
+                | Button::TryAgain
+                | Button::TwelveWords
+                | Button::TwentyFourWords
+                | Button::Written,
+            )
+            | Target::Key(Key::Layer | Key::Shift | Key::Show | Key::Space)
+            | Target::Letter(_)
+            | Target::Offered(_)
+            | Target::Other
+            | Target::Row(_)
+            | Target::Word(_),
+        ) => Permission::Withheld,
     }
 }
 
@@ -186,10 +329,10 @@ mod tests {
             .collect();
         let expected = [
             ("status-starting", Withheld, ""),
-            ("status-running", Open, "Receive Wifi blank"),
-            ("status-held", Open, "Receive Wifi blank"),
-            ("status-never-synced", Open, "Receive Wifi blank"),
-            ("status-supply", Open, "Receive Wifi blank"),
+            ("status-running", Open, "Receive Send Wifi blank"),
+            ("status-held", Open, "Receive Send Wifi blank"),
+            ("status-never-synced", Open, "Receive Send Wifi blank"),
+            ("status-supply", Open, "Receive Send Wifi blank"),
             ("status-halted", Open, ""),
             ("receive", Open, "Back blank"),
             ("receive-failed", Open, "Back blank"),
@@ -213,6 +356,20 @@ mod tests {
             ("invoice-lapsed", Open, "Back blank"),
             ("invoice-expired", Open, "Back blank"),
             ("invoice-unwatched", Open, "Back blank"),
+            ("pay-camera", Withheld, "Back blank"),
+            ("pay-parsing", Open, "Back blank"),
+            ("pay-amount-empty", Open, "Back blank key"),
+            ("pay-amount-typed", Open, "Back Next blank key"),
+            ("pay-confirm", Open, "Cancel Pay blank"),
+            ("pay-confirm-guarded", Open, "Cancel blank"),
+            ("pay-confirm-expired", Open, "Back blank"),
+            ("pay-sending", Open, "blank"),
+            ("pay-sent", Open, "Back blank"),
+            ("pay-sent-under-1-sat", Open, "Back blank"),
+            ("pay-failed-retryable", Open, "Back TryAgain blank"),
+            ("pay-failed-terminal", Open, "Back blank"),
+            ("pay-camera-failed", Open, "Back ScanAgain blank"),
+            ("pay-parse-failed", Open, "Back ScanAgain blank"),
             ("setup-networks", Withheld, ""),
             ("setup-networks-more", Withheld, ""),
             ("setup-scanning", Withheld, ""),
@@ -285,14 +442,16 @@ mod tests {
             Request::Import(_) => "import",
             Request::Invoice { .. } => "invoice",
             Request::Join(_) => "join",
+            Request::ParseInvoice { .. } => "parse",
             Request::Scan => "scan",
+            Request::Send { .. } => "send",
             Request::Setup => "setup",
         }
     }
 
     /// None of these stores a seed or a network.
     #[test]
-    fn a_scripts_taps_ask_only_for_an_address_an_invoice_and_a_scan() {
+    fn a_scripts_taps_ask_only_for_an_address_an_invoice_a_scan_and_a_send() {
         let models = samples()
             .into_iter()
             .map(|sample| sample.model)
@@ -302,22 +461,35 @@ mod tests {
                 points()
                     .filter(|&point| model.act(point) == Open)
                     .filter_map(|point| Target::at(&model, point))
-                    .filter_map(|target| {
-                        model
-                            .clone()
-                            .tapped(target, Time(core::time::Duration::ZERO))
-                            .1
-                    })
+                    .filter_map(|target| model.clone().tapped(target, crate::sample::NOW).1)
                     .map(|request| asks(&request))
                     .collect::<Vec<_>>()
             })
             .collect();
-        assert_eq!(asked, BTreeSet::from(["address", "invoice", "scan"]));
+        assert_eq!(
+            asked,
+            BTreeSet::from(["address", "invoice", "scan", "send"])
+        );
     }
 
     #[test]
     fn a_script_taps_only_the_open_targets() {
-        let open = [
+        let status = Screen::Status(crate::model::Kept::Nothing);
+        let pay = Screen::Pay {
+            pay: PayScreen::Camera {
+                started: Time(core::time::Duration::ZERO),
+            },
+            kept: crate::model::Kept::Nothing,
+        };
+        let setup = Screen::Setup {
+            setup: Setup::by_hand(Time(core::time::Duration::ZERO)),
+            kept: crate::model::Kept::Nothing,
+        };
+        let on_status = |target| on(Network::Mutinynet, &status, target);
+        let on_pay = |target| on(Network::Mutinynet, &pay, target);
+        let on_setup = |target| on(Network::Mutinynet, &setup, target);
+
+        let open_common = [
             Target::Button(Button::Address),
             Target::Button(Button::Back),
             Target::Button(Button::Code),
@@ -330,6 +502,24 @@ mod tests {
             Target::Key(Key::Backspace),
             Target::Key(Key::Char('1')),
         ];
+        assert_eq!(open_common.map(on_status), [Open; 11]);
+        assert_eq!(on_status(Target::Button(Button::Send)), Open);
+        assert_eq!(on_status(Target::Button(Button::Cancel)), Withheld);
+        assert_eq!(on_status(Target::Button(Button::Next)), Withheld);
+
+        let pay_open = [
+            Target::Button(Button::Back),
+            Target::Button(Button::Cancel),
+            Target::Button(Button::Next),
+            Target::Button(Button::Pay),
+            Target::Button(Button::ScanAgain),
+            Target::Button(Button::TryAgain),
+        ];
+        assert_eq!(pay_open.map(on_pay), [Open; 6]);
+        assert_eq!(on_setup(Target::Button(Button::Cancel)), Withheld);
+        assert_eq!(on_setup(Target::Button(Button::Next)), Withheld);
+        assert_eq!(on_setup(Target::Button(Button::Pay)), Withheld);
+
         let withheld = [
             Target::Button(Button::Cancel),
             Target::Button(Button::Create),
@@ -352,7 +542,6 @@ mod tests {
             Target::Row(0),
             Target::Word(0),
         ];
-        assert_eq!(open.map(on), [Open; 11]);
-        assert_eq!(withheld.map(on), [Withheld; 20]);
+        assert_eq!(withheld.map(on_setup), [Withheld; 20]);
     }
 }

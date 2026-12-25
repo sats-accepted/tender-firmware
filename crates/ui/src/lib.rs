@@ -16,6 +16,7 @@ mod layout;
 #[cfg(test)]
 mod machine;
 mod model;
+mod pay;
 mod receive;
 mod remote;
 mod sample;
@@ -45,6 +46,11 @@ pub use fake::{Fake, Scenario, same};
 pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+pub use pay::{
+    CONFIRM_GUARD, CameraError, CameraFail, DESCRIPTION_MAX, NoParse, NoSend, PARSE_TIMEOUT,
+    ParsedInvoice, PayScreen, SCAN_TEXT_MAX, SCAN_TIMEOUT, ScanText, ScanTextError, SendFailReason,
+    SendFee, SentPayment, UnsupportedMethod, default_routing_fee, draw_roi_guide,
+};
 pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};
 pub use spinner::Spinner;
@@ -92,6 +98,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             screen: Screen::Invoice { invoicing, .. },
             ..
         } => receive::draw_invoice(invoicing, body, frame),
+        Phase::Running {
+            screen: Screen::Pay { pay, .. },
+            ..
+        } => pay::draw(pay, body, frame),
         Phase::Running {
             screen: Screen::Receive { receive, amount },
             ..

@@ -32,7 +32,7 @@ MAX_SPLICE_FEE_SATS = 10_000
 MAX_SWEEP_FEE_MSAT = 10_000_000
 
 # The centre of each button and key on the 320x480 panel.
-RECEIVE = (237, 444)
+RECEIVE = (160, 444)
 ADDRESS = (160, 444)
 INVOICE = (260, 444)
 BACK = (160, 444)

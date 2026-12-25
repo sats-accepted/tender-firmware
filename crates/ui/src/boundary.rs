@@ -11,6 +11,7 @@ use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::model::{Network, Step, Time};
+use crate::pay::{NoParse, NoSend, ParsedInvoice, ScanText, SentPayment};
 use crate::text;
 
 /// What the backer last reported: each report replaces the one before.
@@ -89,8 +90,17 @@ pub enum Request {
     Invoice { ticket: Ticket, amount: Typed },
     /// Store these credentials and restart the board (spec 02); answered only if it cannot.
     Join(Credentials),
+    /// Parse a scanned QR payload, answered with `ticket`.
+    ParseInvoice { raw: ScanText, ticket: Ticket },
     /// The access points in range (spec 02).
     Scan,
+    /// Send a payment for the parsed invoice bound to `parse_ticket`, answered with `ticket`.
+    Send {
+        amount: Option<Typed>,
+        max_fee: Msat,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
     /// it cannot.
     Setup,
@@ -115,7 +125,17 @@ pub enum Answer {
         end: Result<Paid, NoPayment>,
     },
     Join(NoJoin),
+    /// The answer to the parse request that carried `ticket`.
+    Parsed {
+        parsed: Result<ParsedInvoice, NoParse>,
+        ticket: Ticket,
+    },
     Scan(Result<Scan, NoScan>),
+    /// The answer to the send request that carried `ticket`.
+    Sent {
+        outcome: Result<SentPayment, NoSend>,
+        ticket: Ticket,
+    },
     Setup(NoJoin),
 }
 

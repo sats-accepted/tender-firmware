@@ -8,7 +8,8 @@ use emlit_seed::slot::{self, Create, Refusal, Store, Storing};
 use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use emlit_ui::{
-    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, Request, chain,
+    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan, NoSend, NoStore,
+    Request, chain,
 };
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
@@ -76,7 +77,15 @@ pub fn wait(
                 invoice: Err(NoInvoice::Elsewhere(Elsewhere::SeedSetup)),
             },
             Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
+            Request::ParseInvoice { ticket, .. } => Answer::Parsed {
+                parsed: Err(NoParse::NotServing),
+                ticket,
+            },
             Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
+            Request::Send { ticket, .. } => Answer::Sent {
+                outcome: Err(NoSend::NotServing),
+                ticket,
+            },
             Request::Setup => Answer::Setup(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
         };
         if let Err(error) = backer.answer(answer) {

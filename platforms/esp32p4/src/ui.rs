@@ -9,8 +9,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use emlit_board::display::{self, Panel};
 use emlit_board::touch::Controller;
 use emlit_ui::{
-    Answer, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, ROOM,
-    Region, Report, Request, Time, Unsent, draw,
+    Answer, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
+    NoSend, NoStore, ROOM, Region, Report, Request, Time, Unsent, draw,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
@@ -159,7 +159,15 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
             invoice: Err(NoInvoice::Unsent(error)),
         },
         Request::Join(_) => Answer::Join(NoJoin::Unsent(error)),
+        Request::ParseInvoice { ticket, .. } => Answer::Parsed {
+            parsed: Err(NoParse::Unsent(error)),
+            ticket: *ticket,
+        },
         Request::Scan => Answer::Scan(Err(NoScan::Unsent(error))),
+        Request::Send { ticket, .. } => Answer::Sent {
+            outcome: Err(NoSend::Unsent(error)),
+            ticket: *ticket,
+        },
         Request::Setup => Answer::Setup(NoJoin::Unsent(error)),
     }
 }

@@ -13,6 +13,7 @@ use crate::boundary::{
 };
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
+use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
 use crate::seed::{Backup, Seed};
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
@@ -99,7 +100,9 @@ impl Model {
             (_, phase) => (phase, None),
         };
         let tickets = match request {
-            Some(Request::Invoice { .. }) => tickets.next(),
+            Some(Request::Invoice { .. } | Request::ParseInvoice { .. } | Request::Send { .. }) => {
+                tickets.next()
+            }
             _ => tickets,
         };
         let model = Self {
@@ -108,6 +111,94 @@ impl Model {
             tickets,
         };
         (model, request)
+    }
+
+    /// Submits a scanned QR payload when the camera scan screen is open.
+    #[must_use]
+    pub fn scanned(self, raw: ScanText, now: Time) -> (Self, Option<Request>) {
+        let Self {
+            network,
+            phase,
+            tickets,
+        } = self;
+        match phase {
+            Phase::Running {
+                age,
+                readings,
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Camera { .. },
+                        kept,
+                    },
+            } => {
+                let ticket = tickets;
+                let request = Request::ParseInvoice { raw, ticket };
+                let phase = Phase::Running {
+                    age,
+                    readings,
+                    screen: Screen::Pay {
+                        pay: PayScreen::Parsing {
+                            asked: now,
+                            spinner: Spinner::at(now),
+                            ticket,
+                        },
+                        kept,
+                    },
+                };
+                (
+                    Self {
+                        network,
+                        phase,
+                        tickets: tickets.next(),
+                    },
+                    Some(request),
+                )
+            }
+            phase => (
+                Self {
+                    network,
+                    phase,
+                    tickets,
+                },
+                None,
+            ),
+        }
+    }
+
+    /// Moves the camera scan screen to `CameraFailed` when the camera layer reports `error`.
+    #[must_use]
+    pub fn camera_failed(self, error: CameraError) -> Self {
+        let Self {
+            network,
+            phase,
+            tickets,
+        } = self;
+        let phase = match phase {
+            Phase::Running {
+                age,
+                readings,
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Camera { .. },
+                        kept,
+                    },
+            } => Phase::Running {
+                age,
+                readings,
+                screen: Screen::Pay {
+                    pay: PayScreen::CameraFailed {
+                        reason: CameraFail::Hardware(error),
+                    },
+                    kept,
+                },
+            },
+            phase => phase,
+        };
+        Self {
+            network,
+            phase,
+            tickets,
+        }
     }
 
     /// The model once the backer answers at `now`: an address shown if the receive screen is
@@ -376,6 +467,8 @@ pub enum Screen {
     Amount { amount: Option<Typed>, kept: Kept },
     /// The invoice screen, and what the status screen kept, for Back.
     Invoice { invoicing: Invoicing, kept: Kept },
+    /// The Lightning send flow, and what the status screen kept, for Back.
+    Pay { pay: PayScreen, kept: Kept },
     /// The receive screen, and the amount its visit's keypad typed, which Back drops.
     Receive {
         receive: Receive,
@@ -410,6 +503,7 @@ impl Screen {
                     invoicing: right, ..
                 },
             ) => left == right,
+            (Self::Pay { pay: left, .. }, Self::Pay { pay: right, .. }) => left.same_shown(right),
             (
                 Self::Receive {
                     amount: left_amount,
@@ -461,50 +555,12 @@ impl Screen {
                 invoicing: end.into(),
                 kept,
             },
-            (
-                Answer::Address(address),
-                Self::Invoice {
-                    invoicing,
-                    kept: Kept::Asking { since },
-                },
-            ) if waiting(since, now) => Self::Invoice {
-                invoicing,
-                kept: address.map_or(Kept::Nothing, Kept::Address),
-            },
-            (
-                Answer::Address(address),
-                Self::Amount {
-                    amount,
-                    kept: Kept::Asking { since },
-                },
-            ) if waiting(since, now) => Self::Amount {
-                amount,
-                kept: address.map_or(Kept::Nothing, Kept::Address),
-            },
-            (
-                Answer::Address(address),
-                Self::Receive {
-                    receive: Receive::Asking { since, .. },
-                    amount,
-                },
-            ) if waiting(since, now) => Self::Receive {
-                receive: address.into(),
-                amount,
-            },
-            (
-                Answer::Address(address),
-                Self::Setup {
-                    setup,
-                    kept: Kept::Asking { since },
-                },
-            ) if waiting(since, now) => Self::Setup {
-                setup,
-                kept: address.map_or(Kept::Nothing, Kept::Address),
-            },
-            (Answer::Address(address), Self::Status(Kept::Asking { since }))
-                if waiting(since, now) =>
-            {
-                Self::Status(address.map_or(Kept::Nothing, Kept::Address))
+            (Answer::Address(address), screen) => screen.address_answered(address, now),
+            (answer @ (Answer::Parsed { .. } | Answer::Sent { .. }), Self::Pay { pay, kept }) => {
+                Self::Pay {
+                    pay: pay.answered(answer, now),
+                    kept,
+                }
             }
             (answer @ (Answer::Join(_) | Answer::Scan(_)), Self::Setup { setup, kept }) => {
                 Self::Setup {
@@ -526,6 +582,62 @@ impl Screen {
                 code.answered(answer, now).explaining(fee)
             }
             (_, screen) => screen,
+        }
+    }
+
+    fn address_answered(self, address: Result<Address, NoAddress>, now: Time) -> Self {
+        match self {
+            Self::Invoice {
+                invoicing,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Invoice {
+                invoicing,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
+            Self::Pay {
+                pay,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Pay {
+                pay,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
+            Self::Amount {
+                amount,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Amount {
+                amount,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
+            Self::Receive {
+                receive: Receive::Asking { since, .. },
+                amount,
+            } if waiting(since, now) => Self::Receive {
+                receive: address.into(),
+                amount,
+            },
+            Self::Setup {
+                setup,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Setup {
+                setup,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
+            Self::Status(Kept::Asking { since }) if waiting(since, now) => {
+                Self::Status(address.map_or(Kept::Nothing, Kept::Address))
+            }
+            Self::Why {
+                ticket,
+                invoice,
+                fee,
+                kept,
+            } => {
+                let code = Self::Invoice {
+                    invoicing: Invoicing::Shown { ticket, invoice },
+                    kept,
+                };
+                code.address_answered(address, now).explaining(fee)
+            }
+            screen => screen,
         }
     }
 
@@ -597,6 +709,17 @@ impl Screen {
             (Target::Button(Button::Receive), Self::Status(kept)) => {
                 (Self::Amount { amount: None, kept }, None)
             }
+            (Target::Button(Button::Send), Self::Status(kept)) => (
+                Self::Pay {
+                    pay: PayScreen::Camera { started: now },
+                    kept,
+                },
+                None,
+            ),
+            (target, Self::Pay { pay, kept }) => match pay.tapped(target, now, ticket) {
+                PayTap::Back => (Self::Status(kept), None),
+                PayTap::Stay(pay, request) => (Self::Pay { pay, kept }, request),
+            },
             (Target::Button(Button::Wifi), Self::Status(kept)) => (
                 Self::Setup {
                     setup: Setup::by_hand(now),
@@ -627,6 +750,10 @@ impl Screen {
             },
             Self::Invoice { invoicing, kept } => Self::Invoice {
                 invoicing: invoicing.ticked(now),
+                kept: kept.ticked(now),
+            },
+            Self::Pay { pay, kept } => Self::Pay {
+                pay: pay.ticked(now),
                 kept: kept.ticked(now),
             },
             Self::Receive { receive, amount } => Self::Receive {
@@ -1421,6 +1548,10 @@ mod tests {
                 ..
             } => matches!(invoicing, Invoicing::Asking { .. }),
             Phase::Running {
+                screen: Screen::Pay { pay, .. },
+                ..
+            } => matches!(pay, PayScreen::Parsing { .. } | PayScreen::Sending { .. }),
+            Phase::Running {
                 screen: Screen::Receive { receive, .. },
                 ..
             } => matches!(receive, Receive::Asking { .. }),
@@ -1594,6 +1725,49 @@ mod tests {
             targets(kept, keyed("20000").chain([Target::from(Button::Address)]));
         assert_eq!(requests, []);
         assert_eq!(Some(typed), sample("receive-address-amount"));
+    }
+
+    #[test]
+    fn an_address_answer_during_pay_is_kept() {
+        let (pay, requests) = taps(
+            status(),
+            &[Button::Receive, Button::Address, Button::Back, Button::Send],
+        );
+        assert_eq!(requests, [Request::Address]);
+        let kept = pay.answered(answered(), NOW);
+        assert!(matches!(
+            &kept.phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Camera { .. },
+                    kept: Kept::Address(_),
+                },
+                ..
+            }
+        ));
+        let (back, requests) = taps(kept, &[Button::Back, Button::Receive, Button::Address]);
+        assert_eq!(requests, []);
+        assert_eq!(Some(back), sample("receive"));
+    }
+
+    #[test]
+    fn a_kept_address_request_times_out_during_pay() {
+        let (pay, requests) = taps(
+            status(),
+            &[Button::Receive, Button::Address, Button::Back, Button::Send],
+        );
+        assert_eq!(requests, [Request::Address]);
+        let timed_out = pay.ticked(Time(NOW.0 + ANSWER_WITHIN));
+        assert!(matches!(
+            &timed_out.phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    kept: Kept::Nothing,
+                    ..
+                },
+                ..
+            }
+        ));
     }
 
     #[test]
