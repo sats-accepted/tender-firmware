@@ -427,6 +427,41 @@ class TestPollingAndCommands(unittest.TestCase):
         self.assertEqual(args_after.command, "force-close")
         self.assertEqual(args_after.remote, ["just", "remote", "/dev/ttyACM1", "out.log"])
 
+    def test_status_needle_ignores_ldk_spendable_output_log(self):
+        ldk_line = (
+            "I (169200) lightning::chain::channelmonitor: Received spendable output "
+            "StaticPaymentOutput 0000:2 marked for spending, spendable at height 130"
+        )
+        status_line = (
+            "I (170000) emlit_esp32p4::node: node "
+            + "02"
+            + "a" * 64
+            + ": running true, lsp_connected true, graph 2 nodes and 1 channels, "
+            "RGS snapshot of Some(1798178400s), lightning synced at Some(1798183682s), "
+            "onchain synced at Some(1798183601s), spendable 0 msat pending 51650000 msat "
+            "held 0 sat uncounted true, balance synced at Some(1798183601s)"
+        )
+        self.assertNotIn(MOD.STATUS_NEEDLE, ldk_line)
+        self.assertIn(MOD.STATUS_NEEDLE, status_line)
+
+        class FakeBoard:
+            def __init__(self, lines):
+                self.lines = lines
+
+            def find(self, _seconds, since, needle):
+                start = 0 if since == "-" else since
+                for idx in range(start, len(self.lines)):
+                    if needle in self.lines[idx]:
+                        return self.lines[idx], idx + 1
+                return None
+
+        session = MOD.BoardSession(FakeBoard([ldk_line, status_line]))
+        snap, cursor = session.wait_status(0, lambda s: s.spendable_msat == 0, "closing")
+        self.assertEqual(snap.spendable_msat, 0)
+        self.assertEqual(snap.pending_msat, 51_650_000)
+        self.assertTrue(snap.uncounted)
+        self.assertEqual(cursor, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

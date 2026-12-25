@@ -59,6 +59,8 @@ MSAT_PER = {"": 10**11, "m": 10**8, "u": 10**5, "n": 10**2}
 KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 PORT_RE = re.compile(r"[0-9]{1,5}")
 REPORT_RE = re.compile(r"(ok|failed) [a-z]+ at=([0-9]+) ms=[0-9]+(?:: | )?(.*)")
+# Not ", spendable ": LDK's channelmonitor logs "marked for spending, spendable at height N".
+STATUS_NEEDLE = ", balance synced at "
 STATUS_RE = re.compile(
     r"node ([0-9a-f]{66}): running (true|false), lsp_connected (true|false), "
     r".*?, spendable ([0-9]+) msat pending ([0-9]+) msat held ([0-9,]+) sat "
@@ -771,7 +773,7 @@ class BoardSession:
         cursor = since
         deadline = time.monotonic() + timeout_s
         while (left := int(deadline - time.monotonic())) > 0:
-            found = self.board.find(left, cursor, ", spendable ")
+            found = self.board.find(left, cursor, STATUS_NEEDLE)
             if found is None:
                 break
             line, cursor = found
