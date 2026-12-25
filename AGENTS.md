@@ -16,9 +16,9 @@ public and permanent: code, specs, commit messages and their history.
 `specs/` is the design documentation, one spec per mechanism, following
 `specs/template.md`, mechanisms only. `PLAN.md` (what ships next) and
 `FUTURE.md` (what was deferred) sit at the root because they are not specs and
-decay on purpose. `PLAN.md` is not in git: ticking a step or rewriting the plan
-is an edit, never a commit, and it lives only in the main checkout: a session in
-a worktree edits it there by path. A reason that must outlast the plan goes in
+decay on purpose. Neither is in git: ticking a step or rewriting them
+is an edit, never a commit, and they live only in the main checkout: a session in
+a worktree edits them there by path. A reason that must outlast the plan goes in
 the spec it changes.
 Start at `specs/00-overview.md`, and read the owning spec before changing code
 it describes.
@@ -84,7 +84,7 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
   encryption, since its bootloader burns eFuses on first boot. Such steps go
   in the plan as manual steps for the maintainer.
 - **The specs are contracts.** When code contradicts `specs/`, fix the spec.
-  Stale docs are worse than no docs. Keep `README.md` current. Code that
+  Stale docs are worse than no docs. Code that
   implements less than its spec is not divergent.
 - **Specs describe behaviour, never progress.** No spec carries an
   implementation status. Every module names the spec it implements in a

@@ -219,7 +219,7 @@ only USB. It changes only by `just flash-updater`.
 ### The update
 
 - On the node, a person taps Update on the running or the halted status
-  screen (spec 01). Main stops the node with ldk-node's `stop`, clears the
+  screen (spec 01). Main stops the node with Tender's `Wallet::stop`, clears the
   count of boot restarts as Join does (spec 00), erases `otadata` and
   restarts. The bootloader then boots the updater.
 - The updater, on every boot:
@@ -404,9 +404,10 @@ point a reset can come at:
 - A new node that crashes before it marks itself valid is given up on; one
   that panics on every boot after it loops in itself (Open Questions).
 - A node whose `stop` does not finish is a node reset at that point, which
-  every node must survive (spec 00, Failure Modes). `stop` returns success
-  even when the final ChannelManager write timed out after 30 s (Evidence),
-  so nothing in the update relies on it.
+  every node must survive (spec 00, Failure Modes). Tender's `Wallet::stop`
+  delegates to ldk-node's `stop`, which returns success even when the final
+  ChannelManager write timed out after 30 s (Evidence), so nothing in the
+  update relies on it.
 
 ## Constraints
 
@@ -671,11 +672,12 @@ point a reset can come at:
   1.1.6 and `esp_serial_slave_link` 1.1.2, each with a `component_hash`,
   and the lock's `manifest_hash`; the dev shell's nightly builds std
   under `-Zbuild-std` from rust-src's `library/Cargo.lock`, whose
-  dependencies are crates.io crates, each with a `checksum`; the node
-  reads `EMLIT_VSS_URL`, `EMLIT_ESPLORA_URL` and `EMLIT_RGS_URL` with
-  `option_env!` (`platforms/esp32p4/src/node.rs:24-27`), which the
-  justfile loads from `.env.local`. Checked 2026-12-12: those files; the
-  nightly of 2026-10-19 that `flake.nix` pins.
+  dependencies are crates.io crates, each with a `checksum` (checked
+  2026-12-12: `components_esp32p4.lock` and the nightly of 2026-10-19 that
+  `flake.nix` pins); the node reads `EMLIT_VSS_URL`, `EMLIT_ESPLORA_URL`,
+  `EMLIT_RGS_URL`, `EMLIT_LSP_NODE_ID` and `EMLIT_LSP_ADDRESS` with
+  `option_env!` (`platforms/esp32p4/src/node.rs:50-55`), which the justfile
+  loads from `.env.local` (checked 2026-12-25).
 
 ## Open Questions
 
@@ -690,10 +692,10 @@ point a reset can come at:
   on the starting screen, or panics counted as restarts, would.
 - **Reproducible builds:** published images come from the project's Nix
   build (Images), and whether it makes the same bytes on every machine is
-  open. The node compiles in the VSS, Esplora and RGS URLs, which a
-  `just` build takes from `.env.local`, outside the repo, so the Nix
-  build has to take them as inputs and a release has to publish them. Two
-  sets of inputs are downloaded during a
+  open. The node compiles in the VSS, Esplora and RGS URLs and the LSP node id
+  and address, which a `just` build takes from `.env.local`, outside the repo,
+  so the Nix build has to take them as inputs and a release has to publish
+  them. Two sets of inputs are downloaded during a
   build, outside the workspace's `Cargo.lock`, and a Nix build has to
   fetch them as inputs of its own: the ESP-IDF components in
   `components_esp32p4.lock`, `esp_hosted`, `esp_wifi_remote` and the two

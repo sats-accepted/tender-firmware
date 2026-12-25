@@ -46,8 +46,8 @@ wallet and the LSP client, where an integrator's mistake loses funds. ldk-node
 is that integration, with a BDK wallet and an LSPS client. Copying its
 patterns into plain LDK would freeze them, and every later fix to them would
 have to be found and ported by hand; a fork with a few patches takes them by
-rebase, as the rust-lightning fork does. Plain LDK would give one TLS stack
-instead of two, no tokio and a smaller image. How much smaller is not
+rebase, as the rust-lightning fork does. Plain LDK would need no tokio and
+would make a smaller image. How much smaller is not
 measured: LDK's `lightning` crate is 4.8 MB of ldk-node's image, and a
 plain-LDK node would link most of it too, as the routing-only firmware on
 LDK 0.3-rc3, before 67fc4ca, linked little of it (inferred). Emlit builds
@@ -74,7 +74,7 @@ copy of the same persistence and event-handling rules inside emlit.
 **Rejected: seeding a software DRBG once and turning the ADC source off.**
 ESP-IDF suggests it for an application that cannot keep the source on. LDK
 already works that way, from the seed and its start time, but TLS (rustls with
-aws-lc-rs, and mbedTLS), BDK and ldk-node's own key generation read the system
+aws-lc-rs), BDK and ldk-node's own key generation read the system
 RNG, so a DRBG would have to replace that RNG for all of them (inferred from
 how they are built, not traced call by call). Keeping the ADC source on costs
 the ADC and an ADC running for as long as the node does; its power draw is not
@@ -692,8 +692,9 @@ rejoined without a restart.
   on a std `RwLock` it holds or for a tokio task's result, waits as long as
   tasks above 0 keep both cores busy.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
-- Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf`.
-- Threads that run ldk-node keep their stacks in PSRAM: about 100 KB for the
+- Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf` and to
+  record stack frames (`-Zemit-stack-sizes`).
+- Threads that run ldk-node keep their stacks in PSRAM: 160 KiB for the
   thread calling into it, and 384 KiB for each tokio worker and blocking
   thread, as one frame of LDK's peer handler takes 166,176 B (Evidence). A
   thread a dependency spawns without a size gets 256 KiB, from

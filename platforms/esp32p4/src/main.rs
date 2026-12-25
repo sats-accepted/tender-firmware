@@ -51,7 +51,6 @@ emlit_board::describe!("emlit-remote");
 #[cfg(feature = "regtest")]
 emlit_board::describe!("emlit-regtest-remote");
 
-/// ldk-node needs about 100 KB of it (spec 00, Constraints).
 const NODE_STACK: usize = 160 * 1024;
 const DEADLINE_STACK: usize = 8 * 1024;
 

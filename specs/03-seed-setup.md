@@ -317,7 +317,7 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
   analog I2C read reaches.
 - The check loads those fields from six memory-mapped registers with
   volatile reads, as esp-idf-sys binds no accessor for them (Evidence).
-  This `unsafe` is not an ESP-IDF call, where `CLAUDE.md` (Style) allows
+  This `unsafe` is not an ESP-IDF call, where `AGENTS.md` (Style) allows
   firmware `unsafe`; this spec makes the exception, and the reads have no
   side effect. It reads the ADC's and `LP_ADC`'s registers only once
   their APB and `LP_ADC` clock gates read on, as what a read of a

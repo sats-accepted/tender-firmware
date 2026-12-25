@@ -384,17 +384,19 @@ image, which has one thread and one frame less.
   clear did not reset it, and the first line read after one open arrived
   damaged. Measured 2026-12-23 with a script on the port, not the host
   program.
+- In manual remote checks on the board (2026-12-23), the board read commands
+  from stdin and answered `ok`, `withheld`, `busy` and `error` with no task
+  watchdog trips; that earlier build hit two `main` stack protection faults
+  during Wi-Fi scans (fixed separately, spec 02). `just receive-test`
+  (2026-12-23, lowest internal heap 114,028 B), `just regtest-smoke` and
+  `just regtest-force-close` (2026-12-25) then drove `emlit-remote-host`
+  (`just remote`) end-to-end on the board without tripping the task watchdog;
+  opening and closing the port did not reset the board, and `reset` (DTR off,
+  RTS on 100 ms) reset the board into the app (`rst:0x1 (POWERON)`).
 
 ## Open Questions
 
-- **The receive pin:** whether a byte sent to the console reaches stdin.
-  Flashing uses the same pin (inferred to be set up for the app too). Settled
-  by the first command on the board.
-- **Dump time under load:** how long an invoice's shot takes while the node
-  starts and runs, and what it costs the node. Settled by timing one on the
-  board, with the watchdog, the stack's headroom and internal RAM watched.
-- **Opening the port:** whether the host program's open or close resets the
-  board. A script that set the port up the same way did not (Evidence).
-  Settled on the board.
-- **The reset sequence:** whether DTR off and RTS on for 100 ms resets this
-  board into its app, as espflash's source has it. Settled on the board.
+- **Remote thread stack headroom:** the remote thread's 16 KiB PSRAM stack is
+  not included in the periodic least-free-stack log (spec 00, Constraints), so
+  its high-water mark during a shot dump is unmeasured on the board. Settled
+  by adding the remote thread to that line and reading it after a shot.
