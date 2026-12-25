@@ -1,0 +1,227 @@
+# Spec 06: Camera and QR scanning
+
+## Motivation
+
+Sending a Lightning payment from the board needs a way to read a BOLT 11
+invoice or BIP 321 URI without typing a long bech32 string on a 3.5-inch
+screen. The board includes a MIPI-CSI connector wired to an OV5647 sensor and
+shares `I2C0` with the FT6336 touch controller.
+
+The camera runs only while the scan screen is open. Keeping the pipeline alive
+for the whole boot would hold roughly 2.45 MB of PSRAM, 24 to 28 KB of
+internal DRAM, and the MIPI D-PHY LDO continuously for a screen most boots
+never open.
+
+**Rejected: permanent camera initialization.** Holds ~2.45 MB PSRAM, 24 to
+28 KB internal DRAM, and continuous LDO power even when no scan is active. A
+transient RAII session keeps steady-state camera RAM at zero.
+
+**Rejected: disabling the CSI backup buffer (`bk_buffer_dis = 1`).** Saving
+the 1.02 MB backup buffer triggers `assert(false)` inside ESP-IDF's DMA ISR
+whenever the single frame buffer is held during `quirc` decode at 50 fps
+(Evidence).
+
+**Rejected: keeping legacy `driver/i2c.h` beside `esp_sccb_intf`.** ESP-IDF
+v5.5.6 refuses to run both legacy `driver/i2c.h` and `driver/i2c_master.h` in
+the same image and aborts on startup (Evidence). `emlit-board` drives touch
+through `driver/i2c_master.h` so both devices share one `I2C0` bus handle.
+
+**Rejected: an intermediate 512x512 ROI copy buffer.** The Y channel is copied
+directly into the buffer returned by `quirc_begin`, avoiding an extra 256 KB
+allocation.
+
+**Rejected: a single thread priority for both I2C and `quirc` decode.**
+Running `quirc` at priority 3 can starve Lightning tasks at priority 0 and the
+idle task watchdog. Running SCCB I2C calls at priority 0 risks priority
+inversion on `i2c_master`'s binary semaphore against priority-5 UI touch reads
+(Evidence).
+
+## Behavior
+
+- **Transient RAII lifecycle:** Camera hardware is initialized only when the
+  UI enters `PayScreen::Camera` (spec 01) and torn down immediately on QR
+  decode, `Back`, the 60 s scan timeout, a remote `scan` command (spec 05), or
+  a node halt. Steady-state camera RAM is zero when not scanning.
+- **Capture pipeline:** OV5647 (`0x36` on shared `I2C0` SCCB at 100 kHz)
+  streams 800x640 RAW8 at 50 fps over MIPI-CSI into the ESP32-P4 ISP (80 MHz,
+  full range BT.601), outputting YUV422 into a 64-byte-aligned PSRAM DMA
+  buffer (`800 * 640 * 2 = 1,024,000 B`). The central 512x512 Y-channel ROI
+  (`x = 144..656`, `y = 64..576`) writes directly into `quirc_begin` before
+  `quirc_end`, `quirc_extract`, and `quirc_decode`.
+- **Bracketed exposure:** The session cycles OV5647 `CID_EXPOSURE_VAL`
+  (`AE_TARGET`) across `[20, 45, 80]` every two captured frames, letting one
+  frame settle after each step, so bright phone screens and matte paper QRs
+  both decode without manual adjustment.
+- **CSI backup buffer and cache invalidation:** The CSI controller keeps its
+  internal backup buffer enabled (`bk_buffer_dis = 0`). Before every
+  `esp_cam_ctlr_receive` call, `trans.received_size` is set to `frame_bytes`
+  so the DMA ISR invalidates the full frame buffer before the CPU reads it
+  (Evidence).
+- **Bounded QR payload:** `SCAN_TEXT_MAX = 2048` bytes. Payloads longer than
+  2,048 bytes or containing invalid UTF-8 are rejected cleanly as
+  `CameraError::TooLong` or `CameraError::NotUtf8`.
+- **Priority split around decode:** The camera thread spawns with a 64 KiB
+  PSRAM stack at priority 3 (below UI priority 5 and remote priority 4) and
+  immediately restores `ThreadSpawnConfiguration::default().set()`. It runs
+  SCCB setup, AE updates, frame capture, and teardown at priority 3. Only
+  around CPU-bound `quirc_end`, `quirc_extract`, and `quirc_decode` does it
+  lower to priority 0 via `vTaskPrioritySet(null_mut(), 0)`, restoring
+  priority 3 afterward through an RAII guard.
+- **PSRAM stack flash rule:** Because its stack lives in PSRAM, the camera
+  thread must call no NVS or SPI-flash API (spec 00, Constraints). Its driver
+  boundary is limited to `i2c_master`, `esp_cam_sensor`, `esp_cam_ctlr`,
+  `esp_isp`, `esp_ldo`, and `quirc` (Open Questions).
+- **Single-owner panel and non-blocking reap:** The UI thread retains
+  exclusive ownership of the panel and touch controller. Leaving
+  `PayScreen::Camera` sets the stop flag and moves the `CameraHandle` into a
+  reaping slot without blocking `join()`. Later 20 ms UI passes poll
+  `is_finished()` and join when done. `CameraHandle::Drop` also sets the stop
+  flag so an early UI error return shuts down the camera thread cleanly.
+  Re-entering `PayScreen::Camera` while a prior session is still reaping
+  shows the same `"Point at a QR code"` placeholder as when no camera is
+  attached (keeping `PayScreen::Camera` single-state and pure, spec 01) until
+  the reap completes. `FRAME_TIMEOUT = 1 s` bounds only the frame-capture
+  wait; if the camera thread is mid-`quirc` decode at priority 0,
+  higher-priority tasks can delay thread exit past 1 s.
+- **Viewfinder preview rate cap:** The UI composites the camera screen in
+  order: base screen, 320x256 grayscale preview at `y = 64..320`, and the ROI
+  corner guide. Preview blits are capped at `PREVIEW_INTERVAL = 250 ms`
+  (4 fps max) to avoid interfering with C6 Wi-Fi over SPI2 (spec 01,
+  Constraints).
+
+## Boundaries
+
+Owns: the transient camera session, MIPI-CSI, ISP, LDO, OV5647, and `quirc`
+integration, preview frame generation, and the camera thread lifecycle.
+
+Does not own: `I2C0` master bus creation and teardown (`emlit-board`), the
+FT6336 touch controller, panel ownership, UI state transitions (spec 01), or
+BOLT 11 and BIP 321 parsing (Tender).
+
+Shares: `I2C0` on GPIO 7 (SDA) and GPIO 8 (SCL) with the FT6336 touch
+controller (`0x38`) through `driver/i2c_master.h` with a 100 ms transaction
+timeout. ESP-IDF serializes transactions on the bus handle internally.
+
+Assumes: an OV5647 MIPI-CSI camera module, internal LDO channel 3 at 2,500 mV
+supplying `VDD_MIPI_DPHY`, and no concurrent SPI-flash call from the camera
+thread. The UI-only binary passes no bus (`bus: None`). `emlit-updater` is a
+separate crate and links no camera components.
+
+## Failure Modes
+
+- **State-tracked CSI teardown (`CsiGuard`):** Tracks `Created`, `Enabled`,
+  and `Started`:
+  - Calls `esp_cam_ctlr_stop` only when `Started`, avoiding
+    `ESP_ERR_INVALID_STATE` (Evidence).
+  - Calls `esp_cam_ctlr_disable` only when `Enabled` or after a clean stop
+    from `Started`.
+  - Calls `esp_cam_ctlr_del` unless `stop` failed on a `Started` controller.
+    If `del` fails after a clean stop, sets global `CAMERA_LATCHED_OFF`
+    because the controller remains claimed in ESP-IDF's platform table
+    (Evidence).
+- **DMA-active stop failure:** If `esp_cam_ctlr_stop` fails on a `Started`
+  controller, the session logs an error, sets global `CAMERA_LATCHED_OFF` (all
+  subsequent opens return `CameraError::LatchedOff` until reboot), and leaves
+  `isp`, `ldo`, and `frame_buf` inside `ManuallyDrop` without dropping them so
+  live DMA never writes into freed PSRAM or unpowered ISP or D-PHY hardware.
+  `sensor` and `quirc` are dropped safely.
+- **Normal teardown order:** `csi` (`stop`, `disable`, `del`) -> `isp`
+  (`esp_isp_disable`, `esp_isp_del_processor`) -> `ldo`
+  (`esp_ldo_release_channel`) -> `sensor` (`IOC_S_STREAM = 0`,
+  `esp_cam_sensor_del_dev`, `esp_sccb_del_i2c_io`) -> `frame_buf`
+  (`heap_caps_free`) -> `quirc` (`quirc_destroy` and `heap_caps_free` of
+  PSRAM-allocated `quirc_code` and `quirc_data`) (Evidence).
+- **Sensor missing or init failure:** Returns a structured `CameraError` and
+  moves the UI to `CameraFailed` (`"Can't scan"`) with `Back` and `Scan again`
+  (spec 01).
+- **Scan timeout (60 s):** Stops the camera thread non-blockingly and moves to
+  `CameraFailed` (`"No QR code found"`).
+- **Oversized or non-UTF-8 QR:** Tears down the session and moves to
+  `CameraFailed` without truncating or passing invalid bytes to the parser.
+- **Early UI exit:** `CameraHandle::Drop` signals `stop` so the camera thread
+  winds down even if the panel fails and `run_observed` returns early.
+
+## Constraints
+
+- Steady-state RAM when not scanning: 0 B.
+- Estimated transient RAM while scanning (Open Questions): ~2.45 MB PSRAM (1.02 MB DMA buffer, 1.02 MB CSI backup buffer,
+  ~0.27 MB `quirc` 512x512 state, 0.08 MB preview slot, 0.06 MB thread stack)
+  and ~24 to 28 KB internal DRAM (`quirc` struct ~12 KB, flood-fill ~5.5 KB,
+  CSI, ISP, and LDO handles ~6 to 10 KB).
+- Camera thread stack: 64 KiB in PSRAM, zero SPI-flash calls. `just frames`
+  does not measure C stack frames, so the camera thread logs
+  `uxTaskGetStackHighWaterMark` before exiting.
+- `SCAN_TEXT_MAX = 2048` B; `PREVIEW_INTERVAL = 250 ms` (4 fps max);
+  `FRAME_TIMEOUT = 1 s`.
+- Component pins and licenses (all compatible with MIT OR Apache-2.0):
+  - `espressif/esp_sccb_intf` `1.1.*` (Apache-2.0)
+  - `espressif/esp_cam_sensor` `2.7.*` (Apache-2.0)
+  - `espressif/quirc` `1.2.*` (ISC)
+- Required `sdkconfig.defaults` entries: `CONFIG_CAMERA_OV5647=y`,
+  `CONFIG_CAMERA_OV5647_MIPI_RAW8_800X640_50FPS=y`,
+  `CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X640_50FPS=y`.
+
+## Evidence
+
+- ESP-IDF v5.5.6 refuses to mix legacy `driver/i2c.h` and
+  `driver/i2c_master.h` in one image: `"CONFLICT! driver_ng is not allowed to
+  be used with this old driver"`. Checked 2026-12-25: ESP-IDF v5.5.6
+  `components/driver/i2c/i2c.c:1726-1742`.
+- `driver/i2c_master.h` protects each bus with `xSemaphoreCreateBinaryWithCaps`,
+  which does not provide priority inheritance. Checked 2026-12-25: ESP-IDF
+  v5.5.6 `components/esp_driver_i2c/i2c_master.c:1099-1101`.
+- ESP-IDF's OV5647 CSI test configures `TEST_USED_LDO_CHAN_ID 3` at
+  `TEST_USED_LDO_VOLTAGE_MV 2500`, `I2C_NUM_0` with SDA GPIO 7 and SCL GPIO 8,
+  2-lane MIPI-CSI `MIPI_2lane_24Minput_RAW8_800x640_50fps`, and an 80 MHz ISP
+  clock, and stops, disables, and deletes the CSI controller, disables and
+  deletes the ISP processor, releases the MIPI LDO channel, deinitializes the
+  sensor, and frees the frame buffer in that order. Checked 2026-12-25:
+  ESP-IDF v5.5.6
+  `components/esp_driver_cam/test_apps/csi/main/test_csi_ov5647.c:17-31`,
+  `:76-165`.
+- `espressif/esp_cam_sensor` `2.7.0` defines `ESP_CAM_SENSOR_EXPOSURE_VAL` as
+  `ESP_CAM_SENSOR_CLASS_ID(ESP_CAM_SENSOR_CID_CLASS_3A, 0x02)` and provides
+  `CONFIG_CAMERA_OV5647_MIPI_RAW8_800X640_50FPS`
+  (`MIPI_2lane_24Minput_RAW8_800x640_50fps`). Its OV5647 driver defaults
+  `OV5647_AE_TARGET_DEFAULT` to `0x50` (80) and implements
+  `ov5647_set_AE_target` over range 2 to 235 writing registers `0x3a0f`,
+  `0x3a10`, `0x3a1b`, `0x3a1e`, `0x3a11`, and `0x3a1f`. Checked 2026-12-25:
+  `espressif/esp_cam_sensor` `2.7.0` `include/esp_cam_sensor_types.h:167`,
+  `sensors/ov5647/ov5647.c:24`, `:92-140`, `:356-400`, `:432-437`, `:616`.
+- The CSI driver stores active controllers in a fixed platform array
+  (`s_platform.controllers`) and returns `ESP_ERR_NOT_FOUND` when all slots
+  remain claimed. Checked 2026-12-25: ESP-IDF v5.5.6
+  `components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c:72-89`.
+- With `bk_buffer_dis` set when no new transaction buffer is ready, the CSI
+  DMA ISR hits `assert(false && "no new buffer, and no driver internal
+  buffer")`. Checked 2026-12-25: ESP-IDF v5.5.6
+  `components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c:393-402`.
+- The CSI DMA ISR calls `esp_cache_msync` using `ctlr->trans.received_size`
+  before setting `ctlr->trans.received_size = ctlr->fb_size_in_bytes`. Checked
+  2026-12-25: ESP-IDF v5.5.6
+  `components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c:412-419`.
+- `s_ctlr_csi_stop` returns `ESP_ERR_INVALID_STATE` unless `ctlr->csi_fsm ==
+  CSI_FSM_STARTED`. Checked 2026-12-25: ESP-IDF v5.5.6
+  `components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c:608-617`.
+- Managed component pins and licenses: `espressif/esp_sccb_intf` `1.1.0`
+  (pin `1.1.*`, Apache-2.0) from `espressif/esp-video-components` commit
+  `595d71c4` (`idf_component.yml`, `LICENSE`); `espressif/esp_cam_sensor`
+  `2.7.0` (pin `2.7.*`, Apache-2.0) from `espressif/esp-video-components`
+  commit `f9414be3` (`idf_component.yml`, `LICENSE`); and `espressif/quirc`
+  `1.2.0~1` (pin `1.2.*`, ISC) from `espressif/idf-extra-components` commit
+  `1d9be763` (`idf_component.yml`, `LICENSE`, `quirc/LICENSE`). Checked
+  2026-12-25: ESP Component Registry archives.
+
+## Open Questions
+
+- **Exposure bracket tuning:** whether `[20, 45, 80]` is the optimal
+  `AE_TARGET` sequence across dim/bright phone displays and printed paper QRs.
+  Settled by timed lens scans on the board.
+- **Live memory, stack, and Wi-Fi measurements:** actual internal DRAM low,
+  PSRAM peak, camera thread `uxTaskGetStackHighWaterMark`, Wi-Fi coexistence
+  across repeated scan open/close cycles, and lens decode times on the running
+  node image. Settled by board measurement.
+- **Flash-call audit of camera drivers:** whether `esp_sccb_intf`,
+  `esp_cam_sensor`, `esp_cam_ctlr`, `esp_isp`, `esp_ldo`, and `quirc` call any
+  SPI-flash API while running on a PSRAM stack (Behavior, Constraints).
+  Settled by auditing their sources.

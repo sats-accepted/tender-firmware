@@ -103,6 +103,8 @@ nothing and would make desktop and device measurements incomparable.
   board is the same node. An image built without a VSS URL, an Esplora URL, an
   RGS URL, an LSP node id or an LSP address, or with an unparseable Esplora
   URL, RGS URL, LSP node id or LSP address, does not start the node.
+- The device scans BOLT 11 and BIP 321 payment QR codes with its camera to send
+  Lightning payments (specs 01 and 06).
 - The node sets Tender's default fee limits: `max_liquidity_fee` at 2%
   proportional (no total cap), `max_onchain_fee_rate` at 25 sat/vB,
   `max_splice_in_fee_share` at 30%, and `max_routing_fee` unset (defaulting to
@@ -423,13 +425,26 @@ payment to it can fail while a splice is on its way. Neither changes whether
 the node can claim a payment that arrives (Evidence).
 
 A running node halts in one order. The halt shows at once, reported once,
-and from then on main answers every request from the screen as halted, so
-none reaches the node. The node then waits for an invoice it is making, for
-at most 60 s, and logs one recorded by then as any other; past that it
-abandons it and logs so. The half Tender detached may still record an
-abandoned invoice after that, which the firmware does not log. A receive can
-take about 70 s with no write failing, so a halt soon after the request can
-abandon one. If it was still waiting for a splice-in to start, nothing is
+and from then on main answers every request from the screen as halted, routing
+send refusals through the retained send answer slot (spec 01) so a waiting
+send screen is never left spinning; none reaches the node. The node then
+drains any in-flight receive, send, and QR parse within one shared 60 s
+deadline (`HALT_DRAIN`), logging each that finishes
+in time and abandoning any that outlast the deadline. An in-flight send is
+never aborted on Back or a new scan because Tender runs hand-over on a
+blocking thread, and aborting it would detach an unfollowed payment. A send
+abandoned at halt may still be handed over by Tender's detached blocking task
+with no firmware task following or logging it. LDK and VSS hold the payment
+record and channel state: if handed over, the payment settles to the payee or
+fails back (off-chain or on-chain), the next boot's balance reflects the
+settled outcome (or shows an unresolved send as `outgoing` in pending until
+resolved), and duplicate protection refuses a second payment only while the
+first is pending or succeeded; a failed or never-recorded payment can be paid
+again if the invoice is scanned again. If hand-over did not occur, the wallet
+keeps the funds. The half of an abandoned receive that Tender detached may
+still record an invoice after that, which the firmware does not log. A receive
+can take about 70 s with no write failing, so a halt soon after the request
+can abandon one. If it was still waiting for a splice-in to start, nothing is
 bought. An abandoned invoice that is still recorded, and that needed bought
 capacity, makes a deposit wait like any other. An invoice
 recorded just as it gives up is logged as recorded. If only the first of
@@ -437,14 +452,22 @@ Tender's two writes lands, the open record is left without its invoice and Tende
 removes it at its next start. No invoice is shown on the screen once the
 node halts, though ldk-node logs each it makes on the board's console
 (spec 01). The node then stops every task holding
-the wallet, the one following an invoice included, and waits for each to end,
-as `Wallet::stop` needs the wallet to itself. A lookup Tender detached from
-one may still run, but it polls no timer of the node's runtime (Evidence).
-The node then stops the wallet (`Wallet::stop`), and drops its runtime,
-unless the node fail-stopped (above) or abandoned an invoice. The half
-of an abandoned invoice that Tender detached keeps running on the
-runtime, so the runtime stays in memory with its threads until the next
-reset: dropping it would shut its time driver down, and ldk-node's half,
+the wallet, the invoice follower and the send follower (`follow_send`)
+included, and waits for each to end, as `Wallet::stop` needs the wallet to
+itself. At shutdown, `follow_send` is stopped with unconditional
+abort-and-join (`unfollow`, not a fail-stop-skipping wait, so `Arc<Wallet>`
+is always released even when fail-stop is already set). While the node is
+running, a newer QR parse or send cancels any running send follower to free
+the single follower slot (stopping on fail-stop instead), so an earlier send
+superseded before it settles may go unlogged on the console while LDK still
+settles or fails it and balance reads update the balance. A lookup Tender
+detached from one may still run, but it polls no timer of the node's runtime
+(Evidence). The node then stops the wallet (`Wallet::stop`), and drops its
+runtime, unless the node fail-stopped (above) or abandoned a receive, send, or
+parse. The half of an abandoned invoice, send, or parse that Tender detached
+keeps running on the runtime, so the runtime stays in memory
+(`core::mem::forget`) with its threads until the next reset: dropping it would
+shut its time driver down, and ldk-node's half,
 polling a tokio timer after that, would panic and reset the board
 (Evidence; inferred). tokio drops a task still spawned on a dropped
 runtime at the task's next yield, and gives what runs on its blocking
@@ -453,7 +476,7 @@ that is left running and logged. Stopping the tasks and the wallet can wait
 for a blocking thread: Tender acknowledges each event with ldk-node's
 synchronous `event_handled`, whose `block_on` hands the node's one worker
 to a blocking thread, and `Wallet::stop` runs ldk-node's stop on one
-(Evidence). While lookups hold all 20, the hand-off and the stop queue
+(Evidence). While lookups hold all 23, the hand-off and the stop queue
 behind them in order, behind lookups queued earlier too, which a dropped
 request does not take off the queue. The wait then lasts until
 `event_handled` returns or enough threads free, each host name's lookup within
@@ -561,7 +584,7 @@ code, not yet run on the board). A response that takes longer than 10 s to
 arrive, a long script history on a slow link among them, fails however honest
 the server. Both clients run as tasks on the node's tokio runtime, so a
 timeout drops its request, connection and all, with one exception: a host
-name's lookup runs on one of tokio's 20 blocking threads, and a dropped
+name's lookup runs on one of tokio's 23 blocking threads, and a dropped
 request leaves it running until it returns, bounded by no timeout of the
 client's: lwIP's resolver gives a lookup up after four tries a server,
 about 7 s a server, over at most three servers, and twice that for a
@@ -577,12 +600,20 @@ for the handler to go on in once VSS answers, with the worker held by Tender's
 `event_handled`, which waits for another of the handler's locks. That stall
 would last until a reset, and one that outlasts the payment's HTLC can lose the
 payment: LDK has stored its preimage by then, but the LSP may not have been
-given it. So the pool has a thread for each of the 16 invoices a boot can make,
-as a follower leaves at most one lookup behind, and four more for the rest of
-the node's blocking work. Invoice lookups alone cannot fill it. Together with
+given it. So the pool has `7 + 16` (23) threads: one for each of the 16 invoices a boot
+can make, as an invoice follower leaves at most one lookup behind; four for
+the rest of the node's baseline blocking work; and three for the send path
+(one for single-slot QR parse, one for an in-flight send, and one for an
+aborted send follower whose `payment_record` read can wait on `mutation_lock`
+during a VSS stall). QR parse is single-slot and refuses a concurrent scan as
+busy instead of aborting, so expired-QR parses during a VSS stall cannot
+strand unbounded blocking threads. Invoice and send lookups alone cannot fill
+the pool. Together with
 four host names' lookups stuck as above they can, and the node then stalls
-until one of those four ends (Evidence; the bound was seen to hold on the host,
-the rest is inferred from the code). If ESP-IDF cannot start a thread, for want
+until one of those four ends (Evidence: the host run tested pools of 4 and
+20; the 23-thread bound adding three send-path threads is inferred from the
+code, see spec 01, Evidence for `mutation_lock` and blocking hand-over). If
+ESP-IDF cannot start a thread, for want
 of memory, tokio panics and the board resets. A failed
 request's error keeps at most 512 B of the response's
 body, which ldk-node logs for the on-chain wallet's client. Once the node
@@ -1709,7 +1740,8 @@ rejoined without a restart.
   starts a thread only when none is idle and ends one idle for 10 s; one the OS
   refuses panics unless the error is `WouldBlock`, and ESP-IDF's
   `pthread_create` answers `ENOMEM`. A thread takes its 384 KiB stack from
-  PSRAM, 6 MiB for 16 more and 8,064 KiB for the 20 and the worker, and from
+  PSRAM, 9,216 KiB for the 23 blocking threads and the worker (384 KiB each),
+  and from
   internal RAM a 340 B task control block and two small pthread records.
   `shutdown_timeout` waits once for all of them, not for each. On the host,
   with one worker, the two locks held across a store write, and the event loop
@@ -2598,3 +2630,5 @@ rejoined without a restart.
   encryption is off, as the Wi-Fi password does, and anyone who reads the
   flash holds the node's keys and its VSS store.
 - **Partition table and updates:** spec 04.
+- **Remote control:** spec 05.
+- **Camera and QR scanning:** spec 06.

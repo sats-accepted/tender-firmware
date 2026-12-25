@@ -39,16 +39,42 @@ and espflash locks that already (Evidence).
 
 ### Protocol
 
-- The host sends one command per line, at most 48 bytes with its line feed:
-  `<id> tap <x> <y> <crc>` or `<id> shot <crc>`. The id is a decimal number
-  of 64 bits, the point is in panel coordinates, and the CRC-32, eight
-  lowercase hex digits, covers the line up to the space before it. A digit
-  lost on the way fails the checksum and never taps somewhere else.
+- The host sends one command per line, at most 64 bytes with its line feed:
+  `<id> tap <x> <y> <crc>`, `<id> shot <crc>`, `<id> scan+ <chunk> <crc>`, or
+  `<id> scan <crc>`. The id is a decimal number of 64 bits, the point is in
+  panel coordinates, and the CRC-32, eight lowercase hex digits, covers the
+  line up to the space before it. A digit lost on the way fails the checksum
+  and never taps somewhere else.
+- A scanned QR payload goes in two single-purpose verbs so each wire line
+  stays at most 64 bytes (half the 128 B UART FIFO):
+  - `<id> scan+ <chunk> <crc>` appends 1 to 24 printable non-whitespace ASCII
+    bytes (`0x21..=0x7E`, covering BOLT 11, BIP 321 percent-encoded URIs,
+    BOLT 12, and LNURL) to the board's staging buffer (`SCAN_TEXT_MAX =
+    2048` B; worst-case wire line 61 B) and replies `EMLIT-REMOTE <id> ok`.
+    Exceeding 2,048 B clears the staging buffer and replies with the existing
+    id-less error form `EMLIT-REMOTE - error length <length>` (where
+    `<length>` is the command line's bytes without its line feed).
+  - `<id> scan <crc>` finalizes a non-empty staging buffer, clears it, and
+    sends the assembled text to the UI as a scanned QR, replying
+    `EMLIT-REMOTE <id> ok` (or `withheld`, `no-frame`, or `stopped`). An empty
+    staging buffer replies with the existing id-less error form
+    `EMLIT-REMOTE - error syntax <length>` (where `<length>` is the command
+    line's bytes without its line feed).
+  - Any command other than `scan+` or `scan`, any bad line (`error`), or any
+    resync (`?`) clears the staging buffer.
+  - The UI accepts `scan` only on the camera scan screen on mutinynet or
+    regtest, answering `withheld` elsewhere (`no-frame` before the first
+    frame, `stopped` if the UI stopped). On acceptance, it signals camera stop
+    without blocking, submits the text to the parse flow (spec 01), and
+    answers `ok`.
+  - Scan chunks and assembled text are wrapped in redacting types so `Debug`
+    output never prints raw QR contents.
 - The board answers each command with one line, `EMLIT-REMOTE <id>` and:
   - `ok`: the press and the release were taken as a finger's would be, and
-    the redraw they caused, if any, was shown; or the whole shot was sent.
-    A press that lands on nothing is `ok` too: a shot or the console says
-    what a tap did.
+    the redraw they caused, if any, was shown; the whole shot was sent; a
+    `scan+` chunk was appended to the staging buffer; or a finalized `scan`
+    was accepted on the camera screen. A press that lands on nothing is `ok`
+    too: a shot or the console says what a tap did.
   - `withheld`: the permissions refuse it.
   - `busy`: a finger is on the panel, or landed during the press.
   - `no-frame`: nothing has been shown yet, so there is no screen to tap
@@ -60,7 +86,10 @@ and espflash locks that already (Evidence).
   the line. An overlong line is dropped up to its line feed and answered once.
   A line with no space, or that is not UTF-8, is `syntax`. Any other line
   within the limit whose last field is not the CRC-32 of what precedes it is
-  `checksum`, whatever its words. An empty line is passed over.
+  `checksum`, whatever its words. The same form also answers `scan+`
+  staging-buffer overflow (`length`) and `scan` on an empty staging buffer
+  (`syntax`), so the host matches them with its existing refusal handling
+  without adding a new reply form. An empty line is passed over.
 - A shot is spec 01's dump of the frame, named `shot-<id>`, then `ok`.
 - One command is out at a time: the host sends the next only once the last
   is answered or its deadline has passed.
@@ -72,13 +101,21 @@ and espflash locks that already (Evidence).
 
 - **Capture**, by the screen last shown: the running status, amount, receive
   and invoice screens, a fee's explanation, the network list opened from the
-  running status screen, and a halt.
-- **Act**, by the current screen and what the point lands on: Receive and
-  Wi-Fi on the running status screen; the keypad, Address, Invoice and Back on
-  the amount screen; Back on the receive screen; Back and a fee's rows on the
-  invoice screen; Back to code on a fee's explanation; Back, More and Scan on
-  that network list. A point that lands on nothing is allowed on those six
-  screens.
+  running status screen, the send screens (`Parsing`, `SendAmount`, `Confirm`,
+  `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on mutinynet and
+  regtest, and a halt. The `Camera` screen is withheld from capture so a shot
+  never dumps a live viewfinder over UART.
+- **Act**, scoped by the current screen and what the point lands on: `Receive`,
+  `Wi-Fi`, and `Send` on the running status screen; the keypad, `Address`,
+  `Invoice`, and `Back` on the amount screen; `Back` on the receive screen;
+  `Back` and a fee's rows on the invoice screen; `Back to code` on a fee's
+  explanation; `Back`, `More`, and `Scan` on that network list; and, on
+  mutinynet and regtest send screens (`Camera`, `Parsing`, `SendAmount`,
+  `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`), `Back`,
+  `Cancel`, `Next`, `Pay`, `ScanAgain`, `TryAgain`, and the amount keypad keys
+  (`Key::Char(_)` and `Key::Backspace`). A point that lands on nothing is
+  allowed on open screens. `Cancel` and `Next` stay strictly withheld on all
+  setup, seed setup, and update screens.
 - The list is open while it scans, lists and has failed, so that a script can
   try a scan on a running node. Nothing on the way stores anything: Wi-Fi and
   Scan ask for a scan, More and Back ask for nothing, and the running node
@@ -87,14 +124,16 @@ and espflash locks that already (Evidence).
   a script that keeps scanning can keep the node offline.
 - Everything else is withheld: choosing a network or Other network, the name
   and password screens and what follows Join, setup opened by the boot, seed
-  setup whole, a boot step, and a halt's buttons. A choice leads to Join,
+  setup whole, a boot step, the live camera viewfinder from capture, and a
+  halt's buttons. A choice leads to Join,
   which stores, past a password screen. Setup opened by the boot can start on
   that screen, with the stored password filled in. Seed setup shows the words
   and a tap there can store a seed. A halt's Wi-Fi button stores a request for
   setup at the next boot.
-- Both are matches that name every phase, screen, view of setup, state of its
-  list, button and kind of key, so a new one does not compile until someone
-  decides.
+- Both permissions are exhaustive matches naming every network (mutinynet and
+  regtest, with no catch-all, so a future mainnet variant fails to compile
+  until decided), phase, screen, view of setup, state of its list, button, and
+  kind of key.
 - A halt's error is on the console already, as the firmware logs what it
   shows, so capturing it gives the host nothing new. All the screen can add is
   why a person's request for setup failed, in ESP-IDF's words.
@@ -131,10 +170,15 @@ and espflash locks that already (Evidence).
 
 - One process a run owns the port. It reads all the time, appending what it
   reads to a log file, and takes its steps from stdin, a script's or a
-  program's, one a line: `tap <x> <y>`, `shot <png>`,
+  program's, one a line (host-only `SCRIPT_LINE_MAX = 2096` bytes):
+  `tap <x> <y>`, `shot <png>`, `scan <text>`,
   `wait <seconds> <from|-> <text>` and `reset`. An empty line or a `#` comment
   is no step. A last line without its line feed is refused, as cut,
   `tap 240 445` reads as a tap elsewhere.
+- The host executes `scan <text>` as a sequence of `scan+` chunks (at most
+  24 bytes each) followed by `scan`, giving each chunk its own 5 s deadline.
+  On the first chunk not answered `ok`, the host stops immediately, fails the
+  step, and never sends the final `scan`.
 - Each step writes one line on stdout, `ok` or `failed`, with where the log
   stood, how long it took, and what it found or why. The next step is read
   only then. A failed step does not end the run, as the script looks before
@@ -149,8 +193,8 @@ and espflash locks that already (Evidence).
   it. The `error` the board answers is passed over. The board answers lines in
   order, so an `error` with no resync unanswered is the command's, and fails
   it.
-- Every step has a deadline: 5 s for a tap, 30 s for a shot, 5 s for a reset
-  and a wait's own. When it passes, or the board resets, the id is retired,
+- Every step has a deadline: 5 s for a tap, 5 s for each `scan+` chunk and
+  the final `scan`, 30 s for a shot, 5 s for a reset and a wait's own. When it passes, or the board resets, the id is retired,
   what was read of its answer is dropped, and the command is never sent
   again: the tap may have been taken. A resync follows a reset, and a passed
   deadline of anything that went to the board.
@@ -259,6 +303,19 @@ and espflash locks that already (Evidence).
   triggers an LSP-initiated force-close, mines `ANTI_REORG_DELAY` blocks, then
   waits for the sweep transaction in the mempool before confirming it, and
   checks the recovered balance is within the sweep fee bound.
+- For observability and send tests, the node logs six redacted send lines on
+  the console with no raw QR strings:
+  - `send parse ok: amount=<N|none> msat`
+  - `send parse refused: <variant>`
+  - `send attempt: amount=<N> msat max_fee=<F> msat`
+  - `send succeeded: amount=<N> msat fee=<F|unknown> msat`
+  - `send refused: <variant> retryable=<bool>`
+  - `send failed: reason=<variant|none>`
+- `send` (`just regtest-send`) drives the send flow against the regtest stack
+  and verifies QR refusals, a fixed-amount 500 sat send, the unexpired
+  duplicate guard on `Pay`, an amountless 300 sat send, and `AmountOverLimit`,
+  checking the redacted console log lines above, payer balance and invoice
+  queries, and board spendable balance readings.
 
 ## Boundaries
 
@@ -269,11 +326,17 @@ Does not own: the frame's encoding, the touch rules and the UI loop (spec
 01), the screens (specs 01 to 03), or signing (spec 04).
 
 Assumes: whoever holds the USB port may do what the act permission allows,
-scanning for Wi-Fi networks included, and see what the capture permission
-shows, their names included. They can already flash any image and read NVS
-(spec 04). The permissions keep the seed's words and the Wi-Fi password out of
-a log, and a script from storing a seed or a network; they are no defence
-against that person. Looked at again before any screen can send.
+scanning for Wi-Fi networks and driving sends on mutinynet or regtest
+included, and see what the capture permission shows, network names included.
+They can already flash any image and read NVS (spec 04). Release images
+exclude the `remote` feature (enforced by `just guard`, `remote-mark.sh`, and
+the updater's `emlit-node` image-name check), and `remote` compiles only for
+mutinynet or regtest with an exhaustive network match so a future mainnet
+variant fails to compile until explicitly decided. Opening send screens and
+chunked `scan` on those test networks lets automated board tests exercise real
+Lightning sends while keeping seed words, Wi-Fi passwords, setup and seed
+flows, and the live camera viewfinder withheld. The permissions are no
+defence against whoever holds the USB port.
 
 It does not test the touch controller, the panel, or whether a phone reads
 the code: a shot is what was sent to the panel. Nor does it test the normal
@@ -313,7 +376,7 @@ image, which has one thread and one frame less.
 ## Constraints
 
 - The UART holds 128 bytes and nothing reads it during a dump, so at most one
-  command, of at most 48 bytes, may be on its way.
+  command, of at most 64 bytes (half the FIFO), may be on its way.
 - The remote thread starts with the UI's, so a halt early in the boot can be
   captured. It has a stack of 16 KiB, as without a size it would take 256 KiB
   (spec 00), in PSRAM, as it calls no flash API, and priority 4, below the 5
