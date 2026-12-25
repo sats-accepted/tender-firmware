@@ -431,6 +431,10 @@ regtest-smoke env_file port="/dev/ttyACM0" log="target/regtest-board.log":
 regtest-force-close env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py force-close --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
 
+# Regtest board send test: refused QRs and BOLT 11 sends; needs a funded board (spec 05)
+regtest-send env_file port="/dev/ttyACM0" log="target/regtest-board.log":
+    python3 scripts/regtest-board.py send --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
 # Format code
 fmt:
     cargo fmt

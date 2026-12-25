@@ -294,7 +294,7 @@ and espflash locks that already (Evidence).
   `REGTEST_LSP_GRPC`, `REGTEST_LSP_TLS_CERT`, `REGTEST_LSP_MACAROON`,
   `REGTEST_PAYER_GRPC`, `REGTEST_PAYER_TLS_CERT`, and
   `REGTEST_PAYER_MACAROON`.
-- Preconditions: a fresh wallet, a 1% JIT opening fee (20,000 msat on 2,000
+- Preconditions of `smoke` and `force-close`: a fresh wallet, a 1% JIT opening fee (20,000 msat on 2,000
   sat), no client reserve, and a `bitcoind` wallet named `harness`
   (overridable with `--wallet`).
 - `smoke` checks a `bcrt` JIT invoice receive, a confirmed on-chain splice-in
@@ -314,8 +314,10 @@ and espflash locks that already (Evidence).
 - `send` (`just regtest-send`) drives the send flow against the regtest stack
   and verifies QR refusals, a fixed-amount 500 sat send, the unexpired
   duplicate guard on `Pay`, an amountless 300 sat send, and `AmountOverLimit`,
-  checking the redacted console log lines above, payer balance and invoice
-  queries, and board spendable balance readings.
+  checking the redacted console log lines above, LSP payment queries, and
+  board spendable balance readings. It needs a board with at least
+  1,000 sat spendable, as `smoke` leaves it. The LSP makes its invoices, so
+  each payment goes over the board's own channel.
 
 ## Boundaries
 

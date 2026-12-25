@@ -30,12 +30,23 @@ SPLICE_DEPOSIT_SATS = 50_000
 SPLICE_DEPOSIT_BTC = "0.0005"
 MAX_SPLICE_FEE_SATS = 10_000
 MAX_SWEEP_FEE_MSAT = 10_000_000
+FIXED_SEND_SATS = 500
+AMOUNTLESS_SEND_SATS = 300
+# Both sends and their fees, with room to spare.
+MIN_SEND_SPENDABLE_MSAT = 1_000_000
+# Past the 400 ms guard on `Pay` (spec 01) and the redraws before and after it.
+GUARD_S = 2.0
+GARBAGE_QR = "not-a-payment-request"
 
 # The centre of each button and key on the 320x480 panel.
 RECEIVE = (160, 444)
 ADDRESS = (160, 444)
 INVOICE = (260, 444)
 BACK = (160, 444)
+SEND = (263, 444)
+# The two-button bar: Back or Cancel on the left, ScanAgain, Next or Pay on the right.
+LEFT = (83, 444)
+RIGHT = (237, 444)
 
 REQUIRED_ENV_KEYS = (
     "REGTEST_BITCOIND_RPC",
@@ -72,6 +83,12 @@ RECORDED_RE = re.compile(
 PAID_RE = re.compile(r"paid: ([0-9]+) msat received, ([0-9]+) msat withheld$")
 PENDING_PARTS_RE = re.compile(r"balance read: pending [0-9]+ msat in [0-9]+ parts: (.*)$")
 PENDING_ITEM_RE = re.compile(r"([a-z_]+) ([0-9]+) msat")
+PARSE_OK_RE = re.compile(r"send parse ok: amount=([0-9]+|none) msat$")
+PARSE_REFUSED_RE = re.compile(r"send parse refused: ([A-Za-z0-9]+)$")
+ATTEMPT_RE = re.compile(r"send attempt: amount=([0-9]+) msat max_fee=([0-9]+) msat$")
+SUCCEEDED_RE = re.compile(r"send succeeded: amount=([0-9]+) msat fee=([0-9]+|unknown) msat$")
+REFUSED_RE = re.compile(r"send refused: ([A-Za-z0-9]+) retryable=(true|false)$")
+FAILED_RE = re.compile(r"send failed: reason=([A-Za-z0-9]+)$")
 
 QR_PREFIX = "bitcoin:?lightning="
 # The boot ROM's line, one at every reset.
@@ -150,6 +167,29 @@ class ChannelInfo:
     confirmations: int
     is_usable: bool
     force_close_spend_delay: int | None
+
+
+@dataclass(frozen=True)
+class Invoice:
+    bolt11: str
+    payment_hash: str
+
+
+@dataclass(frozen=True)
+class Succeeded:
+    amount_msat: int
+    fee_msat: int | None
+
+
+@dataclass(frozen=True)
+class Refused:
+    variant: str
+    retryable: bool
+
+
+@dataclass(frozen=True)
+class Failed:
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -482,6 +522,97 @@ def parse_pending_parts(line):
     return parts
 
 
+def _fields(pattern, line, what):
+    match = pattern.search(line.rstrip())
+    if match is None:
+        raise ProtocolError(f"no {what} in {line!r}")
+    return match.groups()
+
+
+def parse_parse_ok_line(line):
+    """The invoice's amount in msat, `None` if it names none."""
+    (amount,) = _fields(PARSE_OK_RE, line, "parsed invoice")
+    return None if amount == "none" else int(amount)
+
+
+def parse_parse_refused_line(line):
+    return _fields(PARSE_REFUSED_RE, line, "parse refusal")[0]
+
+
+def parse_attempt_line(line):
+    amount, max_fee = _fields(ATTEMPT_RE, line, "send attempt")
+    return int(amount), int(max_fee)
+
+
+def parse_outcome_line(line):
+    """How a send ended, `None` for a line that ends none."""
+    line = line.rstrip()
+    if match := SUCCEEDED_RE.search(line):
+        fee = None if match[2] == "unknown" else int(match[2])
+        return Succeeded(int(match[1]), fee)
+    if match := REFUSED_RE.search(line):
+        return Refused(match[1], match[2] == "true")
+    if match := FAILED_RE.search(line):
+        return Failed(match[1])
+    return None
+
+
+def default_max_fee_msat(amount_msat):
+    """The board's routing-fee cap, 1% plus 50 sat (spec 01)."""
+    return amount_msat // 100 + 50_000
+
+
+def amount_points(sats):
+    """Where to tap, in order, to type `sats` on the keypad."""
+    return [key(digit) for digit in str(sats)]
+
+
+def bolt11_receive_args(sats):
+    """`ldk-server-cli`'s words for an invoice of `sats`, or of no amount."""
+    amount = [] if sats is None else [f"{sats}sat"]
+    return ["bolt11-receive", *amount, "-d", "emlit regtest send"]
+
+
+def parse_invoice_response(data):
+    try:
+        bolt11, payment_hash = data["invoice"], data["payment_hash"]
+    except (KeyError, TypeError) as error:
+        raise ProtocolError(f"bolt11-receive missing invoice or payment_hash: {data!r}") from error
+    if not isinstance(bolt11, str) or not bolt11.startswith("lnbcrt"):
+        raise ProtocolError(f"bolt11-receive gave no regtest invoice: {bolt11!r}")
+    if not isinstance(payment_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", payment_hash):
+        raise ProtocolError(f"bolt11-receive invalid payment_hash: {payment_hash!r}")
+    return Invoice(bolt11, payment_hash)
+
+
+def find_bolt11_inbound(data, payment_hash):
+    """Status and amount_msat for an inbound BOLT 11 payment matching `payment_hash`, or None."""
+    try:
+        items = data["list"]
+    except (KeyError, TypeError) as error:
+        raise Stop(f"lsp list-payments missing list: {data!r}") from error
+    if not isinstance(items, list):
+        raise Stop(f"lsp list-payments returned non-list: {items!r}")
+    for item in items:
+        if not isinstance(item, dict) or item.get("direction") != "INBOUND":
+            continue
+        kind = item.get("kind")
+        inner = kind.get("kind") if isinstance(kind, dict) else None
+        bolt11 = inner.get("bolt11") if isinstance(inner, dict) else None
+        if not isinstance(bolt11, dict) or bolt11.get("hash") != payment_hash:
+            continue
+        status = item.get("status")
+        if not isinstance(status, str):
+            raise Stop(f"lsp list-payments invalid status: {item!r}")
+        if status == "SUCCEEDED":
+            amount = item.get("amount_msat")
+            if isinstance(amount, bool) or not isinstance(amount, int):
+                raise Stop(f"lsp list-payments invalid bolt11 amount: {item!r}")
+            return status, amount
+        return status, None
+    return None
+
+
 def parse_channel(raw):
     if not isinstance(raw, dict):
         raise ChannelError(f"channel entry is not an object: {raw!r}")
@@ -643,6 +774,9 @@ def parse_args(argv):
     sub.add_parser("smoke", parents=[shared], help="JIT receive, splice-in, and restart")
     sub.add_parser(
         "force-close", parents=[shared], help="LSP-initiated force-close and sweep"
+    )
+    sub.add_parser(
+        "send", parents=[shared], help="refused QRs and BOLT 11 sends, on a funded board"
     )
     args = parser.parse_args(words)
     defaults = {
@@ -924,6 +1058,33 @@ class RegtestClients:
             raise Stop(f"lsp list-channels returned non-list channels: {channels!r}")
         return [parse_channel(item) for item in channels]
 
+    def lsp_invoice(self, sats):
+        """An invoice of the LSP's, for `sats` or of no amount."""
+        label = "lsp bolt11-receive"
+        text = self._ldk(
+            self.env.lsp_grpc,
+            self.env.lsp_tls_cert,
+            self.lsp_macaroon,
+            *bolt11_receive_args(sats),
+            label=label,
+        )
+        return parse_invoice_response(self._json(text, label))
+
+    def lsp_payment(self, payment_hash):
+        """The status and amount of an inbound BOLT 11 payment at the LSP, or None if absent."""
+        label = "lsp list-payments"
+        text = self._ldk(
+            self.env.lsp_grpc,
+            self.env.lsp_tls_cert,
+            self.lsp_macaroon,
+            "list-payments",
+            label=label,
+        )
+        return find_bolt11_inbound(self._json(text, label), payment_hash)
+
+    def new_address(self):
+        return self._btc("getnewaddress")
+
     def lsp_force_close(self, user_channel_id, counterparty_node_id):
         self._ldk(
             self.env.lsp_grpc,
@@ -1098,6 +1259,151 @@ def run_force_close(session, clients):
     )
 
 
+def _scan(board, text):
+    """Gives the camera screen `text`; where the log stood then."""
+    return board.done(f"scan {text}").at
+
+
+def _expect_parse_refusal(board, text, variant):
+    since = _scan(board, text)
+    line = board.wait(LOGGED_S, since, "send parse ")
+    found = parse_parse_refused_line(line)
+    if found != variant:
+        raise CaseFailed(f"expected parse refusal {variant}, got {found}")
+
+
+def _expect_parsed(board, invoice, amount_msat):
+    since = _scan(board, invoice.bolt11)
+    line = board.wait(LOGGED_S, since, "send parse ")
+    found = parse_parse_ok_line(line)
+    if found != amount_msat:
+        raise CaseFailed(f"expected a parsed amount of {amount_msat} msat, got {found}")
+
+
+def _outcome(board, since):
+    """The next line after `since` that ends a send."""
+    cursor = since
+    deadline = time.monotonic() + PAYMENT_S
+    while (left := int(deadline - time.monotonic())) > 0:
+        found = board.find(left, cursor, "send ")
+        if found is None:
+            break
+        line, cursor = found
+        outcome = parse_outcome_line(line)
+        if outcome is not None:
+            return outcome
+    raise CaseFailed(f"the send did not end in {PAYMENT_S} s")
+
+
+def _pay(board, amount_msat, sleep):
+    """Taps `Pay` on the confirm screen, once; how the send ended."""
+    sleep(GUARD_S)
+    since = board.tap(RIGHT)
+    attempt = parse_attempt_line(board.wait(LOGGED_S, since, "send attempt: "))
+    expected = (amount_msat, default_max_fee_msat(amount_msat))
+    if attempt != expected:
+        raise CaseFailed(f"expected an attempt of (amount, max_fee) {expected}, got {attempt}")
+    return _outcome(board, since)
+
+
+def _paid(session, clients, cursor, spendable_msat, invoice, amount_msat, outcome):
+    """Checks a send's end at both ends; the fee and the board's balance after it."""
+    if not isinstance(outcome, Succeeded) or outcome.amount_msat != amount_msat:
+        raise CaseFailed(f"expected {amount_msat} msat sent, got {outcome}")
+    if outcome.fee_msat is None:
+        raise CaseFailed("the send's fee is unknown, so the balance cannot be checked")
+
+    def received():
+        found = clients.lsp_payment(invoice.payment_hash)
+        if found is None:
+            return False
+        status, received_msat = found
+        if status == "FAILED":
+            raise CaseFailed(f"the LSP's payment {invoice.payment_hash} failed")
+        return status == "SUCCEEDED" and (received_msat,)
+
+    (received_msat,) = poll_until(
+        received, PAID_S, POLL_S, f"LSP payment {invoice.payment_hash}"
+    )
+    if received_msat != amount_msat:
+        raise CaseFailed(f"the LSP received {received_msat} msat, not {amount_msat}")
+    expected = spendable_msat - amount_msat - outcome.fee_msat
+    _, cursor = session.wait_status(
+        cursor,
+        lambda snap: snap.spendable_msat == expected,
+        f"spendable {expected} msat after sending {amount_msat} msat",
+    )
+    return outcome.fee_msat, expected, cursor
+
+
+def _expect_refused(outcome, variant):
+    if outcome != Refused(variant, False):
+        raise CaseFailed(f"expected a terminal {variant} refusal, got {outcome}")
+
+
+def run_send(session, clients, sleep=time.sleep):
+    board = session.board
+    initial, cursor = session.home()
+    if initial.spendable_msat < MIN_SEND_SPENDABLE_MSAT:
+        raise CaseFailed(
+            f"spendable {initial.spendable_msat} msat is under {MIN_SEND_SPENDABLE_MSAT}: "
+            "fund the board first, as `just regtest-smoke` does"
+        )
+
+    board.tap(SEND)
+    _expect_parse_refusal(board, GARBAGE_QR, "Malformed")
+    board.tap(RIGHT)
+    _expect_parse_refusal(board, f"bitcoin:{clients.new_address()}", "UnsupportedOnChain")
+    board.tap(LEFT)
+
+    fixed_msat = FIXED_SEND_SATS * 1000
+    fixed = clients.lsp_invoice(FIXED_SEND_SATS)
+    board.tap(SEND)
+    _expect_parsed(board, fixed, fixed_msat)
+    outcome = _pay(board, fixed_msat, sleep)
+    fixed_fee, spendable, cursor = _paid(
+        session, clients, cursor, initial.spendable_msat, fixed, fixed_msat, outcome
+    )
+    board.tap(BACK)
+
+    board.tap(SEND)
+    _expect_parsed(board, fixed, fixed_msat)
+    _expect_refused(_pay(board, fixed_msat, sleep), "AlreadyPaid")
+    board.tap(BACK)
+
+    open_msat = AMOUNTLESS_SEND_SATS * 1000
+    amountless = clients.lsp_invoice(None)
+    board.tap(SEND)
+    _expect_parsed(board, amountless, None)
+    for point in amount_points(AMOUNTLESS_SEND_SATS):
+        board.tap(point)
+    board.tap(RIGHT)
+    outcome = _pay(board, open_msat, sleep)
+    open_fee, spendable, cursor = _paid(
+        session, clients, cursor, spendable, amountless, open_msat, outcome
+    )
+    board.tap(BACK)
+
+    over_sats = spendable // 1000 + 1000
+    over = clients.lsp_invoice(over_sats)
+    board.tap(SEND)
+    _expect_parsed(board, over, over_sats * 1000)
+    _expect_refused(_pay(board, over_sats * 1000, sleep), "AmountOverLimit")
+    board.tap(BACK)
+
+    restarted, _ = session.home()
+    if restarted.spendable_msat != spendable:
+        raise CaseFailed(
+            f"spendable is {restarted.spendable_msat} msat after a restart, not {spendable}"
+        )
+    session.unasked_reset()
+    print(
+        f"PASS send: fixed={fixed_msat} msat fee={fixed_fee} msat amountless={open_msat} msat "
+        f"fee={open_fee} msat spendable={restarted.spendable_msat} msat",
+        flush=True,
+    )
+
+
 def main(argv):
     args = parse_args(argv)
     board = None
@@ -1107,10 +1413,8 @@ def main(argv):
         clients = RegtestClients(env, args.bitcoin_cli, args.ldk_server_cli, args.wallet)
         board = Board(args.remote, args.shots)
         session = BoardSession(board)
-        if args.command == "smoke":
-            run_smoke(session, clients)
-        else:
-            run_force_close(session, clients)
+        run = {"force-close": run_force_close, "send": run_send, "smoke": run_smoke}
+        run[args.command](session, clients)
         return 0
     except DriverError as error:
         print(f"FAIL {args.command}: {error}", file=sys.stderr, flush=True)

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 # Spec 05, Unit tests for scripts/regtest-board.py pure helpers.
 
+import contextlib
 import importlib.util
+import io
 import pathlib
 import tempfile
 import unittest
@@ -461,6 +463,304 @@ class TestPollingAndCommands(unittest.TestCase):
         self.assertEqual(snap.pending_msat, 51_650_000)
         self.assertTrue(snap.uncounted)
         self.assertEqual(cursor, 2)
+
+
+HASH = "ab" * 32
+
+
+class TestSendHelpers(unittest.TestCase):
+    def test_log_lines_are_parsed(self):
+        prefix = "I (1234) emlit_esp32p4::node: "
+        self.assertEqual(MOD.parse_parse_ok_line(prefix + "send parse ok: amount=500000 msat"), 500_000)
+        self.assertIsNone(MOD.parse_parse_ok_line(prefix + "send parse ok: amount=none msat\r"))
+        self.assertEqual(
+            MOD.parse_parse_refused_line(prefix + "send parse refused: Malformed"), "Malformed"
+        )
+        self.assertEqual(
+            MOD.parse_attempt_line(prefix + "send attempt: amount=500000 msat max_fee=55000 msat"),
+            (500_000, 55_000),
+        )
+        for line, outcome in (
+            ("send succeeded: amount=500000 msat fee=0 msat", MOD.Succeeded(500_000, 0)),
+            ("send succeeded: amount=500000 msat fee=unknown msat", MOD.Succeeded(500_000, None)),
+            ("send refused: AlreadyPaid retryable=false", MOD.Refused("AlreadyPaid", False)),
+            ("send refused: NoRoute retryable=true", MOD.Refused("NoRoute", True)),
+            ("send failed: reason=none", MOD.Failed("none")),
+            ("send attempt: amount=1 msat max_fee=50000 msat", None),
+            ("send answer for ticket 3 superseded", None),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(MOD.parse_outcome_line(prefix + line), outcome)
+
+    def test_a_line_of_another_kind_is_an_error(self):
+        for parser, line in (
+            (MOD.parse_parse_ok_line, "send parse refused: Expired"),
+            (MOD.parse_parse_refused_line, "send parse ok: amount=1 msat"),
+            (MOD.parse_attempt_line, "send attempt: amount=x msat max_fee=1 msat"),
+        ):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(MOD.ProtocolError, "send "):
+                    parser(line)
+
+    def test_fee_cap_keypad_and_screen_points(self):
+        self.assertEqual(MOD.default_max_fee_msat(500_000), 55_000)
+        self.assertEqual(MOD.default_max_fee_msat(300_099), 53_000)
+        self.assertEqual(MOD.amount_points(300), [(261, 216), (160, 384), (160, 384)])
+        for point in (MOD.SEND, MOD.LEFT, MOD.RIGHT):
+            self.assertEqual(point[1], 444)
+            self.assertTrue(0 <= point[0] < 320)
+
+    def test_invoice_command_and_response(self):
+        self.assertEqual(
+            MOD.bolt11_receive_args(500), ["bolt11-receive", "500sat", "-d", "emlit regtest send"]
+        )
+        self.assertEqual(
+            MOD.bolt11_receive_args(None), ["bolt11-receive", "-d", "emlit regtest send"]
+        )
+        self.assertEqual(
+            MOD.parse_invoice_response({"invoice": "lnbcrt1x", "payment_hash": HASH}),
+            MOD.Invoice("lnbcrt1x", HASH),
+        )
+        for data, pattern in (
+            ({}, "missing"),
+            ({"invoice": "lntbs1x", "payment_hash": HASH}, "no regtest invoice"),
+            ({"invoice": "lnbcrt1x", "payment_hash": "ab"}, "invalid payment_hash"),
+        ):
+            with self.subTest(data=data):
+                with self.assertRaisesRegex(MOD.ProtocolError, pattern):
+                    MOD.parse_invoice_response(data)
+
+    def test_parse_args_takes_send(self):
+        args = MOD.parse_args(["send", "--env-file", "stack.env"])
+        self.assertEqual(args.command, "send")
+
+
+class FakeSendBoard:
+    """Logs what a board does for each step of `run_send`, as far as the script reads it."""
+
+    def __init__(self, spendable_msat=51_000_000, fee_msat=0, duplicate="AlreadyPaid"):
+        self.lines = []
+        self.steps = []
+        self.sent = 0
+        self.spendable_msat = spendable_msat
+        self.fee_msat = fee_msat
+        self.duplicate = duplicate
+        self.invoices = {}
+        self.paid = set()
+        # The invoice on the amount or confirm screen.
+        self.shown = None
+        self.amount = None
+        self.typed = ""
+
+    def status(self):
+        self.lines.append(
+            f"node {'03' + 'ab' * 32}: running true, lsp_connected true, graph, "
+            f"spendable {self.spendable_msat} msat pending 0 msat held 0 sat uncounted false, "
+            "balance synced at Some(1)"
+        )
+
+    def done(self, line):
+        self.steps.append(line)
+        at = self.sent = len(self.lines)
+        if line == "reset":
+            self.lines.append("rst:0x1 (POWERON)")
+            self.status()
+        elif line.startswith("scan "):
+            self.scan(line.removeprefix("scan "))
+        return MOD.Report(True, at, "")
+
+    def scan(self, text):
+        if text in self.invoices:
+            self.shown, self.amount, self.typed = text, self.invoices[text], ""
+            said = "none" if self.amount is None else self.amount
+            self.lines.append(f"send parse ok: amount={said} msat")
+        else:
+            variant = "UnsupportedOnChain" if text.startswith("bitcoin:") else "Malformed"
+            self.lines.append(f"send parse refused: {variant}")
+
+    def tap(self, point):
+        self.steps.append(f"tap {point[0]} {point[1]}")
+        at = self.sent = len(self.lines)
+        if self.shown is None:
+            return at
+        if self.amount is None:
+            digits = {MOD.key(digit): digit for digit in "0123456789"}
+            if point in digits:
+                self.typed += digits[point]
+            elif point == MOD.RIGHT:
+                self.amount = int(self.typed) * 1000
+        elif point == MOD.RIGHT:
+            self.pay(self.amount)
+        return at
+
+    def pay(self, amount):
+        max_fee = MOD.default_max_fee_msat(amount)
+        self.lines.append(f"send attempt: amount={amount} msat max_fee={max_fee} msat")
+        if self.shown in self.paid:
+            self.lines.append(f"send refused: {self.duplicate} retryable=false")
+        elif amount > self.spendable_msat:
+            self.lines.append("send refused: AmountOverLimit retryable=false")
+        else:
+            self.paid.add(self.shown)
+            self.spendable_msat -= amount + self.fee_msat
+            self.lines.append(f"send succeeded: amount={amount} msat fee={self.fee_msat} msat")
+            self.status()
+        self.shown = None
+
+    def find(self, _seconds, since, needle):
+        for index in range(self.sent if since == "-" else since, len(self.lines)):
+            if needle in self.lines[index]:
+                return self.lines[index], index + 1
+        return None
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise MOD.CaseFailed(f"no line holding {needle!r}")
+        return found[0]
+
+
+class FakeSendClients:
+    def __init__(self, board, received_off_msat=0):
+        self.board = board
+        self.received_off_msat = received_off_msat
+        self.made = {}
+
+    def new_address(self):
+        return "bcrt1qexample"
+
+    def lsp_invoice(self, sats):
+        payment_hash = f"{len(self.made):064x}"
+        invoice = MOD.Invoice(f"lnbcrt{len(self.made)}x", payment_hash)
+        amount = None if sats is None else sats * 1000
+        self.board.invoices[invoice.bolt11] = amount
+        self.made[payment_hash] = amount or MOD.AMOUNTLESS_SEND_SATS * 1000
+        return invoice
+
+    def lsp_payment(self, payment_id):
+        return "SUCCEEDED", self.made[payment_id] + self.received_off_msat
+
+
+class TestRunSend(unittest.TestCase):
+    def run_send(self, board, clients=None):
+        sleeps = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            MOD.run_send(
+                MOD.BoardSession(board), clients or FakeSendClients(board), sleep=sleeps.append
+            )
+        return sleeps, out.getvalue()
+
+    def test_the_whole_run_passes(self):
+        board = FakeSendBoard(fee_msat=7)
+        sleeps, out = self.run_send(board)
+        self.assertEqual(board.spendable_msat, 51_000_000 - 800_000 - 14)
+        self.assertEqual(sleeps, [MOD.GUARD_S] * 4)
+        self.assertEqual(
+            out,
+            "PASS send: fixed=500000 msat fee=7 msat amountless=300000 msat fee=7 msat "
+            "spendable=50199986 msat\n",
+        )
+        scans = [step for step in board.steps if step.startswith("scan ")]
+        self.assertEqual(
+            scans,
+            [
+                f"scan {MOD.GARBAGE_QR}",
+                "scan bitcoin:bcrt1qexample",
+                "scan lnbcrt0x",
+                "scan lnbcrt0x",
+                "scan lnbcrt1x",
+                "scan lnbcrt2x",
+            ],
+        )
+        taps = " ".join(
+            "scan" if step.startswith("scan ") else step.removeprefix("tap ").replace(" ", ",")
+            for step in board.steps
+        )
+        send, left, right, back = "263,444", "83,444", "237,444", "160,444"
+        self.assertEqual(
+            taps,
+            " ".join(
+                [
+                    "reset",
+                    send, "scan", right, "scan", left,
+                    send, "scan", right, back,
+                    send, "scan", right, back,
+                    send, "scan", "261,216 160,384 160,384", right, right, back,
+                    send, "scan", right, back,
+                    "reset",
+                ]
+            ),
+        )
+
+    def test_an_unfunded_board_is_refused_before_any_tap(self):
+        board = FakeSendBoard(spendable_msat=999_999)
+        with self.assertRaisesRegex(MOD.CaseFailed, "fund the board first"):
+            self.run_send(board)
+        self.assertEqual(board.steps, ["reset"])
+
+    def test_another_refusal_of_the_duplicate_fails(self):
+        with self.assertRaisesRegex(MOD.CaseFailed, "terminal AlreadyPaid refusal"):
+            self.run_send(FakeSendBoard(duplicate="AlreadyPending"))
+
+    def test_a_wrong_received_amount_fails(self):
+        board = FakeSendBoard()
+        with self.assertRaisesRegex(MOD.CaseFailed, "the LSP received 500001 msat"):
+            self.run_send(board, FakeSendClients(board, received_off_msat=1))
+
+    def test_find_bolt11_inbound_matches_hash_and_direction(self):
+        h = "a" * 64
+        data = {
+            "list": [
+                {"direction": "OUTBOUND", "kind": {"kind": {"bolt11": {"hash": h}}}, "status": "SUCCEEDED", "amount_msat": 500_000},
+                {"direction": "INBOUND", "kind": {"kind": {"onchain": {"txid": h}}}, "status": "SUCCEEDED", "amount_msat": 500_000},
+                {"direction": "INBOUND", "kind": None, "status": "SUCCEEDED", "amount_msat": 500_000},
+                {"direction": "INBOUND", "kind": {"kind": {"bolt11": {"hash": h}}}, "status": "SUCCEEDED", "amount_msat": 500_000},
+            ]
+        }
+        self.assertEqual(MOD.find_bolt11_inbound(data, h), ("SUCCEEDED", 500_000))
+        self.assertIsNone(MOD.find_bolt11_inbound(data, "b" * 64))
+
+        pending = {
+            "list": [
+                {"direction": "INBOUND", "kind": {"kind": {"bolt11": {"hash": h}}}, "status": "PENDING", "amount_msat": None},
+            ]
+        }
+        self.assertEqual(MOD.find_bolt11_inbound(pending, h), ("PENDING", None))
+
+        with self.assertRaises(MOD.Stop):
+            MOD.find_bolt11_inbound({}, h)
+        with self.assertRaises(MOD.Stop):
+            MOD.find_bolt11_inbound({"list": "bad"}, h)
+        with self.assertRaises(MOD.Stop):
+            MOD.find_bolt11_inbound(
+                {"list": [{"direction": "INBOUND", "kind": {"kind": {"bolt11": {"hash": h}}}, "status": 123, "amount_msat": 1}]},
+                h,
+            )
+        with self.assertRaises(MOD.Stop):
+            MOD.find_bolt11_inbound(
+                {"list": [{"direction": "INBOUND", "kind": {"kind": {"bolt11": {"hash": h}}}, "status": "SUCCEEDED", "amount_msat": None}]},
+                h,
+            )
+
+    def test_paid_polls_through_none_and_pending_and_fails_on_failed(self):
+        board = FakeSendBoard(fee_msat=0)
+        clients = FakeSendClients(board)
+        seq = iter([None, ("PENDING", None), ("SUCCEEDED", 500_000)])
+        clients.lsp_payment = lambda _h: next(seq)
+        inv = MOD.Invoice("lnbcrt1x", "c" * 64)
+        board.spendable_msat = 50_500_000
+        board.status()
+        fee, expected, _ = MOD._paid(
+            MOD.BoardSession(board), clients, 0, 51_000_000, inv, 500_000, MOD.Succeeded(500_000, 0)
+        )
+        self.assertEqual((fee, expected), (0, 50_500_000))
+
+        clients.lsp_payment = lambda _h: ("FAILED", None)
+        with self.assertRaisesRegex(MOD.CaseFailed, "failed"):
+            MOD._paid(
+                MOD.BoardSession(board), clients, 0, 51_000_000, inv, 500_000, MOD.Succeeded(500_000, 0)
+            )
 
 
 if __name__ == "__main__":
