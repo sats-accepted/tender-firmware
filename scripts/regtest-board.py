@@ -1078,12 +1078,13 @@ def run_force_close(session, clients):
     sweep_fee_msat = check_sweep_balance(
         initial.spendable_msat, recovered_msat, MAX_SWEEP_FEE_MSAT
     )
+    # Tender keeps uncounted true while LDK tracks the sweep (spec 01, Evidence).
     swept, _ = session.wait_status(
         cursor,
         lambda snap: (
             snap.spendable_msat == 0
             and snap.pending_msat == recovered_msat
-            and not snap.uncounted
+            and snap.uncounted
         ),
         f"recovered pending balance {recovered_msat} msat after sweep",
     )
