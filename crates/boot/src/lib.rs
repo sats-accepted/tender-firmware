@@ -237,6 +237,14 @@ mod tests {
         );
     }
 
+    // A variant that fails to compile here is also missing from `PHASES`.
+    const _: fn(Phase) = |value| match value {
+        Phase::Booting
+        | Phase::Halted(HaltCause::FailStop | HaltCause::Other)
+        | Phase::Running
+        | Phase::Setup => {}
+    };
+
     const PHASES: [Phase; 5] = [
         Phase::Booting,
         Phase::Halted(HaltCause::FailStop),

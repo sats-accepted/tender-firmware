@@ -63,7 +63,7 @@ pub struct Panel {
 
 impl Panel {
     /// Initialises the panel as Waveshare's BSP does (spec 01, Evidence), its backlight off.
-    pub fn new(spi: SPI2<'static>, pins: Pins) -> Result<Self, Error> {
+    pub(crate) fn new(spi: SPI2<'static>, pins: Pins) -> Result<Self, Error> {
         let backlight = PinDriver::output(pins.backlight).map_err(Error::Backlight)?;
         let spi = SpiDeviceDriver::new_single(
             spi,

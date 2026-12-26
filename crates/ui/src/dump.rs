@@ -12,7 +12,7 @@ const PREFIX: &str = "EMLIT-FRAME ";
 const BEGIN: &str = "BEGIN";
 const END: &str = "END";
 /// A full frame as raw RGB565: the only length a dump may carry.
-pub const BYTES: usize = PIXELS * 2;
+const BYTES: usize = PIXELS * 2;
 /// Run-length bytes per text line: 96 characters of base64.
 const LINE_BYTES: usize = 72;
 /// One run: a big-endian count of 1 to 65,535 pixels, then the pixel.
@@ -21,7 +21,7 @@ const RUN_BYTES: usize = 4;
 const MAX_RUN_BYTES: usize = PIXELS * RUN_BYTES;
 
 /// The frame as console lines: a begin marker with `name`, which the decoder takes only if
-/// [`is_name`], its length in bytes and its CRC-32, the runs in base64, and an end marker.
+/// `is_name`, its length in bytes and its CRC-32, the runs in base64, and an end marker.
 pub fn encode<'a>(name: &'a str, frame: &'a Frame) -> impl Iterator<Item = String> + 'a {
     let begin = format!(
         "{PREFIX}{BEGIN} {name} {BYTES} {:08x}",
@@ -103,7 +103,7 @@ pub enum Error {
 }
 
 /// Whether `name` can name a dump, and so a file: a word of ASCII letters, digits, '-' and '_'.
-pub fn is_name(name: &str) -> bool {
+fn is_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()

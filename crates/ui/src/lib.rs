@@ -38,8 +38,8 @@ pub use amount::{Msat, PositiveSats, Sats};
 pub use amount_entry::{Typed, Untypable};
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoAddress, NoCreate,
-    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, REASON_MAX, ROOM, Readings,
-    Reason, Report, Request, Ticket, Unsent, Withheld,
+    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, ROOM, Readings, Reason, Report,
+    Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{
@@ -53,9 +53,9 @@ pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use pay::{
-    CONFIRM_GUARD, CameraError, CameraFail, DESCRIPTION_MAX, NoParse, NoSend, PARSE_TIMEOUT,
-    ParsedInvoice, PayScreen, SCAN_TEXT_MAX, SCAN_TIMEOUT, ScanText, ScanTextError, SendFailReason,
-    SendFee, SentPayment, UnsupportedMethod, default_routing_fee, draw_roi_guide,
+    CameraError, CameraFail, NoParse, NoSend, ParsedInvoice, PayScreen, SCAN_TEXT_MAX, ScanText,
+    ScanTextError, SendFailReason, SendFee, SentPayment, UnsupportedMethod, default_routing_fee,
+    draw_roi_guide,
 };
 pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};

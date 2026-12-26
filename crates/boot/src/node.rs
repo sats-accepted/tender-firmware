@@ -220,7 +220,7 @@ pub struct Stopped<C, O> {
 pub async fn until_fail_stop<F, W, C>(
     work: F,
     wake: W,
-    mut cause: impl FnMut() -> Option<C>,
+    cause: impl Fn() -> Option<C>,
 ) -> Result<F::Output, Stopped<C, F::Output>>
 where
     F: Future,
@@ -714,27 +714,28 @@ mod tests {
 
     #[test]
     fn fail_stop_between_notified_and_first_poll_wakes_without_hanging() {
+        use core::cell::Cell;
         use std::sync::OnceLock;
         use tokio::sync::Notify;
 
         let cause = OnceLock::new();
         let notify = Notify::new();
         let wake = notify.notified();
-        let mut calls = 0_usize;
+        let calls = Cell::new(0_usize);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
         let result = runtime.block_on(until_fail_stop(core::future::pending::<()>(), wake, || {
-            calls += 1;
-            if calls == 1 {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
                 let _ = cause.set("fs");
                 notify.notify_waiters();
                 return None;
             }
             cause.get().copied()
         }));
-        assert_eq!(calls, 2);
+        assert_eq!(calls.get(), 2);
         assert_eq!(
             result,
             Err(Stopped {

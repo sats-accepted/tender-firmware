@@ -157,7 +157,7 @@ impl Ticket {
 /// The most characters of the node's error an answer keeps (spec 01, Failure Modes).
 pub const REASON_MAX: usize = 160;
 
-/// The node's error as text, at most [`REASON_MAX`] characters, cut with an ellipsis when
+/// The node's error as text, at most `REASON_MAX` characters, cut with an ellipsis when
 /// longer, as an LSP's reply can make it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reason(String);

@@ -225,18 +225,6 @@ pub struct Redraw {
     pub sent: Option<Sent>,
 }
 
-/// Nothing shows before the first report. Calls `first_shown` once, after the first frame.
-pub fn run(
-    panel: Panel,
-    controller: Option<Controller>,
-    bus: Option<Bus>,
-    ui: &Ui,
-    network: Network,
-    first_shown: impl FnOnce(),
-) -> Result<Infallible, display::Error> {
-    run_observed(panel, controller, bus, ui, network, first_shown, |_| {})
-}
-
 const fn is_camera_open(model: &Model) -> bool {
     matches!(
         model.phase,
@@ -398,7 +386,8 @@ fn take_report(ui: &Ui, network: Network, model: Option<Model>, now: Time) -> Op
     }
 }
 
-/// As [`run`], calling `on_redraw` after each redraw.
+/// Nothing shows before the first report. Calls `first_shown` once, after the first frame, and
+/// `on_redraw` after each redraw.
 pub fn run_observed(
     mut panel: Panel,
     controller: Option<Controller>,

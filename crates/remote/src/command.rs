@@ -210,15 +210,6 @@ mod tests {
         Command { id: Id(id), verb }
     }
 
-    fn head(id: u64, verb: &Verb) -> String {
-        match verb {
-            Verb::Scan => format!("{id} scan"),
-            Verb::ScanChunk(chunk) => format!("{id} scan+ {}", chunk.as_str()),
-            Verb::Shot => format!("{id} shot"),
-            Verb::Tap(point) => format!("{id} tap {} {}", point.x, point.y),
-        }
-    }
-
     fn verb() -> impl Strategy<Value = Verb> {
         prop_oneof![
             Just(Verb::Scan),
@@ -402,12 +393,6 @@ mod tests {
 
     proptest! {
         #[test]
-        fn every_command_is_read(id in any::<u64>(), verb in verb()) {
-            let sent = line(&head(id, &verb));
-            prop_assert_eq!(read(sent.as_bytes()), [Ok(command(id, verb))]);
-        }
-
-        #[test]
         fn every_command_written_is_read_back(id in any::<u64>(), verb in verb()) {
             let written = format!("{}\n", command(id, verb.clone()));
             prop_assert!(written.len() <= LINE_MAX, "{:?}", written);
@@ -420,7 +405,7 @@ mod tests {
             verb in verb(),
             lost in any::<prop::sample::Index>(),
         ) {
-            let mut sent = line(&head(id, &verb));
+            let mut sent = format!("{}\n", command(id, verb));
             // The checksum's letters are digits too.
             let digits: Vec<usize> = sent
                 .char_indices()

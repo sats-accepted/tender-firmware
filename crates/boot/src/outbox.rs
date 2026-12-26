@@ -4,7 +4,7 @@
 use emlit_ui::{INVOICES_PER_BOOT, NoInvoice, Ticket, Unsent};
 
 /// The most answers the outbox holds for one ticket: the invoice, then how it ended.
-pub const ROOM: usize = 2;
+const ROOM: usize = 2;
 
 /// Answers for the latest ticket asked for, oldest first, waiting to cross a boundary that may be
 /// full.
@@ -31,7 +31,7 @@ pub enum Offered {
     Superseded,
 }
 
-/// The outbox already holds [`ROOM`] answers for the ticket.
+/// The outbox already holds `ROOM` answers for the ticket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("{ROOM} answers already wait for ticket {}, the most there can be", ticket.0)]
 pub struct Overfull {

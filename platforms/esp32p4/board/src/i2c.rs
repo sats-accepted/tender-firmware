@@ -17,7 +17,7 @@ use esp_idf_svc::sys::{
 
 /// Limit on each driver wait: 10 `FreeRTOS` ticks at ESP-IDF's 100 Hz default
 /// (`i2c_master.c:1012`, `components/freertos/Kconfig:37`).
-pub const I2C_TIMEOUT_MS: i32 = 100;
+pub(crate) const I2C_TIMEOUT_MS: i32 = 100;
 const SDA_PIN: i32 = 7;
 const SCL_PIN: i32 = 8;
 /// Standard I2C module clock glitch filter (`driver/i2c_master.h:31`).
@@ -92,7 +92,7 @@ pub struct Bus {
 }
 
 impl Bus {
-    pub fn new(
+    pub(crate) fn new(
         _i2c: I2C0<'static>,
         _sda: Gpio7<'static>,
         _scl: Gpio8<'static>,
@@ -126,7 +126,7 @@ impl Bus {
         })
     }
 
-    /// Runs `f` with the raw bus handle while no [`Device`] transfer or removal is in flight.
+    /// Runs `f` with the raw bus handle while no `Device` transfer or removal is in flight.
     pub fn with_bus_idle<R>(&self, f: impl FnOnce(i2c_master_bus_handle_t) -> R) -> R {
         let _guard = self
             .inner
@@ -136,7 +136,7 @@ impl Bus {
         f(self.inner.handle)
     }
 
-    pub fn add_device(
+    pub(crate) fn add_device(
         &self,
         address: u8,
         scl_speed_hz: u32,
@@ -170,7 +170,7 @@ impl Bus {
     }
 }
 
-pub struct Device {
+pub(crate) struct Device {
     address: u8,
     bus: Arc<BusInner>,
     handle: i2c_master_dev_handle_t,

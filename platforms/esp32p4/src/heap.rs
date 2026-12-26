@@ -8,13 +8,13 @@ use esp_idf_svc::sys::{
 };
 
 #[derive(Clone, Copy, Debug)]
-pub enum Region {
+enum Region {
     Internal,
     Psram,
 }
 
 impl Region {
-    pub const ALL: [Self; 2] = [Self::Internal, Self::Psram];
+    const ALL: [Self; 2] = [Self::Internal, Self::Psram];
 
     fn caps(self) -> u32 {
         match self {
@@ -23,7 +23,7 @@ impl Region {
         }
     }
 
-    pub fn free(self) -> usize {
+    fn free(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {
@@ -31,7 +31,7 @@ impl Region {
         }
     }
 
-    pub fn largest_block(self) -> usize {
+    fn largest_block(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {
@@ -40,7 +40,7 @@ impl Region {
     }
 
     /// The lowest free size since boot.
-    pub fn lowest_free(self) -> usize {
+    fn lowest_free(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {
@@ -48,7 +48,7 @@ impl Region {
         }
     }
 
-    pub fn total(self) -> usize {
+    fn total(self) -> usize {
         // SAFETY: reads allocator state; any caps mask is accepted.
         #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
         unsafe {

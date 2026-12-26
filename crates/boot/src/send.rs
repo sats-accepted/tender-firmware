@@ -396,11 +396,10 @@ pub const fn fail_reason_tag(reason: Option<SendFailReason>) -> &'static str {
 }
 
 /// Parsed invoice held while the user confirms or retries a send.
-#[derive(Clone, Eq, PartialEq)]
-pub struct PendingPayable<P> {
-    pub invoice_amount: Option<Msat>,
-    pub parse_ticket: Ticket,
-    pub payable: P,
+struct PendingPayable<P> {
+    invoice_amount: Option<Msat>,
+    parse_ticket: Ticket,
+    payable: P,
 }
 
 impl<P> fmt::Debug for PendingPayable<P> {
@@ -434,7 +433,6 @@ impl<P> fmt::Debug for PreparedSend<P> {
 }
 
 /// Single-slot guard binding a send request to the active parsed invoice, amount, and fee cap.
-#[derive(Clone, Eq, PartialEq)]
 pub struct SendSlot<P> {
     pending: Option<PendingPayable<P>>,
 }
@@ -531,6 +529,147 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    // A variant that fails to compile here is also missing from the tables and strategies below.
+    const _: fn(NoParse) = |value| match value {
+        NoParse::AlreadyPaid
+        | NoParse::AlreadyPending
+        | NoParse::Busy
+        | NoParse::Clock
+        | NoParse::Expired
+        | NoParse::Inconsistent
+        | NoParse::Malformed
+        | NoParse::NotServing
+        | NoParse::OtherAlreadyPaid
+        | NoParse::OtherAlreadyPending
+        | NoParse::Parser
+        | NoParse::RequiredParameter
+        | NoParse::Stopping
+        | NoParse::Unchecked
+        | NoParse::Unsent(Unsent::Closed | Unsent::Full)
+        | NoParse::UnsupportedBolt12
+        | NoParse::UnsupportedMethod(_)
+        | NoParse::UnsupportedOnChain
+        | NoParse::WrongNetwork
+        | NoParse::ZeroAmount => {}
+    };
+    const _: fn(NoSend) = |value| match value {
+        NoSend::AlreadyPaid
+        | NoSend::AlreadyPending
+        | NoSend::AlreadyRecorded
+        | NoSend::AmountGiven
+        | NoSend::AmountMissing
+        | NoSend::AmountOverLimit { .. }
+        | NoSend::AmountZero
+        | NoSend::Busy
+        | NoSend::DuplicateRaced
+        | NoSend::Expired
+        | NoSend::Failed { .. }
+        | NoSend::Kv
+        | NoSend::NoChannel
+        | NoSend::NoRoute
+        | NoSend::NoSnapshot
+        | NoSend::NotRunning
+        | NoSend::NotServing
+        | NoSend::OtherAlreadyPaid
+        | NoSend::OtherAlreadyPending
+        | NoSend::OtherNetwork
+        | NoSend::OwnInvoice
+        | NoSend::PaymentRead
+        | NoSend::RecordFailed
+        | NoSend::SendFailed
+        | NoSend::SendOverLimit { .. }
+        | NoSend::Stale
+        | NoSend::Stopping
+        | NoSend::Unknown
+        | NoSend::Unsent(Unsent::Closed | Unsent::Full)
+        | NoSend::Unusable => {}
+    };
+    const _: fn(RawFollowError) = |value| match value {
+        RawFollowError::Ended
+        | RawFollowError::Invoice
+        | RawFollowError::NoInvoice
+        | RawFollowError::NoSend
+        | RawFollowError::Payment(_) => {}
+    };
+    const _: fn(RawFollowOutcome) = |value| match value {
+        RawFollowOutcome::End(RawSendEnd::Failed { .. } | RawSendEnd::Succeeded { .. })
+        | RawFollowOutcome::Error(_)
+        | RawFollowOutcome::Joined => {}
+    };
+    const _: fn(RawParseError) = |value| match value {
+        RawParseError::Clock
+        | RawParseError::Duplicate { .. }
+        | RawParseError::Scan(_)
+        | RawParseError::SentToAnother { .. }
+        | RawParseError::Shutdown
+        | RawParseError::Unchecked { .. } => {}
+    };
+    const _: fn(RawPayError) = |value| match value {
+        RawPayError::AmountGiven
+        | RawPayError::AmountMissing
+        | RawPayError::AmountOverLimit { .. }
+        | RawPayError::AmountZero
+        | RawPayError::Duplicate { .. }
+        | RawPayError::DuplicateRaced
+        | RawPayError::Expired
+        | RawPayError::FailStopped
+        | RawPayError::Kv
+        | RawPayError::NoChannel
+        | RawPayError::NoSnapshot
+        | RawPayError::NotRunning
+        | RawPayError::OtherNetwork
+        | RawPayError::OwnInvoice
+        | RawPayError::Payment
+        | RawPayError::ReadShutdown
+        | RawPayError::RecordFailed
+        | RawPayError::Send { .. }
+        | RawPayError::SendOverLimit { .. }
+        | RawPayError::SentToAnother { .. }
+        | RawPayError::Shutdown
+        | RawPayError::Unusable => {}
+    };
+    const _: fn(RawScanError) = |value| match value {
+        RawScanError::Bolt12
+        | RawScanError::Expired
+        | RawScanError::ExpiredByParser
+        | RawScanError::Inconsistent
+        | RawScanError::Malformed
+        | RawScanError::OnChainOnly
+        | RawScanError::Parser
+        | RawScanError::RequiredParameter
+        | RawScanError::UnsupportedMethod(_)
+        | RawScanError::WrongNetwork => {}
+    };
+    const _: fn(RawSendNodeError) = |value| match value {
+        RawSendNodeError::FailStopped
+        | RawSendNodeError::Other
+        | RawSendNodeError::RouteNotFound => {}
+    };
+    const _: fn(RawSendState) = |value| match value {
+        RawSendState::Failed | RawSendState::Pending | RawSendState::Succeeded => {}
+    };
+    const _: fn(RetryHash) = |value| match value {
+        RetryHash::Chosen | RetryHash::Other => {}
+    };
+    const _: fn(SendFailReason) = |value| match value {
+        SendFailReason::BlindedPathCreationFailed
+        | SendFailReason::InvoiceRequestExpired
+        | SendFailReason::InvoiceRequestRejected
+        | SendFailReason::PaymentExpired
+        | SendFailReason::RecipientRejected
+        | SendFailReason::RetriesExhausted
+        | SendFailReason::RouteNotFound
+        | SendFailReason::UnexpectedError
+        | SendFailReason::UnknownRequiredFeatures
+        | SendFailReason::UserAbandoned => {}
+    };
+    const _: fn(UnsupportedMethod) = |value| match value {
+        UnsupportedMethod::Bark
+        | UnsupportedMethod::Cashu
+        | UnsupportedMethod::HumanReadableName
+        | UnsupportedMethod::Lnurl => {}
+    };
 
     const ALL_STATES: [RawSendState; 3] = [
         RawSendState::Failed,

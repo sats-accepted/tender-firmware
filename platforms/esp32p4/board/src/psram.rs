@@ -20,7 +20,7 @@ const UNSIZED_STACK: &CStr = c"262144";
 const MIN_ALIGN: usize = 4;
 
 /// Takes every Rust allocation from PSRAM.
-pub struct Psram;
+pub(crate) struct Psram;
 
 // SAFETY: hands out PSRAM blocks of at least the layout's size and alignment, or null, and frees
 // only what it handed out.

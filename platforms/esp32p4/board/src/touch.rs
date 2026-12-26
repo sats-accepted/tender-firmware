@@ -52,7 +52,7 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub fn new(bus: &Bus, reset_pin: Gpio29<'static>) -> Result<Self, Error> {
+    pub(crate) fn new(bus: &Bus, reset_pin: Gpio29<'static>) -> Result<Self, Error> {
         let mut reset = PinDriver::output(reset_pin).map_err(Error::Reset)?;
         reset.set_low().map_err(Error::Drive)?;
         std::thread::sleep(RESET);

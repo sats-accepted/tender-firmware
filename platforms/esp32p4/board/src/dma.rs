@@ -10,7 +10,7 @@ use esp_idf_svc::sys::{
 
 /// ESP32-P4 L1 cache line and DMA alignment (ESP-IDF v5.5.6
 /// `components/esp_system/port/soc/esp32p4/Kconfig.cache:43-45`).
-pub const ALIGN: usize = 64;
+const ALIGN: usize = 64;
 const CAPS: u32 = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -21,7 +21,7 @@ pub enum Error {
     ZeroLength,
 }
 
-/// An owned, zero-initialised, [`ALIGN`]-byte-aligned buffer in internal DMA-capable RAM.
+/// An owned, zero-initialised, `ALIGN`-byte-aligned buffer in internal DMA-capable RAM.
 pub struct DmaBuf {
     len: usize,
     ptr: NonNull<u8>,
@@ -50,7 +50,7 @@ impl DmaBuf {
         Ok(Self { len, ptr })
     }
 
-    pub fn leak(self) -> &'static mut [u8] {
+    pub(crate) fn leak(self) -> &'static mut [u8] {
         let this = ManuallyDrop::new(self);
         // SAFETY: `this` is never dropped, `this.ptr` owns `this.len` (<= `isize::MAX`)
         // initialised bytes, and no other reference aliases it.

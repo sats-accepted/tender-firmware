@@ -5,7 +5,7 @@ use core::time::Duration;
 use emlit_ui::{NoPayment, Paid, Reason};
 
 /// The longest wait before the node asks again about a claim in progress (spec 01, Screens).
-pub const LONGEST_WAIT: Duration = Duration::from_secs(30);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Followed {
