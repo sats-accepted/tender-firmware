@@ -1,4 +1,5 @@
-//! Spec 01, Rendering: how main and the node's tasks end the wait of the node's loop.
+//! Specs 01 and 04, Rendering and The update: how main and the node's tasks end the wait of the
+//! node's loop.
 
 use core::task::Waker;
 use core::time::Duration;
@@ -35,6 +36,12 @@ impl<A> Asker<A> {
         self.0.waiting().ask(ask)?;
         self.0.ready.notify_one();
         Ok(())
+    }
+
+    /// Ends the loop's wait without taking a queue slot.
+    pub fn wake(&self) {
+        self.0.waiting().ring();
+        self.0.ready.notify_one();
     }
 }
 

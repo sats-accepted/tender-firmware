@@ -10,11 +10,13 @@ mod stacks;
 
 use core::convert::Infallible;
 use core::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::outbox::{Outbox, Sent};
+use emlit_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
@@ -36,6 +38,7 @@ use esp_idf_svc::sys::EspError;
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_board::nvs::{self, NAMESPACE};
+use emlit_board::partition::Otadata;
 use emlit_board::psram;
 use emlit_boot::stacks::Thread;
 #[cfg(feature = "remote")]
@@ -790,20 +793,16 @@ fn run(
     provision: node::Provision,
     taps: Taps,
 ) -> Result<Infallible, Error> {
-    let Held {
-        namespace,
-        stored: kept,
-    } = held;
     let Link { reason, wifi, .. } = link;
     let setup = Waiting {
         boot,
         backer,
-        namespace,
+        namespace: &held.namespace,
         taps,
     };
 
-    join(wifi, &setup, kept.as_ref(), reason)?;
-    prove(namespace, kept);
+    join(wifi, &setup, held.stored.as_ref(), reason)?;
+    prove(&held.namespace, &mut held.stored);
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
     match wifi.get_ap_info() {
@@ -831,6 +830,8 @@ fn run(
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let (forward, asks) = asks::line();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&stop_flag);
     let fail_stop = boot.fail_stop.clone();
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
@@ -847,6 +848,7 @@ fn run(
                 &reporter,
                 &asks,
                 &answerer,
+                &stopping,
                 node::Hooks {
                     fail_stop,
                     halted: || !halted_boot.goes_on(),
@@ -856,28 +858,65 @@ fn run(
             )
         })
         .map_err(Error::Spawn)?;
-    let mut checked = Instant::now();
+    let begun = Instant::now();
+    let mut checked = begun;
     let mut send_outbox = Outbox::default();
+    let mut update_stop = UpdateStop::Idle;
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
+        check_update_stop_cap(update_stop, begun);
         stacks::measure(Thread::Main);
         if checked.elapsed() >= LINK_CHECK {
             keep_up(wifi);
             checked = Instant::now();
         }
+        let mut update = UpdateControl {
+            begun,
+            flag: &stop_flag,
+            state: &mut update_stop,
+        };
         serve(
             wifi,
             backer,
             &forward,
             &mut send_outbox,
-            namespace,
-            kept.as_ref(),
+            held,
             boot,
+            &mut update,
         );
     }
-    let token = node
+    Err(finish_node(node, update_stop))
+}
+
+struct UpdateControl<'a> {
+    begun: Instant,
+    flag: &'a AtomicBool,
+    state: &'a mut UpdateStop,
+}
+
+#[inline(never)]
+fn check_update_stop_cap(update_stop: UpdateStop, begun: Instant) {
+    if update_stop.check_cap(begun.elapsed()) == StopCap::TimedOut {
+        log::warn!("node did not stop within {STOP_LIMIT:?} for the updater; restarting anyway");
+        restart_into_updater();
+    }
+}
+
+#[inline(never)]
+fn finish_node(node: std::thread::JoinHandle<node::RunEnd>, update_stop: UpdateStop) -> Error {
+    let ended = node
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    Err(Error::Reported(token))
+    match update_stop.after_join(ended) {
+        AfterJoin::Halt(token) => Error::Reported(token),
+        AfterJoin::Restart => {
+            log::info!("node stopped");
+            restart_into_updater()
+        }
+        AfterJoin::RestartAfterHalt => {
+            log::warn!("node halted while stopping for the updater; restarting anyway");
+            restart_into_updater()
+        }
+    }
 }
 
 #[inline(never)]
@@ -901,17 +940,18 @@ fn answer_or_retain(backer: &Backer, outbox: &mut Outbox<Answer>, answer: Answer
 }
 
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
-/// address, invoice, parse, or send from the node, the rest from main, which owns Wi-Fi and NVS
-/// (spec 02). Once the boot has halted, as [`halted_answer`] does, so none reaches a stopping node.
+/// address, invoice, parse, or send from the node, the rest from main, which owns Wi-Fi, NVS and
+/// `otadata` (specs 02 and 04). While stopping for an update, refuses requests without forwarding;
+/// after a halt, answers as [`halted_answer`] does (serving Setup and Update only).
 #[inline(never)]
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
     forward: &Asker<node::NodeAsk>,
     send_outbox: &mut Outbox<Answer>,
-    namespace: &EspNvs<NvsDefault>,
-    stored: Option<&Stored>,
+    held: &Held,
     boot: &Boot,
+    update: &mut UpdateControl<'_>,
 ) {
     flush_send_outbox(backer, send_outbox);
     let request = match backer.request(POLL) {
@@ -922,6 +962,16 @@ fn serve(
             return;
         }
     };
+    match update.state.incoming(&request) {
+        Incoming::Refuse(Some(answer)) => {
+            answer_or_retain(backer, send_outbox, answer);
+            return;
+        }
+        Incoming::Refuse(None) => return,
+        Incoming::Serve => {}
+    }
+    let namespace = &held.namespace;
+    let stored = held.stored.as_ref();
     if !boot.goes_on() {
         answer_or_retain(
             backer,
@@ -987,14 +1037,15 @@ fn serve(
                 })
         }
         Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
-        Request::Update => Some(Answer::Update(NoUpdate::Elsewhere(Elsewhere::Running))),
+        Request::Update => start_update(boot, forward, update),
     };
     if let Some(answer) = answer {
         answer_or_retain(backer, send_outbox, answer);
     }
 }
 
-/// Answers the UI after a halt: the halted screen's Wi-Fi button, and nothing else (spec 02).
+/// Answers the UI after a halt: the halted screen's Wi-Fi and Update buttons, and nothing else
+/// (specs 02 and 04).
 fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
     let held = held.map(|held| (&held.namespace, held.stored.as_ref()));
     let mut send_outbox = Outbox::default();
@@ -1015,8 +1066,8 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
     }
 }
 
-/// The halted screen's Wi-Fi button gets the stored credentials, if `held`, and every other
-/// request the halt (spec 02).
+/// The halted screen's Wi-Fi button gets the stored credentials, if `held`, Update restarts into
+/// the updater, and every other request gets the halt (specs 02 and 04).
 fn halted_answer(
     request: &Request,
     held: Option<(&EspNvs<NvsDefault>, Option<&Stored>)>,
@@ -1049,8 +1100,59 @@ fn halted_answer(
             },
             |(namespace, stored)| setup::ask(namespace, stored, || boot.zero()),
         ),
-        Request::Update => Answer::Update(NoUpdate::Elsewhere(Elsewhere::Halted)),
+        Request::Update => match prepare_update(boot) {
+            Ok(()) => restart_into_updater(),
+            Err(error) => Answer::Update(error),
+        },
     }
+}
+
+fn start_update(
+    boot: &Boot,
+    forward: &Asker<node::NodeAsk>,
+    update: &mut UpdateControl<'_>,
+) -> Option<Answer> {
+    match prepare_update(boot) {
+        Ok(()) => match update
+            .state
+            .on_prepared(*boot.phase(), update.begun.elapsed())
+        {
+            Prepared::RestartNow => restart_into_updater(),
+            Prepared::StopNode => {
+                update.flag.store(true, Ordering::Release);
+                forward.wake();
+                None
+            }
+        },
+        Err(error) => Some(Answer::Update(error)),
+    }
+}
+
+/// Clears the count of boot restarts, then erases `otadata`, so the next boot starts the updater
+/// (spec 04, The update).
+#[inline(never)]
+fn prepare_update(boot: &Boot) -> Result<(), NoUpdate> {
+    log::info!("clearing the count of boot restarts and erasing otadata, for the updater");
+    boot.zero().map_err(|error| {
+        let reason = error.to_string();
+        log::warn!("clearing the count of boot restarts for the updater: {reason}");
+        NoUpdate::Count { reason }
+    })?;
+    let mut otadata = Otadata::find().map_err(|error| {
+        let reason = chain(&error);
+        log::warn!("finding otadata for the updater: {reason}");
+        NoUpdate::Erase { reason }
+    })?;
+    otadata.erase().map_err(|error| {
+        let reason = chain(&error);
+        log::warn!("erasing otadata for the updater: {reason}");
+        NoUpdate::Erase { reason }
+    })
+}
+
+fn restart_into_updater() -> ! {
+    log::info!("restarting into the updater");
+    reset::restart()
 }
 
 struct Count {

@@ -29,8 +29,8 @@ use crate::{
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
-/// Spec 01: "the board has not restarted within 105 s".
-const RESTART_WITHIN: Duration = Duration::from_secs(105);
+/// Spec 01: "the board has not restarted within 130 s".
+const RESTART_WITHIN: Duration = Duration::from_secs(130);
 /// Spec 01: "Without an answer in 90 s the invoice screen gives up".
 const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 /// Spec 01: "An invoice states its expiry, an hour after it is made".

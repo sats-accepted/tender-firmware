@@ -1,4 +1,5 @@
-//! Specs 00 and 01: the node, Tender over ldk-node with its state in VSS and its graph from RGS.
+//! Specs 00, 01 and 04: the node, Tender over ldk-node with its state in VSS and its graph from
+//! RGS.
 
 use core::fmt;
 use core::task::Waker;
@@ -124,6 +125,24 @@ pub enum NodeAsk {
         ticket: Ticket,
     },
 }
+
+impl NodeAsk {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Address => "address",
+            Self::Invoice { .. } => "invoice",
+            Self::ParseInvoice { .. } => "parse",
+            Self::Send { .. } => "send",
+        }
+    }
+}
+
+enum LoopEnd {
+    Halt(Stop),
+    Update,
+}
+
+pub type RunEnd = emlit_boot::update::RunEnd<Reported>;
 
 /// Why a receive gave no invoice.
 #[derive(Debug, thiserror::Error)]
@@ -1047,8 +1066,35 @@ fn finish_start(
         .map(|(running, initial)| (running, initial, status))
 }
 
-/// Stops the wallet cleanly if `halted` becomes true while waiting for the first balance or
-/// `started` returns false once it arrives. Every stop hands its error to `halting` first.
+#[inline(never)]
+fn stop_for_update(
+    runtime: &Runtime,
+    tasks: WalletTasks,
+    wallet: Arc<Wallet>,
+    fail_stop: &FailStopCell,
+) -> Drained {
+    log::info!("stopping the node for the updater");
+    let drained = stop_wallet(runtime, tasks, wallet, fail_stop);
+    if let Some(cause) = fail_stop.get() {
+        log::warn!(
+            "fail-stop recorded before or during update stop: {}",
+            chain(&cause)
+        );
+    }
+    drained
+}
+
+#[inline(never)]
+fn log_raced_halt(error: &Error) {
+    log::warn!(
+        "node halted while stopping for the updater: {}",
+        chain(error)
+    );
+}
+
+/// Stops the wallet cleanly if `halted` becomes true while waiting for the first balance,
+/// `started` returns false once it arrives, or `update_stop` is set while running. Halts hand
+/// their error to `halting` first; an update stop skips `halting`.
 // Kept out of `run::{closure#0}` so its frame stays under `node::run`'s allowlist entry (`just frames`).
 #[inline(never)]
 pub fn run<S, H, E>(
@@ -1056,13 +1102,14 @@ pub fn run<S, H, E>(
     reporter: &Reporter,
     asks: &Asks<NodeAsk>,
     answerer: &Answerer,
+    update_stop: &AtomicBool,
     Hooks {
         fail_stop,
         halted,
         halting,
         started,
     }: Hooks<S, H, E>,
-) -> Reported
+) -> RunEnd
 where
     S: FnOnce() -> bool,
     H: Fn() -> bool,
@@ -1070,16 +1117,20 @@ where
 {
     let (node_started, runtime) = match prepare() {
         Ok(prepared) => prepared,
-        Err(error) => return reported(halting, error),
+        Err(error) => return RunEnd::Halted(reported(halting, error)),
     };
     fail_stop.set_loop_wake(asks.waker());
-    let (stopped, drained, fail_stopped) = 'run: {
+    let (ended, drained, fail_stopped) = 'run: {
         let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
             Err(error) => {
                 let error = start_error(error, &fail_stop);
                 let fail_stopped = is_fail_stop_error(&error);
-                break 'run (reported(halting, error), Drained::Clear, fail_stopped);
+                break 'run (
+                    RunEnd::Halted(reported(halting, error)),
+                    Drained::Clear,
+                    fail_stopped,
+                );
             }
         };
         let wallet = Arc::new(wallet);
@@ -1093,7 +1144,7 @@ where
                 let error = halt_error(reason, &fail_stop, &store_id, vss_url);
                 let fail_stopped = is_fail_stop_error(&error);
                 let (stopped, drained) = stop(&runtime, tasks, wallet, error, &fail_stop, halting);
-                break 'run (stopped, drained, fail_stopped);
+                break 'run (RunEnd::Halted(stopped), drained, fail_stopped);
             }
         };
         let (running, initial, initial_status) =
@@ -1104,7 +1155,7 @@ where
                     let fail_stopped = is_fail_stop_error(&error);
                     let (stopped, drained) =
                         stop(&runtime, tasks, wallet, error, &fail_stop, halting);
-                    break 'run (stopped, drained, fail_stopped);
+                    break 'run (RunEnd::Halted(stopped), drained, fail_stopped);
                 }
             };
 
@@ -1112,17 +1163,40 @@ where
         share_core_with_idle();
         reporter.report(Report::Running(initial));
         log_status(&wallet, &initial_status, running.last_balance());
-        let reason = serve_loop(
-            &runtime, &wallet, &reader, &mut tasks, running, reporter, asks, answerer, &fail_stop,
-        );
-        let error = halt_error(reason, &fail_stop, &store_id, vss_url);
-        let fail_stopped = is_fail_stop_error(&error);
-        let (stopped, drained) = stop(&runtime, tasks, wallet, error, &fail_stop, halting);
-        (stopped, drained, fail_stopped)
+        match serve_loop(
+            &runtime,
+            &wallet,
+            &reader,
+            &mut tasks,
+            running,
+            reporter,
+            asks,
+            answerer,
+            &fail_stop,
+            update_stop,
+        ) {
+            LoopEnd::Halt(reason) => {
+                let error = halt_error(reason, &fail_stop, &store_id, vss_url);
+                if update_stop.load(Ordering::Acquire) {
+                    log_raced_halt(&error);
+                    let drained = stop_for_update(&runtime, tasks, wallet, &fail_stop);
+                    (RunEnd::Stopped, drained, false)
+                } else {
+                    let fail_stopped = is_fail_stop_error(&error);
+                    let (stopped, drained) =
+                        stop(&runtime, tasks, wallet, error, &fail_stop, halting);
+                    (RunEnd::Halted(stopped), drained, fail_stopped)
+                }
+            }
+            LoopEnd::Update => {
+                let drained = stop_for_update(&runtime, tasks, wallet, &fail_stop);
+                (RunEnd::Stopped, drained, false)
+            }
+        }
     };
-    // ldk-node's own stop still runs on it: a shutdown cancels its background processor, and that
-    // stop panics on the cancelled join (ldk-node 45974b5 `src/runtime.rs:258-270`).
-    let stopping = fail_stop.is_set() || fail_stopped;
+    // ldk-node's own stop or an update-stop's background wallet drop may still run on it, and
+    // shutting down the runtime can panic that work (ldk-node 45974b5 `src/runtime.rs:258-270`).
+    let stopping = fail_stop.is_set() || fail_stopped || matches!(ended, RunEnd::Stopped);
     // A detached receive, send, or parse half still runs on it: a shutdown stops the time driver,
     // and its next timer panics (tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
     let abandoned = drained == Drained::Abandoned;
@@ -1131,7 +1205,7 @@ where
     } else {
         drop_runtime(runtime);
     }
-    stopped
+    ended
 }
 
 fn prepare() -> Result<(NodeStarted, Runtime), Error> {
@@ -1295,7 +1369,7 @@ fn warn_of_locks(runtime: &Runtime, wallet: &Wallet, fail_stop: &FailStopCell) {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the loop's state and eight inputs from `run`, each one it polls or answers through"
+    reason = "the loop's state and nine inputs from `run`, each one it polls, checks, or answers through"
 )]
 fn serve_loop(
     runtime: &Runtime,
@@ -1307,15 +1381,19 @@ fn serve_loop(
     asks: &Asks<NodeAsk>,
     answerer: &Answerer,
     fail_stop: &FailStopCell,
-) -> Stop {
+    update_stop: &AtomicBool,
+) -> LoopEnd {
     let mut logged = Instant::now();
     let mut outbox = Outbox::default();
     let mut send_loop = SendLoop::default();
     let mut issued = Issued::default();
     let waker = asks.waker();
     loop {
+        if update_stop.load(Ordering::Acquire) {
+            return LoopEnd::Update;
+        }
         if let Some(cause) = fail_stop.get() {
-            return running.on_fail_stopped(FailStopReason::Recorded(cause));
+            return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
         }
         // Before the follower, so one started here is looked at, and its end wakes, this round.
         if let Err(cause) = finish_receive(
@@ -1327,7 +1405,7 @@ fn serve_loop(
             &waker,
             fail_stop,
         ) {
-            return running.on_fail_stopped(FailStopReason::Recorded(cause));
+            return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
         }
         if let Some((following, joined)) =
             take_ended(&mut tasks.follow, |following| &mut following.handle, &waker)
@@ -1344,20 +1422,22 @@ fn serve_loop(
             &waker,
             fail_stop,
         ) {
-            return match halt {
+            return LoopEnd::Halt(match halt {
                 FollowHalt::EventsEnded(ended) => running.on_events_ended(ended),
                 FollowHalt::FailStopped(cause) => running.on_fail_stopped(cause),
-            };
+            });
         }
         if let Some(answer) = outbox.head() {
             outbox.sent(Sent::from(answerer.answer(answer.clone())));
         }
         if let Some(ended) = wallet.events_ended() {
-            return running.on_events_ended(ended);
+            return LoopEnd::Halt(running.on_events_ended(ended));
         }
         let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
-            Err(cause) => return running.on_fail_stopped(FailStopReason::Recorded(cause)),
-            Ok(Err(error)) => return running.on_status_failed(error),
+            Err(cause) => {
+                return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
+            }
+            Ok(Err(error)) => return LoopEnd::Halt(running.on_status_failed(error)),
             Ok(Ok(status)) => status,
         };
         let balance_update = reader.take().map(|read| match read {
@@ -1378,7 +1458,17 @@ fn serve_loop(
             log_status(wallet, &status, running.last_balance());
             logged = Instant::now();
         }
-        if let Some(ask) = asks.next(POLL)
+        let ask = asks.next(POLL);
+        if update_stop.load(Ordering::Acquire) {
+            if let Some(ask) = ask {
+                log::info!(
+                    "dropping {} ask; node is stopping for the updater",
+                    ask.name()
+                );
+            }
+            return LoopEnd::Update;
+        }
+        if let Some(ask) = ask
             && let Err(cause) = handle_ask(
                 runtime,
                 wallet,
@@ -1391,7 +1481,7 @@ fn serve_loop(
                 ask,
             )
         {
-            return running.on_fail_stopped(FailStopReason::Recorded(cause));
+            return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
         }
     }
 }

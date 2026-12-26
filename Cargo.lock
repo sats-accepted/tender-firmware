@@ -907,6 +907,7 @@ dependencies = [
 name = "emlit-boot"
 version = "0.0.1"
 dependencies = [
+ "emlit-seed",
  "emlit-ui",
  "emlit-wifi",
  "proptest",

@@ -225,7 +225,18 @@ only USB. It changes only by `just flash-updater`.
   and restarts. The bootloader then boots the updater. Every step that can
   fail comes before the stop, so a failure is answered on the screen and a
   running node runs on; nothing after it relies on `stop`'s result (Failure
-  Modes). The running node reads nothing from `otadata`.
+  Modes). The running node reads nothing from `otadata`. Once main signals
+  the running node to stop and wakes its loop, main refuses further UI
+  requests without forwarding them (ignoring a duplicate Update) and checks a
+  100 s stop cap between loop steps. If the node has not exited within 100 s
+  (for example, an in-flight `new_address` or `Wallet::stop` stalled on VSS),
+  main logs a warning and restarts directly into the updater without joining
+  (Failure Modes). The node's thread forgets its tokio runtime on an update
+  stop, as the board resets immediately after and background wallet shutdown
+  may still run on it. Together with a worst-case 20 s Wi-Fi scan queued
+  before Update, a 5 s `keep_up` rejoin, and 5 s of margin, this matches spec
+  01's 130 s wait (a second rejoin right at 100 s can still push the restart
+  briefly past 130 s).
 - The updater, on every boot:
   1. reads the floor, and whether the node's slot holds an image that
      verifies, which project and which version;
@@ -414,7 +425,9 @@ point a reset can come at:
 - Update on a halted screen while the halt is still stopping the node (spec
   00) restarts at once, without waiting for the rest of the stop.
 - A node whose `stop` does not finish is a node reset at that point, which
-  every node must survive (spec 00, Failure Modes). Tender's `Wallet::stop`
+  every node must survive (spec 00, Failure Modes). Main enforces a 100 s
+  stop cap and restarts directly into the updater without joining past it,
+  which is equivalent to a reset during `stop`. Tender's `Wallet::stop`
   delegates to ldk-node's `stop`, which returns success even when the final
   ChannelManager write timed out after 30 s (Evidence), so nothing in the
   update relies on it.

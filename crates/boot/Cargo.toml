@@ -14,5 +14,6 @@ emlit-wifi = { path = "../wifi" }
 thiserror = "2"
 
 [dev-dependencies]
+emlit-seed = { path = "../seed" }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "sync"] }

@@ -22,8 +22,9 @@ use crate::target::Target;
 
 /// How long the receive screen waits for an address before giving up on it.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
-/// How long the Update screen waits for the restart, over the node's drain and stop (spec 01).
-pub const RESTART_WITHIN: Duration = Duration::from_secs(105);
+/// How long the Update screen waits for the restart: a 20 s Wi-Fi scan, a 5 s `keep_up` rejoin,
+/// main's 100 s `STOP_LIMIT`, and 5 s of margin (specs 01 and 04).
+pub const RESTART_WITHIN: Duration = Duration::from_secs(130);
 /// How long the invoice screen waits for an invoice before giving up on it.
 pub const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 

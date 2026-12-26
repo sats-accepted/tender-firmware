@@ -1,7 +1,7 @@
-//! Specs 00, 01 and 02: boot restarts, the running node's background-reader coordinator, what its
-//! loop waits on, its invoice outbox and how it follows an invoice, its send classification and
-//! slot, what a start logs of coins held locked, how little stack its threads have had free, and
-//! when Wi-Fi setup opens.
+//! Specs 00, 01, 02 and 04: boot restarts, the running node's background-reader coordinator, what
+//! its loop waits on, its invoice outbox and how it follows an invoice, its send classification
+//! and slot, what a start logs of coins held locked, how little stack its threads have had free,
+//! when Wi-Fi setup opens, and main's update-stop state.
 
 use emlit_wifi::{Credentials, Proof, Setup, Stored};
 
@@ -13,6 +13,7 @@ pub mod outbox;
 pub mod pending;
 pub mod send;
 pub mod stacks;
+pub mod update;
 
 /// Restarts in a row that a failing boot may take before it halts instead.
 pub const LIMIT: u8 = 3;
