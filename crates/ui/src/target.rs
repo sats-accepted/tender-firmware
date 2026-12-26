@@ -10,6 +10,7 @@ use crate::model::{Invoicing, Model, Phase, Screen};
 use crate::pay::PayScreen;
 use crate::receive;
 use crate::settings;
+use crate::status;
 
 /// What a tap on the model's screen acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +74,10 @@ impl Target {
                     screen: Screen::Settings(_),
                     ..
                 } => settings::at(point).map(Self::Button),
+                Phase::Running {
+                    screen: Screen::Status(_),
+                    ..
+                } => status::at(point).map(Self::Button),
                 Phase::Seed(seed) => seed.at(point),
                 Phase::Halted { .. } | Phase::Running { .. } | Phase::Starting { .. } => None,
             })

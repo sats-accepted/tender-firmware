@@ -1,10 +1,13 @@
 //! Spec 01, Screens: the status screen.
 
+use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoFont;
-use embedded_graphics::prelude::Point;
+use embedded_graphics::prelude::{Point, Primitive, Size};
+use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 
 use crate::amount::PositiveSats;
 use crate::boundary::Readings;
+use crate::button::Button;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
 use crate::model::{Step, Synced};
@@ -19,6 +22,13 @@ const DETAIL: [&MonoFont<'static>; 1] = [BODY_FONT];
 const DETAIL_FALLBACK: &MonoFont<'static> = SMALL_FONT;
 /// Even `u64::MAX` sat wraps inside 3 rows of `BODY_FONT` without truncation.
 const HELD_ROWS: usize = 3;
+/// Where a tap on the running screen's menu icon lands.
+const SETTINGS_AREA: Rectangle = Rectangle::new(Point::new(260, 48), Size::new_equal(48));
+
+/// The running screen's button in its body at `point`, if any.
+pub(crate) fn at(point: Point) -> Option<Button> {
+    SETTINGS_AREA.contains(point).then_some(Button::Settings)
+}
 
 pub fn halted(error: &str, body: Body, frame: &mut Frame) {
     body.failure("Halted", error, frame);
@@ -26,6 +36,7 @@ pub fn halted(error: &str, body: Body, frame: &mut Frame) {
 
 pub fn running(readings: &Readings, age: Synced, frame: &mut Frame) {
     title("Running", GOOD, frame);
+    menu(frame);
     figures(readings, age, frame);
 }
 
@@ -37,6 +48,18 @@ pub fn starting(step: Step, spinner: Spinner, frame: &mut Frame) {
 
 /// The starting screen's spinner, centred in the body.
 pub(crate) const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, i32::midpoint(BODY, BOTTOM));
+
+fn menu(frame: &mut Frame) {
+    let fill = PrimitiveStyle::with_fill(MUTED);
+    for dy in [11, 16, 21] {
+        let Ok(()) = Rectangle::new(
+            SETTINGS_AREA.top_left + Point::new(30, dy),
+            Size::new(18, 2),
+        )
+        .into_styled(fill)
+        .draw(frame);
+    }
+}
 
 /// The balance and the lines under it.
 fn figures(readings: &Readings, age: Synced, frame: &mut Frame) {
@@ -93,9 +116,10 @@ fn details(readings: &Readings, age: Synced) -> Vec<(String, Rgb565)> {
 mod tests {
     use super::*;
     use crate::amount::Sats;
+    use crate::layout::{MARGIN, RULE};
     use crate::model::{Model, Network, Phase, Time};
     use crate::spinner::{self, STEP};
-    use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS};
+    use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS, HEADING_FONT};
 
     #[test]
     fn every_detail_fits_at_the_largest_values() {
@@ -133,6 +157,33 @@ mod tests {
                 last + DETAIL[0].character_size.height.cast_signed() <= crate::button::ABOVE
             })
         }));
+    }
+
+    #[test]
+    fn the_settings_button_sits_between_the_rule_and_the_balance_beside_the_title() {
+        let title_right = MARGIN + 7 * HEADING_FONT.character_size.width.cast_signed();
+        assert_eq!(SETTINGS_AREA.size, Size::new_equal(48));
+        const { assert!(SETTINGS_AREA.top_left.y > RULE) };
+        assert!(SETTINGS_AREA.top_left.x > title_right);
+        assert!(SETTINGS_AREA.bottom_right().is_some_and(|corner| {
+            corner.x < WIDTH.cast_signed() - MARGIN && corner.y < BODY + 48
+        }));
+    }
+
+    #[test]
+    fn a_tap_opens_settings_exactly_inside_its_area() {
+        let inside = [(260, 48), (284, 72), (307, 95)];
+        let outside = [(259, 72), (308, 72), (284, 47), (284, 96)];
+        assert!(
+            inside
+                .into_iter()
+                .all(|(x, y)| at(Point::new(x, y)) == Some(Button::Settings))
+        );
+        assert!(
+            outside
+                .into_iter()
+                .all(|(x, y)| at(Point::new(x, y)).is_none())
+        );
     }
 
     #[test]

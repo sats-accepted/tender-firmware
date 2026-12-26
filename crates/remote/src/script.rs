@@ -147,7 +147,7 @@ mod tests {
     use super::*;
 
     /// Receive on the status screen.
-    const RECEIVE: Point = Point::new(167, 421);
+    const RECEIVE: Point = Point::new(140, 421);
     const LIFTED: Result<Option<Point>, Unread> = Ok(None);
 
     fn screen(name: &str) -> Model {

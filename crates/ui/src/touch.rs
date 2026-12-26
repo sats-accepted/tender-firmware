@@ -45,15 +45,15 @@ impl<T: Copy + PartialEq> Touch<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::button::{Button, RIGHT};
+    use crate::button::{AREA, Button};
     use crate::model::{Phase, Step};
     use crate::sample::{NOW, samples};
     use crate::spinner::Spinner;
 
     /// Inside Receive on the status screen, Address on the amount screen and Back on receive.
-    const ON: Point = Point::new(RIGHT.top_left.x + 1, RIGHT.top_left.y + 1);
+    const ON: Point = Point::new(140, AREA.top_left.y + 1);
     /// The row above the button.
-    const OFF: Point = Point::new(ON.x, RIGHT.top_left.y - 1);
+    const OFF: Point = Point::new(ON.x, AREA.top_left.y - 1);
 
     fn status() -> Model {
         samples().swap_remove(1).model

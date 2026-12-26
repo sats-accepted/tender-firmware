@@ -10,11 +10,11 @@ mod common;
 
 /// Each tap's point in panel coordinates and the golden the frame after it matches.
 const SCRIPT: [(Point, &str); 6] = [
-    (Point::new(160, 444), "amount-empty"),
+    (Point::new(83, 444), "amount-empty"),
     (Point::new(160, 444), "receive"),
     (Point::new(160, 200), "receive"),
     (Point::new(160, 444), "status-running"),
-    (Point::new(57, 444), "settings"),
+    (Point::new(284, 72), "settings"),
     (Point::new(160, 444), "status-running"),
 ];
 

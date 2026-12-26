@@ -44,7 +44,7 @@ SHOTS = 5
 BODY_MAX = 64 * 1024
 
 # The centre of each button and key on the 320x480 panel.
-RECEIVE = (160, 444)
+RECEIVE = (83, 444)
 ADDRESS = (160, 444)
 INVOICE = (260, 444)
 BACK = (160, 444)

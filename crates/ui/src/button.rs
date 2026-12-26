@@ -160,7 +160,7 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
-            } => Self::three(Button::Settings, Button::Receive, Button::Send),
+            } => Self::two(Button::Receive, Button::Send),
             Phase::Running {
                 screen: Screen::Update { update, .. },
                 ..
@@ -286,7 +286,7 @@ mod tests {
             .into_iter()
             .map(|sample| (sample.name, Bar::on(&sample.model)))
             .collect();
-        let status = Bar::three(Button::Settings, Button::Receive, Button::Send);
+        let status = Bar::two(Button::Receive, Button::Send);
         let halted = Bar::two(Button::Wifi, Button::Update);
         let back = Bar::one(Button::Back);
         let amount = Bar::three(Button::Back, Button::Address, Button::Invoice);

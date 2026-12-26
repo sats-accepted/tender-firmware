@@ -678,7 +678,7 @@ class TestRunSend(unittest.TestCase):
             "scan" if step.startswith("scan ") else step.removeprefix("tap ").replace(" ", ",")
             for step in board.steps
         )
-        send, left, right, back = "263,444", "83,444", "237,444", "160,444"
+        send, left, right, back = "237,444", "83,444", "237,444", "160,444"
         self.assertEqual(
             taps,
             " ".join(

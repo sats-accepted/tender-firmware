@@ -46,24 +46,24 @@ fn text() -> impl Strategy<Value = String> {
     ]
 }
 
-/// Anywhere on the panel and a little past it, on the bar's buttons, where the taps in
-/// crates/ui-png/tests/taps.rs land, on the settings screen's, or on the amount screen's keys, so
-/// amounts get typed.
+/// Anywhere on the panel and a little past it, on the bar's buttons, on the status screen's menu
+/// icon and settings screen's buttons, or on the amount screen's keys, so amounts get typed.
 fn point() -> impl Strategy<Value = Point> {
     let (width, height) = (WIDTH.cast_signed(), HEIGHT.cast_signed());
     let keypad: Vec<_> = amount_entry::keys()
         .map(|(_, area)| area.center())
         .collect();
-    let stacked: Vec<_> = settings::BUTTONS
+    let mut settings_targets: Vec<_> = settings::BUTTONS
         .iter()
         .map(|(_, area)| area.center())
         .collect();
+    settings_targets.push(Point::new(284, 72));
     prop_oneof![
         (-8..width + 8, -8..height + 8).prop_map(|(x, y)| Point::new(x, y)),
         (prop::sample::select(vec![57, 80, 160, 237, 263]), 430..460)
             .prop_map(|(x, y)| Point::new(x, y)),
         prop::sample::select(keypad),
-        prop::sample::select(stacked),
+        prop::sample::select(settings_targets),
         (0..width, 356..420).prop_map(|(x, y)| Point::new(x, y)),
     ]
 }
@@ -1092,7 +1092,7 @@ fn asked() -> Result<Ui, TestCaseError> {
         uncounted: false,
     };
     let (receive, key, invoice) = (
-        Point::new(160, 444),
+        Point::new(83, 444),
         Point::new(160, 216),
         Point::new(263, 444),
     );

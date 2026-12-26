@@ -39,11 +39,11 @@ GUARD_S = 2.0
 GARBAGE_QR = "not-a-payment-request"
 
 # The centre of each button and key on the 320x480 panel.
-RECEIVE = (160, 444)
+RECEIVE = (83, 444)
 ADDRESS = (160, 444)
 INVOICE = (260, 444)
 BACK = (160, 444)
-SEND = (263, 444)
+SEND = (237, 444)
 # The two-button bar: Back or Cancel on the left, ScanAgain, Next or Pay on the right.
 LEFT = (83, 444)
 RIGHT = (237, 444)

@@ -132,9 +132,11 @@ mod tests {
     use super::*;
 
     /// Receive on the status screen, Address on the amount screen and Back on receive.
-    const RIGHT: Point = Point::new(167, 421);
-    /// Wi-Fi on the status screen, and Back on the amount, invoice and hand-opened setup screens.
+    const RECEIVE: Point = Point::new(140, 421);
+    /// Receive on the status screen, and Back on the amount, invoice and hand-opened setup screens.
     const LEFT: Point = Point::new(13, 421);
+    /// Send on the status screen.
+    const SEND: Point = Point::new(167, 421);
     const BLANK: Point = Point::new(160, 200);
     /// The first network on the hand-opened list.
     const ROW: Point = Point::new(160, 100);
@@ -187,7 +189,7 @@ mod tests {
         let status = screen("status-running");
         assert_eq!(
             run(&[
-                (&status, None, Some(tap(1, RIGHT))),
+                (&status, None, Some(tap(1, RECEIVE))),
                 (&status, None, None),
                 (&status, None, None),
             ]),
@@ -202,7 +204,7 @@ mod tests {
     #[test]
     fn a_tap_goes_on_while_reads_fail_with_no_finger_last_read() {
         let status = screen("status-running");
-        let (down, tapped, reply) = Pointer::default().unread(&status, || Some(tap(1, RIGHT)));
+        let (down, tapped, reply) = Pointer::default().unread(&status, || Some(tap(1, RECEIVE)));
         assert_eq!((tapped, reply), NOTHING);
         let (up, tapped, reply) = down.unread(&status, || panic!("a press is down"));
         assert_eq!(
@@ -215,10 +217,13 @@ mod tests {
     #[test]
     fn a_read_that_fails_under_a_finger_neither_lifts_it_nor_takes_a_tap() {
         let status = screen("status-running");
-        let (down, ..) = Pointer::default().sampled(&status, Some(RIGHT), || None);
+        let (down, ..) = Pointer::default().sampled(&status, Some(RECEIVE), || None);
         assert_eq!(down.unread(&status, || None), (down, None, None));
         let refused = |at| down.unread(&status, || Some(tap(1, at)));
-        assert_eq!(refused(RIGHT), (down, None, Some(answer(1, Status::Busy))));
+        assert_eq!(
+            refused(RECEIVE),
+            (down, None, Some(answer(1, Status::Busy)))
+        );
         assert_eq!(
             down.unread(&password(), || Some(tap(1, LEFT))),
             (down, None, Some(answer(1, Status::Withheld)))
@@ -231,7 +236,7 @@ mod tests {
     fn a_release_whose_read_fails_is_judged_like_any_other() {
         let status = screen("status-running");
         let secret = screen("seed-backup");
-        let (down, ..) = Pointer::default().sampled(&status, None, || Some(tap(1, RIGHT)));
+        let (down, ..) = Pointer::default().sampled(&status, None, || Some(tap(1, RECEIVE)));
         assert_eq!(
             down.unread(&secret, || None),
             (Pointer::default(), None, Some(answer(1, Status::Withheld)))
@@ -262,10 +267,10 @@ mod tests {
     #[test]
     fn a_finger_landing_mid_press_starts_its_own_press() {
         let status = screen("status-running");
-        let press = (&status, None, Some(tap(1, RIGHT)));
+        let press = (&status, None, Some(tap(1, RECEIVE)));
         // On the script's button: no tap until the finger lifts.
         assert_eq!(
-            run(&[press, (&status, Some(RIGHT), None), (&status, None, None)]),
+            run(&[press, (&status, Some(RECEIVE), None), (&status, None, None)]),
             [
                 NOTHING,
                 (None, Some(answer(1, Status::Busy))),
@@ -279,11 +284,11 @@ mod tests {
         );
         // On another button: the finger's is the one tapped.
         assert_eq!(
-            run(&[press, (&status, Some(LEFT), None), (&status, None, None)]),
+            run(&[press, (&status, Some(SEND), None), (&status, None, None)]),
             [
                 NOTHING,
                 (None, Some(answer(1, Status::Busy))),
-                (Some(button(Button::Settings)), None)
+                (Some(button(Button::Send)), None)
             ]
         );
     }
@@ -346,7 +351,10 @@ mod tests {
             NOW,
         );
         assert_eq!(
-            run(&[(&status, None, Some(tap(1, RIGHT))), (&halted, None, None)]),
+            run(&[
+                (&status, None, Some(tap(1, RECEIVE))),
+                (&halted, None, None)
+            ]),
             [NOTHING, (None, Some(answer(1, Status::Withheld)))]
         );
     }
@@ -381,7 +389,7 @@ mod tests {
         );
         assert_eq!(
             run(&[
-                (&status, None, Some(tap(1, RIGHT))),
+                (&status, None, Some(tap(1, RECEIVE))),
                 (&setup, Some(BLANK), None),
             ]),
             [NOTHING, (None, Some(answer(1, Status::Withheld)))]
@@ -393,8 +401,8 @@ mod tests {
         let status = screen("status-running");
         assert_eq!(
             run(&[
-                (&status, Some(RIGHT), None),
-                (&status, Some(RIGHT), Some(tap(1, BLANK))),
+                (&status, Some(RECEIVE), None),
+                (&status, Some(RECEIVE), Some(tap(1, BLANK))),
                 (&status, None, None),
             ]),
             [
@@ -407,7 +415,7 @@ mod tests {
 
     #[test]
     fn two_taps_are_taken_one_after_the_other() {
-        let mut queue = VecDeque::from([tap(1, RIGHT), tap(2, RIGHT)]);
+        let mut queue = VecDeque::from([tap(1, RECEIVE), tap(2, RECEIVE)]);
         let mut model = screen("status-running");
         let mut pointer = Pointer::default();
         let found: Vec<_> = (0..4)
@@ -443,11 +451,11 @@ mod tests {
     fn no_tap_is_taken_on_the_sample_that_lifts_the_finger() {
         let status = screen("status-running");
         let mut pointer = Pointer::default();
-        (pointer, ..) = pointer.sampled(&status, Some(RIGHT), || None);
+        (pointer, ..) = pointer.sampled(&status, Some(RECEIVE), || None);
         let mut taken = false;
         let (_, tapped, reply) = pointer.sampled(&status, None, || {
             taken = true;
-            Some(tap(1, RIGHT))
+            Some(tap(1, RECEIVE))
         });
         assert_eq!(
             (tapped, reply, taken),
@@ -473,7 +481,7 @@ mod tests {
     }
 
     fn point() -> impl Strategy<Value = Point> {
-        prop_oneof![Just(RIGHT), Just(LEFT), Just(BLANK)]
+        prop_oneof![Just(RECEIVE), Just(SEND), Just(LEFT), Just(BLANK)]
     }
 
     /// A screen by its place, often the same as the last sample's.
