@@ -21,6 +21,15 @@ impl Tap {
     }
 }
 
+/// The screen's power as one sample finds it (spec 01, Screen sleep).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PanelState {
+    Asleep,
+    Awake,
+    /// The sample is part of a wake gesture, its lift included, which the screens never see.
+    Swallowing,
+}
+
 /// The panel's one touch: the finger's, or a script's press, which is down for one sample.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Pointer {
@@ -30,8 +39,14 @@ pub struct Pointer {
 }
 
 impl Pointer {
-    /// The pointer after one sample, what that tapped on `model`'s screen, and the answer to a
-    /// script's tap if this sample settles one, to be sent once the sample's redraw is shown.
+    #[must_use]
+    pub const fn pressing(&self) -> bool {
+        self.pressed.is_some()
+    }
+
+    /// The pointer after one sample, what that tapped on `model`'s screen, the answer to a
+    /// script's tap if this sample settles one, to be sent once the sample's redraw is shown, and
+    /// whether the script was active, which wakes the screen and restarts its timeout.
     ///
     /// `finger` is where the finger was read, `None` if lifted. `next` gives the script's next tap
     /// and is called only when one can be taken: not while a script's press is down, nor on the
@@ -41,32 +56,72 @@ impl Pointer {
         self,
         model: &Model,
         finger: Option<Point>,
+        panel: PanelState,
         next: impl FnOnce() -> Option<Tap>,
-    ) -> (Self, Option<Target>, Option<Reply>) {
-        match self.pressed {
-            Some(tap) => self.released(tap, model, finger),
-            None => self.free(model, finger, next),
+    ) -> (Self, Option<Target>, Option<Reply>, bool) {
+        match (panel, self.pressed) {
+            (PanelState::Asleep, None) => {
+                let (reply, woke) = match next() {
+                    None => (None, false),
+                    Some(tap) => match model.act(tap.at) {
+                        Permission::Open => (Some(tap.answered(Status::Done)), true),
+                        Permission::Withheld => (Some(tap.answered(Status::Withheld)), false),
+                    },
+                };
+                (self, None, reply, woke)
+            }
+            (PanelState::Asleep | PanelState::Awake, Some(tap)) => {
+                let (free, tapped, reply) = self.released(tap, model, finger);
+                (free, tapped, reply, true)
+            }
+            (PanelState::Awake, None) => self.free(model, finger, next),
+            (PanelState::Swallowing, _) if finger.is_some() => self.swallowed(model, next),
+            (PanelState::Swallowing, pressed) => {
+                let reply = pressed.map(|tap| Self::refusal(tap, model));
+                (Self::default(), None, reply, false)
+            }
         }
     }
 
     /// As [`Self::sampled`], on a sample whose touch read failed: the finger is taken to be where
-    /// it was last read. While that is on the panel a script's tap is refused, never waited with.
+    /// it was last read, which `Swallowing` says is on the panel. While it is there a script's tap
+    /// is refused, never waited with.
     #[must_use]
     pub fn unread(
         self,
         model: &Model,
+        panel: PanelState,
         next: impl FnOnce() -> Option<Tap>,
-    ) -> (Self, Option<Target>, Option<Reply>) {
-        if self.pressed.is_some() || self.touch == Touch::Up {
-            return self.sampled(model, None, next);
+    ) -> (Self, Option<Target>, Option<Reply>, bool) {
+        if panel == PanelState::Swallowing {
+            return self.swallowed(model, next);
         }
-        let reply = next().map(|tap| {
-            tap.answered(match model.act(tap.at) {
-                Permission::Open => Status::Busy,
-                Permission::Withheld => Status::Withheld,
-            })
-        });
-        (self, None, reply)
+        if self.pressed.is_some() || self.touch == Touch::Up {
+            return self.sampled(model, None, panel, next);
+        }
+        let reply = next().map(|tap| Self::refusal(tap, model));
+        (self, None, reply, false)
+    }
+
+    /// Why a tap is refused while a finger is on the panel.
+    fn refusal(tap: Tap, model: &Model) -> Reply {
+        tap.answered(match model.act(tap.at) {
+            Permission::Open => Status::Busy,
+            Permission::Withheld => Status::Withheld,
+        })
+    }
+
+    /// A finger of a wake gesture is on the panel: it wins over a press, and no screen sees it.
+    fn swallowed(
+        self,
+        model: &Model,
+        next: impl FnOnce() -> Option<Tap>,
+    ) -> (Self, Option<Target>, Option<Reply>, bool) {
+        let reply = self
+            .pressed
+            .or_else(next)
+            .map(|tap| Self::refusal(tap, model));
+        (Self::default(), None, reply, false)
     }
 
     fn free(
@@ -74,7 +129,7 @@ impl Pointer {
         model: &Model,
         finger: Option<Point>,
         next: impl FnOnce() -> Option<Tap>,
-    ) -> (Self, Option<Target>, Option<Reply>) {
+    ) -> (Self, Option<Target>, Option<Reply>, bool) {
         let lifting = finger.is_none() && self.touch != Touch::Up;
         let (touch, tapped) = self.touch.sampled(model, finger);
         let as_read = Self {
@@ -82,16 +137,20 @@ impl Pointer {
             pressed: None,
         };
         let Some(tap) = (if lifting { None } else { next() }) else {
-            return (as_read, tapped, None);
+            return (as_read, tapped, None, false);
         };
         match (model.act(tap.at), finger) {
             (Permission::Open, None) => {
                 let (touch, tapped) = touch.sampled(model, Some(tap.at));
                 let pressed = Some(tap);
-                (Self { touch, pressed }, tapped, None)
+                (Self { touch, pressed }, tapped, None, true)
             }
-            (Permission::Open, Some(_)) => (as_read, tapped, Some(tap.answered(Status::Busy))),
-            (Permission::Withheld, _) => (as_read, tapped, Some(tap.answered(Status::Withheld))),
+            (Permission::Open, Some(_)) => {
+                (as_read, tapped, Some(tap.answered(Status::Busy)), false)
+            }
+            (Permission::Withheld, _) => {
+                (as_read, tapped, Some(tap.answered(Status::Withheld)), false)
+            }
         }
     }
 
@@ -175,7 +234,8 @@ mod tests {
         reads
             .iter()
             .scan(Pointer::default(), |pointer, &(model, finger, next)| {
-                let (after, tapped, reply) = pointer.sampled(model, finger, || next);
+                let (after, tapped, reply, _) =
+                    pointer.sampled(model, finger, PanelState::Awake, || next);
                 *pointer = after;
                 Some((tapped, reply))
             })
@@ -204,9 +264,11 @@ mod tests {
     #[test]
     fn a_tap_goes_on_while_reads_fail_with_no_finger_last_read() {
         let status = screen("status-running");
-        let (down, tapped, reply) = Pointer::default().unread(&status, || Some(tap(1, RECEIVE)));
+        let (down, tapped, reply, _) =
+            Pointer::default().unread(&status, PanelState::Awake, || Some(tap(1, RECEIVE)));
         assert_eq!((tapped, reply), NOTHING);
-        let (up, tapped, reply) = down.unread(&status, || panic!("a press is down"));
+        let (up, tapped, reply, _) =
+            down.unread(&status, PanelState::Awake, || panic!("a press is down"));
         assert_eq!(
             (tapped, reply),
             (Some(button(Button::Receive)), Some(answer(1, Status::Done)))
@@ -217,18 +279,19 @@ mod tests {
     #[test]
     fn a_read_that_fails_under_a_finger_neither_lifts_it_nor_takes_a_tap() {
         let status = screen("status-running");
-        let (down, ..) = Pointer::default().sampled(&status, Some(RECEIVE), || None);
-        assert_eq!(down.unread(&status, || None), (down, None, None));
-        let refused = |at| down.unread(&status, || Some(tap(1, at)));
+        let (down, ..) =
+            Pointer::default().sampled(&status, Some(RECEIVE), PanelState::Awake, || None);
+        let unread = |model, next| down.unread(model, PanelState::Awake, || next);
+        assert_eq!(unread(&status, None), (down, None, None, false));
         assert_eq!(
-            refused(RECEIVE),
-            (down, None, Some(answer(1, Status::Busy)))
+            unread(&status, Some(tap(1, RECEIVE))),
+            (down, None, Some(answer(1, Status::Busy)), false)
         );
         assert_eq!(
-            down.unread(&password(), || Some(tap(1, LEFT))),
-            (down, None, Some(answer(1, Status::Withheld)))
+            unread(&password(), Some(tap(1, LEFT))),
+            (down, None, Some(answer(1, Status::Withheld)), false)
         );
-        let (_, tapped, _) = down.sampled(&status, None, || None);
+        let (_, tapped, ..) = down.sampled(&status, None, PanelState::Awake, || None);
         assert_eq!(tapped, Some(button(Button::Receive)));
     }
 
@@ -236,10 +299,16 @@ mod tests {
     fn a_release_whose_read_fails_is_judged_like_any_other() {
         let status = screen("status-running");
         let secret = screen("seed-backup");
-        let (down, ..) = Pointer::default().sampled(&status, None, || Some(tap(1, RECEIVE)));
+        let (down, ..) =
+            Pointer::default().sampled(&status, None, PanelState::Awake, || Some(tap(1, RECEIVE)));
         assert_eq!(
-            down.unread(&secret, || None),
-            (Pointer::default(), None, Some(answer(1, Status::Withheld)))
+            down.unread(&secret, PanelState::Awake, || None),
+            (
+                Pointer::default(),
+                None,
+                Some(answer(1, Status::Withheld)),
+                true
+            )
         );
     }
 
@@ -423,7 +492,8 @@ mod tests {
         let mut pointer = Pointer::default();
         let found: Vec<_> = (0..4)
             .map(|_| {
-                let (after, tapped, reply) = pointer.sampled(&model, None, || queue.pop_front());
+                let (after, tapped, reply, _) =
+                    pointer.sampled(&model, None, PanelState::Awake, || queue.pop_front());
                 pointer = after;
                 if let Some(target) = tapped {
                     model = model.clone().tapped(target, NOW).0;
@@ -454,9 +524,9 @@ mod tests {
     fn no_tap_is_taken_on_the_sample_that_lifts_the_finger() {
         let status = screen("status-running");
         let mut pointer = Pointer::default();
-        (pointer, ..) = pointer.sampled(&status, Some(RECEIVE), || None);
+        (pointer, ..) = pointer.sampled(&status, Some(RECEIVE), PanelState::Awake, || None);
         let mut taken = false;
-        let (_, tapped, reply) = pointer.sampled(&status, None, || {
+        let (_, tapped, reply, _) = pointer.sampled(&status, None, PanelState::Awake, || {
             taken = true;
             Some(tap(1, RECEIVE))
         });
@@ -464,6 +534,119 @@ mod tests {
             (tapped, reply, taken),
             (Some(button(Button::Receive)), None, false)
         );
+    }
+
+    const PANELS: [PanelState; 3] = [
+        PanelState::Asleep,
+        PanelState::Awake,
+        PanelState::Swallowing,
+    ];
+
+    #[test]
+    fn a_sample_with_no_tap_and_no_finger_is_no_activity() {
+        let status = screen("status-running");
+        for panel in PANELS {
+            assert_eq!(
+                Pointer::default().sampled(&status, None, panel, || None),
+                (Pointer::default(), None, None, false),
+                "{panel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_tap_on_a_sleeping_screen_wakes_it_and_presses_nothing() {
+        let status = screen("status-running");
+        assert_eq!(
+            Pointer::default().sampled(&status, None, PanelState::Asleep, || {
+                Some(tap(1, RECEIVE))
+            }),
+            (
+                Pointer::default(),
+                None,
+                Some(answer(1, Status::Done)),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn a_withheld_tap_leaves_a_sleeping_screen_asleep() {
+        assert_eq!(
+            Pointer::default()
+                .sampled(&password(), None, PanelState::Asleep, || Some(tap(1, LEFT))),
+            (
+                Pointer::default(),
+                None,
+                Some(answer(1, Status::Withheld)),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn a_tap_under_a_waking_finger_is_refused() {
+        let status = screen("status-running");
+        for (model, at, status) in [
+            (&status, RECEIVE, Status::Busy),
+            (&password(), LEFT, Status::Withheld),
+        ] {
+            let next = || Some(tap(1, at));
+            let refused = (Pointer::default(), None, Some(answer(1, status)), false);
+            assert_eq!(
+                Pointer::default().sampled(model, Some(SEND), PanelState::Swallowing, next),
+                refused
+            );
+            assert_eq!(
+                Pointer::default().unread(model, PanelState::Swallowing, next),
+                refused
+            );
+        }
+    }
+
+    #[test]
+    fn a_waking_finger_taps_nothing_and_takes_no_tap_on_its_lift() {
+        let status = screen("status-running");
+        let swallow =
+            |finger| Pointer::default().sampled(&status, finger, PanelState::Swallowing, || None);
+        let nothing = (Pointer::default(), None, None, false);
+        assert_eq!(swallow(Some(RECEIVE)), nothing);
+        assert_eq!(
+            Pointer::default().sampled(&status, None, PanelState::Swallowing, || {
+                panic!("the lift sample takes no tap")
+            }),
+            nothing
+        );
+    }
+
+    #[test]
+    fn a_waking_finger_cancels_a_press_unreleased() {
+        let status = screen("status-running");
+        let (down, ..) =
+            Pointer::default().sampled(&status, None, PanelState::Awake, || Some(tap(1, RECEIVE)));
+        assert!(down.pressing());
+        assert_eq!(
+            down.sampled(&status, Some(BLANK), PanelState::Swallowing, || {
+                panic!("a press is down")
+            }),
+            (
+                Pointer::default(),
+                None,
+                Some(answer(1, Status::Busy)),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn an_awake_tap_is_activity_and_pressing_from_press_to_release() {
+        let status = screen("status-running");
+        assert!(!Pointer::default().pressing());
+        let (down, _, _, pressed) =
+            Pointer::default().sampled(&status, None, PanelState::Awake, || Some(tap(1, RECEIVE)));
+        assert_eq!((down.pressing(), pressed), (true, true));
+        let (up, _, _, released) = down.sampled(&status, None, PanelState::Awake, || None);
+        assert_eq!((up.pressing(), released), (false, true));
     }
 
     /// Screens open and withheld, with and without something at the sampled points.
@@ -508,7 +691,7 @@ mod tests {
             for (id, (screen, finger, at)) in (0..).zip(reads) {
                 let model = &models[screen];
                 let mut taken = None;
-                let (after, tapped, reply) = pointer.sampled(model, finger, || {
+                let (after, tapped, reply, _) = pointer.sampled(model, finger, PanelState::Awake, || {
                     taken = at.map(|at| tap(id, at));
                     taken
                 });

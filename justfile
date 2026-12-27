@@ -439,6 +439,10 @@ regtest-send env_file port="/dev/ttyACM0" log="target/regtest-board.log":
 regtest-activity env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py activity --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
 
+# Regtest board sleep test: the screen sleeps, a shot leaves it so, a tap wakes it (spec 05)
+regtest-sleep env_file port="/dev/ttyACM0" log="target/regtest-board.log":
+    python3 scripts/regtest-board.py sleep --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
 # Every regtest board test in order: smoke, send, activity, force-close; needs a fresh wallet (spec 05)
 regtest-suite env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py suite --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}

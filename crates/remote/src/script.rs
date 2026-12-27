@@ -3,7 +3,7 @@
 use emlit_ui::{Frame, Model, Permission, Point, ScanText, Target};
 
 use crate::command::Id;
-use crate::press::{Pointer, Tap};
+use crate::press::{PanelState, Pointer, Tap};
 use crate::reply::{Reply, Status};
 
 /// A command as the UI's thread takes it.
@@ -44,6 +44,14 @@ pub enum Act {
     Tapped(Target),
 }
 
+/// What a pass's sample gives the UI's thread.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Sampled {
+    pub act: Option<Act>,
+    /// The script did what wakes the screen and restarts its timeout.
+    pub activity: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unread;
 
@@ -80,14 +88,27 @@ impl Script {
         }
     }
 
+    /// Whether a script's press is down, waiting for its release.
+    #[must_use]
+    pub const fn pressing(&self) -> bool {
+        self.pointer.pressing()
+    }
+
+    /// Whether this pass's end copies a shot.
+    #[must_use]
+    pub const fn shot_pending(&self) -> bool {
+        matches!(self.held, Some(Held::Shot { .. }))
+    }
+
     /// What this pass's sample tapped on `model`'s screen, or the scan it takes. `finger` is where
     /// the finger was read, `None` if lifted.
     pub fn sampled(
         &mut self,
         model: &Model,
         finger: Result<Option<Point>, Unread>,
+        panel: PanelState,
         next: impl FnOnce() -> Option<Ask>,
-    ) -> Option<Act> {
+    ) -> Sampled {
         let held = &mut self.held;
         let mut scanned = None;
         let tap = || match held.is_none().then(next).flatten()? {
@@ -108,15 +129,19 @@ impl Script {
             }
             Ask::Tap(tap) => Some(tap),
         };
-        let (pointer, tapped, reply) = match finger {
-            Err(Unread) => self.pointer.unread(model, tap),
-            Ok(finger) => self.pointer.sampled(model, finger, tap),
+        let (pointer, tapped, reply, activity) = match finger {
+            Err(Unread) => self.pointer.unread(model, panel, tap),
+            Ok(finger) => self.pointer.sampled(model, finger, panel, tap),
         };
         self.pointer = pointer;
         if let Some(reply) = reply {
             self.held = Some(Held::Replied(reply));
         }
-        scanned.or_else(|| tapped.map(Act::Tapped))
+        let activity = activity || scanned.is_some();
+        Sampled {
+            act: scanned.or_else(|| tapped.map(Act::Tapped)),
+            activity,
+        }
     }
 
     /// The answer due at the end of a pass, when the panel shows `sent`, drawn from `shown`.
@@ -186,7 +211,12 @@ mod tests {
     fn a_shot_is_the_frame_last_sent() {
         let status = screen("status-running");
         let mut script = Script::default();
-        assert_eq!(script.sampled(&status, LIFTED, || Some(shot(1))), None);
+        assert_eq!(
+            script
+                .sampled(&status, LIFTED, PanelState::Awake, || Some(shot(1)))
+                .act,
+            None
+        );
         assert_eq!(
             script.passed(&status, &drawn(&status)),
             Some(Answer::Shot {
@@ -201,7 +231,7 @@ mod tests {
     fn a_shot_is_judged_on_the_screen_shown_and_not_on_the_model_sampled() {
         let (open, secret) = (screen("status-running"), screen("seed-backup"));
         let mut script = Script::default();
-        script.sampled(&open, LIFTED, || Some(shot(1)));
+        script.sampled(&open, LIFTED, PanelState::Awake, || Some(shot(1)));
         assert_eq!(
             script.passed(&secret, &drawn(&secret)),
             Some(Answer::NoShot {
@@ -209,7 +239,7 @@ mod tests {
                 frame: Frame::new()
             })
         );
-        script.sampled(&secret, LIFTED, || Some(shot(2)));
+        script.sampled(&secret, LIFTED, PanelState::Awake, || Some(shot(2)));
         assert_eq!(
             script.passed(&open, &drawn(&open)),
             Some(Answer::Shot {
@@ -224,7 +254,7 @@ mod tests {
         let blank = Frame::new();
         for Sample { name, model } in samples() {
             let mut script = Script::default();
-            script.sampled(&model, LIFTED, || Some(shot(1)));
+            script.sampled(&model, LIFTED, PanelState::Awake, || Some(shot(1)));
             let sent = drawn(&model);
             let copied = match script.passed(&model, &sent) {
                 Some(Answer::Shot { frame, .. }) => {
@@ -246,10 +276,17 @@ mod tests {
         let status = screen("status-running");
         let sent = Frame::new();
         let mut script = Script::default();
-        assert_eq!(script.sampled(&status, LIFTED, || Some(tap(1))), None);
+        assert_eq!(
+            script
+                .sampled(&status, LIFTED, PanelState::Awake, || Some(tap(1)))
+                .act,
+            None
+        );
         assert_eq!(script.passed(&status, &sent), None);
         assert_eq!(
-            script.sampled(&status, LIFTED, || None),
+            script
+                .sampled(&status, LIFTED, PanelState::Awake, || None)
+                .act,
             Some(Act::Tapped(Target::from(Button::Receive)))
         );
         assert_eq!(
@@ -262,8 +299,10 @@ mod tests {
     fn no_command_is_taken_while_an_answer_is_due() {
         let status = screen("status-running");
         let mut script = Script::default();
-        script.sampled(&status, LIFTED, || Some(shot(1)));
-        script.sampled(&status, LIFTED, || panic!("a shot is held"));
+        script.sampled(&status, LIFTED, PanelState::Awake, || Some(shot(1)));
+        script.sampled(&status, LIFTED, PanelState::Awake, || {
+            panic!("a shot is held")
+        });
         assert!(matches!(
             script.passed(&status, &drawn(&status)),
             Some(Answer::Shot { id: Id(1), .. })
@@ -275,7 +314,7 @@ mod tests {
         let status = screen("status-running");
         for finger in [Ok(Some(RECEIVE)), Err(Unread)] {
             let mut script = Script::default();
-            script.sampled(&status, finger, || Some(shot(1)));
+            script.sampled(&status, finger, PanelState::Awake, || Some(shot(1)));
             assert!(matches!(
                 script.passed(&status, &drawn(&status)),
                 Some(Answer::Shot { id: Id(1), .. })
@@ -287,10 +326,17 @@ mod tests {
     fn a_read_that_fails_under_a_finger_is_not_its_lift() {
         let status = screen("status-running");
         let mut script = Script::default();
-        script.sampled(&status, Ok(Some(RECEIVE)), || None);
-        assert_eq!(script.sampled(&status, Err(Unread), || None), None);
+        script.sampled(&status, Ok(Some(RECEIVE)), PanelState::Awake, || None);
         assert_eq!(
-            script.sampled(&status, LIFTED, || None),
+            script
+                .sampled(&status, Err(Unread), PanelState::Awake, || None)
+                .act,
+            None
+        );
+        assert_eq!(
+            script
+                .sampled(&status, LIFTED, PanelState::Awake, || None)
+                .act,
             Some(Act::Tapped(Target::from(Button::Receive)))
         );
     }
@@ -311,7 +357,9 @@ mod tests {
         let mut taken = Vec::new();
         for Sample { name, model } in samples() {
             let mut script = Script::default();
-            let act = script.sampled(&model, LIFTED, || Some(scan(1)));
+            let act = script
+                .sampled(&model, LIFTED, PanelState::Awake, || Some(scan(1)))
+                .act;
             let status = if act.is_some() {
                 assert_eq!(act, Some(Act::Scanned(text())), "{name}");
                 taken.push(name);
@@ -349,5 +397,82 @@ mod tests {
             Script::unshown(tap(2)),
             Answer::Reply(reply(2, Status::NoFrame))
         );
+    }
+
+    const PANELS: [PanelState; 3] = [
+        PanelState::Asleep,
+        PanelState::Awake,
+        PanelState::Swallowing,
+    ];
+
+    /// The finger a panel state is sampled with: a wake gesture's is down.
+    const fn finger(panel: PanelState) -> Result<Option<Point>, Unread> {
+        match panel {
+            PanelState::Asleep | PanelState::Awake => LIFTED,
+            PanelState::Swallowing => Ok(Some(RECEIVE)),
+        }
+    }
+
+    #[test]
+    fn a_shot_is_queued_on_any_panel_and_wakes_none() {
+        let status = screen("status-running");
+        for panel in PANELS {
+            let mut script = Script::default();
+            assert!(!script.shot_pending());
+            assert_eq!(
+                script.sampled(&status, finger(panel), panel, || Some(shot(1))),
+                Sampled {
+                    act: None,
+                    activity: false
+                },
+                "{panel:?}"
+            );
+            assert!(script.shot_pending(), "{panel:?}");
+            assert!(matches!(
+                script.passed(&status, &drawn(&status)),
+                Some(Answer::Shot { id: Id(1), .. })
+            ));
+            assert!(!script.shot_pending());
+        }
+    }
+
+    #[test]
+    fn a_scan_the_screen_takes_is_activity() {
+        for (name, activity) in [("pay-camera", true), ("status-running", false)] {
+            let model = screen(name);
+            for panel in PANELS {
+                let sampled =
+                    Script::default().sampled(&model, finger(panel), panel, || Some(scan(1)));
+                assert_eq!(sampled.activity, activity, "{name} {panel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tap_on_a_sleeping_screen_is_activity_answered_at_the_end_of_its_pass() {
+        let status = screen("status-running");
+        let mut script = Script::default();
+        assert_eq!(
+            script.sampled(&status, LIFTED, PanelState::Asleep, || Some(tap(1))),
+            Sampled {
+                act: None,
+                activity: true
+            }
+        );
+        assert!(!script.pressing());
+        assert_eq!(
+            script.passed(&status, &Frame::new()),
+            Some(Answer::Reply(reply(1, Status::Done)))
+        );
+    }
+
+    #[test]
+    fn a_script_is_pressing_between_a_taps_press_and_release() {
+        let status = screen("status-running");
+        let mut script = Script::default();
+        script.sampled(&status, LIFTED, PanelState::Awake, || Some(tap(1)));
+        assert!(script.pressing());
+        script.sampled(&status, LIFTED, PanelState::Awake, || None);
+        assert!(!script.pressing());
     }
 }

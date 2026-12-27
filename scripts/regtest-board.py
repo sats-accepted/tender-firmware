@@ -31,6 +31,8 @@ ACTIVITY_ROWS = 5
 # The smoke test's receive and splice-in, and the send test's sends.
 MIN_ACTIVITY_ENTRIES = 3
 SHOTS = 5
+# Past the 60 s of inactivity after which the screen sleeps (spec 01).
+SLEEP_S = 75
 
 EXPECTED_CLOSE_DELAY = 1440
 JIT_INVOICE_SATS = 2000
@@ -47,6 +49,8 @@ MIN_SEND_SPENDABLE_MSAT = 1_000_000
 GUARD_S = 2.0
 GARBAGE_QR = "not-a-payment-request"
 
+# The header bar, blank on every screen: a tap there only wakes a sleeping one.
+WAKE = (160, 20)
 # The centre of each button and key on the 320x480 panel.
 RECEIVE = (83, 444)
 ADDRESS = (160, 444)
@@ -822,6 +826,9 @@ def parse_args(argv):
         "activity", parents=[shared], help="the activity screens, after smoke and send"
     )
     sub.add_parser(
+        "sleep", parents=[shared], help="the screen sleeps, and a tap wakes it"
+    )
+    sub.add_parser(
         "suite", parents=[shared], help="smoke, send, activity, then force-close"
     )
     args = parser.parse_args(words)
@@ -1155,6 +1162,7 @@ def _wait_payer_succeeded(clients, payment_id):
 
 def run_smoke(session, clients):
     initial, cursor = session.home()
+    session.board.tap(WAKE)
     if not initial.lsp_connected:
         raise CaseFailed(f"initial status is not connected: {initial}")
     session.board.shoot_until_no_code("smoke-status-initial")
@@ -1184,6 +1192,7 @@ def run_smoke(session, clients):
     received_msat, withheld_msat = parse_paid_line(paid_line)
     check_jit_receive(received_msat, withheld_msat, JIT_INVOICE_SATS * 1000, JIT_FEE_MSAT)
     session.board.shoot_until_no_code("smoke-received")
+    session.board.tap(WAKE)
     session.board.tap(BACK)
     expected_post_jit = initial.spendable_msat + received_msat
     post_jit, cursor = session.wait_status(
@@ -1191,6 +1200,7 @@ def run_smoke(session, clients):
         lambda snap: snap.spendable_msat == expected_post_jit,
         f"spendable {expected_post_jit} msat after JIT receive",
     )
+    session.board.tap(WAKE)
 
     clients.mine(1)
     session.board.tap(RECEIVE)
@@ -1396,6 +1406,7 @@ def run_send(session, clients, sleep=time.sleep):
             "fund the board first, as `just regtest-smoke` does"
         )
 
+    board.tap(WAKE)
     board.tap(SEND)
     _expect_parse_refusal(board, GARBAGE_QR, "Malformed")
     board.tap(RIGHT)
@@ -1410,6 +1421,7 @@ def run_send(session, clients, sleep=time.sleep):
     fixed_fee, spendable, cursor = _paid(
         session, clients, cursor, initial.spendable_msat, fixed, fixed_msat, outcome
     )
+    board.tap(WAKE)
     board.tap(BACK)
 
     board.tap(SEND)
@@ -1427,6 +1439,7 @@ def run_send(session, clients, sleep=time.sleep):
     open_fee, spendable, cursor = _paid(
         session, clients, cursor, spendable, amountless, open_msat, outcome
     )
+    board.tap(WAKE)
     board.tap(BACK)
 
     over_sats = spendable // 1000 + 1000
@@ -1463,6 +1476,7 @@ def run_activity(session, clients, sleep=time.sleep):
     board = session.board
     session.home()
 
+    board.tap(WAKE)
     board.tap(MENU)
     menu = _shot_png(board, "menu")
     since = board.tap(ACTIVITY)
@@ -1495,6 +1509,29 @@ def run_activity(session, clients, sleep=time.sleep):
     print(f"PASS activity: entries={entries} shots={board.shots}", flush=True)
 
 
+def run_sleep(session):
+    board = session.board
+    session.home()
+    since = board.tap(WAKE)
+    asleep = board.find(SLEEP_S, since, "screen asleep")
+    if asleep is None:
+        raise CaseFailed(f"the screen did not sleep in {SLEEP_S} s")
+    dark = _shot_png(board, "sleep-asleep")
+    if board.find(0, asleep[1], "screen awake") is not None:
+        raise CaseFailed("a shot woke the screen")
+
+    since = board.tap(RECEIVE)
+    board.wait(LOGGED_S, since, "screen awake")
+    woken = _shot_png(board, "sleep-woken")
+    if woken != dark:
+        raise CaseFailed("the tap that woke the screen was not swallowed")
+    board.tap(RECEIVE)
+    if _shot_png(board, "sleep-amount") == woken:
+        raise CaseFailed("the second tap opened no amount screen")
+    session.unasked_reset()
+    print(f"PASS sleep: shots={board.shots}", flush=True)
+
+
 def run_suite(session, clients, sleep=time.sleep):
     stages = (
         ("smoke", lambda: run_smoke(session, clients)),
@@ -1522,6 +1559,7 @@ def main(argv):
             "activity": run_activity,
             "force-close": run_force_close,
             "send": run_send,
+            "sleep": lambda session, _clients: run_sleep(session),
             "smoke": run_smoke,
             "suite": run_suite,
         }

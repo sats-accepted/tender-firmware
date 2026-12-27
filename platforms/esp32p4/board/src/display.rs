@@ -48,10 +48,16 @@ pub enum Error {
     Reset(#[source] EspError),
     #[error("sending a frame to the panel: {0:?}")]
     Send(PanelError),
+    #[error("putting the panel to sleep: {0:?}")]
+    Sleep(PanelError),
     #[error("starting SPI2 for the panel")]
     Spi(#[source] EspError),
+    #[error("turning the backlight off")]
+    TurnOff(#[source] EspError),
     #[error("turning the backlight on")]
     TurnOn(#[source] EspError),
+    #[error("waking the panel: {0:?}")]
+    Wake(PanelError),
 }
 
 /// Dark until its first frame is sent.
@@ -114,6 +120,28 @@ impl Panel {
         if !self.lit {
             self.backlight.set_high().map_err(Error::TurnOn)?;
             self.lit = true;
+        }
+        Ok(())
+    }
+
+    /// Turns the backlight off, then puts the panel to sleep.
+    pub fn sleep(&mut self) -> Result<(), Error> {
+        if !self.display.is_sleeping() {
+            self.backlight.set_low().map_err(Error::TurnOff)?;
+            self.lit = false;
+            self.display
+                .sleep(&mut Delay::new_default())
+                .map_err(Error::Sleep)?;
+        }
+        Ok(())
+    }
+
+    /// Wakes the panel, still dark: the next [`Self::show`], which must be whole, lights it.
+    pub fn wake(&mut self) -> Result<(), Error> {
+        if self.display.is_sleeping() {
+            self.display
+                .wake(&mut Delay::new_default())
+                .map_err(Error::Wake)?;
         }
         Ok(())
     }

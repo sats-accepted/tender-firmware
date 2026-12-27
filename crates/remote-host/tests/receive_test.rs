@@ -18,7 +18,9 @@ use bech32::{Bech32, Fe32, Hrp};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Drawable, Primitive, RgbColor, Size};
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use emlit_remote::{Answer, Ask, Command, Id, Pointer, Reader, Reply, Script, Status, Tap, Verb};
+use emlit_remote::{
+    Answer, Ask, Command, Id, PanelState, Pointer, Reader, Reply, Script, Status, Tap, Verb,
+};
 use emlit_ui::{
     Answer as Node, Button, Frame, Invoice, InvoiceText, Model, Msat, Network, Paid, PaymentHash,
     Pending, Point, Readings, Report, Request, Sats, Target, Ticket, Time, Typed, draw, dump,
@@ -275,7 +277,7 @@ impl Board<'_> {
             id,
             frame: Frame::new(),
         };
-        script.sampled(&self.model, Ok(None), || Some(ask));
+        script.sampled(&self.model, Ok(None), PanelState::Awake, || Some(ask));
         match script.passed(&self.model, &shown) {
             Some(Answer::Shot { id, frame }) => {
                 let name = format!("shot-{}", id.0);
@@ -296,8 +298,9 @@ impl Board<'_> {
     }
 
     fn tap(&mut self, tap: Tap) -> Fallible {
-        let (down, ..) = Pointer::default().sampled(&self.model, None, || Some(tap));
-        let (_, tapped, reply) = down.sampled(&self.model, None, || None);
+        let (down, ..) =
+            Pointer::default().sampled(&self.model, None, PanelState::Awake, || Some(tap));
+        let (_, tapped, reply, _) = down.sampled(&self.model, None, PanelState::Awake, || None);
         self.reply(reply.ok_or("a tap unanswered")?)?;
         let Some(target) = tapped else {
             return Ok(());

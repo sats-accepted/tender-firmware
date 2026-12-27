@@ -335,6 +335,11 @@ and espflash locks that already (Evidence).
   the activity screen from the menu, needs a first page of at least 3 entries,
   and checks by shot that the time toggle changes the list, that the first row
   opens a detail, and that Back returns to the menu.
+- `sleep` (`just regtest-sleep`) waits for the status screen to sleep, checks
+  that a shot does not wake it, and that the tap that wakes it opens nothing
+  while the next one does.
+- The scripts tap the header bar, which is blank on every screen, after a wait
+  that can outlast the screen's timeout, so the next tap is not swallowed.
 - `suite` (`just regtest-suite`) runs `smoke`, `send`, `activity` and
   `force-close` in that order and stops at the first that fails, naming it.
 - Every shot is kept as a PNG in `--shots-dir` (`target/regtest-board`).

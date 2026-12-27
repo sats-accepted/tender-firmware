@@ -702,15 +702,16 @@ class TestRunSend(unittest.TestCase):
             if not step.startswith("shot ")
         )
         send, left, right, back = "237,444", "83,444", "237,444", "160,444"
+        wake = "160,20"
         self.assertEqual(
             taps,
             " ".join(
                 [
                     "reset",
-                    send, "scan", right, "scan", left,
-                    send, "scan", right, back,
+                    wake, send, "scan", right, "scan", left,
+                    send, "scan", right, wake, back,
                     send, "scan", left,
-                    send, "scan", "261,216 160,384 160,384", right, right, back,
+                    send, "scan", "261,216 160,384 160,384", right, right, wake, back,
                     send, "scan", left,
                     "reset",
                 ]
@@ -883,6 +884,7 @@ class TestRunActivity(unittest.TestCase):
                 self.assertEqual(
                     board.taps,
                     [
+                        MOD.WAKE,
                         MOD.MENU,
                         MOD.ACTIVITY,
                         MOD.ACTIVITY_TOGGLE,
@@ -917,6 +919,101 @@ class TestRunActivity(unittest.TestCase):
             with self.subTest(pattern=pattern):
                 with self.assertRaisesRegex(MOD.CaseFailed, pattern):
                     self.run_activity(**options)
+
+
+class FakeSleepBoard:
+    """A board whose screen has slept by the time the script waits for it."""
+
+    def __init__(
+        self, shots, sleeps=True, shot_wakes=False, swallows=True, second_tap=True
+    ):
+        self.shots = shots
+        self.sleeps = sleeps
+        self.shot_wakes = shot_wakes
+        self.swallows = swallows
+        self.second_tap = second_tap
+        self.asleep = False
+        self.screen = "status"
+        self.lines = []
+        self.taps = []
+
+    def done(self, line):
+        at = len(self.lines)
+        if line == "reset":
+            self.lines.append("rst:0x1 (POWERON)")
+            self.lines.append(
+                f"node {'03' + 'ab' * 32}: running true, lsp_connected true, graph, "
+                "spendable 1 msat pending 0 msat held 0 sat uncounted false, "
+                "balance synced at Some(1)"
+            )
+        return MOD.Report(True, at, "")
+
+    def wake(self):
+        self.asleep = False
+        self.lines.append("screen awake")
+
+    def tap(self, point):
+        at = len(self.lines)
+        self.taps.append(point)
+        if self.asleep:
+            self.wake()
+            if self.swallows:
+                return at
+        if point == MOD.RECEIVE and self.second_tap:
+            self.screen = "amount"
+        return at
+
+    def shot(self, name):
+        if self.asleep and self.shot_wakes:
+            self.wake()
+        with open(f"{self.shots}/{name}.png", "wb") as handle:
+            handle.write(self.screen.encode())
+        return MOD.Codes((), "")
+
+    def find(self, _seconds, since, needle):
+        if needle == "screen asleep" and self.sleeps:
+            self.asleep = True
+            self.lines.append(needle)
+        for index in range(0 if since == "-" else since, len(self.lines)):
+            if needle in self.lines[index]:
+                return self.lines[index], index + 1
+        return None
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise MOD.CaseFailed(f"no line holding {needle!r}")
+        return found[0]
+
+
+class TestRunSleep(unittest.TestCase):
+    def run_sleep(self, **options):
+        with tempfile.TemporaryDirectory() as shots:
+            board = FakeSleepBoard(shots, **options)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                MOD.run_sleep(MOD.BoardSession(board))
+        return board, out.getvalue()
+
+    def test_a_swallowed_wake_tap_and_a_live_second_tap_pass(self):
+        board, out = self.run_sleep()
+        self.assertEqual(board.taps, [MOD.WAKE, MOD.RECEIVE, MOD.RECEIVE])
+        self.assertEqual(board.screen, "amount")
+        self.assertIn("PASS sleep: ", out)
+
+    def test_each_broken_step_fails(self):
+        for options, pattern in (
+            ({"sleeps": False}, "did not sleep"),
+            ({"shot_wakes": True}, "a shot woke the screen"),
+            ({"swallows": False}, "was not swallowed"),
+            ({"second_tap": False}, "opened no amount screen"),
+        ):
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(MOD.CaseFailed, pattern):
+                    self.run_sleep(**options)
+
+    def test_parse_args_takes_sleep(self):
+        self.assertEqual(MOD.parse_args(["sleep", "--env-file", "e"]).command, "sleep")
 
 
 class TestRunSuite(unittest.TestCase):

@@ -43,6 +43,8 @@ BALANCE_S = 260
 SHOTS = 5
 BODY_MAX = 64 * 1024
 
+# The header bar, blank on every screen: a tap there only wakes a sleeping one.
+WAKE = (160, 20)
 # The centre of each button and key on the 320x480 panel.
 RECEIVE = (83, 444)
 ADDRESS = (160, 444)
@@ -415,6 +417,7 @@ class Run:
             raise CaseFailed(f"no {ROM_RESET!r} line after the reset")
         self.booted = rom[1]
         line = self.board.wait(CONNECTED_S, self.booted, ", lsp_connected true, ")
+        self.board.tap(WAKE)
         return spendable_in(line)
 
     def unasked_reset(self):
@@ -429,6 +432,7 @@ class Run:
 
     def address(self):
         self.board.shot("status")
+        self.board.tap(WAKE)
         self.board.tap(RECEIVE)
         since = self.board.tap(ADDRESS)
         line = self.board.wait(ADDRESS_S, since, "new on-chain address ")
@@ -548,6 +552,7 @@ class Run:
 
     def invoice_for_case(self, sats, name, fee):
         """An invoice shown with an LSP fee or without, as `fee` says; else nothing is paid."""
+        self.board.tap(WAKE)
         shown = self.invoice(sats, name)
         if (shown.fee_msat > 0) != fee:
             expected = "a fee" if fee else "no fee"
@@ -567,6 +572,7 @@ class Run:
         shown = self.invoice_for_case(sats, name, fee)
         report = self.followed(shown)
         self.board.shoot_until_no_code(f"{name}-received")
+        self.board.tap(WAKE)
         self.board.tap(BACK)
         return report
 

@@ -11,6 +11,9 @@ const RECEIVE_TEST: &str = include_str!("../../../scripts/receive-test.py");
 /// A script's name for a point, a sample screen it taps there, and what that must land on.
 type Aim = (&'static str, &'static str, Target);
 
+/// Each script's point that wakes a sleeping screen, which must do nothing on a lit one.
+const WAKE: &str = "WAKE";
+
 const SHARED: [Aim; 6] = [
     ("ADDRESS", "amount-empty", Target::Button(Button::Address)),
     ("BACK", "invoice-jit", Target::Button(Button::Back)),
@@ -78,7 +81,16 @@ fn the_regtest_scripts_points_land_on_their_targets() -> Result<(), Box<dyn Erro
 /// Every point `script` defines has an aim and hits it, and each digit's key is that digit on
 /// each of the `keypads`.
 fn checked(script: &str, aims: &[Aim], keypads: &[&str]) -> Result<(), Box<dyn Error>> {
-    let points = points(script)?;
+    let mut points = points(script)?;
+    let wake = points.remove(WAKE).ok_or(WAKE)?;
+    for sample in samples() {
+        assert_eq!(
+            landed(sample.name, wake)?,
+            None,
+            "{WAKE} on {}",
+            sample.name
+        );
+    }
     let mut named: Vec<_> = aims.iter().map(|&(name, ..)| name).collect();
     named.sort_unstable();
     named.dedup();

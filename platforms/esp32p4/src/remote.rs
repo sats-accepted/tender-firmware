@@ -6,8 +6,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
 use emlit_board::touch::Controller;
-use emlit_remote::{Act, Answer, Ask, Id, Inbox, Order, Reply, Script, Status, Unread};
-use emlit_ui::{Frame, Model, Point, Request, Time, chain, dump};
+use emlit_remote::{Act, Answer, Ask, Id, Inbox, Order, PanelState, Reply, Script, Status, Unread};
+use emlit_ui::{Frame, Model, Point, PowerTransition, Request, ScreenPower, Time, chain, dump};
 use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::EspError;
 
@@ -42,7 +42,11 @@ pub(crate) struct Hands<'a> {
     controller: Option<Controller>,
     desk: Option<&'a Desk>,
     failed: bool,
+    /// The last read succeeded, so touch can wake a sleeping screen.
+    healthy: bool,
     script: Script,
+    /// The finger last read is on the panel as part of a wake gesture.
+    waking: bool,
 }
 
 impl Desk {
@@ -63,8 +67,19 @@ impl<'a> Hands<'a> {
             controller,
             desk,
             failed: false,
+            healthy: true,
             script: Script::default(),
+            waking: false,
         }
+    }
+
+    /// Whether a sleeping screen could be woken by touch and no press would be split.
+    pub(crate) const fn can_sleep(&self) -> bool {
+        self.controller.is_some() && self.healthy && !self.script.pressing()
+    }
+
+    pub(crate) const fn shot_pending(&self) -> bool {
+        self.script.shot_pending()
     }
 
     /// The end of a pass, when the panel shows `sent`, drawn from `shown`.
@@ -76,18 +91,47 @@ impl<'a> Hands<'a> {
         }
     }
 
-    /// `model` after what this pass's sample tapped or scanned on its screen, and the request it
-    /// makes.
+    /// `model` after what this pass's sample tapped or scanned on its screen, the request it makes,
+    /// and what the sample did to the screen.
     // Kept out of the UI's loop so a `Model` does not add to its frame (`just frames`).
     #[inline(never)]
-    pub(crate) fn read(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
+    pub(crate) fn read(
+        &mut self,
+        model: Model,
+        power: &mut ScreenPower,
+        now: Time,
+        at: Duration,
+    ) -> (Model, Option<Request>, PowerTransition) {
         let finger = self.finger();
+        self.healthy = finger.is_ok();
+        let (swallowed, touched) = match finger {
+            Err(Unread) => (self.waking, PowerTransition::Unchanged),
+            Ok(sample) => {
+                let step = power.touch_input(sample, at);
+                self.waking = step.swallowed && sample.is_some();
+                (step.swallowed, step.transition)
+            }
+        };
+        let panel = if swallowed {
+            PanelState::Swallowing
+        } else if power.is_asleep() {
+            PanelState::Asleep
+        } else {
+            PanelState::Awake
+        };
         let ask = || self.desk.and_then(Desk::ask);
-        match self.script.sampled(&model, finger, ask) {
+        let sampled = self.script.sampled(&model, finger, panel, ask);
+        let transition = if sampled.activity {
+            touched.then(power.note_activity(at))
+        } else {
+            touched
+        };
+        let (model, request) = match sampled.act {
             None => (model, None),
             Some(Act::Scanned(text)) => model.scanned(text, now),
             Some(Act::Tapped(target)) => model.tapped(target, now),
-        }
+        };
+        (model, request, transition)
     }
 
     /// A pass before the first report, with nothing shown.

@@ -11,8 +11,8 @@ use emlit_board::i2c::Bus;
 use emlit_board::touch::Controller;
 use emlit_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, ROOM, Region, Report,
-    Request, Screen, Time, Unsent, draw, draw_roi_guide,
+    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, PowerTransition, ROOM,
+    Region, Report, Request, Screen, ScreenPower, Time, Unsent, draw, draw_roi_guide,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
@@ -25,6 +25,8 @@ use crate::remote::{Desk, Hands};
 pub const STACK: usize = 16 * 1024;
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
+/// As [`POLL`], while the screen sleeps.
+const SLEEP_POLL: Duration = Duration::from_millis(50);
 /// Caps viewfinder panel blits at 4 fps to avoid interfering with C6 Wi-Fi (spec 06, Behavior).
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -190,14 +192,23 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
 struct Finger {
     controller: Controller,
     failed: bool,
+    /// The last read succeeded, so touch can wake a sleeping screen.
+    healthy: bool,
     touch: Touch,
 }
 
 #[cfg(not(feature = "remote"))]
 impl Finger {
-    fn read(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
+    fn read(
+        &mut self,
+        model: Model,
+        power: &mut ScreenPower,
+        now: Time,
+        at: Duration,
+    ) -> (Model, Option<Request>, PowerTransition) {
         match self.controller.finger() {
             Err(error) => {
+                self.healthy = false;
                 if !self.failed {
                     log::warn!(
                         "skipping touch reads that fail, the first: {}",
@@ -205,15 +216,18 @@ impl Finger {
                     );
                     self.failed = true;
                 }
-                (model, None)
+                (model, None, PowerTransition::Unchanged)
             }
             Ok(sample) => {
-                let (touch, tapped) = self.touch.sampled(&model, sample);
+                self.healthy = true;
+                let step = power.touch_input(sample, at);
+                let (touch, tapped) = self.touch.sampled(&model, step.point);
                 self.touch = touch;
-                match tapped {
+                let (model, request) = match tapped {
                     None => (model, None),
                     Some(target) => model.tapped(target, now),
-                }
+                };
+                (model, request, step.transition)
             }
         }
     }
@@ -274,20 +288,38 @@ fn apply_answers(ui: &Ui, model: &mut Option<Model>, now: Time) {
 
 #[cfg(not(feature = "remote"))]
 #[inline(never)]
-fn step_finger(ui: &Ui, finger: &mut Finger, model: &mut Option<Model>, now: Time) {
-    if let Some(current) = model.take() {
-        let (next, request) = finger.read(current, now);
-        *model = Some(send_request(ui, next, request, now));
-    }
+fn step_finger(
+    ui: &Ui,
+    finger: &mut Finger,
+    model: &mut Option<Model>,
+    power: &mut ScreenPower,
+    now: Time,
+    at: Duration,
+) -> PowerTransition {
+    let Some(current) = model.take() else {
+        return PowerTransition::Unchanged;
+    };
+    let (next, request, transition) = finger.read(current, power, now, at);
+    *model = Some(send_request(ui, next, request, now));
+    transition
 }
 
 #[cfg(feature = "remote")]
 #[inline(never)]
-fn step_hands(ui: &Ui, hands: &mut Hands<'_>, model: &mut Option<Model>, now: Time) {
-    if let Some(current) = model.take() {
-        let (next, request) = hands.read(current, now);
-        *model = Some(send_request(ui, next, request, now));
-    }
+fn step_hands(
+    ui: &Ui,
+    hands: &mut Hands<'_>,
+    model: &mut Option<Model>,
+    power: &mut ScreenPower,
+    now: Time,
+    at: Duration,
+) -> PowerTransition {
+    let Some(current) = model.take() else {
+        return PowerTransition::Unchanged;
+    };
+    let (next, request, transition) = hands.read(current, power, now, at);
+    *model = Some(send_request(ui, next, request, now));
+    transition
 }
 
 #[inline(never)]
@@ -394,6 +426,43 @@ fn take_report(ui: &Ui, network: Network, model: Option<Model>, now: Time) -> Op
     }
 }
 
+// Kept out of `run_observed`, as `take_report` is (`just frames`).
+#[inline(never)]
+fn apply_power(
+    transition: PowerTransition,
+    panel: &mut Panel,
+    frames: &mut Frames,
+    shown: &mut Option<Model>,
+) -> Result<(), display::Error> {
+    match transition {
+        PowerTransition::Slept => {
+            panel.sleep()?;
+            log::info!("screen asleep");
+        }
+        PowerTransition::Unchanged => {}
+        PowerTransition::Woke => {
+            panel.wake()?;
+            frames.invalidate();
+            *shown = None;
+            log::info!("screen awake");
+        }
+    }
+    Ok(())
+}
+
+/// The end of a pass on a sleeping screen: nothing goes to the panel, and a shot is drawn from
+/// the current model (spec 05, Order).
+#[cfg(feature = "remote")]
+#[inline(never)]
+fn pass_asleep(hands: &mut Hands<'_>, current: &Model, frames: &mut Frames) {
+    if hands.shot_pending() {
+        draw(current, frames.drawn());
+        hands.passed(current, frames.drawn());
+    } else {
+        hands.passed(current, frames.sent());
+    }
+}
+
 /// Nothing shows before the first report. Calls `first_shown` once, after the first frame, and
 /// `on_redraw` after each redraw.
 pub fn run_observed(
@@ -409,6 +478,7 @@ pub fn run_observed(
     let mut finger = controller.map(|controller| Finger {
         controller,
         failed: false,
+        healthy: true,
         touch: Touch::Up,
     });
     #[cfg(feature = "remote")]
@@ -419,8 +489,10 @@ pub fn run_observed(
     let mut frames = Frames::default();
     let mut model: Option<Model> = None;
     let mut shown: Option<Model> = None;
+    let started = Instant::now();
+    let mut power = ScreenPower::new(Duration::ZERO);
     loop {
-        std::thread::sleep(POLL);
+        std::thread::sleep(if power.is_asleep() { SLEEP_POLL } else { POLL });
         let now = now();
         model = take_report(ui, network, model.take(), now);
         if model.is_none() {
@@ -429,12 +501,15 @@ pub fn run_observed(
             continue;
         }
         apply_answers(ui, &mut model, now);
+        let at = started.elapsed();
         #[cfg(not(feature = "remote"))]
-        if let Some(finger) = &mut finger {
-            step_finger(ui, finger, &mut model, now);
-        }
+        let input = finger
+            .as_mut()
+            .map_or(PowerTransition::Unchanged, |finger| {
+                step_finger(ui, finger, &mut model, &mut power, now, at)
+            });
         #[cfg(feature = "remote")]
-        step_hands(ui, &mut hands, &mut model, now);
+        let input = step_hands(ui, &mut hands, &mut model, &mut power, now, at);
         if let Some(current) = model.take() {
             model = Some(current.ticked(now));
         }
@@ -442,6 +517,17 @@ pub fn run_observed(
         let Some(current) = &model else {
             continue;
         };
+        #[cfg(not(feature = "remote"))]
+        let can_sleep = finger.as_ref().is_some_and(|finger| finger.healthy);
+        #[cfg(feature = "remote")]
+        let can_sleep = hands.can_sleep();
+        let transition = input.then(power.observe(current, can_sleep, at));
+        apply_power(transition, &mut panel, &mut frames, &mut shown)?;
+        if power.is_asleep() {
+            #[cfg(feature = "remote")]
+            pass_asleep(&mut hands, current, &mut frames);
+            continue;
+        }
         let model_changed = !shown
             .as_ref()
             .is_some_and(|shown| shown.same_shown(current));
