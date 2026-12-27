@@ -50,6 +50,12 @@ impl Frames {
         &self.sent
     }
 
+    /// Makes the next update the whole frame, so a woken panel is sent one, and lit, even if
+    /// nothing changed while it slept.
+    pub const fn invalidate(&mut self) {
+        self.any_sent = false;
+    }
+
     /// What takes the panel from the frame last sent to the one drawn, taking it as sent: the
     /// whole frame the first time, else the smallest rectangle holding what changed, if any.
     /// An update the panel did not take leaves later ones wrong: after one, drop the frames.
@@ -107,6 +113,17 @@ mod tests {
             update.map(|update| update.pixels().collect::<Vec<_>>()),
             Some(vec![Rgb565::BLACK, Rgb565::BLACK, Rgb565::WHITE])
         );
+    }
+
+    #[test]
+    fn an_update_after_invalidating_is_the_whole_frame_even_unchanged() {
+        let mut frames = Frames::default();
+        dot(&mut frames, Point::new(3, 4));
+        let _ = frames.update();
+        dot(&mut frames, Point::new(3, 4));
+        frames.invalidate();
+        let update = frames.update().map(|update| update.region());
+        assert_eq!(update, Some(Region::WHOLE));
     }
 
     #[test]

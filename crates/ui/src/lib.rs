@@ -25,6 +25,7 @@ mod sample;
 mod seed;
 mod settings;
 mod setup;
+mod sleep;
 mod spinner;
 mod status;
 mod style;
@@ -65,6 +66,7 @@ pub use pay::{
 };
 pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};
+pub use sleep::{PowerTransition, ScreenPower, TouchStep};
 pub use spinner::Spinner;
 pub use target::Target;
 pub use touch::Touch;

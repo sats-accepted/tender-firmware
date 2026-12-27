@@ -1,0 +1,677 @@
+//! Spec 01, Screen sleep: when the screen turns off after inactivity and what wakes it.
+
+use core::time::Duration;
+
+use embedded_graphics::prelude::Point;
+
+use crate::model::{Invoicing, Model, Phase, Receive, Screen};
+use crate::pay::PayScreen;
+use crate::settings::Updating;
+
+/// The inactivity after which the screen turns off.
+const SCREEN_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PowerState {
+    Asleep,
+    Awake {
+        last_active: Duration,
+        /// True after a non-touch wake until a lifted read is seen, so a finger already resting
+        /// on the dark panel is swallowed instead of pressing a button.
+        swallow_resting: bool,
+    },
+    /// Lit by a touch whose finger has not lifted yet.
+    Waking,
+}
+
+/// What an input or an observation did to the screen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PowerTransition {
+    Slept,
+    Unchanged,
+    Woke,
+}
+
+impl PowerTransition {
+    /// Both transitions in order: the later change, if it made one.
+    #[must_use]
+    pub const fn then(self, next: Self) -> Self {
+        match next {
+            Self::Slept | Self::Woke => next,
+            Self::Unchanged => self,
+        }
+    }
+}
+
+/// What a touch sample gives the screens and does to the screen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TouchStep {
+    /// The finger the screens see, `None` for lifted or swallowed.
+    pub point: Option<Point>,
+    /// Part of a wake gesture, its lift sample included.
+    pub swallowed: bool,
+    pub transition: PowerTransition,
+}
+
+/// Whether the screen is lit, on a monotonic clock the caller passes as time since any fixed start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScreenPower {
+    state: PowerState,
+    was_halted: bool,
+}
+
+impl ScreenPower {
+    /// A lit screen, active at `at`.
+    #[must_use]
+    pub const fn new(at: Duration) -> Self {
+        Self {
+            state: PowerState::Awake {
+                last_active: at,
+                swallow_resting: false,
+            },
+            was_halted: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_asleep(&self) -> bool {
+        matches!(self.state, PowerState::Asleep)
+    }
+
+    /// The finger read at `at`, `None` if lifted. Only a successful read is a sample.
+    pub fn touch_input(&mut self, sample: Option<Point>, at: Duration) -> TouchStep {
+        let (state, point, swallowed, transition) = match (self.state, sample) {
+            (PowerState::Asleep, None) => {
+                (PowerState::Asleep, None, false, PowerTransition::Unchanged)
+            }
+            (PowerState::Asleep, Some(_)) => {
+                (PowerState::Waking, None, true, PowerTransition::Woke)
+            }
+            (
+                PowerState::Awake {
+                    swallow_resting: true,
+                    ..
+                },
+                Some(_),
+            ) => (PowerState::Waking, None, true, PowerTransition::Unchanged),
+            (
+                PowerState::Awake {
+                    swallow_resting: false,
+                    ..
+                },
+                Some(point),
+            ) => (
+                PowerState::Awake {
+                    last_active: at,
+                    swallow_resting: false,
+                },
+                Some(point),
+                false,
+                PowerTransition::Unchanged,
+            ),
+            (PowerState::Awake { last_active, .. }, None) => (
+                PowerState::Awake {
+                    last_active,
+                    swallow_resting: false,
+                },
+                None,
+                false,
+                PowerTransition::Unchanged,
+            ),
+            (PowerState::Waking, None) => (
+                PowerState::Awake {
+                    last_active: at,
+                    swallow_resting: false,
+                },
+                None,
+                true,
+                PowerTransition::Unchanged,
+            ),
+            (PowerState::Waking, Some(_)) => {
+                (PowerState::Waking, None, true, PowerTransition::Unchanged)
+            }
+        };
+        self.state = state;
+        TouchStep {
+            point,
+            swallowed,
+            transition,
+        }
+    }
+
+    /// Activity at `at` other than the finger: wakes the screen and restarts the timeout.
+    pub fn note_activity(&mut self, at: Duration) -> PowerTransition {
+        let (state, transition) = match self.state {
+            PowerState::Asleep => (
+                PowerState::Awake {
+                    last_active: at,
+                    swallow_resting: true,
+                },
+                PowerTransition::Woke,
+            ),
+            PowerState::Awake {
+                swallow_resting, ..
+            } => (
+                PowerState::Awake {
+                    last_active: at,
+                    swallow_resting,
+                },
+                PowerTransition::Unchanged,
+            ),
+            PowerState::Waking => (PowerState::Waking, PowerTransition::Unchanged),
+        };
+        self.state = state;
+        transition
+    }
+
+    /// The model as of `at`, once a pass. `can_sleep` is false while a sleeping screen could not
+    /// be woken by touch, or a press is under way that sleep would split.
+    pub fn observe(&mut self, model: &Model, can_sleep: bool, at: Duration) -> PowerTransition {
+        let halted = matches!(model.phase, Phase::Halted { .. });
+        let entered_halted = halted && !self.was_halted;
+        self.was_halted = halted;
+        if !can_sleep || entered_halted || !allows_sleep(model) {
+            return self.note_activity(at);
+        }
+        match self.state {
+            PowerState::Awake { last_active, .. }
+                if at.saturating_sub(last_active) >= SCREEN_TIMEOUT =>
+            {
+                self.state = PowerState::Asleep;
+                PowerTransition::Slept
+            }
+            PowerState::Asleep | PowerState::Awake { .. } | PowerState::Waking => {
+                PowerTransition::Unchanged
+            }
+        }
+    }
+}
+
+/// Whether nothing on the model's screen is waited for or shown to be scanned or read.
+fn allows_sleep(model: &Model) -> bool {
+    match &model.phase {
+        Phase::Halted { restart, .. } => !restart.asking(),
+        Phase::Running { screen, .. } => match screen {
+            Screen::Activity { .. }
+            | Screen::Amount { .. }
+            | Screen::Settings(_)
+            | Screen::Status(_) => true,
+            Screen::Invoice { invoicing, .. } => match invoicing {
+                Invoicing::Asking { .. } | Invoicing::Lapsed { .. } | Invoicing::Shown { .. } => {
+                    false
+                }
+                Invoicing::Expired
+                | Invoicing::Failed { .. }
+                | Invoicing::Received(_)
+                | Invoicing::Unanswered
+                | Invoicing::Unwatched { .. } => true,
+            },
+            Screen::Pay { pay, .. } => match pay {
+                PayScreen::Camera { .. }
+                | PayScreen::Confirm { expired: false, .. }
+                | PayScreen::Parsing { .. }
+                | PayScreen::Sending { .. } => false,
+                PayScreen::CameraFailed { .. }
+                | PayScreen::Confirm { expired: true, .. }
+                | PayScreen::SendAmount { .. }
+                | PayScreen::SendFailed { .. }
+                | PayScreen::Sent { .. } => true,
+            },
+            Screen::Receive { receive, .. } => match receive {
+                Receive::Address(_) | Receive::Asking { .. } => false,
+                Receive::Failed { .. } | Receive::Unanswered => true,
+            },
+            Screen::Setup { .. } | Screen::Why { .. } => false,
+            Screen::Update { update, .. } => match update {
+                Updating::Asking { .. } => false,
+                Updating::Failed { .. } | Updating::Unanswered => true,
+            },
+        },
+        Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::boundary::{Answer, NoJoin, Ticket};
+    use crate::button::Button;
+    use crate::model::{Kept, Restart, Wifi};
+    use crate::sample::{NOW, Sample, samples};
+    use crate::setup::Joining;
+
+    const FINGER: Point = Point::new(100, 200);
+
+    const fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    fn named(name: &str) -> Model {
+        samples()
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .map_or_else(|| panic!("no sample {name}"), |sample| sample.model)
+    }
+
+    fn status() -> Model {
+        named("status-running")
+    }
+
+    /// A screen that fell asleep on the status screen at 60 s.
+    fn asleep() -> ScreenPower {
+        let mut power = ScreenPower::new(Duration::ZERO);
+        assert_eq!(
+            power.observe(&status(), true, SCREEN_TIMEOUT),
+            PowerTransition::Slept
+        );
+        power
+    }
+
+    const fn step(point: Option<Point>, swallowed: bool, transition: PowerTransition) -> TouchStep {
+        TouchStep {
+            point,
+            swallowed,
+            transition,
+        }
+    }
+
+    #[test]
+    fn the_screen_sleeps_at_the_timeout_and_not_before() {
+        let mut power = ScreenPower::new(secs(5));
+        let short = Duration::new(64, 999_999_999);
+        assert_eq!(
+            power.observe(&status(), true, short),
+            PowerTransition::Unchanged
+        );
+        assert!(!power.is_asleep());
+        assert_eq!(
+            power.observe(&status(), true, secs(65)),
+            PowerTransition::Slept
+        );
+        assert!(power.is_asleep());
+        assert_eq!(
+            power.observe(&status(), true, secs(200)),
+            PowerTransition::Unchanged
+        );
+        assert!(power.is_asleep());
+    }
+
+    #[test]
+    fn a_touch_restarts_the_timeout_and_a_lift_does_not() {
+        let mut power = ScreenPower::new(Duration::ZERO);
+        assert_eq!(
+            power.touch_input(Some(FINGER), secs(30)),
+            step(Some(FINGER), false, PowerTransition::Unchanged)
+        );
+        assert_eq!(
+            power.touch_input(None, secs(50)),
+            step(None, false, PowerTransition::Unchanged)
+        );
+        assert_eq!(
+            power.observe(&status(), true, secs(89)),
+            PowerTransition::Unchanged
+        );
+        assert_eq!(
+            power.observe(&status(), true, secs(90)),
+            PowerTransition::Slept
+        );
+    }
+
+    #[test]
+    fn a_wake_press_drag_and_lift_are_swallowed_and_the_next_press_is_not() {
+        let mut power = asleep();
+        assert_eq!(
+            power.touch_input(None, secs(70)),
+            step(None, false, PowerTransition::Unchanged)
+        );
+        assert_eq!(
+            power.touch_input(Some(FINGER), secs(71)),
+            step(None, true, PowerTransition::Woke)
+        );
+        assert_eq!(
+            power.touch_input(Some(Point::new(10, 10)), secs(72)),
+            step(None, true, PowerTransition::Unchanged)
+        );
+        assert_eq!(
+            power.touch_input(None, secs(73)),
+            step(None, true, PowerTransition::Unchanged)
+        );
+        assert_eq!(
+            power.touch_input(Some(FINGER), secs(74)),
+            step(Some(FINGER), false, PowerTransition::Unchanged)
+        );
+    }
+
+    #[test]
+    fn the_timeout_after_a_wake_starts_at_the_lift() {
+        let mut power = asleep();
+        let _ = power.touch_input(Some(FINGER), secs(70));
+        assert_eq!(
+            power.observe(&status(), true, secs(500)),
+            PowerTransition::Unchanged
+        );
+        let _ = power.touch_input(None, secs(500));
+        assert_eq!(
+            power.observe(&status(), true, secs(559)),
+            PowerTransition::Unchanged
+        );
+        assert_eq!(
+            power.observe(&status(), true, secs(560)),
+            PowerTransition::Slept
+        );
+    }
+
+    #[test]
+    fn a_held_finger_never_sleeps() {
+        let mut power = ScreenPower::new(Duration::ZERO);
+        for at in (0..600).map(secs) {
+            let _ = power.touch_input(Some(FINGER), at);
+            assert_eq!(
+                power.observe(&status(), true, at),
+                PowerTransition::Unchanged
+            );
+        }
+    }
+
+    #[test]
+    fn a_finger_resting_through_a_non_touch_wake_is_swallowed_until_lift() {
+        let mut power = asleep();
+        assert_eq!(power.note_activity(secs(70)), PowerTransition::Woke);
+        assert_eq!(
+            power.touch_input(Some(FINGER), secs(71)),
+            step(None, true, PowerTransition::Unchanged)
+        );
+        assert_eq!(
+            power.touch_input(None, secs(72)),
+            step(None, true, PowerTransition::Unchanged)
+        );
+        assert_eq!(
+            power.touch_input(Some(FINGER), secs(73)),
+            step(Some(FINGER), false, PowerTransition::Unchanged)
+        );
+    }
+
+    #[test]
+    fn activity_wakes_and_restarts_the_timeout() {
+        let mut power = asleep();
+        assert_eq!(power.note_activity(secs(70)), PowerTransition::Woke);
+        assert_eq!(power.note_activity(secs(80)), PowerTransition::Unchanged);
+        assert_eq!(
+            power.observe(&status(), true, secs(139)),
+            PowerTransition::Unchanged
+        );
+        assert_eq!(
+            power.observe(&status(), true, secs(140)),
+            PowerTransition::Slept
+        );
+    }
+
+    #[test]
+    fn a_screen_that_cannot_sleep_wakes_and_stays_lit() {
+        let mut power = asleep();
+        assert_eq!(
+            power.observe(&status(), false, secs(70)),
+            PowerTransition::Woke
+        );
+        assert_eq!(
+            power.observe(&status(), false, secs(600)),
+            PowerTransition::Unchanged
+        );
+        assert!(!power.is_asleep());
+        assert_eq!(
+            power.observe(&status(), true, secs(659)),
+            PowerTransition::Unchanged
+        );
+        assert_eq!(
+            power.observe(&status(), true, secs(660)),
+            PowerTransition::Slept
+        );
+    }
+
+    #[test]
+    fn a_screen_waited_on_wakes_a_sleeping_screen() {
+        let mut power = asleep();
+        assert_eq!(
+            power.observe(&named("invoice-jit"), true, secs(70)),
+            PowerTransition::Woke
+        );
+    }
+
+    #[test]
+    fn a_halt_wakes_once_and_sleeps_again_after_the_timeout() {
+        let mut power = asleep();
+        let halted = named("status-halted");
+        assert_eq!(
+            power.observe(&halted, true, secs(70)),
+            PowerTransition::Woke
+        );
+        assert_eq!(
+            power.observe(&halted, true, secs(129)),
+            PowerTransition::Unchanged
+        );
+        assert_eq!(
+            power.observe(&halted, true, secs(130)),
+            PowerTransition::Slept
+        );
+        assert_eq!(
+            power.observe(&halted, true, secs(500)),
+            PowerTransition::Unchanged
+        );
+        assert!(power.is_asleep());
+    }
+
+    #[test]
+    fn a_halt_restarts_the_timeout_of_a_lit_screen() {
+        let mut power = ScreenPower::new(Duration::ZERO);
+        assert_eq!(
+            power.observe(&named("status-halted"), true, secs(100)),
+            PowerTransition::Unchanged
+        );
+        assert!(!power.is_asleep());
+    }
+
+    #[test]
+    fn a_later_transition_wins_unless_it_changed_nothing() {
+        use PowerTransition::{Slept, Unchanged, Woke};
+        let table = [
+            (Slept, Slept, Slept),
+            (Slept, Unchanged, Slept),
+            (Slept, Woke, Woke),
+            (Unchanged, Slept, Slept),
+            (Unchanged, Unchanged, Unchanged),
+            (Unchanged, Woke, Woke),
+            (Woke, Slept, Slept),
+            (Woke, Unchanged, Woke),
+            (Woke, Woke, Woke),
+        ];
+        for (first, next, merged) in table {
+            assert_eq!(first.then(next), merged, "{first:?} then {next:?}");
+        }
+    }
+
+    #[test]
+    fn only_screens_nobody_waits_on_allow_sleep() {
+        let inhibiting: Vec<_> = samples()
+            .into_iter()
+            .filter(|sample| !allows_sleep(&sample.model))
+            .map(|Sample { name, .. }| name)
+            .collect();
+        assert_eq!(inhibiting, INHIBITING);
+    }
+
+    /// The states no sample draws.
+    #[test]
+    fn states_without_a_sample_allow_sleep_once_nothing_is_waited_for() {
+        let invoice = |invoicing| {
+            let mut model = status();
+            if let Phase::Running { screen, .. } = &mut model.phase {
+                *screen = Screen::Invoice {
+                    invoicing,
+                    kept: Kept::Nothing,
+                };
+            }
+            model
+        };
+        assert!(allows_sleep(&invoice(Invoicing::Unanswered)));
+        let halted = |restart| Model {
+            network: status().network,
+            phase: Phase::Halted {
+                error: "halted".to_owned(),
+                restart,
+            },
+            tickets: Ticket::default(),
+        };
+        assert!(allows_sleep(&halted(Restart::Idle(Wifi::Withheld))));
+        assert!(allows_sleep(&halted(Restart::Setup(Joining::Unanswered))));
+        let (refused, _) = named("status-halted")
+            .tapped(Button::Wifi, NOW)
+            .0
+            .answered(Answer::Setup(NoJoin::Showing), NOW);
+        assert!(matches!(
+            refused.phase,
+            Phase::Halted {
+                restart: Restart::Setup(Joining::Failed { .. }),
+                ..
+            }
+        ));
+        assert!(allows_sleep(&refused));
+    }
+
+    const INHIBITING: &[&str] = &[
+        "status-starting",
+        "receive",
+        "receive-asking",
+        "update-restarting",
+        "receive-address-amount",
+        "invoice-asking",
+        "invoice-jit",
+        "invoice-why",
+        "invoice-jit-large-fee",
+        "invoice-channel",
+        "invoice-lapsed",
+        "pay-camera",
+        "pay-parsing",
+        "pay-confirm",
+        "pay-confirm-guarded",
+        "pay-sending",
+        "setup-networks",
+        "setup-networks-more",
+        "setup-scanning",
+        "setup-no-networks",
+        "setup-scan-failed",
+        "setup-unanswered",
+        "setup-name",
+        "setup-password",
+        "setup-password-short",
+        "setup-password-shown",
+        "setup-password-key",
+        "setup-join-failed",
+        "setup-restarting",
+        "setup-not-stored",
+        "setup-by-hand",
+        "status-halted-restarting",
+        "status-halted-updating",
+        "seed-start",
+        "seed-create-count",
+        "seed-creating",
+        "seed-create-refused",
+        "seed-count",
+        "seed-word",
+        "seed-word-offered",
+        "seed-word-one",
+        "seed-word-typed",
+        "seed-word-last",
+        "seed-review",
+        "seed-review-wrong",
+        "seed-review-more",
+        "seed-restarting",
+        "seed-not-stored",
+        "seed-backup",
+        "seed-backup-more",
+    ];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Event {
+        Activity,
+        Observe { can_sleep: bool, waited_on: bool },
+        Touch(bool),
+    }
+
+    fn event() -> impl Strategy<Value = Event> {
+        prop_oneof![
+            Just(Event::Activity),
+            (any::<bool>(), any::<bool>()).prop_map(|(can_sleep, waited_on)| Event::Observe {
+                can_sleep,
+                waited_on
+            }),
+            any::<bool>().prop_map(Event::Touch),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn transitions_track_the_screen_and_sleep_only_after_the_timeout(
+            events in prop::collection::vec((0..90_u64, event()), 1..60),
+        ) {
+            let (idle, waiting) = (status(), named("invoice-jit"));
+            let mut power = ScreenPower::new(Duration::ZERO);
+            let mut now = Duration::ZERO;
+            let mut active = Duration::ZERO;
+            let mut lit = true;
+            let mut swallowing = false;
+            let mut swallow_resting = false;
+            for (passed, event) in events {
+                now += secs(passed);
+                let transition = match event {
+                    Event::Activity => {
+                        active = now;
+                        if !lit {
+                            swallow_resting = true;
+                        }
+                        power.note_activity(now)
+                    }
+                    Event::Observe { can_sleep, waited_on } => {
+                        let model = if waited_on { &waiting } else { &idle };
+                        if !can_sleep || waited_on {
+                            active = now;
+                            if !lit {
+                                swallow_resting = true;
+                            }
+                        }
+                        power.observe(model, can_sleep, now)
+                    }
+                    Event::Touch(down) => {
+                        let wakes = down && !lit;
+                        let swallowed = swallowing || wakes || (down && swallow_resting);
+                        swallowing = swallowed && down;
+                        swallow_resting = false;
+                        if down || swallowed {
+                            active = now;
+                        }
+                        let touched = power.touch_input(down.then_some(FINGER), now);
+                        prop_assert_eq!(touched.swallowed, swallowed);
+                        prop_assert_eq!(touched.point, (down && !swallowed).then_some(FINGER));
+                        touched.transition
+                    }
+                };
+                match transition {
+                    PowerTransition::Slept => {
+                        prop_assert!(lit);
+                        prop_assert!(!swallowing);
+                        prop_assert!(now.saturating_sub(active) >= SCREEN_TIMEOUT);
+                        lit = false;
+                        swallow_resting = false;
+                    }
+                    PowerTransition::Unchanged => {}
+                    PowerTransition::Woke => {
+                        prop_assert!(!lit);
+                        lit = true;
+                    }
+                }
+                prop_assert_eq!(power.is_asleep(), !lit);
+            }
+        }
+    }
+}

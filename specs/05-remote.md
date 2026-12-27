@@ -91,6 +91,11 @@ and espflash locks that already (Evidence).
   (`syntax`), so the host matches them with its existing refusal handling
   without adding a new reply form. An empty line is passed over.
 - A shot is spec 01's dump of the frame, named `shot-<id>`, then `ok`.
+- A screen asleep (spec 01, Screen sleep) takes commands as follows. A tap the
+  permissions allow wakes it and is swallowed, as a finger's wake is: it taps
+  nothing and is answered `ok`. A withheld tap is answered `withheld` and the
+  screen stays asleep. A shot draws the current model and returns that frame,
+  without lighting the panel or sending it anything.
 - One command is out at a time: the host sends the next only once the last
   is answered or its deadline has passed.
 - Every line of the board's is one write, so it is never cut, but it can land
@@ -152,14 +157,15 @@ and espflash locks that already (Evidence).
 - The UI's thread decides and copies; the remote thread reads, parses,
   encodes and writes. The UI's thread never writes to the port, as a write
   waits for the wire. Each of its passes takes at most one command.
-- A shot is authorised on the model last shown and copies the frame last
-  sent, together and only after the panel took that frame. The current model
-  can already be open while the panel still holds a password, and the frame
-  being drawn holds stale pixels.
+- A shot of a lit screen is authorised on the model last shown and copies the
+  frame last sent, together and only after the panel took that frame. The
+  current model can already be open while the panel still holds a password,
+  and the frame being drawn holds stale pixels. A shot of a sleeping screen is
+  authorised on the current model and copies the frame drawn from it.
 - A tap is one sample down and one up, through the same touch rules as a
   finger's. It is authorised against the current model at both, so a change
   in between that leaves the point on a withheld screen or target withholds
-  it.
+  it. A tap that wakes the screen is neither sample.
 - A finger wins. One that lands during a remote press cancels it, and the
   finger's own press starts afresh. Cancelling resets the touch and never
   feeds a release, which could tap. No tap is taken on the sample that lifts
@@ -357,7 +363,8 @@ flows, and the live camera viewfinder withheld. The permissions are no
 defence against whoever holds the USB port.
 
 It does not test the touch controller, the panel, or whether a phone reads
-the code: a shot is what was sent to the panel. Nor does it test the normal
+the code: a shot is what was sent to the panel, or for a sleeping screen what
+would be. Nor does it test the normal
 image, which has one thread and one frame less.
 
 ## Failure Modes
