@@ -1149,7 +1149,7 @@ impl fmt::Display for Synced {
 mod tests {
     use super::*;
     use crate::amount::{Msat, Sats};
-    use crate::boundary::{NoJoin, NoUpdate, Unsent};
+    use crate::boundary::{NoJoin, NoUpdate, Pending, Unsent};
     use crate::button::Bar;
     use crate::keyboard::Key;
     use crate::sample::{NOW, address, samples};
@@ -1409,7 +1409,11 @@ mod tests {
         Readings {
             held: None,
             peers: 1,
-            pending: None,
+            pending: Pending {
+                closing: None,
+                incoming: None,
+                sending: None,
+            },
             spendable: Sats(0),
             synced,
             uncounted: false,
@@ -1838,7 +1842,11 @@ mod tests {
         let updated = Readings {
             held: None,
             peers: 9,
-            pending: Some(Sats(23_457)),
+            pending: Pending {
+                closing: None,
+                incoming: Some(Sats(23_457)),
+                sending: None,
+            },
             spendable: Sats(99_999),
             synced: Some(later),
             uncounted: false,
@@ -2022,18 +2030,35 @@ mod tests {
     #[test]
     fn readings_differing_only_in_pending_are_not_shown_the_same() {
         let base = status();
-        let pending = |pending| {
+        let shown = |[closing, incoming, sending]: [Option<u64>; 3]| {
             base.clone().reported(
                 Report::Running(Readings {
-                    pending,
+                    pending: Pending {
+                        closing: closing.map(Sats),
+                        incoming: incoming.map(Sats),
+                        sending: sending.map(Sats),
+                    },
                     ..crate::sample::running()
                 }),
                 NOW,
             )
         };
-        let [none, zero, some] = [None, Some(Sats(0)), Some(Sats(1))].map(pending);
-        assert!(!none.same_shown(&zero) && !zero.same_shown(&some) && !none.same_shown(&some));
-        assert!(some.same_shown(&pending(Some(Sats(1)))));
+        let [none, zero, one] = [None, Some(0), Some(1)];
+        let models = [
+            [none, none, none],
+            [zero, none, none],
+            [one, none, none],
+            [none, one, none],
+            [none, none, one],
+        ]
+        .map(shown);
+        assert!(models.iter().enumerate().all(|(left, model)| {
+            models
+                .iter()
+                .enumerate()
+                .all(|(right, other)| model.same_shown(other) == (left == right))
+        }));
+        assert!(shown([none, one, none]).same_shown(&shown([none, one, none])));
     }
 
     #[test]

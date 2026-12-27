@@ -12,7 +12,7 @@ use emlit_seed::words::Letter;
 
 use crate::boundary::{
     Answer, Filled, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, NoUpdate, Paid,
-    Readings, Report, Ticket,
+    Pending, Readings, Report, Ticket,
 };
 use crate::button::Button;
 use crate::fake::{Route, made, paid};
@@ -124,19 +124,27 @@ pub fn samples() -> Vec<Sample> {
         status(Readings {
             held: None,
             peers: 0,
-            pending: None,
+            pending: Pending {
+                closing: None,
+                incoming: None,
+                sending: None,
+            },
             spendable: Sats(0),
             synced: None,
             uncounted: false,
         }),
     );
-    // The whole supply, as the widest balance and pending amount, with every line under them.
+    // The whole supply, as the widest balance and pending amounts, with every line under them.
     push(
         "status-supply",
         status(Readings {
             held: crate::amount::PositiveSats::new(Sats(2_100_000_000_000_000)),
             peers: 12,
-            pending: Some(Sats(2_100_000_000_000_000)),
+            pending: Pending {
+                closing: Some(Sats(2_100_000_000_000_000)),
+                incoming: Some(Sats(2_100_000_000_000_000)),
+                sending: Some(Sats(2_100_000_000_000_000)),
+            },
             spendable: Sats(2_100_000_000_000_000),
             synced: Some(ago(1_440)),
             uncounted: true,
@@ -742,7 +750,11 @@ pub fn running() -> Readings {
     Readings {
         held: None,
         peers: 2,
-        pending: Some(Sats(9_567)),
+        pending: Pending {
+            closing: None,
+            incoming: Some(Sats(9_567)),
+            sending: None,
+        },
         spendable: Sats(25_000),
         synced: Some(ago(3)),
         uncounted: false,

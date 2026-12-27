@@ -6,7 +6,7 @@ use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 
 use crate::amount::PositiveSats;
-use crate::boundary::Readings;
+use crate::boundary::{Pending, Readings};
 use crate::button::Button;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
@@ -92,24 +92,32 @@ fn held_lines(held: PositiveSats) -> Vec<String> {
 
 /// The lines under the balance, each with its colour.
 fn details(readings: &Readings, age: Synced) -> Vec<(String, Rgb565)> {
-    readings
-        .pending
-        .map(|pending| (format!("pending {pending}"), MUTED))
-        .into_iter()
-        .chain(
-            readings
-                .held
-                .into_iter()
-                .flat_map(|held| held_lines(held).into_iter().map(|line| (line, WAIT))),
-        )
-        .chain(
-            readings
-                .uncounted
-                .then(|| ("some funds may be left out".to_owned(), WAIT)),
-        )
-        .chain([(format!("peers {}", readings.peers), MUTED)])
-        .chain([(age.to_string(), if age.warns() { WAIT } else { MUTED })])
-        .collect()
+    let Pending {
+        closing,
+        incoming,
+        sending,
+    } = readings.pending;
+    [
+        ("incoming", incoming),
+        ("sending", sending),
+        ("closing", closing),
+    ]
+    .into_iter()
+    .filter_map(|(name, sats)| sats.map(|sats| (format!("{name} {sats}"), MUTED)))
+    .chain(
+        readings
+            .held
+            .into_iter()
+            .flat_map(|held| held_lines(held).into_iter().map(|line| (line, WAIT))),
+    )
+    .chain(
+        readings
+            .uncounted
+            .then(|| ("some funds may be left out".to_owned(), WAIT)),
+    )
+    .chain([(format!("peers {}", readings.peers), MUTED)])
+    .chain([(age.to_string(), if age.warns() { WAIT } else { MUTED })])
+    .collect()
 }
 
 #[cfg(test)]
@@ -121,12 +129,28 @@ mod tests {
     use crate::spinner::{self, STEP};
     use crate::style::{FIGURE_FALLBACK, FIGURE_FONTS, HEADING_FONT};
 
+    fn incoming(sats: Option<u64>) -> Pending {
+        Pending {
+            closing: None,
+            incoming: sats.map(Sats),
+            sending: None,
+        }
+    }
+
+    fn every_line(sats: u64) -> Pending {
+        Pending {
+            closing: Some(Sats(sats)),
+            incoming: Some(Sats(sats)),
+            sending: Some(Sats(sats)),
+        }
+    }
+
     #[test]
     fn every_detail_fits_at_the_largest_values() {
         let readings = Readings {
             held: PositiveSats::new(Sats(u64::MAX)),
             peers: usize::MAX,
-            pending: Some(Sats(u64::MAX)),
+            pending: every_line(u64::MAX),
             spendable: Sats(u64::MAX),
             synced: None,
             uncounted: true,
@@ -144,13 +168,13 @@ mod tests {
         let readings = Readings {
             held: PositiveSats::new(Sats(u64::MAX)),
             peers: 0,
-            pending: Some(Sats(0)),
+            pending: every_line(0),
             spendable: Sats(0),
             synced: None,
             uncounted: true,
         };
         let lines = details(&readings, Synced::Never).len();
-        assert_eq!(lines, 7);
+        assert_eq!(lines, 9);
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
@@ -229,7 +253,7 @@ mod tests {
         let readings = Readings {
             held: None,
             peers: 1,
-            pending: Some(Sats(1)),
+            pending: incoming(Some(1)),
             spendable: Sats(0),
             synced: None,
             uncounted: false,
@@ -257,8 +281,8 @@ mod tests {
     }
 
     #[test]
-    fn the_pending_line_shows_exactly_when_pending_is_some() {
-        let first = |pending| {
+    fn each_pending_line_shows_exactly_when_its_amount_is_some() {
+        let shown = |pending| {
             let readings = Readings {
                 held: None,
                 peers: 1,
@@ -267,11 +291,45 @@ mod tests {
                 synced: None,
                 uncounted: false,
             };
-            details(&readings, Synced::Never).swap_remove(0).0
+            details(&readings, Synced::Never)
+                .into_iter()
+                .take_while(|(line, _)| !line.starts_with("peers"))
+                .map(|(line, color)| (line, color == MUTED))
+                .collect::<Vec<_>>()
+        };
+        let all = Pending {
+            closing: Some(Sats(3)),
+            incoming: Some(Sats(1)),
+            sending: Some(Sats(40_000)),
+        };
+        let cases = [
+            incoming(None),
+            incoming(Some(0)),
+            Pending {
+                closing: Some(Sats(3)),
+                ..incoming(None)
+            },
+            Pending {
+                sending: Some(Sats(2)),
+                ..incoming(None)
+            },
+            all,
+        ];
+        let lines = |lines: &[&str]| {
+            lines
+                .iter()
+                .map(|line| ((*line).to_owned(), true))
+                .collect::<Vec<_>>()
         };
         assert_eq!(
-            [None, Some(Sats(0)), Some(Sats(40_000))].map(first),
-            ["peers 1", "pending 0 sat", "pending 40,000 sat"]
+            cases.map(shown),
+            [
+                lines(&[]),
+                lines(&["incoming 0 sat"]),
+                lines(&["closing 3 sat"]),
+                lines(&["sending 2 sat"]),
+                lines(&["incoming 1 sat", "sending 40,000 sat", "closing 3 sat"]),
+            ]
         );
     }
 
@@ -281,7 +339,7 @@ mod tests {
             let readings = Readings {
                 held: None,
                 peers: 1,
-                pending: Some(Sats(1)),
+                pending: incoming(Some(1)),
                 spendable: Sats(0),
                 synced: None,
                 uncounted,
@@ -297,9 +355,9 @@ mod tests {
         assert_eq!(
             [false, true].map(text),
             [
-                vec!["pending 1 sat", "peers 1", "wallet not yet synced"],
+                vec!["incoming 1 sat", "peers 1", "wallet not yet synced"],
                 vec![
-                    "pending 1 sat",
+                    "incoming 1 sat",
                     "some funds may be left out",
                     "peers 1",
                     "wallet not yet synced"
@@ -338,7 +396,7 @@ mod tests {
             let readings = Readings {
                 held,
                 peers: 1,
-                pending: None,
+                pending: incoming(None),
                 spendable: Sats(0),
                 synced: None,
                 uncounted,
@@ -383,8 +441,8 @@ mod tests {
         };
         let first_detail = detail_rows(FIGURE_FONTS[0]).next();
         assert!(
-            drawn(Some(Sats(40_000)))
-                .changed(&drawn(None))
+            drawn(incoming(Some(40_000)))
+                .changed(&drawn(incoming(None)))
                 .is_some_and(|region| Some(i32::from(region.top())) >= first_detail)
         );
     }

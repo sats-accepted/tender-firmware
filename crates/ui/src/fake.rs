@@ -11,7 +11,7 @@ use emlit_seed::words::Count;
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use crate::boundary::{
-    Answer, Halt, NoAddress, NoInvoice, Paid, Readings, Report, Request, Ticket,
+    Answer, Halt, NoAddress, NoInvoice, Paid, Pending, Readings, Report, Request, Ticket,
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
@@ -753,7 +753,11 @@ impl Fake {
             return Readings {
                 held: None,
                 peers: 0,
-                pending: None,
+                pending: Pending {
+                    closing: None,
+                    incoming: None,
+                    sending: None,
+                },
                 spendable: Sats(0),
                 synced: None,
                 uncounted: false,
@@ -769,7 +773,11 @@ impl Fake {
             peers: PEERS,
             // Tender counts an unconfirmed payment as pending (spec 01, Evidence); the fake skips
             // the splice-in and counts it spendable once confirmed.
-            pending: (seen(PAID) && !confirmed).then_some(PAYMENT),
+            pending: Pending {
+                closing: None,
+                incoming: (seen(PAID) && !confirmed).then_some(PAYMENT),
+                sending: None,
+            },
             spendable: Sats(
                 if confirmed {
                     HELD.0.saturating_add(PAYMENT.0)
@@ -840,7 +848,11 @@ mod tests {
                 Report::Running(Readings {
                     held: None,
                     peers: 0,
-                    pending: None,
+                    pending: Pending {
+                        closing: None,
+                        incoming: None,
+                        sending: None,
+                    },
                     spendable: Sats(0),
                     synced: None,
                     uncounted: false,
@@ -1011,7 +1023,7 @@ mod tests {
             .at(asked + NEW_ADDRESS);
         let balances = |syncs: u32| {
             running(&fake, asked + SYNC_INTERVAL * syncs)
-                .map(|readings| (readings.pending, readings.spendable))
+                .map(|readings| (readings.pending.incoming, readings.spendable))
         };
         assert_eq!(balances(0), Some((None, HELD)));
         assert_eq!(balances(1), Some((Some(PAYMENT), HELD)));
@@ -1030,7 +1042,7 @@ mod tests {
             let paid = Some(Sats(HELD.0 + PAYMENT.0));
             let after = |seconds| running(&fake, shown + Duration::from_secs(seconds));
             after(15).is_some_and(|readings| {
-                readings.pending == Some(PAYMENT) || Some(readings.spendable) == paid
+                readings.pending.incoming == Some(PAYMENT) || Some(readings.spendable) == paid
             }) && after(25).map(|readings| readings.spendable) == paid
         }));
     }
@@ -1044,7 +1056,7 @@ mod tests {
                 .asked(&Request::Address, first + offset)
                 .at(shown);
             running(&fake, shown + Duration::from_secs(15))
-                .map(|readings| (readings.pending, readings.spendable))
+                .map(|readings| (readings.pending.incoming, readings.spendable))
         };
         assert_eq!(at_15_s(ms(4_730)), Some((None, Sats(40_000))));
         assert_eq!(at_15_s(ms(4_731)), Some((Some(PAYMENT), HELD)));
@@ -1060,7 +1072,7 @@ mod tests {
                 .at(asked + NEW_ADDRESS);
             (1..4).any(|syncs| {
                 running(&fake, first + SYNC_INTERVAL * syncs)
-                    .is_some_and(|readings| readings.pending == Some(PAYMENT))
+                    .is_some_and(|readings| readings.pending.incoming == Some(PAYMENT))
             })
         }));
     }
@@ -1102,7 +1114,7 @@ mod tests {
         );
         let paid = ms(40000) + VSS_DOWN + PAID + CONFIRMED + SYNC_INTERVAL;
         assert_eq!(
-            running(&fake, paid).map(|readings| (readings.pending, readings.spendable)),
+            running(&fake, paid).map(|readings| (readings.pending.incoming, readings.spendable)),
             Some((None, HELD))
         );
     }

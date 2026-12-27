@@ -37,12 +37,13 @@ use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     Attempt, BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits,
     EsploraSyncConcurrency, EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd,
-    InvoiceError, LockReportError, LogSink, Lsp, MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee,
-    MaxSpliceInFeeShare, Method, Mnemonic, Network, NetworkGraphCapacity, Next, NodeError,
-    ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart, Receivable, ReceiveError,
-    ScanError, SendEnd, SendState, Settings, SettingsError, SocketAddressParseError, StartError,
-    StatusError, StopError, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId,
-    VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
+    InvoiceError, LockReportError, LogSink, Lsp, MaxActivityEntries, MaxLiquidityFee,
+    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Network,
+    NetworkGraphCapacity, Next, NodeError, ParseInvoiceError, PayError, Payable, PaymentHash,
+    PendingPart, Receivable, ReceiveError, ScanError, SendEnd, SendState, Settings, SettingsError,
+    SocketAddressParseError, StartError, StatusError, StopError, StuckSendAfter, Subscription,
+    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus,
+    ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -291,6 +292,7 @@ impl Provision {
             max_onchain_fee_rate: MaxOnchainFeeRate::default(),
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
             stuck_send_after: StuckSendAfter::default(),
+            max_activity_entries: MaxActivityEntries::default(),
         };
         Ok(Self {
             mnemonic,
@@ -332,7 +334,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
         status.synced.lightning,
         status.synced.onchain,
         balance.spendable,
-        balance.pending,
+        balance.pending.total(),
         balance.held,
         balance.uncounted,
         balance.synced.map(|synced| synced.0),
@@ -387,6 +389,11 @@ const fn wake(event: &WalletEvent) -> Option<Wake> {
         WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::OnchainReceived { .. } => return None,
+        WalletEvent::OnchainPaymentBumpFailed { .. } => ("OnchainPaymentBumpFailed", None),
+        WalletEvent::OnchainPaymentConfirmed { .. } => ("OnchainPaymentConfirmed", None),
+        WalletEvent::OnchainPaymentConfirming { .. } => ("OnchainPaymentConfirming", None),
+        WalletEvent::OnchainPaymentConflicted { .. } => ("OnchainPaymentConflicted", None),
+        WalletEvent::OnchainPaymentFailed { .. } => ("OnchainPaymentFailed", None),
         WalletEvent::PaymentFailed { payment_hash, .. } => ("PaymentFailed", Some(payment_hash)),
         WalletEvent::PaymentReceived { payment_hash } => ("PaymentReceived", Some(payment_hash)),
         WalletEvent::PaymentSucceeded { payment_hash } => ("PaymentSucceeded", Some(payment_hash)),
@@ -645,7 +652,7 @@ impl BalanceReader {
                             );
                             Ok(BalanceReading {
                                 held: Sats(locks.held_total().0),
-                                pending: Msat(report.balance.pending.0),
+                                pending: parts,
                                 spendable: Msat(report.balance.spendable.0),
                                 synced: report.synced.synced_at().map(Time),
                                 uncounted: report.uncounted,
@@ -1277,14 +1284,15 @@ fn start_wallet(
     vss_url: &'static str,
     fail_stop: &FailStopCell,
 ) -> Result<Wallet, Error> {
-    // Boxed so the startup future sits in PSRAM instead of inflating this frame (`just frames`).
-    let started = Box::pin(Wallet::start_with_store(
+    // Boxed, output included, so neither inflates a frame (`just frames`).
+    let started = Wallet::start_with_store(
         settings,
         mnemonic,
         vss_store,
         runtime.handle().clone(),
         fail_stop.handler(),
-    ));
+    );
+    let started = Box::pin(async { started.await.map(Box::new).map_err(Box::new) });
     match block_on_or_fail_stop(runtime, fail_stop, started) {
         Err(Stopped { cause, finished }) => {
             match finished {
@@ -1294,7 +1302,7 @@ fn start_wallet(
                 ),
                 Some(Err(source)) => {
                     let replaced = Error::Start {
-                        source,
+                        source: *source,
                         store_id: store_id.clone(),
                         vss_url,
                     };
@@ -1308,11 +1316,11 @@ fn start_wallet(
             Err(Error::FailStopped(cause))
         }
         Ok(Err(source)) => Err(Error::Start {
-            source,
+            source: *source,
             store_id: store_id.clone(),
             vss_url,
         }),
-        Ok(Ok(wallet)) => Ok(wallet),
+        Ok(Ok(wallet)) => Ok(*wallet),
     }
 }
 

@@ -38,8 +38,8 @@ pub use amount::{Msat, PositiveSats, Sats};
 pub use amount_entry::{Typed, Untypable};
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoAddress, NoCreate,
-    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, ROOM, Readings, Reason, Report,
-    Request, Ticket, Unsent, Withheld,
+    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings, Reason,
+    Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{

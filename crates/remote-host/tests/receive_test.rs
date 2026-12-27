@@ -21,7 +21,7 @@ use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use emlit_remote::{Answer, Ask, Command, Id, Pointer, Reader, Reply, Script, Status, Tap, Verb};
 use emlit_ui::{
     Answer as Node, Button, Frame, Invoice, InvoiceText, Model, Msat, Network, Paid, PaymentHash,
-    Point, Readings, Report, Request, Sats, Target, Ticket, Time, Typed, draw, dump,
+    Pending, Point, Readings, Report, Request, Sats, Target, Ticket, Time, Typed, draw, dump,
     sample_address,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -152,7 +152,11 @@ fn running(balance_msat: u64) -> Report {
     Report::Running(Readings {
         held: None,
         peers: 1,
-        pending: None,
+        pending: Pending {
+            closing: None,
+            incoming: None,
+            sending: None,
+        },
         spendable: Msat(balance_msat).floored(),
         synced: Some(NOW),
         uncounted: false,

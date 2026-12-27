@@ -56,6 +56,15 @@ pub struct Filled {
     pub reason: Option<u16>,
 }
 
+/// Funds neither spendable nor settled, by where they are headed; each `None` only at zero
+/// millisatoshis.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Pending {
+    pub closing: Option<Sats>,
+    pub incoming: Option<Sats>,
+    pub sending: Option<Sats>,
+}
+
 /// The running node's figures, as last read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Readings {
@@ -63,8 +72,8 @@ pub struct Readings {
     /// (spec 01, Screens).
     pub held: Option<PositiveSats>,
     pub peers: usize,
-    /// On its way and never added to `spendable`, `None` only at zero millisatoshis.
-    pub pending: Option<Sats>,
+    /// Never added to `spendable`.
+    pub pending: Pending,
     pub spendable: Sats,
     /// When the chain view behind the balance last synced, if both of the node's wallets have.
     pub synced: Option<Time>,

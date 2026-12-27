@@ -8,8 +8,8 @@ use bech32::segwit::{self, VERSION_1};
 use embedded_graphics::pixelcolor::RgbColor;
 use emlit_ui::{
     Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, InvoiceText, Invoicing, Kept, Model,
-    Msat, Network, NoAddress, NoInvoice, Paid, ParseAddressError, PaymentHash, Phase, Readings,
-    Receive, Request, Sats, Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
+    Msat, Network, NoAddress, NoInvoice, Paid, ParseAddressError, PaymentHash, Pending, Phase,
+    Readings, Receive, Request, Sats, Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -43,7 +43,11 @@ fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
             readings: Readings {
                 held: None,
                 peers: 0,
-                pending: None,
+                pending: Pending {
+                    closing: None,
+                    incoming: None,
+                    sending: None,
+                },
                 spendable: Sats(0),
                 synced: None,
                 uncounted: false,
@@ -314,7 +318,11 @@ fn the_header_differs_between_mutinynet_and_regtest() {
             readings: Readings {
                 held: None,
                 peers: 0,
-                pending: None,
+                pending: Pending {
+                    closing: None,
+                    incoming: None,
+                    sending: None,
+                },
                 spendable: Sats(0),
                 synced: None,
                 uncounted: false,

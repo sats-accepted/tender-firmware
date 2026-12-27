@@ -22,9 +22,9 @@ use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
 use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
-    NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Phase,
-    Point, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time, Touch,
-    Typed, Unsent, WIDTH, draw, sample_address,
+    NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending,
+    Phase, Point, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time,
+    Touch, Typed, Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -264,7 +264,11 @@ fn report() -> BoxedStrategy<Report> {
     let readings = (
         prop::option::of(1_u64..=u64::MAX),
         any::<usize>(),
-        prop::option::of(any::<u64>()),
+        [
+            prop::option::of(any::<u64>()),
+            prop::option::of(any::<u64>()),
+            prop::option::of(any::<u64>()),
+        ],
         any::<u64>(),
         prop::option::of(time()),
         any::<bool>(),
@@ -273,7 +277,14 @@ fn report() -> BoxedStrategy<Report> {
             |(held, peers, pending, spendable, synced, uncounted)| Readings {
                 held: held.and_then(|sats| crate::amount::PositiveSats::new(Sats(sats))),
                 peers,
-                pending: pending.map(Sats),
+                pending: {
+                    let [closing, incoming, sending] = pending.map(|sats| sats.map(Sats));
+                    Pending {
+                        closing,
+                        incoming,
+                        sending,
+                    }
+                },
                 spendable: Sats(spendable),
                 synced,
                 uncounted,
@@ -1086,7 +1097,11 @@ fn asked() -> Result<Ui, TestCaseError> {
     let readings = Readings {
         held: None,
         peers: 1,
-        pending: None,
+        pending: Pending {
+            closing: None,
+            incoming: None,
+            sending: None,
+        },
         spendable: Sats(0),
         synced: None,
         uncounted: false,
@@ -1183,7 +1198,11 @@ fn an_end_shown_outlives_every_later_end_report_and_tick() -> Result<(), TestCas
     let readings = Readings {
         held: None,
         peers: 2,
-        pending: None,
+        pending: Pending {
+            closing: None,
+            incoming: None,
+            sending: None,
+        },
         spendable: Sats(19_800),
         synced: Some(BOOT),
         uncounted: false,

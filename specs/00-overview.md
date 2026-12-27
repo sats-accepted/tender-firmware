@@ -397,6 +397,12 @@ and as it runs, the coins of a splice LDK discards and those with a confirmed
 spend. So it can unlock a coin that a splice this node signed still spends,
 count it as spendable and spend it again (Evidence; inferred).
 
+A store that a firmware with Tender 7fc014f has started on must not go back to
+an earlier Tender either, and here the older build refuses: the start moves
+the store from schema 1 to schema 5 by writing its `schema_version`, changing
+no record, and a build on schema 1 halts on it, naming both versions
+(Evidence). As above, flashing an earlier build over USB is enough to meet it.
+
 A firmware that records owners again reads the record as it was left. It drops
 the owners whose coins are spent for good or whose transaction can no longer
 confirm, adds each splice LDK lists with its transaction, locks every coin an
@@ -2127,6 +2133,25 @@ rejoined without a restart.
   `:1490-1531`, `src/splice_watch.rs:178`, and the messages of 0624eff and
   bf49087; rust-lightning b050555cf `lightning/src/util/persist.rs:1479-1493`,
   `:1802-1838`, `:1917-1932`.
+- From Tender f8eb4b5 to 7fc014f, ldk-node moves from 0624eff to a68c67c,
+  whose `Cargo.toml` is the same, so rust-lightning stays at b050555cf and the
+  root's `[patch.crates-io]` entries stand. Of the public API the firmware
+  uses, `Settings` gains `max_activity_entries`, which the firmware leaves at
+  Tender's default of 10,000, and `WalletEvent` gains five variants for
+  on-chain sends (spec 01, Evidence). The tender store's `SCHEMA_VERSION` goes
+  from 1 to 5: "A build on an older schema (`1`, `2`, `3` or `4`) opens a
+  store a newer build has started on" is refused at start, "there is no way
+  back to the older build" (Tender spec 04, Failure Modes), and the upgrade
+  from 4 to 5 "changes no existing record and writes only `schema_version`".
+  The wallet now keeps an activity feed in the store: it writes it before
+  acknowledging an event, reconciles it after syncs, and indexes it in a
+  background task as it starts (Tender spec 03, The activity feed). Its cost
+  in heap and store calls on the board is not measured. The start's result
+  grew enough to put `until_fail_stop`'s frame around it at 2,128 B, so the
+  firmware boxes the wallet and the error inside the boxed future, and the
+  largest such frame is 1,968 B. Checked 2026-12-27: `git diff f8eb4b5
+  7fc014f` in Tender; `git diff 0624eff a68c67c -- Cargo.toml` in ldk-node;
+  `just frames`.
 - Lazy removals one at a time on the board do not cure the stall of a payment
   that crosses a 100th update, which is the LSP's. With ldk-node 0624eff on
   the board, the payment that crossed update 300 waited 30.2 s for the LSP's

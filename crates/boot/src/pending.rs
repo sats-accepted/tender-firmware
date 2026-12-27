@@ -1,8 +1,17 @@
-//! Spec 01, Rendering: the pending parts a balance read logs, one saturating sum per reason.
+//! Spec 01, Screens and Rendering: the pending parts a balance read shows and logs, one saturating
+//! sum per reason.
 
 use core::fmt;
 
-use emlit_ui::Msat;
+use emlit_ui::{Msat, Pending, Sats};
+
+/// The status screen's line an amount is summed into.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Line {
+    Closing,
+    Incoming,
+    Sending,
+}
 
 /// Why an amount is pending, by Tender's name for it (Tender spec 03, The balance).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,6 +44,22 @@ impl PendingReason {
         Self::Unconfirmed,
         Self::Waiting,
     ];
+
+    const fn line(self) -> Line {
+        match self {
+            Self::BelowDust
+            | Self::BelowFee
+            | Self::FeeOverLimit
+            | Self::FeeOverShare
+            | Self::IncomingPayment
+            | Self::NoChannel
+            | Self::Splicing
+            | Self::Unconfirmed
+            | Self::Waiting => Line::Incoming,
+            Self::Closing => Line::Closing,
+            Self::Outgoing => Line::Sending,
+        }
+    }
 }
 
 impl fmt::Display for PendingReason {
@@ -59,6 +84,35 @@ impl fmt::Display for PendingReason {
 /// sums; a reason at 0 msat displays nothing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingParts([Msat; 11]);
+
+impl PendingParts {
+    /// Every part, saturating.
+    pub fn total(self) -> Msat {
+        Msat(
+            self.0
+                .iter()
+                .fold(0, |total, sum| total.saturating_add(sum.0)),
+        )
+    }
+
+    /// The status screen's amounts, truncated to whole satoshis, `None` only at zero
+    /// millisatoshis.
+    pub fn lines(self) -> Pending {
+        let sats = |line| {
+            let msat = PendingReason::ALL
+                .into_iter()
+                .zip(self.0)
+                .filter(|(reason, _)| reason.line() == line)
+                .fold(0_u64, |total, (_, sum)| total.saturating_add(sum.0));
+            (msat != 0).then_some(Sats(msat / 1_000))
+        };
+        Pending {
+            closing: sats(Line::Closing),
+            incoming: sats(Line::Incoming),
+            sending: sats(Line::Sending),
+        }
+    }
+}
 
 impl FromIterator<(PendingReason, Msat)> for PendingParts {
     fn from_iter<I: IntoIterator<Item = (PendingReason, Msat)>>(parts: I) -> Self {
@@ -98,6 +152,80 @@ mod tests {
 
     fn reason() -> impl Strategy<Value = PendingReason> {
         prop::sample::select(PendingReason::ALL.to_vec())
+    }
+
+    fn lines(parts: &[(PendingReason, u64)]) -> Pending {
+        parts
+            .iter()
+            .map(|&(reason, msat)| (reason, Msat(msat)))
+            .collect::<PendingParts>()
+            .lines()
+    }
+
+    #[test]
+    fn each_reason_shows_on_its_line() {
+        let shown = |reason| {
+            let Pending {
+                closing,
+                incoming,
+                sending,
+            } = lines(&[(reason, 1_000)]);
+            [closing, incoming, sending].map(|sats| sats.is_some())
+        };
+        let closing = [true, false, false];
+        let incoming = [false, true, false];
+        let sending = [false, false, true];
+        assert_eq!(
+            PendingReason::ALL.map(shown),
+            [
+                incoming, incoming, closing, incoming, incoming, incoming, incoming, sending,
+                incoming, incoming, incoming
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_is_none_only_at_zero_msat() {
+        let shown = |msat| lines(&[(PendingReason::Closing, msat)]).closing;
+        assert_eq!(
+            [0, 1, 999, 1_000, u64::MAX].map(shown),
+            [
+                None,
+                Some(Sats(0)),
+                Some(Sats(0)),
+                Some(Sats(1)),
+                Some(Sats(18_446_744_073_709_551)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lines_reasons_sum_before_truncating() {
+        let parts = [
+            (PendingReason::Unconfirmed, 600),
+            (PendingReason::Waiting, 600),
+            (PendingReason::Outgoing, 999),
+        ];
+        assert_eq!(
+            lines(&parts),
+            Pending {
+                closing: None,
+                incoming: Some(Sats(1)),
+                sending: Some(Sats(0)),
+            }
+        );
+    }
+
+    #[test]
+    fn the_sums_saturate() {
+        let parts: PendingParts = [
+            (PendingReason::Splicing, Msat(u64::MAX)),
+            (PendingReason::Waiting, Msat(1)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(parts.total(), Msat(u64::MAX));
+        assert_eq!(parts.lines().incoming, Some(Sats(u64::MAX / 1_000)));
     }
 
     #[test]
