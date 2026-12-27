@@ -8,6 +8,7 @@ use emlit_seed::Entropy;
 use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
 
+use crate::activity::{ActivityCursor, ActivityPage, ActivityScreen};
 use crate::amount_entry;
 use crate::fake::{Route, made};
 use crate::invoice::{Invoice, PaymentHash};
@@ -22,9 +23,9 @@ use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
 use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
-    NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending,
-    Phase, Point, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time,
-    Touch, Typed, Unsent, WIDTH, draw, sample_address,
+    NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid,
+    Pending, Phase, Point, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step,
+    Ticket, Time, Touch, Typed, Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -47,7 +48,7 @@ fn text() -> impl Strategy<Value = String> {
 }
 
 /// Anywhere on the panel and a little past it, on the bar's buttons, on the status screen's menu
-/// icon and settings screen's buttons, or on the amount screen's keys, so amounts get typed.
+/// icon and menu screen's buttons, or on the amount screen's keys, so amounts get typed.
 fn point() -> impl Strategy<Value = Point> {
     let (width, height) = (WIDTH.cast_signed(), HEIGHT.cast_signed());
     let keypad: Vec<_> = amount_entry::keys()
@@ -255,6 +256,7 @@ fn answer() -> BoxedStrategy<Answer> {
     ];
     prop_oneof![
         no_store().prop_map(Answer::Acknowledge),
+        activity_answer(),
         address.prop_map(Answer::Address),
         prop_oneof![entropy().prop_map(Ok), no_create().prop_map(Err)].prop_map(Answer::Create),
         no_store().prop_map(Answer::Import),
@@ -427,12 +429,42 @@ struct Ui {
     invoice: Option<(Ticket, Time)>,
 }
 
+fn activity_answer() -> impl Strategy<Value = Answer> {
+    let page = (
+        0..crate::sample::activity_items().len(),
+        prop::option::of(any::<u8>()),
+    )
+        .prop_map(|(count, next)| {
+            let items = crate::sample::activity_items()
+                .into_iter()
+                .take(count)
+                .collect();
+            let next = next.and_then(|byte| ActivityCursor::new(vec![byte]).ok());
+            ActivityPage::new(items, next).map_err(NoActivity::TooMany)
+        });
+    let refused = prop_oneof![
+        Just(Err(NoActivity::Kv)),
+        elsewhere().prop_map(|elsewhere| Err(NoActivity::Elsewhere(elsewhere))),
+        unsent().prop_map(|unsent| Err(NoActivity::Unsent(unsent))),
+    ];
+    let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    (ticket, prop_oneof![page, refused])
+        .prop_map(|(ticket, page)| Answer::Activity { page, ticket })
+}
+
 /// The phases each request comes from (specs 01, 02, 03 and 04, Screens).
 fn asks_from(request: &Request, phase: &Phase) -> bool {
     match request {
         Request::Acknowledge(_) | Request::Create(_) | Request::Import(_) => {
             matches!(phase, Phase::Seed(_))
         }
+        Request::Activity { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Settings(_) | Screen::Activity { .. },
+                ..
+            }
+        ),
         Request::Address => matches!(
             phase,
             Phase::Running {
@@ -525,8 +557,16 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
 }
 
 /// Whether the phase can take the answer; any other leaves the model as it was.
+#[expect(clippy::too_many_lines, reason = "one arm per answer a screen takes")]
 fn takes(answer: &Answer, model: &Model) -> bool {
     match (answer, &model.phase) {
+        (
+            Answer::Activity { ticket, .. },
+            Phase::Running {
+                screen: Screen::Activity { activity, .. },
+                ..
+            },
+        ) => matches!(&**activity, ActivityScreen::Asking { ticket: asked, .. } if asked == ticket),
         (Answer::Address(_), _) => waits_for_an_address(model),
         (
             Answer::EstimatedFee { ticket, estimate },
@@ -630,6 +670,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         Answer::Join(_) => matches!(setup.view, View::Joining(Joining::Asking { .. })),
         Answer::Scan(_) => matches!(setup.networks, Networks::Asking { .. }),
         Answer::Acknowledge(_)
+        | Answer::Activity { .. }
         | Answer::Address(_)
         | Answer::Create(_)
         | Answer::EstimatedFee { .. }
@@ -676,7 +717,10 @@ fn waits_for_an_address(model: &Model) -> bool {
     matches!(
         &model.phase,
         Phase::Running {
-            screen: Screen::Amount {
+            screen: Screen::Activity {
+                kept: Kept::Asking { .. },
+                ..
+            } | Screen::Amount {
                 kept: Kept::Asking { .. },
                 ..
             } | Screen::Receive {
@@ -860,6 +904,7 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
                     (ui.asked, ui.setup, Some(ui.now), ui.invoice)
                 }
                 Request::Acknowledge(_)
+                | Request::Activity { .. }
                 | Request::Create(_)
                 | Request::EstimateFee { .. }
                 | Request::Import(_)
@@ -872,7 +917,8 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
     };
     let tickets = match request {
         Some(
-            Request::EstimateFee { .. }
+            Request::Activity { .. }
+            | Request::EstimateFee { .. }
             | Request::Invoice { .. }
             | Request::ParseInvoice { .. }
             | Request::Send { .. },

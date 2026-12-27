@@ -5,6 +5,7 @@
 
 use emlit_wifi::{Credentials, Proof, Setup, Stored};
 
+pub mod activity;
 pub mod asks;
 pub mod follow;
 pub mod locks;

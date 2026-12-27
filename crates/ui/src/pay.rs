@@ -281,7 +281,7 @@ pub enum NoSend {
     Unusable,
 }
 
-fn failed_reason_copy(reason: Option<SendFailReason>) -> &'static str {
+pub(crate) fn failed_reason_copy(reason: Option<SendFailReason>) -> &'static str {
     match reason {
         None => "Payment failed; try again",
         Some(SendFailReason::BlindedPathCreationFailed) => {

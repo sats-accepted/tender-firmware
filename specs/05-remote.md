@@ -99,18 +99,21 @@ and espflash locks that already (Evidence).
 
 ### Permissions
 
-- **Capture**, by the screen last shown: the running status, settings, amount,
+- **Capture**, by the screen last shown: the running status, menu, amount,
   receive and invoice screens, Update's screen, a fee's explanation, the
-  network list opened from the settings screen, the send screens (`Parsing`,
-  `SendAmount`, `Confirm`, `Sending`, `Sent`, `SendFailed`, and
-  `CameraFailed`) on mutinynet and regtest, and a halt. The `Camera` screen is
-  withheld from capture so a shot never dumps a live viewfinder over UART.
+  network list opened from the menu screen, the activity screen and the send
+  screens (`Parsing`, `SendAmount`, `Confirm`, `Sending`, `Sent`,
+  `SendFailed`, and `CameraFailed`) on mutinynet and regtest, and a halt. The
+  `Camera` screen is withheld from capture so a shot never dumps a live
+  viewfinder over UART.
 - **Act**, scoped by the current screen and what the point lands on:
-  `Receive`, `Settings`, and `Send` on the running status screen; `Back` and
-  `Wi-Fi` on the settings screen; the keypad, `Address`, `Invoice`, and `Back`
-  on the amount screen; `Back` on the receive screen; `Back` and a fee's rows
-  on the invoice screen; `Back to code` on a fee's explanation; `Back`,
-  `More`, and `Scan` on that network list; and, on mutinynet and regtest send
+  `Receive`, `Settings` (the menu icon), and `Send` on the running status
+  screen; `Back`, `Activity` and `Wi-Fi` on the menu screen; the keypad,
+  `Address`, `Invoice`, and `Back` on the amount screen; `Back` on the receive
+  screen; `Back` and a fee's rows on the invoice screen; `Back to code` on a
+  fee's explanation; `Back`, `More`, and `Scan` on that network list; on
+  mutinynet and regtest, `Back`, `Prev`, `Next`, a row and the time toggle on
+  the activity screen; and, on mutinynet and regtest send
   screens (`Camera`, `Parsing`, `SendAmount`, `Confirm`, `Sending`, `Sent`,
   `SendFailed`, and `CameraFailed`), `Back`, `Cancel`, `Next`, `Pay`,
   `ScanAgain`, `TryAgain`, and the amount keypad keys (`Key::Char(_)` and
@@ -126,7 +129,7 @@ and espflash locks that already (Evidence).
 - Everything else is withheld: choosing a network or Other network, the name
   and password screens and what follows Join, setup opened by the boot, seed
   setup whole, a boot step, the live camera viewfinder from capture, `Update`
-  on the settings screen, every tap on Update's screen, and a halt's buttons.
+  on the menu screen, every tap on Update's screen, and a halt's buttons.
   A choice leads to Join, which stores, past a password screen. Setup opened
   by the boot can start on that screen, with the stored password filled in.
   Seed setup shows the words and a tap there can store a seed. Update erases

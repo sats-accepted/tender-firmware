@@ -9,12 +9,14 @@ use emlit_ui::{Answer, Frame, Model, Point, Request, Time, Touch, draw, sample_a
 mod common;
 
 /// Each tap's point in panel coordinates and the golden the frame after it matches.
-const SCRIPT: [(Point, &str); 6] = [
+const SCRIPT: [(Point, &str); 8] = [
     (Point::new(83, 444), "amount-empty"),
     (Point::new(160, 444), "receive"),
     (Point::new(160, 200), "receive"),
     (Point::new(160, 444), "status-running"),
     (Point::new(284, 72), "settings"),
+    (Point::new(160, 104), "activity-asking"),
+    (Point::new(160, 444), "settings"),
     (Point::new(160, 444), "status-running"),
 ];
 
@@ -29,6 +31,7 @@ fn tapped(model: Model, at: Point) -> Model {
                 None
                 | Some(
                     Request::Acknowledge(_)
+                    | Request::Activity { .. }
                     | Request::Create(_)
                     | Request::EstimateFee { .. }
                     | Request::Import(_)

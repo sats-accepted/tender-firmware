@@ -21,8 +21,8 @@ use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
-    Answer, Elsewhere, FeeEstimate, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoScan, NoSend, NoStore, NoUpdate, Report, Request, Step, Ticket, chain,
+    Answer, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice,
+    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, Report, Request, Step, Ticket, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -944,6 +944,7 @@ fn answer_or_retain(backer: &Backer, outbox: &mut Outbox<Answer>, answer: Answer
 /// `otadata` (specs 02 and 04). While stopping for an update, refuses requests without forwarding;
 /// after a halt, answers as [`halted_answer`] does (serving Setup and Update only).
 #[inline(never)]
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
@@ -984,6 +985,10 @@ fn serve(
         Request::Acknowledge(_) => {
             Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
         }
+        Request::Activity { ticket, .. } => Some(Answer::Activity {
+            page: Err(NoActivity::NotServing),
+            ticket,
+        }),
         Request::Address => forward
             .ask(node::NodeAsk::Address)
             .err()
@@ -1118,6 +1123,10 @@ fn halted_answer(
 ) -> Answer {
     match request {
         Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
+        Request::Activity { ticket, .. } => Answer::Activity {
+            page: Err(NoActivity::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
         Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {

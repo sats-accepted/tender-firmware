@@ -1,6 +1,7 @@
 //! Specs 01, 02, 03, 04, 05 and 06: the user interface's pure core. A view model and the screens
 //! drawn from it into a 320x480 RGB565 frame, the same on the host and on the device.
 
+mod activity;
 mod address;
 mod amount;
 mod amount_entry;
@@ -33,13 +34,18 @@ mod touch;
 mod update;
 mod updater;
 
+pub use activity::{
+    ACTIVITY_PAGE_CAP, ActivityCursor, ActivityItem, ActivityPage, ActivityScreen, ActivityStatus,
+    CURSOR_MAX, CloseState, Closing, CursorRefused, List, LnSendState, PageTooLarge, SignedMsat,
+    Trail, Txid,
+};
 pub use address::{Address, ParseAddressError};
 pub use amount::{Msat, PositiveSats, Sats};
 pub use amount_entry::{Typed, Untypable};
 pub use boundary::{
-    Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoAddress, NoCreate,
-    NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings, Reason,
-    Report, Request, Ticket, Unsent, Withheld,
+    Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoActivity, NoAddress,
+    NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM,
+    Readings, Reason, Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{
@@ -109,6 +115,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             let shown = why.map_or_else(|| error.clone(), |why| format!("{error}; {why}"));
             status::halted(&shown, body, frame);
         }
+        Phase::Running {
+            screen: Screen::Activity { activity, .. },
+            ..
+        } => activity.draw(body, frame),
         Phase::Running {
             screen: Screen::Amount { amount, .. },
             ..

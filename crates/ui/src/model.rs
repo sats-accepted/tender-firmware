@@ -5,6 +5,7 @@ use core::time::Duration;
 
 use bech32::{Hrp, hrp};
 
+use crate::activity::{ActivityScreen, ActivityTap};
 use crate::address::Address;
 use crate::amount::PositiveSats;
 use crate::amount_entry::{self, Typed};
@@ -49,7 +50,7 @@ impl Model {
     }
 
     /// The model after a tap on `target` at `now`, and the request it makes, if any: Back goes
-    /// back a screen, Settings shows the settings screen, Update asks for the updater, Receive
+    /// back a screen, Settings shows the menu screen, Update asks for the updater, Receive
     /// shows the amount screen, a key there changes the amount, Address the
     /// receive screen, asking for an address only if none is kept or waited for, Invoice the
     /// invoice screen, asking with the next ticket, the fee's rows under its code show why there is
@@ -110,7 +111,8 @@ impl Model {
         };
         let tickets = match request {
             Some(
-                Request::EstimateFee { .. }
+                Request::Activity { .. }
+                | Request::EstimateFee { .. }
                 | Request::Invoice { .. }
                 | Request::ParseInvoice { .. }
                 | Request::Send { .. },
@@ -552,6 +554,11 @@ impl Phase {
 /// The running node's screen.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Screen {
+    /// The activity list, boxed to keep the model small, and what the status screen kept.
+    Activity {
+        activity: Box<ActivityScreen>,
+        kept: Kept,
+    },
     /// The amount screen: the amount typed so far, and what the status screen kept.
     Amount { amount: Option<Typed>, kept: Kept },
     /// The invoice screen, and what the status screen kept, for Back.
@@ -563,13 +570,13 @@ pub enum Screen {
         receive: Receive,
         amount: Option<Typed>,
     },
-    /// The settings screen, and what the status screen kept, for Back.
+    /// The menu screen, and what the status screen kept, for Back.
     Settings(Kept),
-    /// Setup a person opened from the settings screen, which Back returns to.
+    /// Setup a person opened from the menu screen, which Back returns to.
     Setup { setup: Setup, kept: Kept },
     /// The status screen, and what it keeps of the receive screen for the next visit.
     Status(Kept),
-    /// The updater asked for from the settings screen, which Back returns to once it failed.
+    /// The updater asked for from the menu screen, which Back returns to once it failed.
     Update { update: Updating, kept: Kept },
     /// Why `invoice` costs `fee`, its own, in place of its code. The invoice is still followed.
     Why {
@@ -585,6 +592,12 @@ impl Screen {
     /// the model compares.
     fn same_shown(&self, other: &Self) -> bool {
         match (self, other) {
+            (
+                Self::Activity { activity: left, .. },
+                Self::Activity {
+                    activity: right, ..
+                },
+            ) => left.same_shown(right),
             (Self::Amount { amount: left, .. }, Self::Amount { amount: right, .. }) => {
                 left == right
             }
@@ -653,6 +666,11 @@ impl Screen {
                 invoicing: end.into(),
                 kept,
             },
+            (Answer::Activity { page, ticket }, Self::Activity { mut activity, kept }) => {
+                *activity = core::mem::replace(&mut *activity, ActivityScreen::Empty)
+                    .answered(page, ticket, now);
+                Self::Activity { activity, kept }
+            }
             (Answer::Address(address), screen) => screen.address_answered(address, now),
             (
                 answer
@@ -693,6 +711,13 @@ impl Screen {
 
     fn address_answered(self, address: Result<Address, NoAddress>, now: Time) -> Self {
         match self {
+            Self::Activity {
+                activity,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Activity {
+                activity,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
             Self::Invoice {
                 invoicing,
                 kept: Kept::Asking { since },
@@ -777,9 +802,15 @@ impl Screen {
     /// taking `ticket`.
     fn tapped(self, target: Target, now: Time, ticket: Ticket) -> (Self, Option<Request>) {
         match (target, self) {
+            (Target::Button(Button::Activity), Self::Settings(kept)) => {
+                Self::open_activity(kept, now, ticket)
+            }
             (Target::Button(Button::Address), Self::Amount { amount, kept }) => {
                 let (receive, request) = kept.visited(now);
                 (Self::Receive { receive, amount }, request)
+            }
+            (target, Self::Activity { activity, kept }) => {
+                Self::activity(activity, kept, target, now, ticket)
             }
             (
                 Target::Button(Button::Back),
@@ -869,8 +900,43 @@ impl Screen {
         }
     }
 
+    // Out of line as `activity` is.
+    #[inline(never)]
+    fn open_activity(kept: Kept, now: Time, ticket: Ticket) -> (Self, Option<Request>) {
+        let (activity, request) = ActivityScreen::opened(now, ticket);
+        let activity = Box::new(activity);
+        (Self::Activity { activity, kept }, Some(request))
+    }
+
+    /// A tap on the activity screen; Back from its list returns to the menu.
+    // Inlined, it takes `ui::step_finger`'s frame past its limit (spec 00).
+    #[inline(never)]
+    fn activity(
+        mut activity: Box<ActivityScreen>,
+        kept: Kept,
+        target: Target,
+        now: Time,
+        ticket: Ticket,
+    ) -> (Self, Option<Request>) {
+        let screen = core::mem::replace(&mut *activity, ActivityScreen::Empty);
+        match screen.tapped(target, now, ticket) {
+            ActivityTap::Left => (Self::Settings(kept), None),
+            ActivityTap::Stay(screen, request) => {
+                *activity = screen;
+                (Self::Activity { activity, kept }, request)
+            }
+        }
+    }
+
     fn ticked(self, now: Time) -> Self {
         match self {
+            Self::Activity { mut activity, kept } => {
+                *activity = core::mem::replace(&mut *activity, ActivityScreen::Empty).ticked(now);
+                Self::Activity {
+                    activity,
+                    kept: kept.ticked(now),
+                }
+            }
             Self::Amount { amount, kept } => Self::Amount {
                 amount,
                 kept: kept.ticked(now),
@@ -1506,7 +1572,7 @@ mod tests {
         ));
     }
 
-    /// The settings screen keeping what the status screen `model` keeps.
+    /// The menu screen keeping what the status screen `model` keeps.
     fn settings_of(model: Model) -> Model {
         let mut model = model;
         if let Phase::Running { screen, .. } = &mut model.phase
@@ -1797,6 +1863,15 @@ mod tests {
         };
         let waiting = |model: &Model| match &model.phase {
             Phase::Halted { restart, .. } => restart.asking(),
+            Phase::Running {
+                screen: Screen::Activity { activity, .. },
+                ..
+            } => matches!(
+                **activity,
+                ActivityScreen::Asking { .. }
+                    | ActivityScreen::Detail { .. }
+                    | ActivityScreen::List(_)
+            ),
             Phase::Running {
                 screen: Screen::Invoice { invoicing, .. },
                 ..

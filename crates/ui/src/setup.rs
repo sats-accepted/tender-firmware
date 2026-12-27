@@ -366,6 +366,7 @@ impl Setup {
             Answer::Join(error) => self.refused(error, now),
             Answer::Scan(scan) => self.answered(scan, now),
             Answer::Acknowledge(_)
+            | Answer::Activity { .. }
             | Answer::Address(_)
             | Answer::Create(_)
             | Answer::EstimatedFee { .. }

@@ -10,9 +10,9 @@ use emlit_board::display::{self, Panel};
 use emlit_board::i2c::Bus;
 use emlit_board::touch::Controller;
 use emlit_ui::{
-    Answer, FeeEstimate, Frame, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, ROOM, Region, Report, Request,
-    Screen, Time, Unsent, draw, draw_roi_guide,
+    Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
+    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, ROOM, Region, Report,
+    Request, Screen, Time, Unsent, draw, draw_roi_guide,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
@@ -156,6 +156,10 @@ pub fn now() -> Time {
 const fn unanswerable(request: &Request, error: Unsent) -> Answer {
     match request {
         Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(error)),
+        Request::Activity { ticket, .. } => Answer::Activity {
+            page: Err(NoActivity::Unsent(error)),
+            ticket: *ticket,
+        },
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(error))),
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {

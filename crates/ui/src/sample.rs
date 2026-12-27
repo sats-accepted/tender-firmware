@@ -5,14 +5,18 @@ use core::time::Duration;
 use emlit_seed::Entropy;
 use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
 
+use crate::activity::{
+    ActivityCursor, ActivityItem, ActivityPage, ActivityScreen, ActivityStatus, ActivityTap,
+    CloseState, Closing, LnSendState, SignedMsat, Txid,
+};
 use crate::address::Address;
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use emlit_seed::words::Letter;
 
 use crate::boundary::{
-    Answer, Filled, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, NoUpdate, Paid,
-    Pending, Readings, Report, Ticket,
+    Answer, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, NoUpdate,
+    Paid, Pending, Readings, Report, Ticket,
 };
 use crate::button::Button;
 use crate::fake::{Route, made, paid};
@@ -90,6 +94,16 @@ pub fn samples() -> Vec<Sample> {
     };
     let found = || Found::from(access_points());
 
+    let activity = |activity| {
+        running_on(
+            running(),
+            Screen::Activity {
+                activity: Box::new(activity),
+                kept: Kept::Nothing,
+            },
+        )
+    };
+
     let update = |update| {
         running_on(
             running(),
@@ -101,7 +115,7 @@ pub fn samples() -> Vec<Sample> {
     };
 
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(79);
+    let mut list = Vec::with_capacity(89);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -171,6 +185,48 @@ pub fn samples() -> Vec<Sample> {
     push(
         "settings",
         running_on(running(), Screen::Settings(Kept::Nothing)),
+    );
+    let asked = || ActivityScreen::opened(NOW, Ticket(1)).0;
+    let listed = |items, next: Option<ActivityCursor>| {
+        ActivityPage::new(items, next).map_or(ActivityScreen::Unanswered, |page| {
+            asked().answered(Ok(page), Ticket(1), NOW)
+        })
+    };
+    let full = || listed(activity_items(), ActivityCursor::new(vec![1]).ok());
+    let after = |screen: ActivityScreen, target: Target| match screen.tapped(target, NOW, Ticket(2))
+    {
+        ActivityTap::Left => ActivityScreen::Unanswered,
+        ActivityTap::Stay(screen, _) => screen,
+    };
+    push("activity-asking", activity(asked()));
+    push("activity-list", activity(full()));
+    push(
+        "activity-list-utc",
+        activity(after(full(), Target::TimeFormat)),
+    );
+    push(
+        "activity-list-next",
+        activity(after(full(), Button::Next.into())),
+    );
+    push(
+        "activity-list-short",
+        activity(listed(activity_items().into_iter().take(3).collect(), None)),
+    );
+    push("activity-empty", activity(ActivityScreen::Empty));
+    push(
+        "activity-failed",
+        activity(ActivityScreen::Failed {
+            error: NoActivity::Kv,
+        }),
+    );
+    push("activity-unanswered", activity(ActivityScreen::Unanswered));
+    push(
+        "activity-detail-send-failed",
+        activity(after(full(), Target::ActivityRow(1))),
+    );
+    push(
+        "activity-detail-close",
+        activity(after(full(), Target::ActivityRow(3))),
     );
     push("update-restarting", update(Updating::asked(NOW)));
     push(
@@ -753,6 +809,71 @@ pub fn address() -> Result<Address, NoAddress> {
 /// The time `minutes` before [`NOW`].
 fn ago(minutes: u64) -> Time {
     Time(NOW.0.saturating_sub(Duration::from_mins(minutes)))
+}
+
+/// Entries of every kind, newest first, as the samples and the fake node list them.
+pub(crate) fn activity_items() -> Vec<ActivityItem> {
+    let ago = |secs| NOW.0.as_secs().saturating_sub(secs);
+    vec![
+        ActivityItem::LnReceive {
+            at: ago(30),
+            amount: Msat(20_000_000),
+            fee: Msat(200_000),
+            payment_hash: PaymentHash([0x5a; 32]),
+        },
+        ActivityItem::LnSend {
+            at: ago(180),
+            amount: Msat(500_500),
+            fee: None,
+            payment_hash: PaymentHash([0x3c; 32]),
+            state: LnSendState::Failed {
+                reason: Some(SendFailReason::RouteNotFound),
+            },
+        },
+        ActivityItem::Unreadable,
+        ActivityItem::ChannelClose {
+            at: ago(7_200),
+            claimed: SignedMsat(98_500_000),
+            closing: Closing::LocalForce,
+            fee: Some(Msat(0)),
+            state: CloseState::Closing,
+            unlock_height: Some(2_450_000),
+        },
+        ActivityItem::OnchainSend {
+            at: ago(90_000),
+            amount: Some(Msat(1_000_000_000)),
+            confirmations: 6,
+            fee: Some(Msat(0)),
+            status: ActivityStatus::Settled,
+            txid: Some(Txid([0x7e; 32])),
+        },
+        ActivityItem::OnchainDeposit {
+            at: ago(172_800),
+            amount: Msat(5_000_000_000),
+            confirmations: 0,
+            status: ActivityStatus::Pending,
+            txid: Txid([0x1f; 32]),
+        },
+        ActivityItem::SpliceIn {
+            at: ago(259_200),
+            added: Msat(250_000_000),
+            confirmations: 3,
+            fee: Msat(400_000),
+            status: ActivityStatus::Settled,
+            txid: Some(Txid([0x2d; 32])),
+        },
+        ActivityItem::AnchorBump {
+            at: ago(345_600),
+            confirmations: 1,
+            fee: Some(Msat(350_000)),
+            status: ActivityStatus::Settled,
+            txid: Txid([0x99; 32]),
+        },
+        ActivityItem::Unattributed {
+            at: ago(432_000),
+            delta: SignedMsat(-12_345),
+        },
+    ]
 }
 
 /// A running node's readings, behind the status and receive samples.

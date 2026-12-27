@@ -218,7 +218,7 @@ only USB. It changes only by `just flash-updater`.
 
 ### The update
 
-- On the node, a person taps Update on the settings screen or the halted
+- On the node, a person taps Update on the menu screen or the halted
   screen (spec 01). Main clears the count of boot restarts as Join does
   (spec 00), erases `otadata`, stops the node if it runs, draining what is in
   flight as a halt does and then calling Tender's `Wallet::stop` (spec 00),

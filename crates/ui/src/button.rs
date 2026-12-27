@@ -17,6 +17,8 @@ use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 /// A button, named by what a tap on it does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Button {
+    /// Shows the activity screen.
+    Activity,
     /// Shows the receive screen, with the amount typed.
     Address,
     Back,
@@ -36,10 +38,12 @@ pub enum Button {
     More,
     /// Back to the networks screen.
     Networks,
-    /// On to the password screen or send confirmation.
+    /// On to the password screen or send confirmation, or the activity list's next screen.
     Next,
     /// Confirms and initiates a Lightning send.
     Pay,
+    /// The activity list's screen before.
+    Prev,
     Receive,
     /// Restores a seed from its words (spec 03).
     Restore,
@@ -48,7 +52,7 @@ pub enum Button {
     ScanAgain,
     /// Opens the camera scan screen to send a Lightning payment.
     Send,
-    /// Opens the settings screen.
+    /// Opens the menu screen.
     Settings,
     /// Retries a retryable definitive send failure.
     TryAgain,
@@ -126,6 +130,10 @@ impl Bar {
                 Wifi::Offered => Self::two(Button::Wifi, Button::Update),
                 Wifi::Withheld => Self::one(Button::Update),
             },
+            Phase::Running {
+                screen: Screen::Activity { activity, .. },
+                ..
+            } => activity.bar(),
             Phase::Running {
                 screen: Screen::Amount { amount, .. },
                 ..
@@ -245,6 +253,7 @@ impl Button {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::Activity => "Activity",
             Self::Address => "Address",
             Self::Back => "Back",
             Self::Cancel => "Cancel",
@@ -258,6 +267,7 @@ impl Button {
             Self::Networks => "Networks",
             Self::Next => "Next",
             Self::Pay => "Pay",
+            Self::Prev => "Prev",
             Self::Receive => "Receive",
             Self::Restore => "Restore",
             Self::Scan => "Scan",
@@ -296,6 +306,11 @@ mod tests {
             Shown::Muted(Button::Invoice),
         );
         let scan = Bar::one(Button::Scan);
+        let activity_first = Bar::Three(
+            Shown::Live(Button::Back),
+            Shown::Muted(Button::Prev),
+            Shown::Live(Button::Next),
+        );
         let paged = Bar::two(Button::More, Button::Scan);
         let join = Bar::two(Button::Networks, Button::Join);
         let muted = Bar::Two(Shown::Live(Button::Networks), Shown::Muted(Button::Join));
@@ -318,6 +333,19 @@ mod tests {
                 ("receive-asking", back),
                 ("receive-unanswered", back),
                 ("settings", back),
+                ("activity-asking", back),
+                ("activity-list", activity_first),
+                ("activity-list-utc", activity_first),
+                (
+                    "activity-list-next",
+                    Bar::three(Button::Back, Button::Prev, Button::Next)
+                ),
+                ("activity-list-short", back),
+                ("activity-empty", back),
+                ("activity-failed", back),
+                ("activity-unanswered", back),
+                ("activity-detail-send-failed", back),
+                ("activity-detail-close", back),
                 ("update-restarting", Bar::Empty),
                 ("update-not-done", back),
                 ("update-unanswered", back),

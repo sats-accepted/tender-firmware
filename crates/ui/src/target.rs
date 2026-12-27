@@ -15,6 +15,8 @@ use crate::status;
 /// What a tap on the model's screen acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
+    /// A row of the activity list, by its place on the screen.
+    ActivityRow(usize),
     Button(Button),
     /// The rows under an invoice's code that state the LSP's fee: a tap asks why.
     Fee,
@@ -28,6 +30,8 @@ pub enum Target {
     Other,
     /// A network on the networks screen, by its index among all the scan's rows.
     Row(usize),
+    /// The activity list's toggle between ages and dates.
+    TimeFormat,
     /// A word on the review screen, by its place in the phrase (spec 03).
     Word(usize),
 }
@@ -45,6 +49,10 @@ impl Target {
             .at(point)
             .map(Self::Button)
             .or_else(|| match &model.phase {
+                Phase::Running {
+                    screen: Screen::Activity { activity, .. },
+                    ..
+                } => activity.at(point),
                 Phase::Running {
                     screen: Screen::Amount { amount, .. },
                     ..

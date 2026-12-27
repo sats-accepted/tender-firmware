@@ -8,10 +8,12 @@ use core::time::Duration;
 use emlit_seed::Entropy;
 use emlit_seed::words::Count;
 
+use crate::activity::ActivityPage;
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use crate::boundary::{
-    Answer, Halt, NoAddress, NoInvoice, Paid, Pending, Readings, Report, Request, Ticket,
+    Answer, Halt, NoActivity, NoAddress, NoInvoice, Paid, Pending, Readings, Report, Request,
+    Ticket,
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
@@ -256,6 +258,8 @@ pub struct Fake {
     busy: Option<Ticket>,
     /// The ticket of a parse request that came while one was in flight, to answer as busy.
     parse_busy: Option<Ticket>,
+    /// The latest activity request not yet answered.
+    listing: Option<(Duration, Ticket)>,
     /// The latest fee estimate request not yet answered.
     estimating: Option<(Duration, Ticket)>,
     /// Pending QR parse request in the fake node.
@@ -284,6 +288,7 @@ impl Fake {
             estimating: None,
             handed: None,
             invoicing: None,
+            listing: None,
             origin: Duration::ZERO,
             parse_busy: None,
             parsed_invoice: None,
@@ -315,6 +320,10 @@ impl Fake {
             Request::Acknowledge(_) | Request::Import(_) => {
                 self.restarting(seed, elapsed, Scenario::Boot)
             }
+            Request::Activity { ticket, .. } => Self {
+                listing: Some((elapsed, *ticket)),
+                ..self
+            },
             Request::Address => Self {
                 pending: self
                     .pending
@@ -475,6 +484,12 @@ impl Fake {
         {
             return self.finish_send(asked, ticket, pending, elapsed);
         }
+        if let Some((_, ticket)) = self
+            .listing
+            .filter(|&(asked, _)| elapsed >= asked + self.answering())
+        {
+            return self.finish_listing(ticket, elapsed);
+        }
         if self.scanning.is_some_and(|asked| elapsed >= asked + SCAN) {
             let fake = Self {
                 scanning: None,
@@ -598,6 +613,22 @@ impl Fake {
         };
         let report = fake.report(elapsed);
         (fake, report, Some(Answer::Parsed { parsed, ticket }))
+    }
+
+    fn finish_listing(self, ticket: Ticket, elapsed: Duration) -> (Self, Report, Option<Answer>) {
+        let page = match self.scenario {
+            Scenario::AddressFails => Err(NoActivity::Kv),
+            Scenario::Boot | Scenario::Seed => {
+                ActivityPage::new(sample::activity_items(), None).map_err(NoActivity::TooMany)
+            }
+            Scenario::Halted | Scenario::Setup => Err(NoActivity::NotServing),
+        };
+        let fake = Self {
+            listing: None,
+            ..self
+        };
+        let report = fake.report(elapsed);
+        (fake, report, Some(Answer::Activity { page, ticket }))
     }
 
     fn finish_estimate(self, ticket: Ticket, elapsed: Duration) -> (Self, Report, Option<Answer>) {

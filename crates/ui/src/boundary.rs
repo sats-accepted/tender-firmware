@@ -6,6 +6,7 @@ use emlit_wifi::{Credentials, Scan};
 
 use core::fmt;
 
+use crate::activity::{ActivityCursor, ActivityPage, PageTooLarge};
 use crate::address::{Address, ParseAddressError};
 use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
@@ -87,6 +88,11 @@ pub enum Request {
     /// Store this seed's backup as acknowledged and restart the board (spec 03); answered only
     /// if it cannot.
     Acknowledge(Entropy),
+    /// The page of activity entries at `cursor`, the newest if none, answered with `ticket`.
+    Activity {
+        cursor: Option<ActivityCursor>,
+        ticket: Ticket,
+    },
     /// A new address to receive to.
     Address,
     /// Draw a seed of this many words, store it with its backup shown, and answer with it
@@ -129,6 +135,11 @@ pub enum Request {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Answer {
     Acknowledge(NoStore),
+    /// The answer to the activity request that carried `ticket`.
+    Activity {
+        page: Result<ActivityPage, NoActivity>,
+        ticket: Ticket,
+    },
     Address(Result<Address, NoAddress>),
     Create(Result<Entropy, NoCreate>),
     /// The answer to the fee estimate request that carried `ticket`.
@@ -219,6 +230,31 @@ pub enum Elsewhere {
     SeedSetup,
     #[error("the boot waits on Wi-Fi setup")]
     WifiSetup,
+}
+
+/// Why an activity request got no page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoActivity {
+    #[error("the activity summary is corrupt")]
+    CorruptMeta,
+    #[error("the node gave a cursor the screen does not keep")]
+    Cursor,
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    #[error("the node refused the page's cursor")]
+    InvalidCursor,
+    #[error("reading activity storage")]
+    Kv,
+    #[error("listing activity entries")]
+    List,
+    #[error("the node is not ready")]
+    NotServing,
+    #[error("the node is stopping")]
+    Shutdown,
+    #[error("the node gave a page the screen does not keep")]
+    TooMany(#[source] PageTooLarge),
+    #[error("asking for activity")]
+    Unsent(#[source] Unsent),
 }
 
 /// Why an address request got no address.

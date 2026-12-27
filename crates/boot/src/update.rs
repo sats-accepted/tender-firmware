@@ -4,8 +4,8 @@
 use core::time::Duration;
 
 use emlit_ui::{
-    Answer, Elsewhere, FeeEstimate, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
-    NoSend, NoStore, Request,
+    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
+    NoScan, NoSend, NoStore, Request,
 };
 
 use crate::Phase;
@@ -108,6 +108,10 @@ impl UpdateStop {
 fn refuse(request: &Request) -> Option<Answer> {
     match request {
         Request::Acknowledge(_) => Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted))),
+        Request::Activity { ticket, .. } => Some(Answer::Activity {
+            page: Err(NoActivity::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
         Request::Address => Some(Answer::Address(Err(NoAddress::Elsewhere(
             Elsewhere::Halted,
         )))),

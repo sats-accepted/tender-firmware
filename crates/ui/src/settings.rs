@@ -1,4 +1,4 @@
-//! Specs 01 and 04, Screens and The update: the settings screen, and Update's wait for the
+//! Specs 01 and 04, Screens and The update: the menu screen, and Update's wait for the
 //! restart into the updater.
 
 use embedded_graphics::prelude::{Point, Size};
@@ -14,11 +14,14 @@ use crate::spinner::Spinner;
 use crate::status::SPINNER;
 use crate::style::{ACCENT, BODY_FONT, MUTED, TEXT, WAIT};
 
-/// Where the settings screen draws its buttons, one under the other below its title.
-pub(crate) const BUTTONS: [(Button, Rectangle); 2] =
-    [(Button::Wifi, row(0)), (Button::Update, row(1))];
+/// Where the menu screen draws its buttons, one under the other below its title.
+pub(crate) const BUTTONS: [(Button, Rectangle); 3] = [
+    (Button::Activity, row(0)),
+    (Button::Wifi, row(1)),
+    (Button::Update, row(2)),
+];
 
-/// The area of the settings screen's button in row `index`, from the top.
+/// The area of the menu screen's button in row `index`, from the top.
 const fn row(index: i32) -> Rectangle {
     Rectangle::new(
         Point::new(
@@ -29,7 +32,7 @@ const fn row(index: i32) -> Rectangle {
     )
 }
 
-/// The settings screen's button at `point`, if any.
+/// The menu screen's button at `point`, if any.
 pub(crate) fn at(point: Point) -> Option<Button> {
     BUTTONS
         .into_iter()
@@ -38,7 +41,7 @@ pub(crate) fn at(point: Point) -> Option<Button> {
 }
 
 pub(crate) fn draw(frame: &mut Frame) {
-    title("Settings", TEXT, frame);
+    title("Menu", TEXT, frame);
     for (button, area) in BUTTONS {
         button.draw(area, ACCENT, frame);
     }
@@ -135,11 +138,13 @@ mod tests {
     use crate::button::AREA;
 
     #[test]
-    fn the_settings_buttons_sit_below_the_title_and_above_the_bar() {
-        let [(_, wifi), (_, update)] = BUTTONS;
-        assert!(wifi.top_left.y >= SUBTITLE);
+    fn the_menu_buttons_sit_below_the_title_and_above_the_bar() {
+        let [(_, activity), (_, wifi), (_, update)] = BUTTONS;
+        assert!(activity.top_left.y >= SUBTITLE);
+        assert!(activity.top_left.y + activity.size.height.cast_signed() < wifi.top_left.y);
         assert!(wifi.top_left.y + wifi.size.height.cast_signed() < update.top_left.y);
         assert!(update.top_left.y + update.size.height.cast_signed() < AREA.top_left.y);
+        assert_eq!(at(activity.center()), Some(Button::Activity));
         assert_eq!(at(wifi.center()), Some(Button::Wifi));
         assert_eq!(at(update.center()), Some(Button::Update));
         assert_eq!(at(AREA.center()), None);

@@ -37,7 +37,7 @@ impl Model {
                         kept: _,
                     },
                 ..
-            } => send_network(self.network),
+            } => on_network(self.network),
             Phase::Halted { .. }
             | Phase::Running { .. }
             | Phase::Seed(_)
@@ -63,7 +63,7 @@ impl Model {
 }
 
 /// Exhaustive network match so a future network variant fails to compile until decided.
-const fn send_network(network: Network) -> Permission {
+const fn on_network(network: Network) -> Permission {
     match network {
         Network::Mutinynet | Network::Regtest => Permission::Open,
     }
@@ -72,6 +72,10 @@ const fn send_network(network: Network) -> Permission {
 /// Every field is named, so that a new one has to be decided here.
 const fn capture_running(network: Network, screen: &Screen) -> Permission {
     match screen {
+        Screen::Activity {
+            activity: _,
+            kept: _,
+        } => on_network(network),
         Screen::Amount { amount: _, kept: _ }
         | Screen::Invoice {
             invoicing: _,
@@ -135,7 +139,7 @@ const fn capture_running(network: Network, screen: &Screen) -> Permission {
                 spinner: _,
                 ticket: _,
             }
-            | PayScreen::Sent { amount: _, fee: _ } => send_network(network),
+            | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
         Screen::Setup { setup, kept: _ } => wifi(setup),
     }
@@ -143,6 +147,10 @@ const fn capture_running(network: Network, screen: &Screen) -> Permission {
 
 const fn act_running(network: Network, screen: &Screen) -> Permission {
     match screen {
+        Screen::Activity {
+            activity: _,
+            kept: _,
+        } => on_network(network),
         Screen::Amount { amount: _, kept: _ }
         | Screen::Invoice {
             invoicing: _,
@@ -205,14 +213,14 @@ const fn act_running(network: Network, screen: &Screen) -> Permission {
                 spinner: _,
                 ticket: _,
             }
-            | PayScreen::Sent { amount: _, fee: _ } => send_network(network),
+            | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
         Screen::Setup { setup, kept: _ } => wifi(setup),
         Screen::Update { update: _, kept: _ } => Permission::Withheld,
     }
 }
 
-/// Wi-Fi opened from the settings screen: its list is open, what a choice leads to is not.
+/// Wi-Fi opened from the menu screen: its list is open, what a choice leads to is not.
 const fn wifi(Setup { networks, view }: &Setup) -> Permission {
     match view {
         View::Networks => match networks {
@@ -231,6 +239,12 @@ const fn wifi(Setup { networks, view }: &Setup) -> Permission {
 const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
     match (screen, target) {
         (
+            Screen::Activity { .. },
+            Target::ActivityRow(_)
+            | Target::Button(Button::Next | Button::Prev)
+            | Target::TimeFormat,
+        )
+        | (
             Screen::Pay { .. },
             Target::Button(
                 Button::Back
@@ -242,7 +256,8 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
             )
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
-        | (Screen::Status(_), Target::Button(Button::Send)) => send_network(network),
+        | (Screen::Settings(_), Target::Button(Button::Activity))
+        | (Screen::Status(_), Target::Button(Button::Send)) => on_network(network),
         (Screen::Settings(_), Target::Button(Button::Wifi))
         | (Screen::Status(_), Target::Button(Button::Settings))
         | (
@@ -261,8 +276,10 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
         ) => Permission::Open,
         (
             _,
-            Target::Button(
-                Button::Cancel
+            Target::ActivityRow(_)
+            | Target::Button(
+                Button::Activity
+                | Button::Cancel
                 | Button::Create
                 | Button::Import
                 | Button::Install
@@ -270,6 +287,7 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
                 | Button::Networks
                 | Button::Next
                 | Button::Pay
+                | Button::Prev
                 | Button::Restore
                 | Button::ScanAgain
                 | Button::Send
@@ -286,6 +304,7 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
             | Target::Offered(_)
             | Target::Other
             | Target::Row(_)
+            | Target::TimeFormat
             | Target::Word(_),
         ) => Permission::Withheld,
     }
@@ -354,6 +373,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one entry per sample screen")]
     fn each_sample_screen_has_its_permissions() {
         let found: Vec<_> = samples()
             .into_iter()
@@ -370,7 +390,17 @@ mod tests {
             ("receive-failed", Open, "Back blank"),
             ("receive-asking", Open, "Back blank"),
             ("receive-unanswered", Open, "Back blank"),
-            ("settings", Open, "Back Wifi blank"),
+            ("settings", Open, "Activity Back Wifi blank"),
+            ("activity-asking", Open, "Back blank"),
+            ("activity-list", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
+            ("activity-list-utc", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
+            ("activity-list-next", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(2) ActivityRow(3) Back Next Prev TimeFormat blank"),
+            ("activity-list-short", Open, "ActivityRow(0) ActivityRow(1) Back TimeFormat blank"),
+            ("activity-empty", Open, "Back blank"),
+            ("activity-failed", Open, "Back blank"),
+            ("activity-unanswered", Open, "Back blank"),
+            ("activity-detail-send-failed", Open, "Back blank"),
+            ("activity-detail-close", Open, "Back blank"),
             ("update-restarting", Open, ""),
             ("update-not-done", Open, ""),
             ("update-unanswered", Open, ""),
@@ -476,6 +506,7 @@ mod tests {
     const fn asks(request: &Request) -> &'static str {
         match request {
             Request::Acknowledge(_) => "acknowledge",
+            Request::Activity { .. } => "activity",
             Request::Address => "address",
             Request::Create(_) => "create",
             Request::EstimateFee { .. } => "estimate",
@@ -492,7 +523,7 @@ mod tests {
 
     /// None of these stores a seed or a network, or asks for the updater.
     #[test]
-    fn a_scripts_taps_ask_only_for_an_address_an_invoice_a_scan_an_estimate_and_a_send() {
+    fn a_scripts_taps_ask_only_to_read_and_for_an_address_an_invoice_and_a_send() {
         let models = samples()
             .into_iter()
             .map(|sample| sample.model)
@@ -509,7 +540,7 @@ mod tests {
             .collect();
         assert_eq!(
             asked,
-            BTreeSet::from(["address", "estimate", "invoice", "scan", "send"])
+            BTreeSet::from(["activity", "address", "estimate", "invoice", "scan", "send"])
         );
     }
 
@@ -603,6 +634,7 @@ mod tests {
                 .map(|point| model.act(point))
         };
         let settings = screen("settings");
+        assert_eq!(act(&settings, Button::Activity), Some(Open));
         assert_eq!(act(&settings, Button::Back), Some(Open));
         assert_eq!(act(&settings, Button::Wifi), Some(Open));
         assert_eq!(act(&settings, Button::Update), Some(Withheld));
