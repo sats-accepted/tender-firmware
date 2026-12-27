@@ -22,7 +22,7 @@ use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
 };
 use crate::pay::{
-    CONFIRM_GUARD, CameraError, CameraFail, NoParse, NoSend, ParsedInvoice, PayScreen,
+    CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
     SendFailReason, SendFee, default_routing_fee,
 };
 use crate::seed::Seed;
@@ -331,6 +331,8 @@ pub fn samples() -> Vec<Sample> {
             entered: None,
             entered_at: guarded_done,
             expired: false,
+            fee_estimate: FeeEstimate::from(Msat(1_000)),
+            fee_ticket: Ticket(2),
             invoice: sample_invoice(Some(fixed_amount)),
             max_fee: fixed_fee,
             parse_ticket: Ticket(1),
@@ -344,6 +346,8 @@ pub fn samples() -> Vec<Sample> {
             entered: None,
             entered_at: NOW,
             expired: false,
+            fee_estimate: FeeEstimate::Checking,
+            fee_ticket: Ticket(2),
             invoice: sample_invoice(Some(fixed_amount)),
             max_fee: fixed_fee,
             parse_ticket: Ticket(1),
@@ -357,6 +361,8 @@ pub fn samples() -> Vec<Sample> {
             entered: None,
             entered_at: guarded_done,
             expired: true,
+            fee_estimate: FeeEstimate::Unavailable,
+            fee_ticket: Ticket(2),
             invoice: Box::new(ParsedInvoice::new(
                 Some(fixed_amount),
                 Some("Coffee at corner cafe"),
@@ -498,7 +504,8 @@ pub fn samples() -> Vec<Sample> {
         halted()
             .tapped(Button::Update, NOW)
             .0
-            .answered(Answer::Update(erase()), NOW),
+            .answered(Answer::Update(erase()), NOW)
+            .0,
     );
     push("seed-start", restoring(&[], &[]));
     push("seed-create-count", restoring(&[Button::Create], &[]));
@@ -508,14 +515,16 @@ pub fn samples() -> Vec<Sample> {
     );
     push(
         "seed-create-refused",
-        restoring(&[Button::Create, Button::TwelveWords], &[]).answered(
-            Answer::Create(Err(NoCreate::Off {
-                reason: "the RNG's SAR ADC entropy source is off: Sar1Digital reads 0, Timer \
+        restoring(&[Button::Create, Button::TwelveWords], &[])
+            .answered(
+                Answer::Create(Err(NoCreate::Off {
+                    reason: "the RNG's SAR ADC entropy source is off: Sar1Digital reads 0, Timer \
                          reads 0"
-                    .to_owned(),
-            })),
-            NOW,
-        ),
+                        .to_owned(),
+                })),
+                NOW,
+            )
+            .0,
     );
     push("seed-count", restoring(&[Button::Restore], &[]));
     push("seed-word", restoring(&TWELVE, &[letters("ab")]));
@@ -547,12 +556,14 @@ pub fn samples() -> Vec<Sample> {
     );
     push(
         "seed-not-stored",
-        restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]]).answered(
-            Answer::Import(NoStore::Write {
-                reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
-            }),
-            NOW,
-        ),
+        restoring(&TWELVE, &[words(&ZEROS_12), vec![Button::Import.into()]])
+            .answered(
+                Answer::Import(NoStore::Write {
+                    reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+                }),
+                NOW,
+            )
+            .0,
     );
     push("seed-backup", backup(Entropy::Twelve([0; 16])));
     push(
@@ -664,7 +675,7 @@ fn by_hand() -> Model {
     };
     let (settings, _) = status.tapped(Button::Settings, NOW);
     let (asking, _) = settings.tapped(Button::Wifi, NOW);
-    asking.answered(Answer::Scan(Ok(access_points())), NOW)
+    asking.answered(Answer::Scan(Ok(access_points())), NOW).0
 }
 
 /// The password screen of the sample scan's first row, `text` typed and then `keys`.

@@ -324,7 +324,7 @@ impl Board<'_> {
     }
 
     fn answered(&mut self, answer: Node) {
-        self.model = self.model.clone().answered(answer, NOW);
+        self.model = self.model.clone().answered(answer, NOW).0;
     }
 
     fn invoice(&mut self, ticket: Ticket, amount: Typed) -> Fallible {

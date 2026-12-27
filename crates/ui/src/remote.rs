@@ -98,6 +98,8 @@ const fn capture_running(network: Network, screen: &Screen) -> Permission {
                 entered: _,
                 entered_at: _,
                 expired: _,
+                fee_estimate: _,
+                fee_ticket: _,
                 invoice: _,
                 max_fee: _,
                 parse_ticket: _,
@@ -166,6 +168,8 @@ const fn act_running(network: Network, screen: &Screen) -> Permission {
                 entered: _,
                 entered_at: _,
                 expired: _,
+                fee_estimate: _,
+                fee_ticket: _,
                 invoice: _,
                 max_fee: _,
                 parse_ticket: _,
@@ -474,6 +478,7 @@ mod tests {
             Request::Acknowledge(_) => "acknowledge",
             Request::Address => "address",
             Request::Create(_) => "create",
+            Request::EstimateFee { .. } => "estimate",
             Request::Import(_) => "import",
             Request::Invoice { .. } => "invoice",
             Request::Join(_) => "join",
@@ -487,7 +492,7 @@ mod tests {
 
     /// None of these stores a seed or a network, or asks for the updater.
     #[test]
-    fn a_scripts_taps_ask_only_for_an_address_an_invoice_a_scan_and_a_send() {
+    fn a_scripts_taps_ask_only_for_an_address_an_invoice_a_scan_an_estimate_and_a_send() {
         let models = samples()
             .into_iter()
             .map(|sample| sample.model)
@@ -504,7 +509,7 @@ mod tests {
             .collect();
         assert_eq!(
             asked,
-            BTreeSet::from(["address", "invoice", "scan", "send"])
+            BTreeSet::from(["address", "estimate", "invoice", "scan", "send"])
         );
     }
 

@@ -30,6 +30,7 @@ fn tapped(model: Model, at: Point) -> Model {
                 | Some(
                     Request::Acknowledge(_)
                     | Request::Create(_)
+                    | Request::EstimateFee { .. }
                     | Request::Import(_)
                     | Request::Invoice { .. }
                     | Request::Join(_)
@@ -41,7 +42,9 @@ fn tapped(model: Model, at: Point) -> Model {
                 ),
             ) => model,
             (model, Some(Request::Address)) => {
-                model.answered(Answer::Address(sample_address()), Time(Duration::ZERO))
+                model
+                    .answered(Answer::Address(sample_address()), Time(Duration::ZERO))
+                    .0
             }
         },
     }

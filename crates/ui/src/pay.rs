@@ -157,6 +157,8 @@ pub enum NoParse {
     AlreadyPaid,
     #[error("This invoice is already in flight")]
     AlreadyPending,
+    #[error("Over the {} this wallet can send now, fees included", .limit.floored())]
+    AmountOverLimit { limit: Msat },
     #[error("Still checking the last QR; try again")]
     Busy,
     #[error("Board clock is not set")]
@@ -167,12 +169,16 @@ pub enum NoParse {
     Inconsistent,
     #[error("Not a Lightning invoice")]
     Malformed,
+    #[error("No funds ready to send yet")]
+    NoChannel,
     #[error("Node is not ready")]
     NotServing,
     #[error("Another invoice in this QR was already paid")]
     OtherAlreadyPaid,
     #[error("Another invoice in this QR is already in flight")]
     OtherAlreadyPending,
+    #[error("Can't pay your own invoice")]
+    OwnInvoice,
     #[error("Could not read this QR")]
     Parser,
     #[error("This QR requires an unsupported option")]
@@ -363,6 +369,39 @@ impl From<Option<Msat>> for SendFee {
     }
 }
 
+/// Routing fee a send would pay, as shown on [`PayScreen::Confirm`]; it never gates `Pay`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FeeEstimate {
+    Checking,
+    /// Rounded up.
+    Sats(PositiveSats),
+    Unavailable,
+    UnderOneSat,
+    Zero,
+}
+
+impl fmt::Display for FeeEstimate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Checking => f.write_str("Est. fee checking..."),
+            Self::Sats(sats) => write!(f, "Est. fee {sats}"),
+            Self::Unavailable => f.write_str("Est. fee unavailable"),
+            Self::UnderOneSat => f.write_str("Est. fee <1 sat"),
+            Self::Zero => f.write_str("Est. fee 0 sat"),
+        }
+    }
+}
+
+impl From<Msat> for FeeEstimate {
+    fn from(fee: Msat) -> Self {
+        match fee {
+            Msat(0) => Self::Zero,
+            Msat(1..1_000) => Self::UnderOneSat,
+            msat => PositiveSats::new(msat.ceiled()).map_or(Self::Zero, Self::Sats),
+        }
+    }
+}
+
 /// Outcome shown on [`PayScreen::Sent`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SentPayment {
@@ -432,6 +471,9 @@ pub enum PayScreen {
         entered: Option<Typed>,
         entered_at: Time,
         expired: bool,
+        fee_estimate: FeeEstimate,
+        /// The ticket of the `EstimateFee` request this screen made.
+        fee_ticket: Ticket,
         invoice: Box<ParsedInvoice>,
         max_fee: Msat,
         parse_ticket: Ticket,
@@ -546,6 +588,7 @@ impl PayScreen {
                 Self::Confirm {
                     amount: left_amount,
                     expired: left_expired,
+                    fee_estimate: left_estimate,
                     invoice: left_invoice,
                     max_fee: left_fee,
                     ready: left_ready,
@@ -554,6 +597,7 @@ impl PayScreen {
                 Self::Confirm {
                     amount: right_amount,
                     expired: right_expired,
+                    fee_estimate: right_estimate,
                     invoice: right_invoice,
                     max_fee: right_fee,
                     ready: right_ready,
@@ -562,6 +606,7 @@ impl PayScreen {
             ) => {
                 left_amount == right_amount
                     && left_expired == right_expired
+                    && left_estimate == right_estimate
                     && left_invoice.description == right_invoice.description
                     && left_fee == right_fee
                     && left_ready == right_ready
@@ -627,8 +672,47 @@ impl PayScreen {
         }
     }
 
-    pub(crate) fn answered(self, answer: Answer, now: Time) -> Self {
+    /// The screen once answered, and the fee estimate it asks for if that opens `Confirm`.
+    pub(crate) fn answered(
+        self,
+        answer: Answer,
+        now: Time,
+        next_ticket: Ticket,
+    ) -> (Self, Option<Request>) {
         match (answer, self) {
+            (
+                Answer::EstimatedFee { estimate, ticket },
+                Self::Confirm {
+                    amount,
+                    entered,
+                    entered_at,
+                    expired,
+                    fee_estimate,
+                    fee_ticket,
+                    invoice,
+                    max_fee,
+                    parse_ticket,
+                    ready,
+                },
+            ) => {
+                let screen = Self::Confirm {
+                    amount,
+                    entered,
+                    entered_at,
+                    expired,
+                    fee_estimate: if ticket == fee_ticket {
+                        estimate
+                    } else {
+                        fee_estimate
+                    },
+                    fee_ticket,
+                    invoice,
+                    max_fee,
+                    parse_ticket,
+                    ready,
+                };
+                (screen, None)
+            }
             (
                 Answer::Parsed { ticket, parsed },
                 Self::Parsing {
@@ -636,31 +720,9 @@ impl PayScreen {
                     asked: since,
                     ..
                 },
-            ) if ticket == asked && !timed_out(since, now, PARSE_TIMEOUT) => match parsed {
-                Err(error) => Self::CameraFailed {
-                    reason: CameraFail::Refused(error),
-                },
-                Ok(invoice) => match invoice.amount {
-                    Some(Msat(0)) => Self::CameraFailed {
-                        reason: CameraFail::Refused(NoParse::ZeroAmount),
-                    },
-                    Some(amount) => Self::Confirm {
-                        amount,
-                        entered: None,
-                        entered_at: now,
-                        expired: invoice.is_expired(now),
-                        invoice: Box::new(invoice),
-                        max_fee: default_routing_fee(amount),
-                        parse_ticket: ticket,
-                        ready: false,
-                    },
-                    None => Self::SendAmount {
-                        amount: None,
-                        invoice: Box::new(invoice),
-                        parse_ticket: ticket,
-                    },
-                },
-            },
+            ) if ticket == asked && !timed_out(since, now, PARSE_TIMEOUT) => {
+                opened(parsed, ticket, now, next_ticket)
+            }
             (
                 Answer::Sent { ticket, outcome },
                 Self::Sending {
@@ -671,23 +733,26 @@ impl PayScreen {
                     ticket: asked,
                     ..
                 },
-            ) if ticket == asked => match outcome {
-                Ok(sent) => Self::Sent {
-                    amount: sent.amount,
-                    fee: sent.fee,
-                },
-                Err(failure) => Self::SendFailed {
-                    amount,
-                    entered,
-                    entered_at: now,
-                    failure,
-                    max_fee,
-                    parse_ticket,
-                    ready: false,
-                    ticket,
-                },
-            },
-            (_, screen) => screen,
+            ) if ticket == asked => {
+                let screen = match outcome {
+                    Ok(sent) => Self::Sent {
+                        amount: sent.amount,
+                        fee: sent.fee,
+                    },
+                    Err(failure) => Self::SendFailed {
+                        amount,
+                        entered,
+                        entered_at: now,
+                        failure,
+                        max_fee,
+                        parse_ticket,
+                        ready: false,
+                        ticket,
+                    },
+                };
+                (screen, None)
+            }
+            (_, screen) => (screen, None),
         }
     }
 
@@ -737,7 +802,7 @@ impl PayScreen {
                     invoice,
                     parse_ticket,
                 },
-            ) => tap_amount_next(typed, invoice, parse_ticket, now),
+            ) => tap_amount_next(typed, invoice, parse_ticket, now, next_ticket),
             (Target::Button(Button::Pay), screen @ Self::Confirm { .. }) => {
                 tap_confirm_pay(screen, now, next_ticket)
             }
@@ -762,6 +827,8 @@ impl PayScreen {
                 entered,
                 entered_at,
                 expired,
+                fee_estimate,
+                fee_ticket,
                 invoice,
                 max_fee,
                 parse_ticket,
@@ -771,6 +838,8 @@ impl PayScreen {
                 entered,
                 entered_at,
                 expired: expired || invoice.is_expired(now),
+                fee_estimate,
+                fee_ticket,
                 invoice,
                 max_fee,
                 parse_ticket,
@@ -874,11 +943,76 @@ fn tap_amount_key(
     }
 }
 
+/// The screen a parse answer for `ticket` opens.
+fn opened(
+    parsed: Result<ParsedInvoice, NoParse>,
+    ticket: Ticket,
+    now: Time,
+    next_ticket: Ticket,
+) -> (PayScreen, Option<Request>) {
+    let refused = |error| {
+        let reason = CameraFail::Refused(error);
+        (PayScreen::CameraFailed { reason }, None)
+    };
+    match parsed {
+        Err(error) => refused(error),
+        Ok(invoice) => match invoice.amount {
+            Some(Msat(0)) => refused(NoParse::ZeroAmount),
+            Some(amount) => {
+                let invoice = Box::new(invoice);
+                let (screen, request) =
+                    open_confirm(amount, None, invoice, ticket, now, next_ticket);
+                (screen, Some(request))
+            }
+            None => (
+                PayScreen::SendAmount {
+                    amount: None,
+                    invoice: Box::new(invoice),
+                    parse_ticket: ticket,
+                },
+                None,
+            ),
+        },
+    }
+}
+
+/// `Confirm` as first shown, and the request for the fee estimate it waits on.
+fn open_confirm(
+    amount: Msat,
+    entered: Option<Typed>,
+    invoice: Box<ParsedInvoice>,
+    parse_ticket: Ticket,
+    now: Time,
+    fee_ticket: Ticket,
+) -> (PayScreen, Request) {
+    let max_fee = default_routing_fee(amount);
+    let screen = PayScreen::Confirm {
+        amount,
+        entered,
+        entered_at: now,
+        expired: invoice.is_expired(now),
+        fee_estimate: FeeEstimate::Checking,
+        fee_ticket,
+        invoice,
+        max_fee,
+        parse_ticket,
+        ready: false,
+    };
+    let request = Request::EstimateFee {
+        amount: entered,
+        max_fee,
+        parse_ticket,
+        ticket: fee_ticket,
+    };
+    (screen, request)
+}
+
 fn tap_amount_next(
     typed: Typed,
     invoice: Box<ParsedInvoice>,
     parse_ticket: Ticket,
     now: Time,
+    next_ticket: Ticket,
 ) -> PayTap {
     if invoice.is_expired(now) {
         PayTap::Stay(
@@ -888,21 +1022,15 @@ fn tap_amount_next(
             None,
         )
     } else {
-        let amount = Msat::from(typed);
-        let max_fee = default_routing_fee(amount);
-        PayTap::Stay(
-            PayScreen::Confirm {
-                amount,
-                entered: Some(typed),
-                entered_at: now,
-                expired: false,
-                invoice,
-                max_fee,
-                parse_ticket,
-                ready: false,
-            },
-            None,
-        )
+        let (screen, request) = open_confirm(
+            Msat::from(typed),
+            Some(typed),
+            invoice,
+            parse_ticket,
+            now,
+            next_ticket,
+        );
+        PayTap::Stay(screen, Some(request))
     }
 }
 
@@ -912,6 +1040,8 @@ fn tap_confirm_pay(screen: PayScreen, now: Time, next_ticket: Ticket) -> PayTap 
         entered,
         entered_at,
         expired,
+        fee_estimate,
+        fee_ticket,
         invoice,
         max_fee,
         parse_ticket,
@@ -927,6 +1057,8 @@ fn tap_confirm_pay(screen: PayScreen, now: Time, next_ticket: Ticket) -> PayTap 
                 entered,
                 entered_at,
                 expired: true,
+                fee_estimate,
+                fee_ticket,
                 invoice,
                 max_fee,
                 parse_ticket,
@@ -961,6 +1093,8 @@ fn tap_confirm_pay(screen: PayScreen, now: Time, next_ticket: Ticket) -> PayTap 
                 entered,
                 entered_at,
                 expired,
+                fee_estimate,
+                fee_ticket,
                 invoice,
                 max_fee,
                 parse_ticket,
@@ -1095,6 +1229,7 @@ pub(crate) fn draw(pay: &PayScreen, body: Body, frame: &mut Frame) {
         PayScreen::Confirm {
             amount,
             expired,
+            fee_estimate,
             invoice,
             max_fee,
             ..
@@ -1108,6 +1243,8 @@ pub(crate) fn draw(pay: &PayScreen, body: Body, frame: &mut Frame) {
                 }
                 y += 6;
             }
+            text(&fee_estimate.to_string(), BODY_FONT, MUTED, y, frame);
+            y += LINE_HEIGHT;
             text(
                 &format!("Max fee {}", max_fee.ceiled()),
                 BODY_FONT,
@@ -1188,6 +1325,8 @@ mod tests {
             entered: None,
             entered_at,
             expired: invoice.is_expired(entered_at),
+            fee_estimate: FeeEstimate::Checking,
+            fee_ticket: Ticket(0),
             invoice: Box::new(invoice),
             max_fee: default_routing_fee(amount),
             parse_ticket: Ticket(1),
@@ -1364,6 +1503,113 @@ mod tests {
     }
 
     #[test]
+    fn fee_estimate_rounds_up_from_one_sat() {
+        let sats = |sats| PositiveSats::new(Sats(sats)).map(FeeEstimate::Sats);
+        assert_eq!(
+            [0, 1, 999, 1_000, 1_001].map(|msat| Some(FeeEstimate::from(Msat(msat)))),
+            [
+                Some(FeeEstimate::Zero),
+                Some(FeeEstimate::UnderOneSat),
+                Some(FeeEstimate::UnderOneSat),
+                sats(1),
+                sats(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn amount_entry_next_opens_confirm_and_asks_for_the_estimate_of_the_typed_amount() {
+        let mut model = running_pay(PayScreen::SendAmount {
+            amount: Typed::try_from(Sats(300)).ok(),
+            invoice: Box::new(ParsedInvoice::new(None, None, EXPIRES)),
+            parse_ticket: Ticket(1),
+        });
+        model.tickets = Ticket(3);
+        let (model, request) = model.tapped(Target::Button(Button::Next), T0);
+        assert_eq!(
+            request,
+            Some(Request::EstimateFee {
+                amount: Typed::try_from(Sats(300)).ok(),
+                max_fee: default_routing_fee(Msat(300_000)),
+                parse_ticket: Ticket(1),
+                ticket: Ticket(3),
+            })
+        );
+        assert_eq!(model.tickets, Ticket(4));
+        assert!(matches!(
+            model.phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Confirm {
+                        fee_estimate: FeeEstimate::Checking,
+                        fee_ticket: Ticket(3),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn only_the_confirm_screens_own_estimate_is_shown_and_redraws() {
+        let checking = running_pay(fixed_confirm(Msat(500_000), T0, EXPIRES, true));
+        let estimated = |ticket| Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket,
+        };
+        let (stale, request) = checking.clone().answered(estimated(Ticket(9)), T0);
+        assert_eq!((&stale, request), (&checking, None));
+
+        let (current, request) = checking.clone().answered(estimated(Ticket(0)), T0);
+        assert_eq!(request, None);
+        assert!(!current.same_shown(&checking));
+        assert!(matches!(
+            current.phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Confirm {
+                        fee_estimate: FeeEstimate::Unavailable,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pay_never_waits_on_the_fee_estimate() {
+        let after_guard = Time(T0.0 + CONFIRM_GUARD);
+        let estimates = [
+            FeeEstimate::Checking,
+            FeeEstimate::from(Msat(2_000)),
+            FeeEstimate::Unavailable,
+            FeeEstimate::UnderOneSat,
+            FeeEstimate::Zero,
+        ];
+        for estimate in estimates {
+            let model = running_pay(fixed_confirm(Msat(500_000), T0, EXPIRES, false));
+            let (model, _) = model.answered(
+                Answer::EstimatedFee {
+                    estimate,
+                    ticket: Ticket(0),
+                },
+                T0,
+            );
+            let (_, request) = model
+                .ticked(after_guard)
+                .tapped(Target::Button(Button::Pay), after_guard);
+            assert!(
+                matches!(request, Some(Request::Send { .. })),
+                "{estimate:?}: {request:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parsed_answer_routes_zero_fixed_and_amountless() {
         let parsing = PayScreen::Parsing {
             asked: T0,
@@ -1376,12 +1622,16 @@ mod tests {
                 ticket: Ticket(1),
             },
             T0,
+            Ticket(2),
         );
         assert_eq!(
             zero,
-            PayScreen::CameraFailed {
-                reason: CameraFail::Refused(NoParse::ZeroAmount),
-            }
+            (
+                PayScreen::CameraFailed {
+                    reason: CameraFail::Refused(NoParse::ZeroAmount),
+                },
+                None
+            )
         );
 
         let fixed = parsing.clone().answered(
@@ -1390,14 +1640,26 @@ mod tests {
                 ticket: Ticket(1),
             },
             T0,
+            Ticket(2),
         );
         assert_eq!(
-            fixed,
+            fixed.1,
+            Some(Request::EstimateFee {
+                amount: None,
+                max_fee: default_routing_fee(Msat(500_500)),
+                parse_ticket: Ticket(1),
+                ticket: Ticket(2),
+            })
+        );
+        assert_eq!(
+            fixed.0,
             PayScreen::Confirm {
                 amount: Msat(500_500),
                 entered: None,
                 entered_at: T0,
                 expired: false,
+                fee_estimate: FeeEstimate::Checking,
+                fee_ticket: Ticket(2),
                 invoice: Box::new(ParsedInvoice::new(Some(Msat(500_500)), None, EXPIRES)),
                 max_fee: default_routing_fee(Msat(500_500)),
                 parse_ticket: Ticket(1),
@@ -1411,14 +1673,18 @@ mod tests {
                 ticket: Ticket(1),
             },
             T0,
+            Ticket(2),
         );
         assert_eq!(
             amountless,
-            PayScreen::SendAmount {
-                amount: None,
-                invoice: Box::new(ParsedInvoice::new(None, None, EXPIRES)),
-                parse_ticket: Ticket(1),
-            }
+            (
+                PayScreen::SendAmount {
+                    amount: None,
+                    invoice: Box::new(ParsedInvoice::new(None, None, EXPIRES)),
+                    parse_ticket: Ticket(1),
+                },
+                None
+            )
         );
     }
 

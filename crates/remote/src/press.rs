@@ -362,13 +362,16 @@ mod tests {
     #[test]
     fn an_answer_arriving_on_release_leaves_an_open_screens_tap() {
         let asking = screen("invoice-asking");
-        let failed = asking.clone().answered(
-            Answer::Invoice {
-                ticket: Ticket::default(),
-                invoice: Err(NoInvoice::Busy),
-            },
-            NOW,
-        );
+        let failed = asking
+            .clone()
+            .answered(
+                Answer::Invoice {
+                    ticket: Ticket::default(),
+                    invoice: Err(NoInvoice::Busy),
+                },
+                NOW,
+            )
+            .0;
         assert_ne!(failed, asking);
         assert_eq!(
             run(&[(&asking, None, Some(tap(1, LEFT))), (&failed, None, None)]),

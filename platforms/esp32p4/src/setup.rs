@@ -5,8 +5,8 @@ use core::ffi::CStr;
 use emlit_boot::stacks::Thread;
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_ui::{
-    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan, NoSend, NoStore,
-    NoUpdate, Request,
+    Answer, Elsewhere, FeeEstimate, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
+    NoSend, NoStore, NoUpdate, Request,
 };
 use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
@@ -134,6 +134,10 @@ pub fn wait(
             }
             Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
             Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup))),
+            Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
+                estimate: FeeEstimate::Unavailable,
+                ticket,
+            },
             Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::WifiSetup)),
             Request::Invoice { ticket, .. } => Answer::Invoice {
                 ticket,

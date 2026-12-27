@@ -109,9 +109,12 @@ impl Model {
             (_, phase) => (phase, None),
         };
         let tickets = match request {
-            Some(Request::Invoice { .. } | Request::ParseInvoice { .. } | Request::Send { .. }) => {
-                tickets.next()
-            }
+            Some(
+                Request::EstimateFee { .. }
+                | Request::Invoice { .. }
+                | Request::ParseInvoice { .. }
+                | Request::Send { .. },
+            ) => tickets.next(),
             _ => tickets,
         };
         let model = Self {
@@ -217,8 +220,14 @@ impl Model {
     /// [`ANSWER_WITHIN`], and the update's until [`RESTART_WITHIN`]. Any other answer changes nothing, but a seed or a refusal to create still
     /// shows after the give-up (spec 03, Generating).
     #[must_use]
-    pub fn answered(self, answer: Answer, now: Time) -> Self {
-        let phase = match (answer, self.phase) {
+    pub fn answered(self, answer: Answer, now: Time) -> (Self, Option<Request>) {
+        let Self {
+            network,
+            phase,
+            tickets,
+        } = self;
+        let mut request = None;
+        let phase = match (answer, phase) {
             (
                 Answer::Setup(error),
                 Phase::Halted {
@@ -249,16 +258,30 @@ impl Model {
                     readings,
                     screen,
                 },
-            ) => Phase::Running {
-                age,
-                readings,
-                screen: screen.answered(answer, now),
-            },
+            ) => {
+                let (screen, asked) = screen.answered(answer, now, tickets);
+                request = asked;
+                Phase::Running {
+                    age,
+                    readings,
+                    screen,
+                }
+            }
             (answer, Phase::Seed(seed)) => Phase::Seed(seed.took(answer, now)),
             (answer, Phase::Setup(setup)) => Phase::Setup(setup.took(answer, now)),
             (_, phase) => phase,
         };
-        Self { phase, ..self }
+        let tickets = if request.is_some() {
+            tickets.next()
+        } else {
+            tickets
+        };
+        let model = Self {
+            network,
+            phase,
+            tickets,
+        };
+        (model, request)
     }
 
     /// The model after `report` at `now`. A running report keeps the running screen, a setup
@@ -599,8 +622,8 @@ impl Screen {
     /// update screen does.
     /// An invoice answer is shown only by the invoice screen waiting for its ticket then, and an
     /// invoice's end only by the screen of that ticket and payment hash, or its explanation.
-    fn answered(self, answer: Answer, now: Time) -> Self {
-        match (answer, self) {
+    fn answered(self, answer: Answer, now: Time, next_ticket: Ticket) -> (Self, Option<Request>) {
+        let screen = match (answer, self) {
             (
                 Answer::Invoice { ticket, invoice },
                 Self::Invoice {
@@ -631,11 +654,13 @@ impl Screen {
                 kept,
             },
             (Answer::Address(address), screen) => screen.address_answered(address, now),
-            (answer @ (Answer::Parsed { .. } | Answer::Sent { .. }), Self::Pay { pay, kept }) => {
-                Self::Pay {
-                    pay: pay.answered(answer, now),
-                    kept,
-                }
+            (
+                answer
+                @ (Answer::EstimatedFee { .. } | Answer::Parsed { .. } | Answer::Sent { .. }),
+                Self::Pay { pay, kept },
+            ) => {
+                let (pay, request) = pay.answered(answer, now, next_ticket);
+                return (Self::Pay { pay, kept }, request);
             }
             (answer @ (Answer::Join(_) | Answer::Scan(_)), Self::Setup { setup, kept }) => {
                 Self::Setup {
@@ -658,10 +683,12 @@ impl Screen {
             ) => {
                 let invoicing = Invoicing::Shown { ticket, invoice };
                 let code = Self::Invoice { invoicing, kept };
-                code.answered(answer, now).explaining(fee)
+                let (code, request) = code.answered(answer, now, next_ticket);
+                return (code.explaining(fee), request);
             }
             (_, screen) => screen,
-        }
+        };
+        (screen, None)
     }
 
     fn address_answered(self, address: Result<Address, NoAddress>, now: Time) -> Self {
@@ -1251,8 +1278,8 @@ mod tests {
         let receive = sample("receive").unwrap();
         let failed_screen = sample("receive-failed").unwrap();
         let (asking, _) = visit(status(), NOW);
-        assert_eq!(asking.clone().answered(answered(), NOW), receive);
-        let failure = asking.answered(failed(), NOW);
+        assert_eq!(asking.clone().answered(answered(), NOW).0, receive);
+        let failure = asking.answered(failed(), NOW).0;
         assert!(matches!(
             failure.phase,
             Phase::Running {
@@ -1270,7 +1297,7 @@ mod tests {
     fn a_later_visit_shows_the_handed_out_address_without_asking() {
         let (shown, _) = visit(status(), NOW);
         let (revisited, requests) = taps(
-            shown.answered(answered(), NOW),
+            shown.answered(answered(), NOW).0,
             &[Button::Back, Button::Receive, Button::Address],
         );
         assert_eq!(requests, []);
@@ -1305,7 +1332,7 @@ mod tests {
     #[test]
     fn an_answer_after_back_is_shown_on_the_next_visit() {
         let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
-        let (back, requests) = visit(away.answered(answered(), NOW), NOW);
+        let (back, requests) = visit(away.answered(answered(), NOW).0, NOW);
         assert_eq!(requests, None);
         assert_eq!(Some(back), sample("receive"));
     }
@@ -1314,12 +1341,12 @@ mod tests {
     fn after_a_failure_the_next_visit_asks_again() {
         let (shown, _) = visit(status(), NOW);
         let (_, requests) = taps(
-            shown.answered(failed(), NOW),
+            shown.answered(failed(), NOW).0,
             &[Button::Back, Button::Receive, Button::Address],
         );
         assert_eq!(requests, [Request::Address]);
         let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
-        let (_, request) = visit(away.answered(failed(), NOW), NOW);
+        let (_, request) = visit(away.answered(failed(), NOW).0, NOW);
         assert_eq!(request, Some(Request::Address));
     }
 
@@ -1346,17 +1373,17 @@ mod tests {
         let late = Time(NOW.0 + ANSWER_WITHIN);
         let in_time = Time(NOW.0 + ANSWER_WITHIN.saturating_sub(Duration::from_millis(1)));
         let (asking, _) = visit(status(), NOW);
-        assert_eq!(asking.clone().answered(answered(), late), asking);
+        assert_eq!(asking.clone().answered(answered(), late).0, asking);
         assert_eq!(
-            Some(asking.answered(answered(), in_time)),
+            Some(asking.answered(answered(), in_time).0),
             sample("receive")
         );
         let halted = sample("status-halted").unwrap();
         let (asking, _) = halted.tapped(Button::Wifi, NOW);
         let refusal = || Answer::Setup(NoJoin::Showing);
-        assert_eq!(asking.clone().answered(refusal(), late), asking);
+        assert_eq!(asking.clone().answered(refusal(), late).0, asking);
         assert!(matches!(
-            asking.answered(refusal(), in_time).phase,
+            asking.answered(refusal(), in_time).0.phase,
             Phase::Halted {
                 restart: Restart::Setup(Joining::Failed {
                     error: NoJoin::Showing
@@ -1397,7 +1424,7 @@ mod tests {
                         ..
                     }
                 ))
-                .all(|model| model.clone().answered(answered(), NOW) == model)
+                .all(|model| model.clone().answered(answered(), NOW).0 == model)
         );
     }
 
@@ -1513,7 +1540,7 @@ mod tests {
         let error = NoUpdate::Erase {
             reason: "ESP_ERR_FLASH_OP_FAIL".to_owned(),
         };
-        let failed = asking.clone().answered(Answer::Update(error), NOW);
+        let failed = asking.clone().answered(Answer::Update(error), NOW).0;
         assert_eq!(failed, sample("update-not-done").unwrap());
         assert_eq!(failed.tapped(Button::Back, NOW), (settings.clone(), None));
         let waits = asking.clone().ticked(Time(NOW.0 + ANSWER_WITHIN));
@@ -1569,7 +1596,7 @@ mod tests {
         let error = NoJoin::Store {
             reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
         };
-        let refused = asking.answered(Answer::Setup(error.clone()), NOW);
+        let refused = asking.answered(Answer::Setup(error.clone()), NOW).0;
         assert!(matches!(
             refused.phase,
             Phase::Halted {
@@ -1633,7 +1660,9 @@ mod tests {
             );
             let (asking, request) = halted.tapped(Button::Update, NOW);
             assert_eq!(request, Some(Request::Update));
-            let refused = asking.answered(Answer::Update(NoUpdate::Unsent(Unsent::Full)), NOW);
+            let refused = asking
+                .answered(Answer::Update(NoUpdate::Unsent(Unsent::Full)), NOW)
+                .0;
             assert_eq!(Bar::on(&refused), Bar::one(Button::Update));
         }
     }
@@ -1923,7 +1952,7 @@ mod tests {
     fn the_kept_address_survives_the_amount_screen() {
         let (shown, _) = visit(status(), NOW);
         let (back, _) = taps(
-            shown.answered(answered(), NOW),
+            shown.answered(answered(), NOW).0,
             &[Button::Back, Button::Receive],
         );
         let (typed, requests) =
@@ -1944,7 +1973,7 @@ mod tests {
             ],
         );
         assert_eq!(requests, [Request::Address]);
-        let kept = amount.answered(answered(), NOW);
+        let kept = amount.answered(answered(), NOW).0;
         assert!(matches!(
             &kept.phase,
             Phase::Running {
@@ -1968,7 +1997,7 @@ mod tests {
             &[Button::Receive, Button::Address, Button::Back, Button::Send],
         );
         assert_eq!(requests, [Request::Address]);
-        let kept = pay.answered(answered(), NOW);
+        let kept = pay.answered(answered(), NOW).0;
         assert!(matches!(
             &kept.phase,
             Phase::Running {
@@ -2156,7 +2185,7 @@ mod tests {
                 ..
             })
         ));
-        let answered = model.answered(invoiced(Ticket(0), 20_000), NOW);
+        let answered = model.answered(invoiced(Ticket(0), 20_000), NOW).0;
         assert_eq!(invoicing(&answered), Some(&shown(Ticket(0), 20_000)));
     }
 
@@ -2183,13 +2212,13 @@ mod tests {
                 ));
                 let old = invoiced(Ticket(0), first);
                 let new = invoiced(Ticket(1), second);
-                let old_first = again.clone().answered(old.clone(), now);
+                let old_first = again.clone().answered(old.clone(), now).0;
                 assert_eq!(
                     old_first, again,
                     "{first} then {second}, gave up: {gave_up}"
                 );
-                let old_first = old_first.answered(new.clone(), now);
-                let new_first = again.answered(new, now).answered(old, now);
+                let old_first = old_first.answered(new.clone(), now).0;
+                let new_first = again.answered(new, now).0.answered(old, now).0;
                 assert_eq!(invoicing(&old_first), Some(&shown(Ticket(1), second)));
                 assert_eq!(new_first, old_first);
             }
@@ -2236,28 +2265,31 @@ mod tests {
         ));
         assert_eq!(asked.tickets, Ticket(0));
         assert_eq!(
-            asked.clone().answered(invoiced(Ticket(0), 20_000), NOW),
+            asked.clone().answered(invoiced(Ticket(0), 20_000), NOW).0,
             asked
         );
-        let answered = asked.answered(invoiced(Ticket(u32::MAX), 20_000), NOW);
+        let answered = asked.answered(invoiced(Ticket(u32::MAX), 20_000), NOW).0;
         assert_eq!(invoicing(&answered), Some(&shown(Ticket(u32::MAX), 20_000)));
     }
 
     #[test]
     fn a_duplicate_invoice_answer_changes_nothing() {
         let (asked, _) = ask(status(), "20000", NOW);
-        let answered = asked.answered(invoiced(Ticket(0), 20_000), NOW);
+        let answered = asked.answered(invoiced(Ticket(0), 20_000), NOW).0;
         let refused = Answer::Invoice {
             ticket: Ticket(0),
             invoice: Err(NoInvoice::Busy),
         };
         assert_eq!(
-            answered.clone().answered(invoiced(Ticket(0), 20_000), NOW),
+            answered
+                .clone()
+                .answered(invoiced(Ticket(0), 20_000), NOW)
+                .0,
             answered
         );
-        assert_eq!(answered.clone().answered(refused, NOW), answered);
+        assert_eq!(answered.clone().answered(refused, NOW).0, answered);
         assert_eq!(
-            answered.clone().answered(invoiced(Ticket(0), 3_000), NOW),
+            answered.clone().answered(invoiced(Ticket(0), 3_000), NOW).0,
             answered
         );
     }
@@ -2269,7 +2301,7 @@ mod tests {
             ticket: Ticket(0),
             invoice: Err(NoInvoice::Busy),
         };
-        let answered = asked.answered(busy, NOW);
+        let answered = asked.answered(busy, NOW).0;
         assert_eq!(
             invoicing(&answered),
             Some(&Invoicing::Failed {
@@ -2299,7 +2331,7 @@ mod tests {
         let (asking, requests) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
         assert_eq!(requests, [Request::Address]);
         let (invoicing, _) = ask(asking, "20000", NOW);
-        let kept = invoicing.answered(answered(), NOW);
+        let kept = invoicing.answered(answered(), NOW).0;
         let (back, _) = kept.tapped(Button::Back, NOW);
         let (receive, requests) = taps(back, &[Button::Receive, Button::Address]);
         assert_eq!(requests, []);
@@ -2332,10 +2364,11 @@ mod tests {
         assert_eq!(
             asked
                 .clone()
-                .answered(invoiced(Ticket(0), 20_000), deadline),
+                .answered(invoiced(Ticket(0), 20_000), deadline)
+                .0,
             asked
         );
-        let answered = asked.answered(invoiced(Ticket(0), 20_000), just_before);
+        let answered = asked.answered(invoiced(Ticket(0), 20_000), just_before).0;
         assert_eq!(invoicing(&answered), Some(&shown(Ticket(0), 20_000)));
     }
 
@@ -2355,7 +2388,7 @@ mod tests {
     fn showing() -> (Model, PaymentHash, Time) {
         let (asked, _) = ask(status(), "20000", NOW);
         let invoice = invoice(20_000);
-        let shown = asked.answered(invoiced(Ticket(0), 20_000), NOW);
+        let shown = asked.answered(invoiced(Ticket(0), 20_000), NOW).0;
         (shown, invoice.payment_hash(), invoice.expires())
     }
 
@@ -2366,17 +2399,18 @@ mod tests {
         let (shown, hash, _) = showing();
         let received = shown
             .clone()
-            .answered(ended(Ticket(0), hash, Ok(paid())), NOW);
+            .answered(ended(Ticket(0), hash, Ok(paid())), NOW)
+            .0;
         assert_eq!(invoicing(&received), Some(&Invoicing::Received(paid())));
         for (ticket, hash) in [(Ticket(1), hash), (Ticket(0), WRONG), (Ticket(1), WRONG)] {
             let end = ended(ticket, hash, Ok(paid()));
-            assert_eq!(shown.clone().answered(end, NOW), shown);
+            assert_eq!(shown.clone().answered(end, NOW).0, shown);
         }
         let (asking, _) = ask(status(), "20000", NOW);
         let unanswered = asking.clone().ticked(Time(NOW.0 + INVOICE_WITHIN));
         for model in [asking, unanswered, status()] {
             let end = ended(Ticket(0), hash, Ok(paid()));
-            assert_eq!(model.clone().answered(end, NOW), model);
+            assert_eq!(model.clone().answered(end, NOW).0, model);
         }
     }
 
@@ -2398,7 +2432,9 @@ mod tests {
             invoicing(&lapsed),
             "a clock set back does not show the code again"
         );
-        let late = lapsed.answered(ended(Ticket(0), hash, Ok(paid())), expires);
+        let late = lapsed
+            .answered(ended(Ticket(0), hash, Ok(paid())), expires)
+            .0;
         assert_eq!(invoicing(&late), Some(&Invoicing::Received(paid())));
     }
 
@@ -2414,7 +2450,7 @@ mod tests {
             .ticked(days);
         assert!(matches!(invoicing(&lapsed), Some(Invoicing::Lapsed { .. })));
         let end = |end| {
-            let ended = lapsed.clone().answered(ended(Ticket(0), hash, end), days);
+            let ended = lapsed.clone().answered(ended(Ticket(0), hash, end), days).0;
             invoicing(&ended).cloned()
         };
         assert_eq!(end(Ok(paid())), Some(Invoicing::Received(paid())));
@@ -2440,12 +2476,17 @@ mod tests {
             for (end, state) in &ends {
                 let after = model
                     .clone()
-                    .answered(ended(Ticket(0), hash, end.clone()), expires);
+                    .answered(ended(Ticket(0), hash, end.clone()), expires)
+                    .0;
                 assert_eq!(invoicing(&after), Some(state), "from {model:?}");
                 let later = after.clone().ticked(Time(expires.0 + INVOICE_WITHIN));
                 assert_eq!(invoicing(&later), Some(state), "it stays");
                 let again = ended(Ticket(0), hash, Ok(paid()));
-                assert_eq!(after.clone().answered(again, expires), after, "it is final");
+                assert_eq!(
+                    after.clone().answered(again, expires).0,
+                    after,
+                    "it is final"
+                );
             }
         }
     }
@@ -2456,7 +2497,7 @@ mod tests {
         let lapsed = shown.ticked(expires);
         for (ticket, hash) in [(Ticket(0), WRONG), (Ticket(1), hash)] {
             let end = ended(ticket, hash, Ok(paid()));
-            assert_eq!(lapsed.clone().answered(end, expires), lapsed);
+            assert_eq!(lapsed.clone().answered(end, expires).0, lapsed);
         }
     }
 
@@ -2472,11 +2513,11 @@ mod tests {
             }
         ));
         let end = || ended(Ticket(0), hash, Ok(paid()));
-        assert_eq!(back.clone().answered(end(), expires), back);
+        assert_eq!(back.clone().answered(end(), expires).0, back);
         let (next, _) = ask(back, "20000", expires);
-        let next = next.answered(invoiced(Ticket(1), 20_000), NOW);
+        let next = next.answered(invoiced(Ticket(1), 20_000), NOW).0;
         assert_eq!(
-            next.clone().answered(end(), NOW),
+            next.clone().answered(end(), NOW).0,
             next,
             "the same hash under an older ticket"
         );
@@ -2506,7 +2547,7 @@ mod tests {
         assert_eq!(why.clone().tapped(Target::Fee, NOW), (why.clone(), None));
         assert_eq!(why.clone().tapped(Button::Back, NOW), (why.clone(), None));
         let (asked, _) = ask(status(), "3000", NOW);
-        let other = asked.answered(invoiced(Ticket(0), 3_000), NOW);
+        let other = asked.answered(invoiced(Ticket(0), 3_000), NOW).0;
         assert!(!why.same_shown(&other.tapped(Target::Fee, NOW).0));
         assert_eq!(why.tapped(Button::Code, NOW), (shown, None));
     }
@@ -2534,12 +2575,13 @@ mod tests {
         for (end, state) in ends {
             let after = why
                 .clone()
-                .answered(ended(Ticket(0), hash, end.clone()), NOW);
+                .answered(ended(Ticket(0), hash, end.clone()), NOW)
+                .0;
             assert_eq!(invoicing(&after), Some(&state));
         }
         for (ticket, hash) in [(Ticket(1), hash), (Ticket(0), WRONG)] {
             let other = ended(ticket, hash, Ok(paid()));
-            assert_eq!(why.clone().answered(other, NOW), why);
+            assert_eq!(why.clone().answered(other, NOW).0, why);
         }
     }
 
@@ -2568,9 +2610,9 @@ mod tests {
     fn an_address_answered_under_the_explanation_is_kept() {
         let (receiving, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
         let (asked, _) = ask(receiving, "20000", NOW);
-        let shown = asked.answered(invoiced(Ticket(0), 20_000), NOW);
+        let shown = asked.answered(invoiced(Ticket(0), 20_000), NOW).0;
         let (why, _) = shown.tapped(Target::Fee, NOW);
-        let answered_why = why.clone().answered(answered(), NOW);
+        let answered_why = why.clone().answered(answered(), NOW).0;
         assert_eq!(explained(&answered_why), Some(Sats(200)));
         assert_ne!(answered_why, why);
         assert!(answered_why.same_shown(&why));

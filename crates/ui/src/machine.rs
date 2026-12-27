@@ -13,8 +13,8 @@ use crate::fake::{Route, made};
 use crate::invoice::{Invoice, PaymentHash};
 use crate::model::{Invoicing, Restart, Wifi};
 use crate::pay::{
-    CONFIRM_GUARD, CameraError, NoParse, NoSend, PARSE_TIMEOUT, ParsedInvoice, PayScreen,
-    SCAN_TIMEOUT, ScanText, SendFailReason, SendFee, SentPayment, UnsupportedMethod,
+    CONFIRM_GUARD, CameraError, FeeEstimate, NoParse, NoSend, PARSE_TIMEOUT, ParsedInvoice,
+    PayScreen, SCAN_TIMEOUT, ScanText, SendFailReason, SendFee, SentPayment, UnsupportedMethod,
 };
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::settings::{self, Updating};
@@ -234,6 +234,16 @@ fn sent_answer() -> impl Strategy<Value = Answer> {
     (ticket, outcome).prop_map(|(ticket, outcome)| Answer::Sent { outcome, ticket })
 }
 
+fn estimate_answer() -> impl Strategy<Value = Answer> {
+    let estimate = prop_oneof![
+        Just(FeeEstimate::Checking),
+        any::<u64>().prop_map(|fee| FeeEstimate::from(Msat(fee))),
+        Just(FeeEstimate::Unavailable),
+    ];
+    let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    (ticket, estimate).prop_map(|(ticket, estimate)| Answer::EstimatedFee { estimate, ticket })
+}
+
 fn answer() -> BoxedStrategy<Answer> {
     let address = prop_oneof![
         Just(sample_address()),
@@ -254,6 +264,7 @@ fn answer() -> BoxedStrategy<Answer> {
         parsed_answer(),
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
         sent_answer(),
+        estimate_answer(),
         no_join().prop_map(Answer::Setup),
         no_update().prop_map(Answer::Update),
     ]
@@ -429,6 +440,16 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
+        Request::EstimateFee { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::SendAmount { .. },
+                    ..
+                },
+                ..
+            }
+        ),
         Request::Invoice { .. } => matches!(
             phase,
             Phase::Running {
@@ -507,6 +528,22 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
 fn takes(answer: &Answer, model: &Model) -> bool {
     match (answer, &model.phase) {
         (Answer::Address(_), _) => waits_for_an_address(model),
+        (
+            Answer::EstimatedFee { ticket, estimate },
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay:
+                            PayScreen::Confirm {
+                                fee_estimate,
+                                fee_ticket,
+                                ..
+                            },
+                        ..
+                    },
+                ..
+            },
+        ) => ticket == fee_ticket && estimate != fee_estimate,
         (
             Answer::Invoice { ticket, .. },
             Phase::Running {
@@ -595,6 +632,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         Answer::Acknowledge(_)
         | Answer::Address(_)
         | Answer::Create(_)
+        | Answer::EstimatedFee { .. }
         | Answer::Import(_)
         | Answer::Invoice { .. }
         | Answer::Invoiced { .. }
@@ -823,6 +861,7 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
                 }
                 Request::Acknowledge(_)
                 | Request::Create(_)
+                | Request::EstimateFee { .. }
                 | Request::Import(_)
                 | Request::Join(_)
                 | Request::ParseInvoice { .. }
@@ -832,9 +871,12 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
         }
     };
     let tickets = match request {
-        Some(Request::Invoice { .. } | Request::ParseInvoice { .. } | Request::Send { .. }) => {
-            previous.tickets.next()
-        }
+        Some(
+            Request::EstimateFee { .. }
+            | Request::Invoice { .. }
+            | Request::ParseInvoice { .. }
+            | Request::Send { .. },
+        ) => previous.tickets.next(),
         _ => previous.tickets,
     };
     prop_assert_eq!(model.tickets, tickets);
@@ -878,13 +920,36 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     let before = ui.model.clone();
     let takes = takes(&answer, &before.clone().ticked(ui.now));
     let waited_on = takes.then(|| answer.clone());
-    let model = ui.model.answered(answer, ui.now);
+    let (model, request) = ui.model.answered(answer, ui.now);
     if !takes {
         prop_assert_eq!(&model, &before, "an answer nothing waits for is dropped");
     }
     prop_assert!(explaining(&model).is_none_or(|code| explaining(&before) == Some(code)));
     code_shown_only_from(waited_on.as_ref(), None, &before, &model)?;
-    prop_assert_eq!(model.tickets, before.tickets);
+    let opens_confirm = |model: &Model| {
+        matches!(
+            model.phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Confirm { .. },
+                    ..
+                },
+                ..
+            }
+        )
+    };
+    let tickets = match request {
+        None => before.tickets,
+        Some(request) => {
+            prop_assert!(
+                matches!(request, Request::EstimateFee { ticket, .. } if ticket == before.tickets),
+                "{request:?} from an answer"
+            );
+            prop_assert!(!opens_confirm(&before) && opens_confirm(&model));
+            before.tickets.next()
+        }
+    };
+    prop_assert_eq!(model.tickets, tickets);
     let asked = ui.asked.filter(|_| !address);
     Ok(Ui {
         model,

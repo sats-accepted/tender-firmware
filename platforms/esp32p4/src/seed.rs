@@ -8,8 +8,8 @@ use emlit_seed::slot::{self, Create, Refusal, Store, Storing};
 use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use emlit_ui::{
-    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan, NoSend, NoStore,
-    NoUpdate, Request, chain,
+    Answer, Elsewhere, FeeEstimate, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
+    NoSend, NoStore, NoUpdate, Request, chain,
 };
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
@@ -69,6 +69,10 @@ pub fn wait(
             }
             Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::SeedSetup))),
             Request::Create(count) => Answer::Create(create(namespace, count)),
+            Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
+                estimate: FeeEstimate::Unavailable,
+                ticket,
+            },
             Request::Import(entropy) => {
                 Answer::Import(store(namespace, &Store::Import(entropy), &zero))
             }

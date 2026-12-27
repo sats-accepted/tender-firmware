@@ -4,8 +4,8 @@
 use core::time::Duration;
 
 use emlit_ui::{
-    Answer, Elsewhere, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan, NoSend, NoStore,
-    Request,
+    Answer, Elsewhere, FeeEstimate, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
+    NoSend, NoStore, Request,
 };
 
 use crate::Phase;
@@ -112,6 +112,10 @@ fn refuse(request: &Request) -> Option<Answer> {
             Elsewhere::Halted,
         )))),
         Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted)))),
+        Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket: *ticket,
+        }),
         Request::Import(_) => Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Halted))),
         Request::Invoice { ticket, .. } => Some(Answer::Invoice {
             ticket: *ticket,

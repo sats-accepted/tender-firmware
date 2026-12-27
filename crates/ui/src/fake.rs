@@ -15,7 +15,7 @@ use crate::boundary::{
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
-use crate::pay::{NoParse, NoSend, ParsedInvoice, ScanText, SendFee, SentPayment};
+use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedInvoice, ScanText, SendFee, SentPayment};
 use crate::sample;
 
 /// Joining Wi-Fi, from the image's start.
@@ -60,6 +60,7 @@ const INVOICED: Duration = Duration::from_secs(4);
 /// Fake parse and send delays for UI-only testing.
 const PARSED: Duration = Duration::from_millis(500);
 const SENT: Duration = Duration::from_secs(2);
+const ESTIMATED: Duration = Duration::from_millis(800);
 const FAKE_SEND_FEE: Msat = Msat(1_000);
 /// From an invoice's answer to its payment, long enough to see its code (spec 01, the iteration
 /// loop).
@@ -255,6 +256,8 @@ pub struct Fake {
     busy: Option<Ticket>,
     /// The ticket of a parse request that came while one was in flight, to answer as busy.
     parse_busy: Option<Ticket>,
+    /// The latest fee estimate request not yet answered.
+    estimating: Option<(Duration, Ticket)>,
     /// Pending QR parse request in the fake node.
     parsing: Option<(Duration, Ticket, ScanText)>,
     /// Last parsed invoice amount for `Request::Send`.
@@ -278,6 +281,7 @@ impl Fake {
             boot,
             busy: None,
             creating: None,
+            estimating: None,
             handed: None,
             invoicing: None,
             origin: Duration::ZERO,
@@ -319,6 +323,10 @@ impl Fake {
             },
             Request::Create(count) => Self {
                 creating: self.creating.or(seed.then_some((elapsed, *count))),
+                ..self
+            },
+            Request::EstimateFee { ticket, .. } => Self {
+                estimating: Some((elapsed, *ticket)),
                 ..self
             },
             Request::Invoice { ticket, amount } if matches!(report, Report::Running(_)) => {
@@ -455,6 +463,12 @@ impl Fake {
         {
             return self.finish_parse(asked, ticket, &raw, elapsed);
         }
+        if let Some((_, ticket)) = self
+            .estimating
+            .filter(|&(asked, _)| elapsed >= asked + ESTIMATED)
+        {
+            return self.finish_estimate(ticket, elapsed);
+        }
         if let Some((asked, ticket, pending)) = self
             .sending
             .filter(|&(asked, _, _)| elapsed >= asked + self.send_takes())
@@ -584,6 +598,23 @@ impl Fake {
         };
         let report = fake.report(elapsed);
         (fake, report, Some(Answer::Parsed { parsed, ticket }))
+    }
+
+    fn finish_estimate(self, ticket: Ticket, elapsed: Duration) -> (Self, Report, Option<Answer>) {
+        let estimate = match self.scenario {
+            Scenario::AddressFails | Scenario::Halted | Scenario::Setup => FeeEstimate::Unavailable,
+            Scenario::Boot | Scenario::Seed => FeeEstimate::from(FAKE_SEND_FEE),
+        };
+        let fake = Self {
+            estimating: None,
+            ..self
+        };
+        let report = fake.report(elapsed);
+        (
+            fake,
+            report,
+            Some(Answer::EstimatedFee { estimate, ticket }),
+        )
     }
 
     fn finish_send(
@@ -1130,7 +1161,9 @@ mod tests {
         let fake = request.map_or(fake.clone(), |request| fake.asked(&request, asked));
         let (_, report, answer) = fake.at(elapsed);
         let model = model.reported(report, now(elapsed));
-        let model = answer.map_or(model.clone(), |answer| model.answered(answer, now(elapsed)));
+        let model = answer.map_or(model.clone(), |answer| {
+            model.answered(answer, now(elapsed)).0
+        });
         let mut frame = Frame::new();
         draw(&model, &mut frame);
         frame

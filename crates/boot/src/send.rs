@@ -1,10 +1,10 @@
-//! Spec 01, Screens: pure QR-parse, Lightning-send, and follow classification and pending-invoice slot.
+//! Spec 01, Screens: pure QR-parse, fee-estimate, send and follow classification and pending-invoice slot.
 
 use core::fmt;
 
 use emlit_ui::{
-    Msat, NoParse, NoSend, SendFailReason, SendFee, SentPayment, Ticket, Typed, UnsupportedMethod,
-    default_routing_fee,
+    FeeEstimate, Msat, NoParse, NoSend, SendFailReason, SendFee, SentPayment, Ticket, Typed,
+    UnsupportedMethod, default_routing_fee,
 };
 
 /// 1:1 mirror of Tender's `SendState`, free of payloads and `Display` strings.
@@ -65,11 +65,13 @@ pub enum RawPayError {
     Unusable,
 }
 
-/// 1:1 mirror of all 6 Tender `ParseInvoiceError` variants, stripped of raw input.
+/// 1:1 mirror of all 6 Tender `ParseInvoiceError` variants, stripped of raw input, and the
+/// `preflight_send` refusal that follows a parse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawParseError {
     Clock,
     Duplicate { state: RawSendState },
+    Preflight { source: RawPayError },
     Scan(RawScanError),
     SentToAnother { state: RawSendState },
     Shutdown,
@@ -101,11 +103,70 @@ pub enum RawFollowOutcome {
     Joined,
 }
 
-/// Which invoice of a text's retry set a scan-time read asked about.
+/// Tender's `RoutingFeeEstimate`, keeping only the fee.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RetryHash {
-    Chosen,
-    Other,
+pub enum RawFeeEstimate {
+    Estimated { fee: Msat },
+    NoSnapshot,
+    NoUsableChannel,
+    RouteNotFound,
+}
+
+/// 1:1 mirror of all 8 Tender `RoutingFeeError` variants, stripped of inner causes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawFeeError {
+    AmountGiven,
+    AmountMissing,
+    AmountZero,
+    FailStopped,
+    NotRunning,
+    OtherNetwork,
+    Shutdown,
+    Unexpected,
+}
+
+/// Disposition of a finished fee estimate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EstimateOutcome {
+    Failed(RawFeeError),
+    Halt,
+    Shown(FeeEstimate),
+}
+
+/// Maps a fee estimate with fail-stop precedence over every result.
+#[must_use]
+pub fn classify_estimate(
+    estimate: Result<RawFeeEstimate, RawFeeError>,
+    fail_stopped: bool,
+) -> EstimateOutcome {
+    if fail_stopped {
+        return EstimateOutcome::Halt;
+    }
+    match estimate {
+        Err(RawFeeError::FailStopped) => EstimateOutcome::Halt,
+        Err(error) => EstimateOutcome::Failed(error),
+        Ok(RawFeeEstimate::Estimated { fee }) => EstimateOutcome::Shown(FeeEstimate::from(fee)),
+        Ok(
+            RawFeeEstimate::NoSnapshot
+            | RawFeeEstimate::NoUsableChannel
+            | RawFeeEstimate::RouteNotFound,
+        ) => EstimateOutcome::Shown(FeeEstimate::Unavailable),
+    }
+}
+
+/// Redacted static label for `fee estimate failed: <variant>`.
+#[must_use]
+pub const fn fee_error_tag(error: RawFeeError) -> &'static str {
+    match error {
+        RawFeeError::AmountGiven => "AmountGiven",
+        RawFeeError::AmountMissing => "AmountMissing",
+        RawFeeError::AmountZero => "AmountZero",
+        RawFeeError::FailStopped => "FailStopped",
+        RawFeeError::NotRunning => "NotRunning",
+        RawFeeError::OtherNetwork => "OtherNetwork",
+        RawFeeError::Shutdown => "Shutdown",
+        RawFeeError::Unexpected => "Unexpected",
+    }
 }
 
 /// Halt cause raised by the send path.
@@ -161,20 +222,45 @@ const fn classify_scan(error: RawScanError) -> NoParse {
     }
 }
 
-/// Why a scan-time payment read refuses the parse; `None` lets the next hash be read.
-#[must_use]
-pub const fn preflight_refusal(
-    hash: RetryHash,
-    read: Result<Option<RawSendState>, RawPayError>,
-) -> Option<RawParseError> {
-    match read {
-        Err(RawPayError::ReadShutdown | RawPayError::Shutdown) => Some(RawParseError::Shutdown),
-        Err(source) => Some(RawParseError::Unchecked { source }),
-        Ok(None | Some(RawSendState::Failed)) => None,
-        Ok(Some(state @ (RawSendState::Pending | RawSendState::Succeeded))) => Some(match hash {
-            RetryHash::Chosen => RawParseError::Duplicate { state },
-            RetryHash::Other => RawParseError::SentToAnother { state },
-        }),
+const fn duplicate_refusal(state: RawSendState) -> NoParse {
+    match state {
+        RawSendState::Failed => NoParse::Expired,
+        RawSendState::Pending => NoParse::AlreadyPending,
+        RawSendState::Succeeded => NoParse::AlreadyPaid,
+    }
+}
+
+const fn sent_to_another_refusal(state: RawSendState) -> NoParse {
+    match state {
+        RawSendState::Failed => NoParse::Expired,
+        RawSendState::Pending => NoParse::OtherAlreadyPending,
+        RawSendState::Succeeded => NoParse::OtherAlreadyPaid,
+    }
+}
+
+const fn classify_preflight(error: RawPayError) -> NoParse {
+    match error {
+        RawPayError::AmountOverLimit { limit } => NoParse::AmountOverLimit { limit },
+        RawPayError::AmountZero => NoParse::ZeroAmount,
+        RawPayError::Duplicate { state } => duplicate_refusal(state),
+        RawPayError::Expired => NoParse::Expired,
+        RawPayError::NoChannel => NoParse::NoChannel,
+        RawPayError::OtherNetwork => NoParse::WrongNetwork,
+        RawPayError::OwnInvoice => NoParse::OwnInvoice,
+        RawPayError::ReadShutdown | RawPayError::Shutdown => NoParse::Stopping,
+        RawPayError::SentToAnother { state } => sent_to_another_refusal(state),
+        RawPayError::AmountGiven
+        | RawPayError::AmountMissing
+        | RawPayError::DuplicateRaced
+        | RawPayError::FailStopped
+        | RawPayError::Kv
+        | RawPayError::NoSnapshot
+        | RawPayError::NotRunning
+        | RawPayError::Payment
+        | RawPayError::RecordFailed
+        | RawPayError::Send { .. }
+        | RawPayError::SendOverLimit { .. }
+        | RawPayError::Unusable => NoParse::Unchecked,
     }
 }
 
@@ -186,17 +272,18 @@ pub const fn classify_parse(error: RawParseError, fail_stopped: bool) -> ParseOu
     }
     match error {
         RawParseError::Clock => ParseOutcome::Refused(NoParse::Clock),
-        RawParseError::Duplicate { state } => ParseOutcome::Refused(match state {
-            RawSendState::Failed => NoParse::Expired,
-            RawSendState::Pending => NoParse::AlreadyPending,
-            RawSendState::Succeeded => NoParse::AlreadyPaid,
-        }),
+        RawParseError::Duplicate { state } => ParseOutcome::Refused(duplicate_refusal(state)),
+        RawParseError::Preflight { source } => {
+            if is_pay_fail_stop(source) {
+                ParseOutcome::Halt
+            } else {
+                ParseOutcome::Refused(classify_preflight(source))
+            }
+        }
         RawParseError::Scan(scan) => ParseOutcome::Refused(classify_scan(scan)),
-        RawParseError::SentToAnother { state } => ParseOutcome::Refused(match state {
-            RawSendState::Failed => NoParse::Expired,
-            RawSendState::Pending => NoParse::OtherAlreadyPending,
-            RawSendState::Succeeded => NoParse::OtherAlreadyPaid,
-        }),
+        RawParseError::SentToAnother { state } => {
+            ParseOutcome::Refused(sent_to_another_refusal(state))
+        }
         RawParseError::Shutdown => ParseOutcome::Refused(NoParse::Stopping),
         RawParseError::Unchecked { source } => {
             if is_pay_fail_stop(source) {
@@ -314,14 +401,17 @@ pub const fn parse_refusal_tag(error: NoParse) -> &'static str {
     match error {
         NoParse::AlreadyPaid => "AlreadyPaid",
         NoParse::AlreadyPending => "AlreadyPending",
+        NoParse::AmountOverLimit { .. } => "AmountOverLimit",
         NoParse::Busy => "Busy",
         NoParse::Clock => "Clock",
         NoParse::Expired => "Expired",
         NoParse::Inconsistent => "Inconsistent",
         NoParse::Malformed => "Malformed",
+        NoParse::NoChannel => "NoChannel",
         NoParse::NotServing => "NotServing",
         NoParse::OtherAlreadyPaid => "OtherAlreadyPaid",
         NoParse::OtherAlreadyPending => "OtherAlreadyPending",
+        NoParse::OwnInvoice => "OwnInvoice",
         NoParse::Parser => "Parser",
         NoParse::RequiredParameter => "RequiredParameter",
         NoParse::Stopping => "Stopping",
@@ -470,6 +560,15 @@ impl<P> SendSlot<P> {
         Ok(())
     }
 
+    /// The parsed invoice still bound to `parse_ticket`, if any.
+    #[must_use]
+    pub fn payable(&self, parse_ticket: Ticket) -> Option<&P> {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.parse_ticket == parse_ticket)
+            .map(|pending| &pending.payable)
+    }
+
     /// Validates busy state, ticket binding, fixed/amountless amount, and exact default fee cap.
     pub fn prepare(
         &self,
@@ -534,14 +633,17 @@ mod tests {
     const _: fn(NoParse) = |value| match value {
         NoParse::AlreadyPaid
         | NoParse::AlreadyPending
+        | NoParse::AmountOverLimit { .. }
         | NoParse::Busy
         | NoParse::Clock
         | NoParse::Expired
         | NoParse::Inconsistent
         | NoParse::Malformed
+        | NoParse::NoChannel
         | NoParse::NotServing
         | NoParse::OtherAlreadyPaid
         | NoParse::OtherAlreadyPending
+        | NoParse::OwnInvoice
         | NoParse::Parser
         | NoParse::RequiredParameter
         | NoParse::Stopping
@@ -600,6 +702,7 @@ mod tests {
     const _: fn(RawParseError) = |value| match value {
         RawParseError::Clock
         | RawParseError::Duplicate { .. }
+        | RawParseError::Preflight { .. }
         | RawParseError::Scan(_)
         | RawParseError::SentToAnother { .. }
         | RawParseError::Shutdown
@@ -649,8 +752,28 @@ mod tests {
     const _: fn(RawSendState) = |value| match value {
         RawSendState::Failed | RawSendState::Pending | RawSendState::Succeeded => {}
     };
-    const _: fn(RetryHash) = |value| match value {
-        RetryHash::Chosen | RetryHash::Other => {}
+    const _: fn(FeeEstimate) = |value| match value {
+        FeeEstimate::Checking
+        | FeeEstimate::Sats(_)
+        | FeeEstimate::Unavailable
+        | FeeEstimate::UnderOneSat
+        | FeeEstimate::Zero => {}
+    };
+    const _: fn(RawFeeError) = |value| match value {
+        RawFeeError::AmountGiven
+        | RawFeeError::AmountMissing
+        | RawFeeError::AmountZero
+        | RawFeeError::FailStopped
+        | RawFeeError::NotRunning
+        | RawFeeError::OtherNetwork
+        | RawFeeError::Shutdown
+        | RawFeeError::Unexpected => {}
+    };
+    const _: fn(RawFeeEstimate) = |value| match value {
+        RawFeeEstimate::Estimated { .. }
+        | RawFeeEstimate::NoSnapshot
+        | RawFeeEstimate::NoUsableChannel
+        | RawFeeEstimate::RouteNotFound => {}
     };
     const _: fn(SendFailReason) = |value| match value {
         SendFailReason::BlindedPathCreationFailed
@@ -967,68 +1090,105 @@ mod tests {
     }
 
     #[test]
-    fn preflight_refuses_only_pending_or_succeeded_sends() {
-        for hash in [RetryHash::Chosen, RetryHash::Other] {
-            assert_eq!(preflight_refusal(hash, Ok(None)), None);
-            assert_eq!(
-                preflight_refusal(hash, Ok(Some(RawSendState::Failed))),
-                None
-            );
-        }
-        for (hash, state, expected) in [
-            (
-                RetryHash::Chosen,
-                RawSendState::Pending,
-                NoParse::AlreadyPending,
-            ),
-            (
-                RetryHash::Chosen,
-                RawSendState::Succeeded,
-                NoParse::AlreadyPaid,
-            ),
-            (
-                RetryHash::Other,
-                RawSendState::Pending,
-                NoParse::OtherAlreadyPending,
-            ),
-            (
-                RetryHash::Other,
-                RawSendState::Succeeded,
-                NoParse::OtherAlreadyPaid,
-            ),
-        ] {
-            let error = preflight_refusal(hash, Ok(Some(state))).expect("refused");
-            assert_eq!(
-                classify_parse(error, false),
-                ParseOutcome::Refused(expected)
-            );
+    fn every_preflight_refusal_maps_to_its_parse_refusal_and_halts_only_on_fail_stop() {
+        let refused = ParseOutcome::Refused;
+        let cases = all_pay_cases().into_iter().map(|(source, ..)| {
+            let expected = match source {
+                RawPayError::AmountOverLimit { limit } => {
+                    refused(NoParse::AmountOverLimit { limit })
+                }
+                RawPayError::AmountZero => refused(NoParse::ZeroAmount),
+                RawPayError::Duplicate { state } => refused(match state {
+                    RawSendState::Failed => NoParse::Expired,
+                    RawSendState::Pending => NoParse::AlreadyPending,
+                    RawSendState::Succeeded => NoParse::AlreadyPaid,
+                }),
+                RawPayError::Expired => refused(NoParse::Expired),
+                RawPayError::FailStopped
+                | RawPayError::Send {
+                    source: RawSendNodeError::FailStopped,
+                } => ParseOutcome::Halt,
+                RawPayError::NoChannel => refused(NoParse::NoChannel),
+                RawPayError::OtherNetwork => refused(NoParse::WrongNetwork),
+                RawPayError::OwnInvoice => refused(NoParse::OwnInvoice),
+                RawPayError::ReadShutdown | RawPayError::Shutdown => refused(NoParse::Stopping),
+                RawPayError::SentToAnother { state } => refused(match state {
+                    RawSendState::Failed => NoParse::Expired,
+                    RawSendState::Pending => NoParse::OtherAlreadyPending,
+                    RawSendState::Succeeded => NoParse::OtherAlreadyPaid,
+                }),
+                _ => refused(NoParse::Unchecked),
+            };
+            (source, expected)
+        });
+        for (source, expected) in cases {
+            let error = RawParseError::Preflight { source };
+            assert_eq!(classify_parse(error, false), expected, "{source:?}");
             assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
         }
     }
 
     #[test]
-    fn preflight_read_errors_halt_stop_or_stay_unchecked() {
-        for (source, expected) in [
-            (RawPayError::FailStopped, ParseOutcome::Halt),
-            (RawPayError::Kv, ParseOutcome::Refused(NoParse::Unchecked)),
+    fn every_estimate_result_shows_fails_or_halts_and_fail_stop_takes_precedence() {
+        let shown = EstimateOutcome::Shown;
+        let mut cases = vec![
             (
-                RawPayError::Payment,
-                ParseOutcome::Refused(NoParse::Unchecked),
+                Ok(RawFeeEstimate::Estimated { fee: Msat(0) }),
+                shown(FeeEstimate::Zero),
             ),
             (
-                RawPayError::ReadShutdown,
-                ParseOutcome::Refused(NoParse::Stopping),
+                Ok(RawFeeEstimate::Estimated { fee: Msat(999) }),
+                shown(FeeEstimate::UnderOneSat),
             ),
             (
-                RawPayError::Shutdown,
-                ParseOutcome::Refused(NoParse::Stopping),
+                Ok(RawFeeEstimate::Estimated { fee: Msat(1_001) }),
+                shown(FeeEstimate::from(Msat(2_000))),
             ),
+            (
+                Ok(RawFeeEstimate::NoSnapshot),
+                shown(FeeEstimate::Unavailable),
+            ),
+            (
+                Ok(RawFeeEstimate::NoUsableChannel),
+                shown(FeeEstimate::Unavailable),
+            ),
+            (
+                Ok(RawFeeEstimate::RouteNotFound),
+                shown(FeeEstimate::Unavailable),
+            ),
+            (Err(RawFeeError::FailStopped), EstimateOutcome::Halt),
+        ];
+        cases.extend(
+            [
+                RawFeeError::AmountGiven,
+                RawFeeError::AmountMissing,
+                RawFeeError::AmountZero,
+                RawFeeError::NotRunning,
+                RawFeeError::OtherNetwork,
+                RawFeeError::Shutdown,
+                RawFeeError::Unexpected,
+            ]
+            .map(|error| (Err(error), EstimateOutcome::Failed(error))),
+        );
+        for (estimate, expected) in cases {
+            assert_eq!(classify_estimate(estimate, false), expected, "{estimate:?}");
+            assert_eq!(classify_estimate(estimate, true), EstimateOutcome::Halt);
+        }
+    }
+
+    #[test]
+    fn fee_error_tags_match_exact_names() {
+        for (error, tag) in [
+            (RawFeeError::AmountGiven, "AmountGiven"),
+            (RawFeeError::AmountMissing, "AmountMissing"),
+            (RawFeeError::AmountZero, "AmountZero"),
+            (RawFeeError::FailStopped, "FailStopped"),
+            (RawFeeError::NotRunning, "NotRunning"),
+            (RawFeeError::OtherNetwork, "OtherNetwork"),
+            (RawFeeError::Shutdown, "Shutdown"),
+            (RawFeeError::Unexpected, "Unexpected"),
         ] {
-            for hash in [RetryHash::Chosen, RetryHash::Other] {
-                let error = preflight_refusal(hash, Err(source)).expect("refused");
-                assert_eq!(classify_parse(error, false), expected);
-                assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
-            }
+            assert_eq!(fee_error_tag(error), tag);
         }
     }
 
@@ -1199,14 +1359,22 @@ mod tests {
         let parse_tags = [
             (NoParse::AlreadyPaid, "AlreadyPaid"),
             (NoParse::AlreadyPending, "AlreadyPending"),
+            (
+                NoParse::AmountOverLimit {
+                    limit: Msat(12_999),
+                },
+                "AmountOverLimit",
+            ),
             (NoParse::Busy, "Busy"),
             (NoParse::Clock, "Clock"),
             (NoParse::Expired, "Expired"),
             (NoParse::Inconsistent, "Inconsistent"),
             (NoParse::Malformed, "Malformed"),
+            (NoParse::NoChannel, "NoChannel"),
             (NoParse::NotServing, "NotServing"),
             (NoParse::OtherAlreadyPaid, "OtherAlreadyPaid"),
             (NoParse::OtherAlreadyPending, "OtherAlreadyPending"),
+            (NoParse::OwnInvoice, "OwnInvoice"),
             (NoParse::Parser, "Parser"),
             (NoParse::RequiredParameter, "RequiredParameter"),
             (NoParse::Stopping, "Stopping"),
@@ -1486,6 +1654,7 @@ mod tests {
         prop_oneof![
             Just(RawParseError::Clock),
             arb_state().prop_map(|state| RawParseError::Duplicate { state }),
+            arb_pay_error().prop_map(|source| RawParseError::Preflight { source }),
             arb_scan_error().prop_map(RawParseError::Scan),
             arb_state().prop_map(|state| RawParseError::SentToAnother { state }),
             Just(RawParseError::Shutdown),
@@ -1529,17 +1698,6 @@ mod tests {
         #[test]
         fn fail_stopped_always_halts_parse(error in arb_parse_error()) {
             prop_assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
-        }
-
-        #[test]
-        fn a_failed_preflight_read_always_refuses_and_halts_when_fail_stopped(
-            source in arb_pay_error(),
-        ) {
-            let error = preflight_refusal(RetryHash::Chosen, Err(source));
-            prop_assert!(error.is_some());
-            if let Some(error) = error {
-                prop_assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
-            }
         }
 
         #[test]

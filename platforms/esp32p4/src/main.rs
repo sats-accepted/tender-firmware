@@ -21,8 +21,8 @@ use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
-    Answer, Elsewhere, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
-    NoSend, NoStore, NoUpdate, Report, Request, Step, chain,
+    Answer, Elsewhere, FeeEstimate, Filled, Halt, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
+    NoScan, NoSend, NoStore, NoUpdate, Report, Request, Step, Ticket, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -989,6 +989,21 @@ fn serve(
             .err()
             .map(|error| Answer::Address(Err(NoAddress::Unsent(error)))),
         Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running)))),
+        Request::EstimateFee {
+            amount,
+            max_fee,
+            parse_ticket,
+            ticket,
+        } => forward_estimate(
+            forward,
+            ticket,
+            node::NodeAsk::EstimateFee {
+                amount,
+                max_fee,
+                parse_ticket,
+                ticket,
+            },
+        ),
         Request::Import(_) => Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Running))),
         Request::Invoice { ticket, amount } => forward
             .ask(node::NodeAsk::Invoice { ticket, amount })
@@ -1021,27 +1036,55 @@ fn serve(
             max_fee,
             parse_ticket,
             ticket,
-        } => {
-            send_outbox.supersede(ticket);
-            forward
-                .ask(node::NodeAsk::Send {
-                    amount,
-                    max_fee,
-                    parse_ticket,
-                    ticket,
-                })
-                .err()
-                .map(|error| Answer::Sent {
-                    outcome: Err(NoSend::Unsent(error)),
-                    ticket,
-                })
-        }
+        } => forward_send(
+            forward,
+            send_outbox,
+            ticket,
+            node::NodeAsk::Send {
+                amount,
+                max_fee,
+                parse_ticket,
+                ticket,
+            },
+        ),
         Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
         Request::Update => start_update(boot, forward, update),
     };
     if let Some(answer) = answer {
         answer_or_retain(backer, send_outbox, answer);
     }
+}
+
+/// Forwards `ask`, the estimate for `ticket`, answering unavailable if the node cannot take it.
+fn forward_estimate(
+    forward: &Asker<node::NodeAsk>,
+    ticket: Ticket,
+    ask: node::NodeAsk,
+) -> Option<Answer> {
+    forward.ask(ask).err().map(|error| {
+        log::warn!(
+            "forwarding the fee estimate for ticket {}: {error}",
+            ticket.0
+        );
+        Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket,
+        }
+    })
+}
+
+/// Forwards `ask`, the send for `ticket`, answering refused if the node cannot take it.
+fn forward_send(
+    forward: &Asker<node::NodeAsk>,
+    send_outbox: &mut Outbox<Answer>,
+    ticket: Ticket,
+    ask: node::NodeAsk,
+) -> Option<Answer> {
+    send_outbox.supersede(ticket);
+    forward.ask(ask).err().map(|error| Answer::Sent {
+        outcome: Err(NoSend::Unsent(error)),
+        ticket,
+    })
 }
 
 /// Answers the UI after a halt: the halted screen's Wi-Fi and Update buttons, and nothing else
@@ -1077,6 +1120,10 @@ fn halted_answer(
         Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
         Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
+        Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket: *ticket,
+        },
         Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::Halted)),
         Request::Invoice { ticket, .. } => Answer::Invoice {
             ticket: *ticket,

@@ -11,7 +11,7 @@ use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::model::{Network, Step, Time};
-use crate::pay::{NoParse, NoSend, ParsedInvoice, ScanText, SentPayment};
+use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedInvoice, ScanText, SentPayment};
 use crate::text;
 
 /// What the backer last reported: each report replaces the one before.
@@ -92,6 +92,14 @@ pub enum Request {
     /// Draw a seed of this many words, store it with its backup shown, and answer with it
     /// (spec 03).
     Create(Count),
+    /// Estimate the routing fee of a send for the parsed invoice bound to `parse_ticket`,
+    /// answered with `ticket`.
+    EstimateFee {
+        amount: Option<Typed>,
+        max_fee: Msat,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     /// Store this seed, its backup acknowledged, and restart the board (spec 03); answered only
     /// if it cannot.
     Import(Entropy),
@@ -123,6 +131,11 @@ pub enum Answer {
     Acknowledge(NoStore),
     Address(Result<Address, NoAddress>),
     Create(Result<Entropy, NoCreate>),
+    /// The answer to the fee estimate request that carried `ticket`.
+    EstimatedFee {
+        estimate: FeeEstimate,
+        ticket: Ticket,
+    },
     Import(NoStore),
     /// The answer to the invoice request that carried `ticket`.
     Invoice {

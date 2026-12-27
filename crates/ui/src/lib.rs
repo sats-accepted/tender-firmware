@@ -53,9 +53,9 @@ pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use pay::{
-    CameraError, CameraFail, NoParse, NoSend, ParsedInvoice, PayScreen, SCAN_TEXT_MAX, ScanText,
-    ScanTextError, SendFailReason, SendFee, SentPayment, UnsupportedMethod, default_routing_fee,
-    draw_roi_guide,
+    CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen, SCAN_TEXT_MAX,
+    ScanText, ScanTextError, SendFailReason, SendFee, SentPayment, UnsupportedMethod,
+    default_routing_fee, draw_roi_guide,
 };
 pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};

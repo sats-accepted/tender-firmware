@@ -573,6 +573,9 @@ class FakeSendBoard:
         if text in self.paid:
             self.shown = None
             self.lines.append(f"send parse refused: {self.duplicate}")
+        elif (self.invoices.get(text) or 0) > self.spendable_msat:
+            self.shown = None
+            self.lines.append("send parse refused: AmountOverLimit")
         elif text in self.invoices:
             self.shown, self.amount, self.typed = text, self.invoices[text], ""
             said = "none" if self.amount is None else self.amount
@@ -599,13 +602,10 @@ class FakeSendBoard:
     def pay(self, amount):
         max_fee = MOD.default_max_fee_msat(amount)
         self.lines.append(f"send attempt: amount={amount} msat max_fee={max_fee} msat")
-        if amount > self.spendable_msat:
-            self.lines.append("send refused: AmountOverLimit retryable=false")
-        else:
-            self.paid.add(self.shown)
-            self.spendable_msat -= amount + self.fee_msat
-            self.lines.append(f"send succeeded: amount={amount} msat fee={self.fee_msat} msat")
-            self.status()
+        self.paid.add(self.shown)
+        self.spendable_msat -= amount + self.fee_msat
+        self.lines.append(f"send succeeded: amount={amount} msat fee={self.fee_msat} msat")
+        self.status()
         self.shown = None
 
     def find(self, _seconds, since, needle):
@@ -656,7 +656,7 @@ class TestRunSend(unittest.TestCase):
         board = FakeSendBoard(fee_msat=7)
         sleeps, out = self.run_send(board)
         self.assertEqual(board.spendable_msat, 51_000_000 - 800_000 - 14)
-        self.assertEqual(sleeps, [MOD.GUARD_S] * 3)
+        self.assertEqual(sleeps, [MOD.GUARD_S] * 2)
         self.assertEqual(
             out,
             "PASS send: fixed=500000 msat fee=7 msat amountless=300000 msat fee=7 msat "
@@ -688,7 +688,7 @@ class TestRunSend(unittest.TestCase):
                     send, "scan", right, back,
                     send, "scan", left,
                     send, "scan", "261,216 160,384 160,384", right, right, back,
-                    send, "scan", right, back,
+                    send, "scan", left,
                     "reset",
                 ]
             ),

@@ -315,8 +315,8 @@ and espflash locks that already (Evidence).
   - `send failed: reason=<variant|none>`
 - `send` (`just regtest-send`) drives the send flow against the regtest stack
   and verifies QR refusals, a fixed-amount 500 sat send, the unexpired
-  duplicate guard on `Pay`, an amountless 300 sat send, and `AmountOverLimit`,
-  checking the redacted console log lines above, LSP payment queries, and
+  duplicate guard at scan, an amountless 300 sat send, and `AmountOverLimit` at
+  scan, checking the redacted console log lines above, LSP payment queries, and
   board spendable balance readings. It needs a board with at least
   1,000 sat spendable, as `smoke` leaves it. The LSP makes its invoices, so
   each payment goes over the board's own channel.

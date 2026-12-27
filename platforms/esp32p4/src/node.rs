@@ -18,16 +18,18 @@ use emlit_boot::node::{
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
 use emlit_boot::send::{
-    FollowOutcome, ParseOutcome, PayOutcome, RawFollowError, RawFollowOutcome, RawParseError,
-    RawPayError, RawScanError, RawSendEnd, RawSendNodeError, RawSendState, RetryHash, SendHalt,
-    SendSlot, classify_follow, classify_parse, classify_pay, fail_reason_tag, parse_refusal_tag,
-    preflight_refusal, send_fail_reason_from_code, send_refusal_tag,
+    EstimateOutcome, FollowOutcome, ParseOutcome, PayOutcome, RawFeeError, RawFeeEstimate,
+    RawFollowError, RawFollowOutcome, RawParseError, RawPayError, RawScanError, RawSendEnd,
+    RawSendNodeError, RawSendState, SendHalt, SendSlot, classify_estimate, classify_follow,
+    classify_parse, classify_pay, fail_reason_tag, fee_error_tag, parse_refusal_tag,
+    send_fail_reason_from_code, send_refusal_tag,
 };
 use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoParse, NoPayment, NoSend,
-    Paid, ParsedInvoice, Report, Sats, ScanText, Ticket, Time, Typed, UnsupportedMethod, chain,
+    Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoParse,
+    NoPayment, NoSend, Paid, ParsedInvoice, Report, Sats, ScanText, Ticket, Time, Typed,
+    UnsupportedMethod, chain,
 };
 
 use esp_idf_svc::io::vfs::MountedEventfs;
@@ -40,10 +42,10 @@ use tender_node::{
     InvoiceError, LockReportError, LogSink, Lsp, MaxActivityEntries, MaxLiquidityFee,
     MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Network,
     NetworkGraphCapacity, Next, NodeError, ParseInvoiceError, PayError, Payable, PaymentHash,
-    PendingPart, Receivable, ReceiveError, ScanError, SendEnd, SendState, Settings, SettingsError,
-    SocketAddressParseError, StartError, StatusError, StopError, StuckSendAfter, Subscription,
-    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus,
-    ldk_network, receive_qr,
+    PendingPart, Receivable, ReceiveError, RoutingFeeError, RoutingFeeEstimate, ScanError, SendEnd,
+    SendState, Settings, SettingsError, SocketAddressParseError, StartError, StatusError,
+    StopError, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId,
+    VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -111,6 +113,12 @@ const HALT_DRAIN: Duration = Duration::from_secs(60);
 /// What main forwards from the UI to the node.
 pub enum NodeAsk {
     Address,
+    EstimateFee {
+        amount: Option<Typed>,
+        max_fee: Msat,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     Invoice {
         amount: Typed,
         ticket: Ticket,
@@ -131,6 +139,7 @@ impl NodeAsk {
     const fn name(&self) -> &'static str {
         match self {
             Self::Address => "address",
+            Self::EstimateFee { .. } => "estimate",
             Self::Invoice { .. } => "invoice",
             Self::ParseInvoice { .. } => "parse",
             Self::Send { .. } => "send",
@@ -511,6 +520,7 @@ struct BalanceReader {
 
 /// Every task on the runtime that holds the wallet or wakes one that does.
 struct WalletTasks {
+    estimate: Option<Estimating>,
     follow: Option<Following>,
     follow_send: Option<FollowingSend>,
     parse: Option<Parsing>,
@@ -519,6 +529,12 @@ struct WalletTasks {
     send: Option<Sending>,
     slot: Arc<BalanceSlot>,
     waker: JoinHandle<()>,
+}
+
+/// The one fee estimate under way, for the request that took `ticket`.
+struct Estimating {
+    handle: JoinHandle<Result<RoutingFeeEstimate, RoutingFeeError>>,
+    ticket: Ticket,
 }
 
 /// The one invoice followed, made for the request that took `ticket`.
@@ -558,20 +574,19 @@ struct Sending {
     ticket: Ticket,
 }
 
-/// Why a scanned QR yields no payable: Tender's parse, or the send records read after it.
+/// Why a scanned QR yields no payable: Tender's parse, or the send preflight after it.
 enum ParseFailure {
     Invoice(ParseInvoiceError),
-    Preflight {
-        error: RawParseError,
-        source: Option<Box<PayError>>,
-    },
+    Preflight(Box<PayError>),
 }
 
 impl ParseFailure {
     fn raw(&self) -> RawParseError {
         match self {
             Self::Invoice(error) => raw_parse_error(error),
-            Self::Preflight { error, .. } => *error,
+            Self::Preflight(error) => RawParseError::Preflight {
+                source: raw_pay_error(error),
+            },
         }
     }
 
@@ -579,7 +594,7 @@ impl ParseFailure {
         match self {
             Self::Invoice(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
             Self::Invoice(_) => None,
-            Self::Preflight { source, .. } => source.as_deref(),
+            Self::Preflight(source) => Some(source),
         }
     }
 }
@@ -591,6 +606,7 @@ enum FollowHalt {
 
 #[derive(Default)]
 struct SendLoop {
+    estimates: Outbox<Answer>,
     latest: Option<Ticket>,
     outbox: Outbox<Answer>,
     slot: SendSlot<Payable>,
@@ -669,6 +685,7 @@ impl BalanceReader {
             }
         });
         let tasks = WalletTasks {
+            estimate: None,
             follow: None,
             follow_send: None,
             parse: None,
@@ -884,6 +901,7 @@ fn status_or_fail_stop(
 fn stop_wallet(
     runtime: &Runtime,
     WalletTasks {
+        estimate,
         follow,
         follow_send,
         parse,
@@ -918,6 +936,8 @@ fn stop_wallet(
         (Drained::Clear, Drained::Clear, Drained::Clear) => Drained::Clear,
         _ => Drained::Abandoned,
     };
+    // A dry run records nothing, so it is aborted rather than drained.
+    unfollow(runtime, estimate, |estimating| estimating.handle);
     unfollow(runtime, follow, |following| following.handle);
     unfollow(runtime, follow_send, |following| following.handle);
     reader.abort();
@@ -1505,14 +1525,15 @@ fn poll_send_tasks(
     fail_stop: &FailStopCell,
 ) -> Result<(), FollowHalt> {
     finish_parse(tasks, send_loop, answerer, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
+    finish_estimate(tasks, send_loop, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
     // Before `follow_send`, so a follower spawned here registers its waker on this round.
     finish_send(runtime, wallet, tasks, send_loop, waker, fail_stop)
         .map_err(FollowHalt::FailStopped)?;
     finish_follow_send(wallet, tasks, send_loop, waker, fail_stop)?;
-    if let Some(answer) = send_loop.outbox.head() {
-        send_loop
-            .outbox
-            .sent(Sent::from(answerer.answer(answer.clone())));
+    for outbox in [&mut send_loop.outbox, &mut send_loop.estimates] {
+        if let Some(answer) = outbox.head() {
+            outbox.sent(Sent::from(answerer.answer(answer.clone())));
+        }
     }
     Ok(())
 }
@@ -1548,6 +1569,24 @@ fn handle_ask(
             if let Err(error) = answerer.answer(Answer::Address(address)) {
                 log::warn!("answering the UI: {error}");
             }
+        }
+        NodeAsk::EstimateFee {
+            amount,
+            max_fee,
+            parse_ticket,
+            ticket,
+        } => {
+            ask_estimate(
+                runtime,
+                wallet,
+                tasks,
+                send_loop,
+                fail_stop,
+                parse_ticket,
+                ticket,
+                amount,
+                max_fee,
+            )?;
         }
         NodeAsk::Invoice { ticket, amount } => {
             if let Some(cause) = fail_stop.get() {
@@ -1627,6 +1666,54 @@ fn ask_parse(
         }
     } else {
         tasks.parse = Some(spawn_parse(runtime, wallet, ticket, raw));
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "estimate ask handler takes the loop's task slots, send state, fail-stop cell, and ask fields"
+)]
+#[inline(never)]
+fn ask_estimate(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    fail_stop: &FailStopCell,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+    amount: Option<Typed>,
+    max_fee: Msat,
+) -> Result<(), FailStop> {
+    if let Some(cause) = fail_stop.get() {
+        return Err(cause);
+    }
+    send_loop.estimates.supersede(ticket);
+    unfollow_or_fail_stop(
+        runtime,
+        &mut tasks.estimate,
+        |estimating| &mut estimating.handle,
+        fail_stop,
+    )?;
+    match send_loop.slot.payable(parse_ticket) {
+        None => {
+            log::warn!(
+                "fee estimate for ticket {}: invoice no longer held",
+                ticket.0
+            );
+            offer_estimate(&mut send_loop.estimates, ticket, FeeEstimate::Unavailable);
+        }
+        Some(payable) => {
+            tasks.estimate = Some(spawn_estimate(
+                runtime,
+                wallet,
+                payable.clone(),
+                amount.map(Msat::from),
+                max_fee,
+                ticket,
+            ));
+        }
     }
     Ok(())
 }
@@ -1752,6 +1839,48 @@ fn finish_parse(
     if let Err(error) = answerer.answer(Answer::Parsed { parsed, ticket }) {
         log::warn!("answering the UI: {error}");
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn finish_estimate(
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    let Some((Estimating { ticket, .. }, joined)) =
+        take_ended(&mut tasks.estimate, |task| &mut task.handle, waker)
+    else {
+        return Ok(());
+    };
+    if let Some(cause) = fail_stop.get() {
+        return Err(FailStopReason::Recorded(cause));
+    }
+    let raw = match &joined {
+        Err(_) => Err(RawFeeError::Shutdown),
+        Ok(Err(error)) => Err(raw_fee_error(error)),
+        Ok(Ok(estimate)) => Ok(raw_fee_estimate(*estimate)),
+    };
+    let estimate = match classify_estimate(raw, fail_stop.is_set()) {
+        EstimateOutcome::Failed(error) => {
+            log::warn!("fee estimate failed: {}", fee_error_tag(error));
+            FeeEstimate::Unavailable
+        }
+        EstimateOutcome::Halt => {
+            let stop = match &joined {
+                Ok(Err(RoutingFeeError::FailStopped { stop, .. })) => Some((**stop).clone()),
+                _ => None,
+            };
+            return Err(fail_stop
+                .get()
+                .or(stop)
+                .map_or(FailStopReason::Unrecorded, FailStopReason::Recorded));
+        }
+        EstimateOutcome::Shown(estimate) => estimate,
+    };
+    log::info!("{estimate} for ticket {}", ticket.0);
+    offer_estimate(&mut send_loop.estimates, ticket, estimate);
     Ok(())
 }
 
@@ -1939,6 +2068,14 @@ fn finish_receive(
     Ok(())
 }
 
+fn offer_estimate(outbox: &mut Outbox<Answer>, ticket: Ticket, estimate: FeeEstimate) {
+    match outbox.offer(ticket, Answer::EstimatedFee { estimate, ticket }) {
+        Ok(Offered::Held) => {}
+        Ok(Offered::Superseded) => log::info!("fee estimate for ticket {} superseded", ticket.0),
+        Err(error) => log::warn!("holding a fee estimate: {error}"),
+    }
+}
+
 fn offer_send(outbox: &mut Outbox<Answer>, ticket: Ticket, answer: Answer) {
     match outbox.offer(ticket, answer) {
         Ok(Offered::Held) => {}
@@ -1955,29 +2092,33 @@ fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &Sc
             .parse_invoice(raw)
             .await
             .map_err(ParseFailure::Invoice)?;
-        preflight(&wallet, &payable).await?;
+        // Refuses at scan time what `Wallet::send` would refuse; it still checks at `Pay`.
+        wallet
+            .preflight_send(&payable, None, None)
+            .await
+            .map_err(|error| ParseFailure::Preflight(Box::new(error)))?;
         Ok(payable)
     });
     Parsing { handle, ticket }
 }
 
-/// Refuses at scan time what `Wallet::send` would refuse as a repeat, which still checks at `Pay`.
-async fn preflight(wallet: &Wallet, payable: &Payable) -> Result<(), ParseFailure> {
-    let kinds = std::iter::once(RetryHash::Chosen).chain(std::iter::repeat(RetryHash::Other));
-    for (kind, payment_hash) in kinds.zip(payable.retry_set().hashes()) {
-        let read = wallet.payment(payment_hash).await;
-        let raw = match &read {
-            Err(error) => Err(raw_pay_error(error)),
-            Ok(payment) => Ok(payment.map(|payment| raw_send_state(payment.state))),
-        };
-        if let Some(error) = preflight_refusal(kind, raw) {
-            return Err(ParseFailure::Preflight {
-                error,
-                source: read.err().map(Box::new),
-            });
-        }
-    }
-    Ok(())
+fn spawn_estimate(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    payable: Payable,
+    amount: Option<Msat>,
+    max_fee: Msat,
+    ticket: Ticket,
+) -> Estimating {
+    let wallet = Arc::clone(wallet);
+    let amount_arg = amount.map(|msat| tender_node::Msat(msat.0));
+    let fee_arg = Some(MaxRoutingFee(tender_node::Msat(max_fee.0)));
+    let handle = runtime.spawn(async move {
+        wallet
+            .estimate_routing_fee(&payable, amount_arg, fee_arg)
+            .await
+    });
+    Estimating { handle, ticket }
 }
 
 #[expect(
@@ -2066,6 +2207,28 @@ fn parsed_invoice(payable: &Payable) -> ParsedInvoice {
         .map(|desc| desc.as_inner().0.as_str());
     let expires = Time(invoice.expires_at().unwrap_or(Duration::MAX));
     ParsedInvoice::new(amount, description, expires)
+}
+
+const fn raw_fee_estimate(estimate: RoutingFeeEstimate) -> RawFeeEstimate {
+    match estimate {
+        RoutingFeeEstimate::Estimated { fee, .. } => RawFeeEstimate::Estimated { fee: Msat(fee.0) },
+        RoutingFeeEstimate::NoSnapshot { .. } => RawFeeEstimate::NoSnapshot,
+        RoutingFeeEstimate::NoUsableChannel { .. } => RawFeeEstimate::NoUsableChannel,
+        RoutingFeeEstimate::RouteNotFound { .. } => RawFeeEstimate::RouteNotFound,
+    }
+}
+
+const fn raw_fee_error(error: &RoutingFeeError) -> RawFeeError {
+    match error {
+        RoutingFeeError::AmountGiven { .. } => RawFeeError::AmountGiven,
+        RoutingFeeError::AmountMissing { .. } => RawFeeError::AmountMissing,
+        RoutingFeeError::AmountZero { .. } => RawFeeError::AmountZero,
+        RoutingFeeError::FailStopped { .. } => RawFeeError::FailStopped,
+        RoutingFeeError::NotRunning { .. } => RawFeeError::NotRunning,
+        RoutingFeeError::OtherNetwork { .. } => RawFeeError::OtherNetwork,
+        RoutingFeeError::Shutdown { .. } => RawFeeError::Shutdown,
+        RoutingFeeError::Unexpected { .. } => RawFeeError::Unexpected,
+    }
 }
 
 const fn raw_send_state(state: SendState) -> RawSendState {

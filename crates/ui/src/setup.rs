@@ -368,6 +368,7 @@ impl Setup {
             Answer::Acknowledge(_)
             | Answer::Address(_)
             | Answer::Create(_)
+            | Answer::EstimatedFee { .. }
             | Answer::Import(_)
             | Answer::Invoice { .. }
             | Answer::Invoiced { .. }

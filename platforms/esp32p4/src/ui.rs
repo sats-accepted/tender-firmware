@@ -10,9 +10,9 @@ use emlit_board::display::{self, Panel};
 use emlit_board::i2c::Bus;
 use emlit_board::touch::Controller;
 use emlit_ui::{
-    Answer, Frame, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse, NoScan,
-    NoSend, NoStore, NoUpdate, PayScreen, Phase, ROOM, Region, Report, Request, Screen, Time,
-    Unsent, draw, draw_roi_guide,
+    Answer, FeeEstimate, Frame, Frames, Model, Network, NoAddress, NoCreate, NoInvoice, NoJoin,
+    NoParse, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, ROOM, Region, Report, Request,
+    Screen, Time, Unsent, draw, draw_roi_guide,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
@@ -158,6 +158,10 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
         Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(error)),
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(error))),
+        Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket: *ticket,
+        },
         Request::Import(_) => Answer::Import(NoStore::Unsent(error)),
         Request::Invoice { ticket, .. } => Answer::Invoice {
             ticket: *ticket,
@@ -247,7 +251,8 @@ fn send_request(ui: &Ui, model: Model, request: Option<Request>, now: Time) -> M
             Err(error) => {
                 let unsent = unsent(&error);
                 let (TrySendError::Disconnected(request) | TrySendError::Full(request)) = error;
-                model.answered(unanswerable(&request, unsent), now)
+                // An `Err` answer or an estimate never asks for more.
+                model.answered(unanswerable(&request, unsent), now).0
             }
         },
     }
@@ -256,11 +261,10 @@ fn send_request(ui: &Ui, model: Model, request: Option<Request>, now: Time) -> M
 #[inline(never)]
 fn apply_answers(ui: &Ui, model: &mut Option<Model>, now: Time) {
     if let Some(current) = model.take() {
-        *model = Some(
-            ui.answers
-                .try_iter()
-                .fold(current, |acc, answer| acc.answered(answer, now)),
-        );
+        *model = Some(ui.answers.try_iter().fold(current, |acc, answer| {
+            let (model, request) = acc.answered(answer, now);
+            send_request(ui, model, request, now)
+        }));
     }
 }
 

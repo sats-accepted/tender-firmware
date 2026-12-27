@@ -437,7 +437,8 @@ through the retained send answer slot (spec 01) so a waiting send screen is
 never left spinning; none reaches the node. The node then
 drains any in-flight receive, send, and QR parse within one shared 60 s
 deadline (`HALT_DRAIN`), logging each that finishes
-in time and abandoning any that outlast the deadline. An in-flight send is
+in time and abandoning any that outlast the deadline. A fee estimate records
+nothing, so it is aborted instead, with the followers below. An in-flight send is
 never aborted on Back or a new scan because Tender runs hand-over on a
 blocking thread, and aborting it would detach an unfollowed payment. A send
 abandoned at halt may still be handed over by Tender's detached blocking task
@@ -615,7 +616,11 @@ aborted send follower whose `payment_record` read can wait on `mutation_lock`
 during a VSS stall). QR parse is single-slot and refuses a concurrent scan as
 busy instead of aborting, so expired-QR parses during a VSS stall cannot
 strand unbounded blocking threads. Invoice and send lookups alone cannot fill
-the pool. Together with
+the pool. A fee estimate's dry run (spec 01) is not counted in the 23: it
+waits on no store write (inferred from ldk-node's
+`estimate_routing_fee_internal`), but aborting its task leaves the blocking
+call to finish, and tokio queues a blocking call past the limit until a thread
+is free. Together with
 four host names' lookups stuck as above they can, and the node then stalls
 until one of those four ends (Evidence: the host run tested pools of 4 and
 20; the 23-thread bound adding three send-path threads is inferred from the

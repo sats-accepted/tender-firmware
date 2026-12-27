@@ -1336,11 +1336,6 @@ def _paid(session, clients, cursor, spendable_msat, invoice, amount_msat, outcom
     return outcome.fee_msat, expected, cursor
 
 
-def _expect_refused(outcome, variant):
-    if outcome != Refused(variant, False):
-        raise CaseFailed(f"expected a terminal {variant} refusal, got {outcome}")
-
-
 def run_send(session, clients, sleep=time.sleep):
     board = session.board
     initial, cursor = session.home()
@@ -1386,9 +1381,8 @@ def run_send(session, clients, sleep=time.sleep):
     over_sats = spendable // 1000 + 1000
     over = clients.lsp_invoice(over_sats)
     board.tap(SEND)
-    _expect_parsed(board, over, over_sats * 1000)
-    _expect_refused(_pay(board, over_sats * 1000, sleep), "AmountOverLimit")
-    board.tap(BACK)
+    _expect_parse_refusal(board, over.bolt11, "AmountOverLimit")
+    board.tap(LEFT)
 
     restarted, _ = session.home()
     if restarted.spendable_msat != spendable:
