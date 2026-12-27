@@ -940,9 +940,10 @@ fn answer_or_retain(backer: &Backer, outbox: &mut Outbox<Answer>, answer: Answer
 }
 
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
-/// address, invoice, parse, or send from the node, the rest from main, which owns Wi-Fi, NVS and
-/// `otadata` (specs 02 and 04). While stopping for an update, refuses requests without forwarding;
-/// after a halt, answers as [`halted_answer`] does (serving Setup and Update only).
+/// activity page, address, invoice, parse, or send from the node, the rest from main, which owns
+/// Wi-Fi, NVS and `otadata` (specs 02 and 04). While stopping for an update, refuses requests
+/// without forwarding; after a halt, answers as [`halted_answer`] does (serving Setup and Update
+/// only).
 #[inline(never)]
 #[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn serve(
@@ -985,10 +986,13 @@ fn serve(
         Request::Acknowledge(_) => {
             Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
         }
-        Request::Activity { ticket, .. } => Some(Answer::Activity {
-            page: Err(NoActivity::NotServing),
-            ticket,
-        }),
+        Request::Activity { cursor, ticket } => forward
+            .ask(node::NodeAsk::Activity { cursor, ticket })
+            .err()
+            .map(|error| Answer::Activity {
+                page: Err(NoActivity::Unsent(error)),
+                ticket,
+            }),
         Request::Address => forward
             .ask(node::NodeAsk::Address)
             .err()

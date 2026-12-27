@@ -437,8 +437,8 @@ through the retained send answer slot (spec 01) so a waiting send screen is
 never left spinning; none reaches the node. The node then
 drains any in-flight receive, send, and QR parse within one shared 60 s
 deadline (`HALT_DRAIN`), logging each that finishes
-in time and abandoning any that outlast the deadline. A fee estimate records
-nothing, so it is aborted instead, with the followers below. An in-flight send is
+in time and abandoning any that outlast the deadline. A fee estimate and an
+activity page read record nothing, so both are aborted instead, with the followers below. An in-flight send is
 never aborted on Back or a new scan because Tender runs hand-over on a
 blocking thread, and aborting it would detach an unfollowed payment. A send
 abandoned at halt may still be handed over by Tender's detached blocking task
@@ -622,7 +622,12 @@ waits on no store write (inferred from ldk-node's
 call to finish, and tokio queues a blocking call past the limit until a thread
 is free. Together with
 four host names' lookups stuck as above they can, and the node then stalls
-until one of those four ends (Evidence: the host run tested pools of 4 and
+until one of those four ends. An activity page's live join (spec 01) is not
+counted either: `Wallet::activity` runs it on a blocking thread, where reading a
+payment's record can wait on `mutation_lock` during a VSS stall, and aborting the
+read for a newer page leaves that thread waiting. Nothing bounds how many of
+these a user who keeps reopening the screen leaves, so reopening can fill the
+pool (inferred from the code; Evidence: the host run tested pools of 4 and
 20; the 23-thread bound adding three send-path threads is inferred from the
 code, see spec 01, Evidence for `mutation_lock` and blocking hand-over). If
 ESP-IDF cannot start a thread, for want

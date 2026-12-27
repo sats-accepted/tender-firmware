@@ -8,6 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use emlit_boot::activity::{
+    PageOutcome, RawEntry, RawKind, RawLnSendStatus, RawOnchainSendStatus, RawOnchainStatus,
+    RawPage, RawPageError, RawSpliceStatus, classify_page,
+};
 use emlit_boot::asks::take_ended;
 use emlit_boot::follow::{FollowStep, Followed, follow_step};
 use emlit_boot::locks::lock_warning;
@@ -27,25 +31,29 @@ use emlit_boot::send::{
 use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
-    Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoAddress, NoInvoice, NoParse,
-    NoPayment, NoSend, Paid, ParsedInvoice, Report, Sats, ScanText, Ticket, Time, Typed,
+    Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice,
+    NoParse, NoPayment, NoSend, Paid, ParsedInvoice, Report, Sats, ScanText, Ticket, Time, Typed,
     UnsupportedMethod, chain,
 };
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
+use tender_node::bitcoin::hashes::Hash;
 use tender_node::bitcoin::secp256k1;
 use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
-    Attempt, BalanceError, DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits,
-    EsploraSyncConcurrency, EventsEnded, FailStop, FailedBack, FollowError, InvoiceEnd,
-    InvoiceError, LockReportError, LogSink, Lsp, MaxActivityEntries, MaxLiquidityFee,
-    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Network,
-    NetworkGraphCapacity, Next, NodeError, ParseInvoiceError, PayError, Payable, PaymentHash,
-    PendingPart, Receivable, ReceiveError, RoutingFeeError, RoutingFeeEstimate, ScanError, SendEnd,
-    SendState, Settings, SettingsError, SocketAddressParseError, StartError, StatusError,
-    StopError, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId,
-    VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
+    ActivityCursor, ActivityEntry, ActivityKind, ActivityPage, ActivityPageEntry,
+    ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
+    DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded,
+    FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LnSendActivityStatus,
+    LockReportError, LogSink, Lsp, MaxActivityEntries, MaxLiquidityFee, MaxOnchainFeeRate,
+    MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Network, NetworkGraphCapacity, Next,
+    NodeError, OnchainActivityStatus, OnchainSendActivityStatus, ParseInvoiceError, PayError,
+    Payable, PaymentHash, PendingPart, Receivable, ReceiveError, RoutingFeeError,
+    RoutingFeeEstimate, ScanError, SendEnd, SendState, Settings, SettingsError,
+    SocketAddressParseError, SpliceInActivityStatus, StartError, StatusError, StopError,
+    StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError,
+    Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -112,6 +120,10 @@ const HALT_DRAIN: Duration = Duration::from_secs(60);
 
 /// What main forwards from the UI to the node.
 pub enum NodeAsk {
+    Activity {
+        cursor: Option<emlit_ui::ActivityCursor>,
+        ticket: Ticket,
+    },
     Address,
     EstimateFee {
         amount: Option<Typed>,
@@ -138,6 +150,7 @@ pub enum NodeAsk {
 impl NodeAsk {
     const fn name(&self) -> &'static str {
         match self {
+            Self::Activity { .. } => "activity",
             Self::Address => "address",
             Self::EstimateFee { .. } => "estimate",
             Self::Invoice { .. } => "invoice",
@@ -520,6 +533,7 @@ struct BalanceReader {
 
 /// Every task on the runtime that holds the wallet or wakes one that does.
 struct WalletTasks {
+    activity: Option<Listing>,
     estimate: Option<Estimating>,
     follow: Option<Following>,
     follow_send: Option<FollowingSend>,
@@ -529,6 +543,14 @@ struct WalletTasks {
     send: Option<Sending>,
     slot: Arc<BalanceSlot>,
     waker: JoinHandle<()>,
+}
+
+type PageResult = Result<ActivityPage<ActivityPageEntry>, ActivityPageError>;
+
+/// The one activity page read under way, for the request that took `ticket`.
+struct Listing {
+    handle: JoinHandle<Result<PageResult, Stopped<FailStop, PageResult>>>,
+    ticket: Ticket,
 }
 
 /// The one fee estimate under way, for the request that took `ticket`.
@@ -685,6 +707,7 @@ impl BalanceReader {
             }
         });
         let tasks = WalletTasks {
+            activity: None,
             estimate: None,
             follow: None,
             follow_send: None,
@@ -901,6 +924,7 @@ fn status_or_fail_stop(
 fn stop_wallet(
     runtime: &Runtime,
     WalletTasks {
+        activity,
         estimate,
         follow,
         follow_send,
@@ -936,7 +960,8 @@ fn stop_wallet(
         (Drained::Clear, Drained::Clear, Drained::Clear) => Drained::Clear,
         _ => Drained::Abandoned,
     };
-    // A dry run records nothing, so it is aborted rather than drained.
+    // A page read and a dry run record nothing, so they are aborted rather than drained.
+    unfollow(runtime, activity, |listing| listing.handle);
     unfollow(runtime, estimate, |estimating| estimating.handle);
     unfollow(runtime, follow, |following| following.handle);
     unfollow(runtime, follow_send, |following| following.handle);
@@ -1413,6 +1438,7 @@ fn serve_loop(
 ) -> LoopEnd {
     let mut logged = Instant::now();
     let mut outbox = Outbox::default();
+    let mut pages = Outbox::default();
     let mut send_loop = SendLoop::default();
     let mut issued = Issued::default();
     let waker = asks.waker();
@@ -1458,6 +1484,10 @@ fn serve_loop(
         if let Some(answer) = outbox.head() {
             outbox.sent(Sent::from(answerer.answer(answer.clone())));
         }
+        // After the send's outbox, so `Sent` crosses before an advisory page.
+        if let Err(cause) = finish_activity(tasks, &mut pages, answerer, &waker, fail_stop) {
+            return LoopEnd::Halt(running.on_fail_stopped(cause));
+        }
         if let Some(ended) = wallet.events_ended() {
             return LoopEnd::Halt(running.on_events_ended(ended));
         }
@@ -1468,24 +1498,7 @@ fn serve_loop(
             Ok(Err(error)) => return LoopEnd::Halt(running.on_status_failed(error)),
             Ok(Ok(status)) => status,
         };
-        let balance_update = reader.take().map(|read| match read {
-            Ok(balance) => BalanceRead::Read(balance),
-            Err(error) => {
-                log::warn!("reading the balance from VSS: {}", chain(&error));
-                BalanceRead::Failed
-            }
-        });
-        let tick = running.on_tick(status_sample(&status), balance_update);
-        if tick.trigger_balance {
-            reader.trigger();
-        }
-        if let Some(readings) = tick.report {
-            reporter.report(Report::Running(readings));
-        }
-        if logged.elapsed() >= STATUS_INTERVAL {
-            log_status(wallet, &status, running.last_balance());
-            logged = Instant::now();
-        }
+        tick_balance(wallet, reader, &mut running, reporter, &status, &mut logged);
         let ask = asks.next(POLL);
         if update_stop.load(Ordering::Acquire) {
             if let Some(ask) = ask {
@@ -1502,6 +1515,7 @@ fn serve_loop(
                 wallet,
                 tasks,
                 &mut outbox,
+                &mut pages,
                 &mut send_loop,
                 &mut issued,
                 answerer,
@@ -1548,6 +1562,7 @@ fn handle_ask(
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     outbox: &mut Outbox<Answer>,
+    pages: &mut Outbox<Answer>,
     send_loop: &mut SendLoop,
     issued: &mut Issued,
     answerer: &Answerer,
@@ -1555,6 +1570,9 @@ fn handle_ask(
     ask: NodeAsk,
 ) -> Result<(), FailStop> {
     match ask {
+        NodeAsk::Activity { cursor, ticket } => {
+            ask_activity(runtime, wallet, tasks, pages, fail_stop, cursor, ticket)?;
+        }
         NodeAsk::Address => {
             if let Some(cause) = fail_stop.get() {
                 return Err(cause);
@@ -1632,6 +1650,79 @@ fn handle_ask(
                 max_fee,
             )?;
         }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn ask_activity(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    pages: &mut Outbox<Answer>,
+    fail_stop: &FailStopCell,
+    cursor: Option<emlit_ui::ActivityCursor>,
+    ticket: Ticket,
+) -> Result<(), FailStop> {
+    if let Some(cause) = fail_stop.get() {
+        return Err(cause);
+    }
+    pages.supersede(ticket);
+    unfollow_or_fail_stop(
+        runtime,
+        &mut tasks.activity,
+        |listing| &mut listing.handle,
+        fail_stop,
+    )?;
+    match cursor
+        .map(|cursor| ActivityCursor::new(cursor.as_bytes().to_vec()))
+        .transpose()
+    {
+        Err(error) => {
+            log::warn!("activity cursor for ticket {}: {error}", ticket.0);
+            offer_page(pages, ticket, Err(NoActivity::InvalidCursor));
+        }
+        Ok(cursor) => {
+            tasks.activity = Some(spawn_activity(runtime, wallet, fail_stop, cursor, ticket));
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn finish_activity(
+    tasks: &mut WalletTasks,
+    pages: &mut Outbox<Answer>,
+    answerer: &Answerer,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    if let Some((Listing { ticket, .. }, joined)) =
+        take_ended(&mut tasks.activity, |listing| &mut listing.handle, waker)
+    {
+        // The causes are dropped unlogged: a store key can carry a payment hash.
+        let raw = match joined {
+            Err(_) | Ok(Err(_)) => Err(RawPageError::Shutdown),
+            Ok(Ok(Err(error))) => Err(raw_page_error(&error)),
+            Ok(Ok(Ok(page))) => Ok(raw_page(page)),
+        };
+        match classify_page(raw, fail_stop.is_set()) {
+            PageOutcome::Halt => return Err(fail_stop_cause(fail_stop, None)),
+            PageOutcome::Shown(page) => {
+                match &page {
+                    Err(error) => log::warn!("activity for ticket {}: {error}", ticket.0),
+                    Ok(page) => log::info!(
+                        "activity page of {} entries for ticket {}",
+                        page.items().len(),
+                        ticket.0
+                    ),
+                }
+                offer_page(pages, ticket, page);
+            }
+        }
+    }
+    if let Some(answer) = pages.head() {
+        pages.sent(Sent::from(answerer.answer(answer.clone())));
     }
     Ok(())
 }
@@ -2068,6 +2159,18 @@ fn finish_receive(
     Ok(())
 }
 
+fn offer_page(
+    outbox: &mut Outbox<Answer>,
+    ticket: Ticket,
+    page: Result<emlit_ui::ActivityPage, NoActivity>,
+) {
+    match outbox.offer(ticket, Answer::Activity { page, ticket }) {
+        Err(error) => log::warn!("holding an activity page: {error}"),
+        Ok(Offered::Held) => {}
+        Ok(Offered::Superseded) => log::info!("activity page for ticket {} superseded", ticket.0),
+    }
+}
+
 fn offer_estimate(outbox: &mut Outbox<Answer>, ticket: Ticket, estimate: FeeEstimate) {
     match outbox.offer(ticket, Answer::EstimatedFee { estimate, ticket }) {
         Ok(Offered::Held) => {}
@@ -2082,6 +2185,54 @@ fn offer_send(outbox: &mut Outbox<Answer>, ticket: Ticket, answer: Answer) {
         Ok(Offered::Superseded) => log::info!("send answer for ticket {} superseded", ticket.0),
         Err(error) => log::warn!("holding a send's answer: {error}"),
     }
+}
+
+fn tick_balance(
+    wallet: &Wallet,
+    reader: &BalanceReader,
+    running: &mut Running,
+    reporter: &Reporter,
+    status: &WalletStatus,
+    logged: &mut Instant,
+) {
+    let balance_update = reader.take().map(|read| match read {
+        Ok(balance) => BalanceRead::Read(balance),
+        Err(error) => {
+            log::warn!("reading the balance from VSS: {}", chain(&error));
+            BalanceRead::Failed
+        }
+    });
+    let tick = running.on_tick(status_sample(status), balance_update);
+    if tick.trigger_balance {
+        reader.trigger();
+    }
+    if let Some(readings) = tick.report {
+        reporter.report(Report::Running(readings));
+    }
+    if logged.elapsed() >= STATUS_INTERVAL {
+        log_status(wallet, status, running.last_balance());
+        *logged = Instant::now();
+    }
+}
+
+#[inline(never)]
+fn spawn_activity(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    fail_stop: &FailStopCell,
+    cursor: Option<ActivityCursor>,
+    ticket: Ticket,
+) -> Listing {
+    let wallet = Arc::clone(wallet);
+    let fail_stop = fail_stop.clone();
+    let handle = runtime.spawn(async move {
+        let wake = fail_stop.notified();
+        // Type-erased so the read's state inflates no frame and avoids `Send` solver overflow.
+        let work: core::pin::Pin<Box<dyn core::future::Future<Output = PageResult> + Send + '_>> =
+            Box::pin(wallet.activity(cursor));
+        until_fail_stop(work, wake, || fail_stop.get()).await
+    });
+    Listing { handle, ticket }
 }
 
 fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &ScanText) -> Parsing {
@@ -2207,6 +2358,170 @@ fn parsed_invoice(payable: &Payable) -> ParsedInvoice {
         .map(|desc| desc.as_inner().0.as_str());
     let expires = Time(invoice.expires_at().unwrap_or(Duration::MAX));
     ParsedInvoice::new(amount, description, expires)
+}
+
+const fn raw_page_error(error: &ActivityPageError) -> RawPageError {
+    match error {
+        ActivityPageError::CorruptMeta { .. } => RawPageError::CorruptMeta,
+        ActivityPageError::InvalidCursor { .. } => RawPageError::InvalidCursor,
+        ActivityPageError::Kv { .. } => RawPageError::Kv,
+        ActivityPageError::List { .. } => RawPageError::List,
+        ActivityPageError::Shutdown { .. } => RawPageError::Shutdown,
+    }
+}
+
+fn raw_page(page: ActivityPage<ActivityPageEntry>) -> RawPage {
+    RawPage {
+        entries: page.entries.iter().map(raw_entry).collect(),
+        next: page.next.map(|next| next.as_bytes().to_vec()),
+    }
+}
+
+fn raw_entry(entry: &ActivityPageEntry) -> RawEntry {
+    match entry {
+        ActivityPageEntry::Entry(ActivityEntry {
+            created_at_secs,
+            kind,
+            ..
+        }) => RawEntry::Entry {
+            created_at_secs: *created_at_secs,
+            kind: raw_kind(kind),
+        },
+        ActivityPageEntry::Problem { .. } => RawEntry::Problem,
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "one arm per kind")]
+fn raw_kind(kind: &ActivityKind) -> RawKind {
+    let msat = |amount: tender_node::Msat| Msat(amount.0);
+    let txid = |id: tender_node::bitcoin::Txid| emlit_ui::Txid(id.to_byte_array());
+    let hash = |hash: PaymentHash| emlit_ui::PaymentHash(hash.0);
+    match *kind {
+        ActivityKind::AnchorBump {
+            confirmations,
+            fee,
+            status,
+            txid: id,
+            ..
+        } => RawKind::AnchorBump {
+            confirmations,
+            fee: fee.map(msat),
+            status: raw_onchain_status(status),
+            txid: txid(id),
+        },
+        ActivityKind::ChannelClose {
+            claimed,
+            closing_type,
+            fee,
+            status,
+            unlock_height,
+            ..
+        } => RawKind::ChannelClose {
+            claimed: emlit_ui::SignedMsat(claimed.0),
+            closing: match closing_type {
+                ClosingType::Cooperative { .. } => emlit_ui::Closing::Cooperative,
+                ClosingType::LocalForce => emlit_ui::Closing::LocalForce,
+                ClosingType::Other => emlit_ui::Closing::Other,
+                ClosingType::RemoteForce => emlit_ui::Closing::RemoteForce,
+                ClosingType::Revoked => emlit_ui::Closing::Revoked,
+            },
+            fee: fee.map(msat),
+            state: match status {
+                CloseActivityStatus::Closing => emlit_ui::CloseState::Closing,
+                CloseActivityStatus::Settled => emlit_ui::CloseState::Settled,
+            },
+            unlock_height,
+        },
+        ActivityKind::LnReceive {
+            amount,
+            fee,
+            payment_hash,
+            ..
+        } => RawKind::LnReceive {
+            amount: msat(amount),
+            fee: msat(fee),
+            payment_hash: hash(payment_hash),
+        },
+        ActivityKind::LnSend {
+            amount,
+            failure,
+            fee,
+            payment_hash,
+            status,
+        } => RawKind::LnSend {
+            amount: msat(amount),
+            failure: failure.and_then(|failure| send_fail_reason_from_code(failure.code())),
+            fee: fee.map(msat),
+            payment_hash: hash(payment_hash),
+            status: match status {
+                LnSendActivityStatus::Failed => RawLnSendStatus::Failed,
+                LnSendActivityStatus::Pending => RawLnSendStatus::Pending,
+                LnSendActivityStatus::Settled => RawLnSendStatus::Settled,
+            },
+        },
+        ActivityKind::OnchainDeposit {
+            amount,
+            confirmations,
+            status,
+            txid: id,
+            ..
+        } => RawKind::OnchainDeposit {
+            amount: msat(amount),
+            confirmations,
+            status: raw_onchain_status(status),
+            txid: txid(id),
+        },
+        ActivityKind::OnchainSend {
+            amount,
+            confirmations,
+            fee,
+            status,
+            txid: id,
+            ..
+        } => RawKind::OnchainSend {
+            amount: amount.map(msat),
+            confirmations,
+            fee: fee.map(msat),
+            status: match status {
+                OnchainSendActivityStatus::Confirmed => RawOnchainSendStatus::Confirmed,
+                OnchainSendActivityStatus::Confirming => RawOnchainSendStatus::Confirming,
+                OnchainSendActivityStatus::Conflicted => RawOnchainSendStatus::Conflicted,
+                OnchainSendActivityStatus::Failed => RawOnchainSendStatus::Failed,
+                OnchainSendActivityStatus::Negotiating => RawOnchainSendStatus::Negotiating,
+            },
+            txid: id.map(txid),
+        },
+        ActivityKind::SpliceIn {
+            added,
+            confirmations,
+            fee,
+            status,
+            txid: id,
+            ..
+        } => RawKind::SpliceIn {
+            added: msat(added),
+            confirmations,
+            fee: msat(fee),
+            status: match status {
+                SpliceInActivityStatus::Confirmed => RawSpliceStatus::Confirmed,
+                SpliceInActivityStatus::Conflicted => RawSpliceStatus::Conflicted,
+                SpliceInActivityStatus::Failed => RawSpliceStatus::Failed,
+                SpliceInActivityStatus::Unconfirmed => RawSpliceStatus::Unconfirmed,
+            },
+            txid: id.map(txid),
+        },
+        ActivityKind::Unattributed { delta, .. } => RawKind::Unattributed {
+            delta: emlit_ui::SignedMsat(delta.0),
+        },
+    }
+}
+
+const fn raw_onchain_status(status: OnchainActivityStatus) -> RawOnchainStatus {
+    match status {
+        OnchainActivityStatus::Confirmed => RawOnchainStatus::Confirmed,
+        OnchainActivityStatus::Conflicted => RawOnchainStatus::Conflicted,
+        OnchainActivityStatus::Unconfirmed => RawOnchainStatus::Unconfirmed,
+    }
 }
 
 const fn raw_fee_estimate(estimate: RoutingFeeEstimate) -> RawFeeEstimate {
