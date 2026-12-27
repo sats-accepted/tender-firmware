@@ -21,6 +21,15 @@ SPLICE_S = 120
 MEMPOOL_S = 60
 BALANCE_S = 260
 POLL_S = 1.0
+ESTIMATE_S = 30
+# Past the 15 s the screen waits for a page (spec 01).
+ACTIVITY_S = 20
+# From a page's log line, written before the UI has it, to its redraw.
+SETTLE_S = 2.0
+# Entries on one screen of the activity list (spec 01).
+ACTIVITY_ROWS = 5
+# The smoke test's receive and splice-in, and the send test's sends.
+MIN_ACTIVITY_ENTRIES = 3
 SHOTS = 5
 
 EXPECTED_CLOSE_DELAY = 1440
@@ -47,6 +56,26 @@ SEND = (237, 444)
 # The two-button bar: Back or Cancel on the left, ScanAgain, Next or Pay on the right.
 LEFT = (83, 444)
 RIGHT = (237, 444)
+# The status screen's menu icon, the menu's Activity button, and the activity list's controls.
+MENU = (284, 72)
+ACTIVITY = (160, 104)
+ACTIVITY_TOGGLE = (268, 68)
+ACTIVITY_ROW_0 = (160, 122)
+# Back on a list of more than one screen, left of Prev and Next.
+ACTIVITY_BACK_PAGED = (57, 444)
+# The amount screens' keypad.
+KEYS = {
+    "0": (160, 384),
+    "1": (59, 216),
+    "2": (160, 216),
+    "3": (261, 216),
+    "4": (59, 272),
+    "5": (160, 272),
+    "6": (261, 272),
+    "7": (59, 328),
+    "8": (160, 328),
+    "9": (261, 328),
+}
 
 REQUIRED_ENV_KEYS = (
     "REGTEST_BITCOIND_RPC",
@@ -89,6 +118,9 @@ ATTEMPT_RE = re.compile(r"send attempt: amount=([0-9]+) msat max_fee=([0-9]+) ms
 SUCCEEDED_RE = re.compile(r"send succeeded: amount=([0-9]+) msat fee=([0-9]+|unknown) msat$")
 REFUSED_RE = re.compile(r"send refused: ([A-Za-z0-9]+) retryable=(true|false)$")
 FAILED_RE = re.compile(r"send failed: reason=([A-Za-z0-9]+)$")
+
+ESTIMATE_RE = re.compile(r"Est\. fee (<1 sat|[0-9,]+ sat|unavailable) for ticket [0-9]+$")
+ACTIVITY_PAGE_RE = re.compile(r"activity page of ([0-9]+) entries for ticket [0-9]+$")
 
 QR_PREFIX = "bitcoin:?lightning="
 # The boot ROM's line, one at every reset.
@@ -208,8 +240,7 @@ class Report:
 
 
 def key(digit):
-    row, column = (3, 1) if digit == "0" else divmod(int(digit) - 1, 3)
-    return (59 + 101 * column, 216 + 56 * row)
+    return KEYS[digit]
 
 
 def _strip_comment(rest, line_no, source):
@@ -557,6 +588,15 @@ def parse_outcome_line(line):
     return None
 
 
+def parse_estimate_line(line):
+    """The routing fee estimate as the screen words it."""
+    return _fields(ESTIMATE_RE, line, "fee estimate")[0]
+
+
+def parse_activity_page_line(line):
+    return int(_fields(ACTIVITY_PAGE_RE, line, "activity page")[0])
+
+
 def default_max_fee_msat(amount_msat):
     """The board's routing-fee cap, 1% plus 50 sat (spec 01)."""
     return amount_msat // 100 + 50_000
@@ -754,7 +794,7 @@ def _common_parser():
     parser.add_argument("--bitcoin-cli", default=argparse.SUPPRESS)
     parser.add_argument("--ldk-server-cli", default=argparse.SUPPRESS)
     parser.add_argument("--wallet", default=argparse.SUPPRESS)
-    parser.add_argument("--shots", default=argparse.SUPPRESS)
+    parser.add_argument("--shots", "--shots-dir", default=argparse.SUPPRESS)
     parser.add_argument("--log", default=argparse.SUPPRESS)
     return parser
 
@@ -777,6 +817,12 @@ def parse_args(argv):
     )
     sub.add_parser(
         "send", parents=[shared], help="refused QRs and BOLT 11 sends, on a funded board"
+    )
+    sub.add_parser(
+        "activity", parents=[shared], help="the activity screens, after smoke and send"
+    )
+    sub.add_parser(
+        "suite", parents=[shared], help="smoke, send, activity, then force-close"
     )
     args = parser.parse_args(words)
     defaults = {
@@ -1239,13 +1285,13 @@ def run_force_close(session, clients):
     sweep_fee_msat = check_sweep_balance(
         initial.spendable_msat, recovered_msat, MAX_SWEEP_FEE_MSAT
     )
-    # Tender keeps uncounted true while LDK tracks the sweep (spec 01, Evidence).
+    # Tender clears uncounted once the on-chain wallet confirms the sweep (spec 01, Evidence).
     swept, _ = session.wait_status(
         cursor,
         lambda snap: (
             snap.spendable_msat == 0
             and snap.pending_msat == recovered_msat
-            and snap.uncounted
+            and not snap.uncounted
         ),
         f"recovered pending balance {recovered_msat} msat after sweep",
     )
@@ -1278,6 +1324,7 @@ def _expect_parsed(board, invoice, amount_msat):
     found = parse_parse_ok_line(line)
     if found != amount_msat:
         raise CaseFailed(f"expected a parsed amount of {amount_msat} msat, got {found}")
+    return since
 
 
 def _outcome(board, since):
@@ -1295,9 +1342,13 @@ def _outcome(board, since):
     raise CaseFailed(f"the send did not end in {PAYMENT_S} s")
 
 
-def _pay(board, amount_msat, sleep):
-    """Taps `Pay` on the confirm screen, once; how the send ended."""
+def _pay(board, amount_msat, confirm_since, shot, sleep):
+    """Shots the confirm screen and taps `Pay` on it, once; how the send ended."""
+    estimate = parse_estimate_line(board.wait(ESTIMATE_S, confirm_since, "Est. fee "))
+    if estimate == "unavailable":
+        raise CaseFailed("the confirm screen's fee estimate is unavailable")
     sleep(GUARD_S)
+    board.shot(shot)
     since = board.tap(RIGHT)
     attempt = parse_attempt_line(board.wait(LOGGED_S, since, "send attempt: "))
     expected = (amount_msat, default_max_fee_msat(amount_msat))
@@ -1354,8 +1405,8 @@ def run_send(session, clients, sleep=time.sleep):
     fixed_msat = FIXED_SEND_SATS * 1000
     fixed = clients.lsp_invoice(FIXED_SEND_SATS)
     board.tap(SEND)
-    _expect_parsed(board, fixed, fixed_msat)
-    outcome = _pay(board, fixed_msat, sleep)
+    confirm_since = _expect_parsed(board, fixed, fixed_msat)
+    outcome = _pay(board, fixed_msat, confirm_since, "send-confirm-fixed", sleep)
     fixed_fee, spendable, cursor = _paid(
         session, clients, cursor, initial.spendable_msat, fixed, fixed_msat, outcome
     )
@@ -1371,8 +1422,8 @@ def run_send(session, clients, sleep=time.sleep):
     _expect_parsed(board, amountless, None)
     for point in amount_points(AMOUNTLESS_SEND_SATS):
         board.tap(point)
-    board.tap(RIGHT)
-    outcome = _pay(board, open_msat, sleep)
+    confirm_since = board.tap(RIGHT)
+    outcome = _pay(board, open_msat, confirm_since, "send-confirm-amountless", sleep)
     open_fee, spendable, cursor = _paid(
         session, clients, cursor, spendable, amountless, open_msat, outcome
     )
@@ -1397,6 +1448,67 @@ def run_send(session, clients, sleep=time.sleep):
     )
 
 
+def _shot_png(board, name):
+    """Shots the screen; the PNG's bytes."""
+    board.shot(name)
+    path = os.path.join(board.shots, f"{name}.png")
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError as error:
+        raise CaseFailed(f"reading the shot {path}: {error}") from error
+
+
+def run_activity(session, clients, sleep=time.sleep):
+    board = session.board
+    session.home()
+
+    board.tap(MENU)
+    menu = _shot_png(board, "menu")
+    since = board.tap(ACTIVITY)
+    line = board.wait(ACTIVITY_S, since, "activity page of ")
+    entries = parse_activity_page_line(line)
+    if entries < MIN_ACTIVITY_ENTRIES:
+        raise CaseFailed(
+            f"{entries} activity entries, under {MIN_ACTIVITY_ENTRIES}: "
+            "run `just regtest-smoke` and `just regtest-send` first"
+        )
+    sleep(SETTLE_S)
+    ages = _shot_png(board, "activity-list")
+
+    board.tap(ACTIVITY_TOGGLE)
+    dates = _shot_png(board, "activity-list-utc")
+    if dates == ages:
+        raise CaseFailed("the time toggle left the activity list unchanged")
+
+    board.tap(ACTIVITY_ROW_0)
+    if _shot_png(board, "activity-detail") == dates:
+        raise CaseFailed("the first row opened no detail")
+
+    board.tap(BACK)
+    board.tap(BACK if entries <= ACTIVITY_ROWS else ACTIVITY_BACK_PAGED)
+    if _shot_png(board, "activity-menu") != menu:
+        raise CaseFailed("Back from the activity list did not reach the menu")
+    board.tap(BACK)
+    board.shot("activity-status")
+    session.unasked_reset()
+    print(f"PASS activity: entries={entries} shots={board.shots}", flush=True)
+
+
+def run_suite(session, clients, sleep=time.sleep):
+    stages = (
+        ("smoke", lambda: run_smoke(session, clients)),
+        ("send", lambda: run_send(session, clients, sleep=sleep)),
+        ("activity", lambda: run_activity(session, clients, sleep=sleep)),
+        ("force-close", lambda: run_force_close(session, clients)),
+    )
+    for name, stage in stages:
+        try:
+            stage()
+        except DriverError as error:
+            raise type(error)(f"suite stage {name}: {error}") from error
+
+
 def main(argv):
     args = parse_args(argv)
     board = None
@@ -1406,7 +1518,13 @@ def main(argv):
         clients = RegtestClients(env, args.bitcoin_cli, args.ldk_server_cli, args.wallet)
         board = Board(args.remote, args.shots)
         session = BoardSession(board)
-        run = {"force-close": run_force_close, "send": run_send, "smoke": run_smoke}
+        run = {
+            "activity": run_activity,
+            "force-close": run_force_close,
+            "send": run_send,
+            "smoke": run_smoke,
+            "suite": run_suite,
+        }
         run[args.command](session, clients)
         return 0
     except DriverError as error:

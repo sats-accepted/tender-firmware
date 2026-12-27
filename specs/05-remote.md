@@ -299,7 +299,7 @@ and espflash locks that already (Evidence).
   `REGTEST_LSP_GRPC`, `REGTEST_LSP_TLS_CERT`, `REGTEST_LSP_MACAROON`,
   `REGTEST_PAYER_GRPC`, `REGTEST_PAYER_TLS_CERT`, and
   `REGTEST_PAYER_MACAROON`.
-- Preconditions of `smoke` and `force-close`: a fresh wallet, a 1% JIT opening fee (20,000 msat on 2,000
+- Preconditions of `smoke`, `force-close` and `suite`: a fresh wallet, a 1% JIT opening fee (20,000 msat on 2,000
   sat), no client reserve, and a `bitcoind` wallet named `harness`
   (overridable with `--wallet`).
 - `smoke` checks a `bcrt` JIT invoice receive, a confirmed on-chain splice-in
@@ -320,9 +320,20 @@ and espflash locks that already (Evidence).
   and verifies QR refusals, a fixed-amount 500 sat send, the unexpired
   duplicate guard at scan, an amountless 300 sat send, and `AmountOverLimit` at
   scan, checking the redacted console log lines above, LSP payment queries, and
-  board spendable balance readings. It needs a board with at least
+  board spendable balance readings. On each confirm screen it waits for the
+  node's `Est. fee` line, fails on `unavailable`, and shots the screen before
+  `Pay`. It needs a board with at least
   1,000 sat spendable, as `smoke` leaves it. The LSP makes its invoices, so
   each payment goes over the board's own channel.
+- `activity` (`just regtest-activity`) runs after `smoke` and `send`. It opens
+  the activity screen from the menu, needs a first page of at least 3 entries,
+  and checks by shot that the time toggle changes the list, that the first row
+  opens a detail, and that Back returns to the menu.
+- `suite` (`just regtest-suite`) runs `smoke`, `send`, `activity` and
+  `force-close` in that order and stops at the first that fails, naming it.
+- Every shot is kept as a PNG in `--shots-dir` (`target/regtest-board`).
+- The host tests read the tap points of both scripts and check that each lands
+  on its button or key on the UI core's sample screens.
 
 ## Boundaries
 

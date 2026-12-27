@@ -48,11 +48,23 @@ RECEIVE = (83, 444)
 ADDRESS = (160, 444)
 INVOICE = (260, 444)
 BACK = (160, 444)
+# The amount screens' keypad.
+KEYS = {
+    "0": (160, 384),
+    "1": (59, 216),
+    "2": (160, 216),
+    "3": (261, 216),
+    "4": (59, 272),
+    "5": (160, 272),
+    "6": (261, 272),
+    "7": (59, 328),
+    "8": (160, 328),
+    "9": (261, 328),
+}
 
 
 def key(digit):
-    row, column = (3, 1) if digit == "0" else divmod(int(digit) - 1, 3)
-    return (59 + 101 * column, 216 + 56 * row)
+    return KEYS[digit]
 
 
 class CaseFailed(Exception):

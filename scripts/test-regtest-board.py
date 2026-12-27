@@ -7,6 +7,7 @@ import io
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).with_name("regtest-board.py")
 SPEC = importlib.util.spec_from_file_location("regtest_board", SCRIPT)
@@ -538,7 +539,14 @@ class TestSendHelpers(unittest.TestCase):
 class FakeSendBoard:
     """Logs what a board does for each step of `run_send`, as far as the script reads it."""
 
-    def __init__(self, spendable_msat=51_000_000, fee_msat=0, duplicate="AlreadyPaid"):
+    def __init__(
+        self,
+        spendable_msat=51_000_000,
+        fee_msat=0,
+        duplicate="AlreadyPaid",
+        estimate="Est. fee 0 sat",
+    ):
+        self.estimate = estimate
         self.lines = []
         self.steps = []
         self.sent = 0
@@ -580,6 +588,8 @@ class FakeSendBoard:
             self.shown, self.amount, self.typed = text, self.invoices[text], ""
             said = "none" if self.amount is None else self.amount
             self.lines.append(f"send parse ok: amount={said} msat")
+            if self.amount is not None:
+                self.estimated()
         else:
             variant = "UnsupportedOnChain" if text.startswith("bitcoin:") else "Malformed"
             self.lines.append(f"send parse refused: {variant}")
@@ -595,9 +605,17 @@ class FakeSendBoard:
                 self.typed += digits[point]
             elif point == MOD.RIGHT:
                 self.amount = int(self.typed) * 1000
+                self.estimated()
         elif point == MOD.RIGHT:
             self.pay(self.amount)
         return at
+
+    def estimated(self):
+        self.lines.append(f"{self.estimate} for ticket 2")
+
+    def shot(self, name):
+        self.steps.append(f"shot {name}")
+        return MOD.Codes((), "")
 
     def pay(self, amount):
         max_fee = MOD.default_max_fee_msat(amount)
@@ -658,6 +676,10 @@ class TestRunSend(unittest.TestCase):
         self.assertEqual(board.spendable_msat, 51_000_000 - 800_000 - 14)
         self.assertEqual(sleeps, [MOD.GUARD_S] * 2)
         self.assertEqual(
+            [step for step in board.steps if step.startswith("shot ")],
+            ["shot send-confirm-fixed", "shot send-confirm-amountless"],
+        )
+        self.assertEqual(
             out,
             "PASS send: fixed=500000 msat fee=7 msat amountless=300000 msat fee=7 msat "
             "spendable=50199986 msat\n",
@@ -677,6 +699,7 @@ class TestRunSend(unittest.TestCase):
         taps = " ".join(
             "scan" if step.startswith("scan ") else step.removeprefix("tap ").replace(" ", ",")
             for step in board.steps
+            if not step.startswith("shot ")
         )
         send, left, right, back = "237,444", "83,444", "237,444", "160,444"
         self.assertEqual(
@@ -703,6 +726,22 @@ class TestRunSend(unittest.TestCase):
     def test_another_refusal_of_the_duplicate_fails(self):
         with self.assertRaisesRegex(MOD.CaseFailed, "expected parse refusal AlreadyPaid"):
             self.run_send(FakeSendBoard(duplicate="AlreadyPending"))
+
+    def test_an_unavailable_estimate_fails_before_pay(self):
+        board = FakeSendBoard(estimate="Est. fee unavailable")
+        with self.assertRaisesRegex(MOD.CaseFailed, "fee estimate is unavailable"):
+            self.run_send(board)
+        self.assertEqual(board.paid, set())
+
+    def test_estimate_lines_are_parsed(self):
+        for wording in ("0 sat", "<1 sat", "1,234 sat", "unavailable"):
+            with self.subTest(wording=wording):
+                self.assertEqual(
+                    MOD.parse_estimate_line(f"I (1) node: Est. fee {wording} for ticket 7"),
+                    wording,
+                )
+        with self.assertRaisesRegex(MOD.ProtocolError, "no fee estimate"):
+            MOD.parse_estimate_line("Est. fee checking... for ticket 7")
 
     def test_a_wrong_received_amount_fails(self):
         board = FakeSendBoard()
@@ -762,6 +801,153 @@ class TestRunSend(unittest.TestCase):
             MOD._paid(
                 MOD.BoardSession(board), clients, 0, 51_000_000, inv, 500_000, MOD.Succeeded(500_000, 0)
             )
+
+
+class FakeActivityBoard:
+    """Draws the screen a tap leads to, as a PNG file holding the screen's name."""
+
+    def __init__(self, shots, entries=4, dead=()):
+        self.shots = shots
+        self.entries = entries
+        # Taps that do nothing.
+        self.dead = dead
+        self.screen = "status"
+        self.lines = []
+        self.taps = []
+
+    def done(self, line):
+        at = len(self.lines)
+        if line == "reset":
+            self.screen = "status"
+            self.lines.append("rst:0x1 (POWERON)")
+            self.lines.append(
+                f"node {'03' + 'ab' * 32}: running true, lsp_connected true, graph, "
+                "spendable 1 msat pending 0 msat held 0 sat uncounted false, "
+                "balance synced at Some(1)"
+            )
+        return MOD.Report(True, at, "")
+
+    def tap(self, point):
+        at = len(self.lines)
+        self.taps.append(point)
+        if point in self.dead:
+            return at
+        back = MOD.BACK if self.entries <= MOD.ACTIVITY_ROWS else MOD.ACTIVITY_BACK_PAGED
+        moves = {
+            ("status", MOD.MENU): "menu",
+            ("menu", MOD.ACTIVITY): "list",
+            ("menu", MOD.BACK): "status",
+            ("list", MOD.ACTIVITY_TOGGLE): "dates",
+            ("dates", MOD.ACTIVITY_ROW_0): "detail",
+            ("detail", MOD.BACK): "dates",
+            ("dates", back): "menu",
+        }
+        self.screen = moves.get((self.screen, point), self.screen)
+        if point == MOD.ACTIVITY and self.screen == "list":
+            self.lines.append(f"activity page of {self.entries} entries for ticket 1")
+        return at
+
+    def shot(self, name):
+        with open(f"{self.shots}/{name}.png", "wb") as handle:
+            handle.write(self.screen.encode())
+        return MOD.Codes((), "")
+
+    def find(self, _seconds, since, needle):
+        for index in range(0 if since == "-" else since, len(self.lines)):
+            if needle in self.lines[index]:
+                return self.lines[index], index + 1
+        return None
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise MOD.CaseFailed(f"no line holding {needle!r}")
+        return found[0]
+
+
+class TestRunActivity(unittest.TestCase):
+    def run_activity(self, **options):
+        with tempfile.TemporaryDirectory() as shots:
+            board = FakeActivityBoard(shots, **options)
+            sleeps = []
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                MOD.run_activity(MOD.BoardSession(board), None, sleep=sleeps.append)
+            names = sorted(path.stem for path in pathlib.Path(shots).iterdir())
+        return board, sleeps, out.getvalue(), names
+
+    def test_a_list_of_one_screen_and_of_several_pass(self):
+        for entries, back in ((5, MOD.BACK), (6, MOD.ACTIVITY_BACK_PAGED)):
+            with self.subTest(entries=entries):
+                board, sleeps, out, names = self.run_activity(entries=entries)
+                self.assertEqual(
+                    board.taps,
+                    [
+                        MOD.MENU,
+                        MOD.ACTIVITY,
+                        MOD.ACTIVITY_TOGGLE,
+                        MOD.ACTIVITY_ROW_0,
+                        MOD.BACK,
+                        back,
+                        MOD.BACK,
+                    ],
+                )
+                self.assertEqual(board.screen, "status")
+                self.assertEqual(sleeps, [MOD.SETTLE_S])
+                self.assertIn(f"PASS activity: entries={entries} ", out)
+                self.assertEqual(
+                    names,
+                    [
+                        "activity-detail",
+                        "activity-list",
+                        "activity-list-utc",
+                        "activity-menu",
+                        "activity-status",
+                        "menu",
+                    ],
+                )
+
+    def test_each_broken_step_fails(self):
+        for options, pattern in (
+            ({"entries": 2}, "2 activity entries, under 3"),
+            ({"dead": (MOD.ACTIVITY_TOGGLE,)}, "time toggle left the activity list unchanged"),
+            ({"dead": (MOD.ACTIVITY_ROW_0,)}, "first row opened no detail"),
+            ({"entries": 6, "dead": (MOD.ACTIVITY_BACK_PAGED,)}, "did not reach the menu"),
+        ):
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(MOD.CaseFailed, pattern):
+                    self.run_activity(**options)
+
+
+class TestRunSuite(unittest.TestCase):
+    STAGES = ("run_smoke", "run_send", "run_activity", "run_force_close")
+
+    def run_suite(self, failing=None):
+        ran = []
+
+        def stage(name):
+            def run(*_args, **_options):
+                ran.append(name)
+                if name == failing:
+                    raise MOD.BalanceError("short")
+
+            return run
+
+        with mock.patch.multiple(MOD, **{name: stage(name) for name in self.STAGES}):
+            MOD.run_suite(None, None)
+        return ran
+
+    def test_the_stages_run_in_order(self):
+        self.assertEqual(self.run_suite(), list(self.STAGES))
+
+    def test_a_failed_stage_is_named_and_ends_the_run(self):
+        with self.assertRaisesRegex(MOD.BalanceError, "suite stage send: short"):
+            self.run_suite(failing="run_send")
+
+    def test_parse_args_takes_activity_suite_and_shots_dir(self):
+        for command in ("activity", "suite"):
+            args = MOD.parse_args([command, "--env-file", "e", "--shots-dir", "out"])
+            self.assertEqual((args.command, args.shots), (command, "out"))
 
 
 if __name__ == "__main__":

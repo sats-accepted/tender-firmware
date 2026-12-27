@@ -435,6 +435,14 @@ regtest-force-close env_file port="/dev/ttyACM0" log="target/regtest-board.log":
 regtest-send env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py send --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
 
+# Regtest board activity test: list, time toggle, detail and back; run after smoke and send (spec 05)
+regtest-activity env_file port="/dev/ttyACM0" log="target/regtest-board.log":
+    python3 scripts/regtest-board.py activity --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
+# Every regtest board test in order: smoke, send, activity, force-close; needs a fresh wallet (spec 05)
+regtest-suite env_file port="/dev/ttyACM0" log="target/regtest-board.log":
+    python3 scripts/regtest-board.py suite --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
 # Format code
 fmt:
     cargo fmt
