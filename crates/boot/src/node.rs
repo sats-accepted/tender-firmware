@@ -1,13 +1,52 @@
-//! Specs 00 and 01: exact millisatoshi balance conversion and the running node's background-reader
-//! coordinator.
+//! Specs 00, 01 and 02: exact millisatoshi balance conversion, the running node's background-reader
+//! coordinator, and when an offline node's Wi-Fi link is probed.
 
 use core::task::Poll;
+use core::time::Duration;
 
 use emlit_ui::{Msat, PositiveSats, Readings, Sats, Time};
 
 use crate::pending::PendingParts;
 
 const MSAT_PER_SAT: u64 = 1_000;
+
+const OFFLINE_AFTER: Duration = Duration::from_secs(300);
+
+const PROBE_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether the LSP is disconnected and the last sync is at least 300 s old; a node that never
+/// synced counts `running_for` as that age.
+pub fn offline(
+    lsp_connected: bool,
+    synced: Option<Time>,
+    now: Time,
+    running_for: Duration,
+) -> bool {
+    !lsp_connected
+        && synced.map_or(running_for, |synced| now.0.saturating_sub(synced.0)) >= OFFLINE_AFTER
+}
+
+/// Limits the link probe to one every 60 s while offline, starting over once back online.
+#[derive(Debug, Default)]
+pub struct ProbeLimit {
+    last: Option<Duration>,
+}
+
+impl ProbeLimit {
+    /// Whether to probe at `at`, read from a monotonic clock; a `true` counts as a probe made.
+    pub fn due(&mut self, offline: bool, at: Duration) -> bool {
+        let due = offline
+            && self
+                .last
+                .is_none_or(|last| at.saturating_sub(last) >= PROBE_EVERY);
+        self.last = match (offline, due) {
+            (false, _) => None,
+            (true, false) => self.last,
+            (true, true) => Some(at),
+        };
+        due
+    }
+}
 
 /// One balance read, with held locked coins and when its chain view last synced (Tender's `synced_at`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,8 +302,6 @@ fn build_readings(balance: BalanceReading, status: StatusSample) -> Readings {
 
 #[cfg(test)]
 mod tests {
-    use core::time::Duration;
-
     use proptest::prelude::*;
 
     use super::*;
@@ -910,5 +947,38 @@ mod tests {
             };
             prop_assert_eq!(balance.spendable_sats(), Sats(spendable / 1_000));
         }
+    }
+
+    #[test]
+    fn a_node_is_offline_only_without_the_lsp_and_with_a_sync_300_s_old() {
+        let synced = Some(at(1_000));
+        let running = Duration::from_secs(10_000);
+        assert!(!offline(false, synced, at(1_299), running));
+        assert!(offline(false, synced, at(1_300), running));
+        assert!(!offline(true, synced, at(1_300), running));
+        assert!(!offline(false, synced, at(0), running));
+    }
+
+    #[test]
+    fn a_node_that_never_synced_is_offline_after_running_300_s() {
+        let now = at(1_000_000);
+        assert!(!offline(false, None, now, Duration::from_secs(299)));
+        assert!(offline(false, None, now, Duration::from_secs(300)));
+        assert!(!offline(true, None, now, Duration::from_secs(300)));
+    }
+
+    #[test]
+    fn an_offline_node_is_probed_at_once_then_every_60_s() {
+        let mut limit = ProbeLimit::default();
+        let due = [0, 10, 59, 60, 119, 120].map(|secs| limit.due(true, Duration::from_secs(secs)));
+        assert_eq!(due, [true, false, false, true, false, true]);
+    }
+
+    #[test]
+    fn going_back_online_resets_the_probe_limit() {
+        let mut limit = ProbeLimit::default();
+        let due = [(true, 0), (false, 10), (true, 20), (true, 30)]
+            .map(|(offline, secs)| limit.due(offline, Duration::from_secs(secs)));
+        assert_eq!(due, [true, false, true, false]);
     }
 }

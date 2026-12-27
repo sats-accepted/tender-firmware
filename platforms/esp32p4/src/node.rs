@@ -1,4 +1,4 @@
-//! Specs 00, 01 and 04: the node, Tender over ldk-node with its state in VSS and its graph from
+//! Specs 00, 01, 02 and 04: the node, Tender over ldk-node with its state in VSS and its graph from
 //! RGS.
 
 use core::fmt;
@@ -6,7 +6,7 @@ use core::task::Waker;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::activity::{
     PageOutcome, RawEntry, RawKind, RawLnSendStatus, RawOnchainSendStatus, RawOnchainStatus,
@@ -17,7 +17,7 @@ use emlit_boot::follow::{FollowStep, Followed, follow_step};
 use emlit_boot::locks::lock_warning;
 use emlit_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
-    Stopped, until_fail_stop,
+    Stopped, offline, until_fail_stop,
 };
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
@@ -1155,6 +1155,7 @@ pub fn run<S, H, E>(
     asks: &Asks<NodeAsk>,
     answerer: &Answerer,
     update_stop: &AtomicBool,
+    offline_flag: &AtomicBool,
     Hooks {
         fail_stop,
         halted,
@@ -1226,6 +1227,7 @@ where
             answerer,
             &fail_stop,
             update_stop,
+            offline_flag,
         ) {
             LoopEnd::Halt(reason) => {
                 let error = halt_error(reason, &fail_stop, &store_id, vss_url);
@@ -1422,7 +1424,7 @@ fn warn_of_locks(runtime: &Runtime, wallet: &Wallet, fail_stop: &FailStopCell) {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the loop's state and nine inputs from `run`, each one it polls, checks, or answers through"
+    reason = "the loop's state and ten inputs from `run`, each one it polls, checks, answers or notes through"
 )]
 fn serve_loop(
     runtime: &Runtime,
@@ -1435,8 +1437,10 @@ fn serve_loop(
     answerer: &Answerer,
     fail_stop: &FailStopCell,
     update_stop: &AtomicBool,
+    offline_flag: &AtomicBool,
 ) -> LoopEnd {
-    let mut logged = Instant::now();
+    let running_since = Instant::now();
+    let mut logged = running_since;
     let mut outbox = Outbox::default();
     let mut pages = Outbox::default();
     let mut send_loop = SendLoop::default();
@@ -1499,6 +1503,7 @@ fn serve_loop(
             Ok(Ok(status)) => status,
         };
         tick_balance(wallet, reader, &mut running, reporter, &status, &mut logged);
+        note_offline(offline_flag, &status, &running, running_since);
         let ask = asks.next(POLL);
         if update_stop.load(Ordering::Acquire) {
             if let Some(ask) = ask {
@@ -2213,6 +2218,19 @@ fn tick_balance(
         log_status(wallet, status, running.last_balance());
         *logged = Instant::now();
     }
+}
+
+/// Tells main, which owns Wi-Fi, whether to probe the link (spec 02).
+fn note_offline(flag: &AtomicBool, status: &WalletStatus, running: &Running, since: Instant) {
+    let now = Time(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default(),
+    );
+    let synced = running.last_balance().synced;
+    let lost = offline(status.lsp_connected, synced, now, since.elapsed());
+    // Relaxed: the flag publishes no other memory.
+    flag.store(lost, Ordering::Relaxed);
 }
 
 #[inline(never)]

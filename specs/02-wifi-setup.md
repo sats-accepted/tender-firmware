@@ -91,6 +91,21 @@ well.
 - The Wi-Fi driver is initialised with its own NVS storage off, so the
   driver keeps its configuration in RAM rather than writing another copy.
 
+### The joined station
+
+- Right after the station starts, its power save is set to none
+  (`WIFI_PS_NONE`), so the radio does not sleep between beacons. A refusal
+  is logged and the boot goes on.
+- The running node counts as offline while the LSP is disconnected and the
+  last sync, as the status screen ages it, is at least 300 s old. A node
+  that has never synced counts the time it has run instead.
+- While the node is offline and the station reports itself associated and
+  addressed, main asks the C6 for the access point's record, at the first
+  link check that finds it so and then at most once every 60 s. Going back
+  online resets the limit. The console logs the channel and RSSI the C6
+  answered with, or the call's error, and never the SSID. The probe only
+  observes: it neither reconnects nor restarts.
+
 ### When setup opens
 
 - A boot with no stored credentials starts the station, scans, and shows
@@ -245,6 +260,9 @@ stored its configuration (Evidence, inferred; Open Questions).
   restarting; the next boot that joins marks them again.
 - **A WPA3-only network with a password under 8 characters:** it cannot be
   entered, and the network cannot be joined.
+- **The link reports up but carries nothing:** the node runs offline and
+  the probe logs whether the C6 still answers. Nothing recovers the link by
+  itself.
 - **A halt whose thread is stuck in a step** (spec 00, a halt by the
   deadline): nothing answers the Wi-Fi button's request, and it fails.
 
@@ -273,6 +291,8 @@ must already survive (spec 00).
 - Each call to the C6 waits at most 5 s for its answer, so a scan fails
   past about 5 s and holds main at most about 15 s, 20 s while the link is
   down (Evidence, inferred).
+- The offline probe is one such call on main, so it can hold the UI's
+  requests for 5 s once a minute.
 
 ## Evidence
 
@@ -450,6 +470,13 @@ must already survive (spec 00).
   fd46f3f (not committed) setting `ScanMethod::FastScan` and reading back
   `wifi.get_configuration()` logged `scan_method=CompleteScan(Signal)`,
   matching `esp_hosted` 1.4.7 `slave/main/slave_control.c:935-936`.
+- esp_hosted 1.4.7 forwards `esp_wifi_set_ps` and
+  `esp_wifi_sta_get_ap_info` to the C6 as synchronous RPCs, so each crosses
+  the SDIO link and waits at most 5 s for its answer (above). Checked
+  2026-12-27: esp_hosted 1.4.7 `host/api/src/esp_hosted_api.c:298` and
+  `:303`, `host/drivers/rpc/wrap/rpc_wrap.c:1537` and `:1555`,
+  `slave/main/slave_control.c:348`. esp-idf-svc 0.53.0 wraps no power-save
+  call in `src/wifi.rs`.
 
 ## Open Questions
 

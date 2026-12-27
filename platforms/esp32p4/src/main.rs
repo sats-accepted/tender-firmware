@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use emlit_boot::node::ProbeLimit;
 use emlit_boot::outbox::{Outbox, Sent};
 use emlit_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
@@ -34,7 +35,7 @@ use esp_idf_svc::hal::reset::{self, ResetReason};
 use esp_idf_svc::hal::spi::SPI2;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
-use esp_idf_svc::sys::EspError;
+use esp_idf_svc::sys::{EspError, esp, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_NONE};
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_board::nvs::{self, NAMESPACE};
@@ -832,6 +833,8 @@ fn run(
     let (forward, asks) = asks::line();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stopping = Arc::clone(&stop_flag);
+    let offline = Arc::new(AtomicBool::new(false));
+    let noted = Arc::clone(&offline);
     let fail_stop = boot.fail_stop.clone();
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
@@ -849,6 +852,7 @@ fn run(
                 &asks,
                 &answerer,
                 &stopping,
+                &noted,
                 node::Hooks {
                     fail_stop,
                     halted: || !halted_boot.goes_on(),
@@ -860,13 +864,15 @@ fn run(
         .map_err(Error::Spawn)?;
     let begun = Instant::now();
     let mut checked = begun;
+    let mut probe = ProbeLimit::default();
     let mut send_outbox = Outbox::default();
     let mut update_stop = UpdateStop::Idle;
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
         check_update_stop_cap(update_stop, begun);
         stacks::measure(Thread::Main);
         if checked.elapsed() >= LINK_CHECK {
-            keep_up(wifi);
+            let lost = offline.load(Ordering::Relaxed);
+            keep_up(wifi, lost, &mut probe, begun.elapsed());
             checked = Instant::now();
         }
         let mut update = UpdateControl {
@@ -1280,10 +1286,15 @@ fn this_boot() -> Reset {
     }
 }
 
-/// Asks to rejoin a dropped link and returns, as main answers the UI between checks.
-fn keep_up(wifi: &mut EspWifi<'static>) {
+/// Asks to rejoin a dropped link and returns, as main answers the UI between checks; on a link
+/// that looks up while the node is `offline`, probes the C6.
+fn keep_up(wifi: &mut EspWifi<'static>, offline: bool, probe: &mut ProbeLimit, at: Duration) {
     match (wifi.driver().is_sta_connected(), wifi.sta_netif().is_up()) {
-        (Ok(true), Ok(true)) => {}
+        (Ok(true), Ok(true)) => {
+            if probe.due(offline, at) {
+                probe_c6(wifi);
+            }
+        }
         (Ok(true), Ok(false)) => {
             log::warn!("Wi-Fi associated without an address yet");
         }
@@ -1299,8 +1310,34 @@ fn keep_up(wifi: &mut EspWifi<'static>) {
     }
 }
 
+/// Asks the C6 for the access point, a call that crosses the SDIO link, and logs whether it
+/// answered; the SSID stays out of the line (specs 02 and 05).
+#[inline(never)]
+fn probe_c6(wifi: &EspWifi<'static>) {
+    match wifi.driver().get_ap_info() {
+        Ok(ap) => log::warn!(
+            "Wi-Fi link looks up while node is offline; C6 RPC answered (channel {}, rssi {})",
+            ap.channel,
+            ap.signal_strength
+        ),
+        Err(error) => {
+            log::warn!("Wi-Fi link looks up while node is offline; C6 RPC failed: {error}");
+        }
+    }
+}
+
+#[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
+fn disable_power_save() {
+    // SAFETY: takes a plain enum value and no pointers; the driver has been started.
+    match esp!(unsafe { esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE) }) {
+        Ok(()) => log::info!("Wi-Fi power save off (WIFI_PS_NONE)"),
+        Err(error) => log::warn!("turning Wi-Fi power save off: {error}"),
+    }
+}
+
 fn start(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
     wifi.start().map_err(Error::WifiStart)?;
+    disable_power_save();
     let driver = wifi.driver();
     poll(
         START_TIMEOUT,
