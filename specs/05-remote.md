@@ -106,6 +106,8 @@ node, and `espflash` locks that node already (External evidence).
 
 - **Capture** depends on the screen last shown. These can be captured:
   - the running status, menu, amount, receive, and invoice screens
+  - the menu's PIN screens and the PIN prompts, on mutinynet and regtest; they
+    draw a mark per digit, never the digit (spec 07)
   - Update's screen
   - a fee's explanation
   - the network list opened from the menu screen
@@ -120,7 +122,11 @@ node, and `espflash` locks that node already (External evidence).
   are allowed:
   - on the running status screen: `Receive`, `Settings` (the menu icon), and
     `Send`
-  - on the menu screen: `Back`, `Activity`, and `Wi-Fi`
+  - on the menu screen: `Back`, `Activity`, and `Wi-Fi`, and `PIN` on
+    mutinynet and regtest
+  - on the running node's PIN screens, on mutinynet and regtest: `Back`,
+    `Cancel`, `Change PIN`, `Remove PIN`, `Remove` and the digit pad, except the
+    digit pad of the prompt that leads to an update
   - on the amount screen: the keypad, `Address`, `Invoice`, and `Back`
   - on the receive screen: `Back`
   - on the invoice screen: `Back` and a fee's rows
@@ -145,7 +151,7 @@ node, and `espflash` locks that node already (External evidence).
   - choosing a network or Other network (leads to Join, past a password screen)
   - the name and password screens, and what follows Join
   - setup opened by the boot (can start on the password screen with the stored
-    password filled in)
+    password filled in), and its PIN prompt
   - all of seed setup (shows seed words and can store a seed)
   - a boot step
   - capture of the live camera viewfinder
@@ -335,8 +341,8 @@ Does not own: frame encoding, touch rules and the UI loop (spec 01), screens
 Assumes: whoever holds the USB port can already flash any image and read NVS
 (spec 04), so permissions are not a defence against a USB attacker. A port
 holder may inspect and drive everything the two permissions allow (balances,
-invoices, activity history, network names, Wi-Fi scans, and sends on mutinynet
-or regtest); permissions keep seed words, Wi-Fi passwords, setup/seed flows,
+invoices, activity history, network names, Wi-Fi scans, and sends and PIN
+changes on mutinynet or regtest); permissions keep seed words, Wi-Fi passwords, setup/seed flows,
 update actions, and capture of the live camera viewfinder withheld, while
 release-image isolation (`just guard`, `EMLIT-REMOTE` mark, updater
 `emlit-node` check, and compile-time network check) ensures remote control

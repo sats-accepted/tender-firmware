@@ -191,7 +191,7 @@ impl ScreenPower {
 /// Whether nothing on the model's screen is waited for or shown to be scanned or read.
 fn allows_sleep(model: &Model) -> bool {
     match &model.phase {
-        Phase::Halted { restart, .. } => !restart.asking(),
+        Phase::Halted { restart, .. } => !restart.asking() && !restart.checking(),
         Phase::Running { screen, .. } => match screen {
             Screen::Activity { .. }
             | Screen::Amount { .. }
@@ -224,6 +224,7 @@ fn allows_sleep(model: &Model) -> bool {
                 | PayScreen::SendFailed { .. }
                 | PayScreen::Sent { .. } => true,
             },
+            Screen::Pin { pin, .. } => !pin.waiting(),
             Screen::Receive { receive, .. } => match receive {
                 Receive::Address(_) | Receive::Asking { .. } => false,
                 Receive::Failed { .. } | Receive::Unanswered => true,
@@ -235,6 +236,7 @@ fn allows_sleep(model: &Model) -> bool {
             },
         },
         Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => false,
+        Phase::SetupLocked(gate) => !gate.waiting(),
     }
 }
 
@@ -529,6 +531,7 @@ mod tests {
                 restart,
             },
             tickets: Ticket::default(),
+            session: Box::default(),
         };
         assert!(allows_sleep(&halted(Restart::Idle(Wifi::Withheld))));
         assert!(allows_sleep(&halted(Restart::Setup(Joining::Unanswered))));

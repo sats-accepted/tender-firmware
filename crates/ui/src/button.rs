@@ -6,7 +6,7 @@ use core::num::NonZeroU64;
 
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
-use crate::model::{Model, Phase, Screen, Wifi};
+use crate::model::{Model, Phase, Restart, Screen, Wifi};
 use crate::setup::Opened;
 use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
@@ -28,6 +28,8 @@ pub enum Button {
     Back,
     /// Goes back to the node without installing (spec 04).
     Cancel,
+    /// Starts changing the owner PIN (spec 07).
+    ChangePin,
     /// Back from a fee's explanation to its invoice's code.
     Code,
     /// Draws a new seed (spec 03).
@@ -48,9 +50,15 @@ pub enum Button {
     Pay,
     /// Repeats an on-chain send at this many sat/vB.
     PayRate(NonZeroU64),
+    /// Opens the owner PIN from the menu screen (spec 07).
+    Pin,
     /// The activity list's screen before.
     Prev,
     Receive,
+    /// Confirms removing the owner PIN (spec 07).
+    Remove,
+    /// Asks whether to remove the owner PIN (spec 07).
+    RemovePin,
     /// Restores a seed from its words (spec 03).
     Restore,
     Scan,
@@ -138,9 +146,10 @@ impl Bar {
     pub(crate) fn on(model: &Model) -> Self {
         match &model.phase {
             Phase::Halted { restart, .. } if restart.asking() => Self::Empty,
-            Phase::Halted { restart, .. } => match restart.wifi() {
-                Wifi::Offered => Self::two(Button::Wifi, Button::Update),
-                Wifi::Withheld => Self::one(Button::Update),
+            Phase::Halted { restart, .. } => match (restart, restart.wifi()) {
+                (Restart::PinUnlock(_), _) => Self::one(Button::Back),
+                (_, Wifi::Offered) => Self::two(Button::Wifi, Button::Update),
+                (_, Wifi::Withheld) => Self::one(Button::Update),
             },
             Phase::Running {
                 screen: Screen::Activity { activity, .. },
@@ -171,12 +180,16 @@ impl Bar {
                 ..
             } => pay.bar(),
             Phase::Running {
+                screen: Screen::Pin { pin, .. },
+                ..
+            } => pin.bar(),
+            Phase::Running {
                 screen: Screen::Setup { setup, .. },
                 ..
             } => setup.bar(Opened::Hand),
             Phase::Setup(setup) => setup.bar(Opened::Boot),
             Phase::Seed(seed) => seed.bar(),
-            Phase::Starting { .. } => Self::Empty,
+            Phase::SetupLocked(_) | Phase::Starting { .. } => Self::Empty,
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
@@ -275,6 +288,7 @@ impl Button {
             Self::Address => "Address",
             Self::Back => "Back",
             Self::Cancel => "Cancel",
+            Self::ChangePin => "Change PIN",
             Self::Code => "Back to code",
             Self::Create => "Create",
             Self::Import => "Import",
@@ -286,8 +300,11 @@ impl Button {
             Self::Next => "Next",
             Self::Pay => "Pay",
             Self::PayRate(rate) => return Cow::Owned(format!("Pay {rate} sat/vB")),
+            Self::Pin => "PIN",
             Self::Prev => "Prev",
             Self::Receive => "Receive",
+            Self::Remove => "Remove",
+            Self::RemovePin => "Remove PIN",
             Self::Restore => "Restore",
             Self::Scan => "Scan",
             Self::ScanAgain => "Scan again",
@@ -438,6 +455,14 @@ mod tests {
                 ("status-halted-restarting", Bar::Empty),
                 ("status-halted-updating", Bar::Empty),
                 ("status-halted-not-updated", halted),
+                ("pin-enter", Bar::one(Button::Back)),
+                ("pin-locked", Bar::one(Button::Back)),
+                ("pin-manage", Bar::one(Button::Back)),
+                ("pin-set", Bar::one(Button::Back)),
+                (
+                    "pin-remove-confirm",
+                    Bar::two(Button::Cancel, Button::Remove)
+                ),
                 ("seed-start", Bar::two(Button::Create, Button::Restore)),
                 (
                     "seed-create-count",

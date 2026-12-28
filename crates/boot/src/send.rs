@@ -670,6 +670,7 @@ pub const fn parse_refusal_tag(error: NoParse) -> &'static str {
         NoParse::Clock => "Clock",
         NoParse::Expired => "Expired",
         NoParse::Inconsistent => "Inconsistent",
+        NoParse::Locked => "Locked",
         NoParse::Malformed => "Malformed",
         NoParse::NoChannel => "NoChannel",
         NoParse::NotServing => "NotServing",
@@ -677,6 +678,7 @@ pub const fn parse_refusal_tag(error: NoParse) -> &'static str {
         NoParse::OtherAlreadyPending => "OtherAlreadyPending",
         NoParse::OwnInvoice => "OwnInvoice",
         NoParse::Parser => "Parser",
+        NoParse::PinDamaged => "PinDamaged",
         NoParse::RequiredParameter => "RequiredParameter",
         NoParse::Stopping => "Stopping",
         NoParse::Unchecked => "Unchecked",
@@ -714,6 +716,7 @@ pub const fn send_refusal_tag(error: NoSend) -> &'static str {
         NoSend::Expired => "Expired",
         NoSend::Failed { .. } => "Failed",
         NoSend::Kv => "Kv",
+        NoSend::Locked => "Locked",
         NoSend::LspOffline => "LspOffline",
         NoSend::NoChannel => "NoChannel",
         NoSend::NoRoute => "NoRoute",
@@ -730,6 +733,7 @@ pub const fn send_refusal_tag(error: NoSend) -> &'static str {
         NoSend::OverMaximum { .. } => "OverMaximum",
         NoSend::OwnInvoice => "OwnInvoice",
         NoSend::PaymentRead => "PaymentRead",
+        NoSend::PinDamaged => "PinDamaged",
         NoSend::RateBelowEstimate { .. } => "RateBelowEstimate",
         NoSend::RateOverLimit { .. } => "RateOverLimit",
         NoSend::RecordFailed => "RecordFailed",
@@ -955,6 +959,7 @@ mod tests {
         | NoParse::Clock
         | NoParse::Expired
         | NoParse::Inconsistent
+        | NoParse::Locked
         | NoParse::Malformed
         | NoParse::NoChannel
         | NoParse::NotServing
@@ -962,6 +967,7 @@ mod tests {
         | NoParse::OtherAlreadyPending
         | NoParse::OwnInvoice
         | NoParse::Parser
+        | NoParse::PinDamaged
         | NoParse::RequiredParameter
         | NoParse::Stopping
         | NoParse::Unchecked
@@ -989,6 +995,7 @@ mod tests {
         | NoSend::Expired
         | NoSend::Failed { .. }
         | NoSend::Kv
+        | NoSend::Locked
         | NoSend::LspOffline
         | NoSend::NoChannel
         | NoSend::NoRoute
@@ -1005,6 +1012,7 @@ mod tests {
         | NoSend::OverMaximum { .. }
         | NoSend::OwnInvoice
         | NoSend::PaymentRead
+        | NoSend::PinDamaged
         | NoSend::RateBelowEstimate { .. }
         | NoSend::RateOverLimit { .. }
         | NoSend::RecordFailed
@@ -1700,6 +1708,8 @@ mod tests {
             (NoParse::Clock, "Clock"),
             (NoParse::Expired, "Expired"),
             (NoParse::Inconsistent, "Inconsistent"),
+            (NoParse::Locked, "Locked"),
+            (NoParse::PinDamaged, "PinDamaged"),
             (NoParse::Malformed, "Malformed"),
             (NoParse::NoChannel, "NoChannel"),
             (NoParse::NotServing, "NotServing"),
@@ -1755,6 +1765,8 @@ mod tests {
                 },
                 "Failed",
             ),
+            (NoSend::Locked, "Locked"),
+            (NoSend::PinDamaged, "PinDamaged"),
             (NoSend::Kv, "Kv"),
             (NoSend::NoChannel, "NoChannel"),
             (NoSend::NoRoute, "NoRoute"),

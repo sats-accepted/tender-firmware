@@ -153,6 +153,11 @@ pub fn draw_with_subtitle(amount: Option<Typed>, subtitle: Option<&str>, frame: 
         let below = FIGURE + font.character_size.height.cast_signed() + 8;
         text(&note, BODY_FONT, MUTED, below, frame);
     }
+    draw_keys(|key| live(amount, key), frame);
+}
+
+/// The keypad, a key that is not `live` muted.
+pub(crate) fn draw_keys(live: impl Fn(Key) -> bool, frame: &mut Frame) {
     let outline = PrimitiveStyleBuilder::new()
         .stroke_color(MUTED)
         .stroke_width(1)
@@ -171,7 +176,7 @@ pub fn draw_with_subtitle(amount: Option<Typed>, subtitle: Option<&str>, frame: 
             Key::Backspace | Key::Layer | Key::Shift | Key::Show | Key::Space => ("del", BODY_FONT),
             Key::Char(digit) => (&*digit.encode_utf8(&mut glyph), KEY_FONT),
         };
-        let color = if live(amount, key) { TEXT } else { MUTED };
+        let color = if live(key) { TEXT } else { MUTED };
         let Ok(_) = Text::with_text_style(
             label,
             area.center(),

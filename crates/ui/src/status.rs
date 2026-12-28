@@ -216,6 +216,7 @@ mod tests {
             let model = Model {
                 network: Network::Mutinynet,
                 tickets: crate::Ticket::default(),
+                session: Box::default(),
                 phase: Phase::Starting {
                     spinner: Spinner::at(Time(STEP * step)),
                     step: Step::Wifi,

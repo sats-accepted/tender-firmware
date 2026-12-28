@@ -11,8 +11,9 @@ use emlit_board::i2c::Bus;
 use emlit_board::touch::Controller;
 use emlit_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, PowerTransition, ROOM,
-    Region, Report, Request, Screen, ScreenPower, Time, Unsent, draw, draw_roi_guide,
+    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, PinOutcome,
+    PinStatus, PowerTransition, ROOM, Region, Report, Request, Screen, ScreenPower, Time, Unsent,
+    draw, draw_roi_guide,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
@@ -30,18 +31,30 @@ const SLEEP_POLL: Duration = Duration::from_millis(50);
 /// Caps viewfinder panel blits at 4 fps to avoid interfering with C6 Wi-Fi (spec 06, Behavior).
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
-/// The report the UI has not read yet, each replacing the last.
-#[derive(Default)]
-struct Slot(Mutex<Option<Report>>);
+/// The latest value the UI has not read yet.
+struct Slot<T>(Mutex<Option<T>>);
 
-impl Slot {
-    fn put(&self, report: Report) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(report);
+impl<T> Default for Slot<T> {
+    fn default() -> Self {
+        Self(Mutex::new(None))
+    }
+}
+
+impl<T> Slot<T> {
+    fn put(&self, value: T) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
     }
 
-    fn take(&self) -> Option<Report> {
+    fn take(&self) -> Option<T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
+}
+
+/// What the backer publishes, each value replacing the last of its kind.
+#[derive(Default)]
+struct Slots {
+    pin: Slot<PinStatus>,
+    report: Slot<Report>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,7 +73,7 @@ pub struct Ui {
     #[cfg(feature = "remote")]
     desk: Option<Desk>,
     requests: SyncSender<Request>,
-    slot: Arc<Slot>,
+    slots: Arc<Slots>,
 }
 
 #[cfg(feature = "remote")]
@@ -76,12 +89,17 @@ impl Ui {
 }
 
 #[derive(Clone)]
-pub struct Reporter(Arc<Slot>);
+pub struct Reporter(Arc<Slots>);
 
 impl Reporter {
     /// Replaces the report the UI has not read yet, if any.
     pub fn report(&self, report: Report) {
-        self.0.put(report);
+        self.0.report.put(report);
+    }
+
+    /// Replaces the PIN status the UI has not read yet, if any.
+    pub fn pin_status(&self, status: PinStatus) {
+        self.0.pin.put(status);
     }
 }
 
@@ -103,7 +121,7 @@ impl Answerer {
 
 #[must_use]
 pub fn boundary() -> (Ui, Backer) {
-    let slot = Arc::new(Slot::default());
+    let slots = Arc::new(Slots::default());
     let (requests, asked) = mpsc::sync_channel(ROOM);
     let (answered, answers) = mpsc::sync_channel(ROOM);
     let ui = Ui {
@@ -111,11 +129,11 @@ pub fn boundary() -> (Ui, Backer) {
         #[cfg(feature = "remote")]
         desk: None,
         requests,
-        slot: Arc::clone(&slot),
+        slots: Arc::clone(&slots),
     };
     let backer = Backer {
         answers: Answerer(answered),
-        reporter: Reporter(slot),
+        reporter: Reporter(slots),
         requests: asked,
     };
     (ui, backer)
@@ -173,18 +191,34 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
             ticket: *ticket,
             invoice: Err(NoInvoice::Unsent(error)),
         },
-        Request::Join(_) => Answer::Join(NoJoin::Unsent(error)),
+        Request::Join { .. } => Answer::Join(NoJoin::Unsent(error)),
         Request::ParseInvoice { ticket, .. } => Answer::Parsed {
             parsed: Err(NoParse::Unsent(error)),
             ticket: *ticket,
         },
-        Request::Scan => Answer::Scan(Err(NoScan::Unsent(error))),
+        Request::RemovePin { ticket, .. } => Answer::PinRemoved {
+            outcome: Err(NoPin::Unsent(error)),
+            ticket: *ticket,
+        },
+        Request::Scan { .. } => Answer::Scan(Err(NoScan::Unsent(error))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::Unsent(error)),
             ticket: *ticket,
         },
-        Request::Setup => Answer::Setup(NoJoin::Unsent(error)),
-        Request::Update => Answer::Update(NoUpdate::Unsent(error)),
+        Request::SetPin { ticket, .. } => Answer::PinSet {
+            outcome: Err(NoPin::Unsent(error)),
+            ticket: *ticket,
+        },
+        Request::Setup { .. } => Answer::Setup(NoJoin::Unsent(error)),
+        Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
+            outcome: Err(NoPin::Unsent(error)),
+            ticket: *ticket,
+        },
+        Request::Update { .. } => Answer::Update(NoUpdate::Unsent(error)),
+        Request::VerifyPin { ticket, .. } => Answer::PinVerified {
+            outcome: PinOutcome::Refused(NoPin::Unsent(error)),
+            ticket: *ticket,
+        },
     }
 }
 
@@ -201,7 +235,7 @@ struct Finger {
 impl Finger {
     fn read(
         &mut self,
-        model: Model,
+        mut model: Model,
         power: &mut ScreenPower,
         now: Time,
         at: Duration,
@@ -220,6 +254,9 @@ impl Finger {
             }
             Ok(sample) => {
                 self.healthy = true;
+                if sample.is_some() {
+                    model.note_activity(at);
+                }
                 let step = power.touch_input(sample, at);
                 let (touch, tapped) = self.touch.sampled(&model, step.point);
                 self.touch = touch;
@@ -323,9 +360,15 @@ fn step_hands(
 }
 
 #[inline(never)]
-fn sync_camera(ui: &Ui, camera: &mut CameraState, model: &mut Option<Model>, now: Time) {
+fn sync_camera(
+    ui: &Ui,
+    camera: &mut CameraState,
+    model: &mut Option<Model>,
+    now: Time,
+    at: Duration,
+) {
     if let Some(current) = model.take() {
-        let (next, request) = camera.sync(current, now);
+        let (next, request) = camera.sync(current, now, at);
         *model = Some(send_request(ui, next, request, now));
     }
 }
@@ -359,7 +402,7 @@ impl CameraState {
     }
 
     #[inline(never)]
-    fn sync(&mut self, model: Model, now: Time) -> (Model, Option<Request>) {
+    fn sync(&mut self, mut model: Model, now: Time, at: Duration) -> (Model, Option<Request>) {
         if self.reaping.as_ref().is_some_and(CameraHandle::is_finished) {
             self.reaping = None;
         }
@@ -379,6 +422,7 @@ impl CameraState {
         match self.active.as_ref().and_then(CameraHandle::try_event) {
             Some(camera::Event::Decoded(raw)) => {
                 self.begin_reap();
+                model.note_activity(at);
                 model.scanned(raw, now)
             }
             Some(camera::Event::Failed(error)) => {
@@ -417,13 +461,26 @@ impl CameraState {
 
 // Kept out of `run_observed` so `Report` does not sit on its frame (`just frames`).
 #[inline(never)]
-fn take_report(ui: &Ui, network: Network, model: Option<Model>, now: Time) -> Option<Model> {
-    match (model, ui.slot.take()) {
+fn take_report(
+    ui: &Ui,
+    network: Network,
+    model: Option<Model>,
+    now: Time,
+    at: Duration,
+) -> Option<Model> {
+    let mut model = match (model, ui.slots.report.take()) {
         (None, None) => None,
         (None, Some(report)) => Some(Model::new(network, report, now)),
         (Some(model), None) => Some(model),
         (Some(model), Some(report)) => Some(model.reported(report, now)),
+    };
+    // Left in its slot until there is a model to take it.
+    if let Some(model) = &mut model
+        && let Some(status) = ui.slots.pin.take()
+    {
+        model.pin_status(status, at);
     }
+    model
 }
 
 // Kept out of `run_observed`, as `take_report` is (`just frames`).
@@ -433,11 +490,15 @@ fn apply_power(
     panel: &mut Panel,
     frames: &mut Frames,
     shown: &mut Option<Model>,
+    model: &mut Option<Model>,
 ) -> Result<(), display::Error> {
     match transition {
         PowerTransition::Slept => {
             panel.sleep()?;
             log::info!("screen asleep");
+            if let Some(model) = model {
+                model.lock_now();
+            }
         }
         PowerTransition::Unchanged => {}
         PowerTransition::Woke => {
@@ -494,14 +555,14 @@ pub fn run_observed(
     loop {
         std::thread::sleep(if power.is_asleep() { SLEEP_POLL } else { POLL });
         let now = now();
-        model = take_report(ui, network, model.take(), now);
+        let at = started.elapsed();
+        model = take_report(ui, network, model.take(), now, at);
         if model.is_none() {
             #[cfg(feature = "remote")]
             hands.unshown();
             continue;
         }
         apply_answers(ui, &mut model, now);
-        let at = started.elapsed();
         #[cfg(not(feature = "remote"))]
         let input = finger
             .as_mut()
@@ -511,9 +572,11 @@ pub fn run_observed(
         #[cfg(feature = "remote")]
         let input = step_hands(ui, &mut hands, &mut model, &mut power, now, at);
         if let Some(current) = model.take() {
-            model = Some(current.ticked(now));
+            let mut current = current.ticked(now);
+            current.tick_mono(at);
+            model = Some(current);
         }
-        sync_camera(ui, &mut camera, &mut model, now);
+        sync_camera(ui, &mut camera, &mut model, now, at);
         let Some(current) = &model else {
             continue;
         };
@@ -522,7 +585,10 @@ pub fn run_observed(
         #[cfg(feature = "remote")]
         let can_sleep = hands.can_sleep();
         let transition = input.then(power.observe(current, can_sleep, at));
-        apply_power(transition, &mut panel, &mut frames, &mut shown)?;
+        apply_power(transition, &mut panel, &mut frames, &mut shown, &mut model)?;
+        let Some(current) = &model else {
+            continue;
+        };
         if power.is_asleep() {
             #[cfg(feature = "remote")]
             pass_asleep(&mut hands, current, &mut frames);

@@ -36,13 +36,17 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::EstimateFee { .. }
                     | Request::Import(_)
                     | Request::Invoice { .. }
-                    | Request::Join(_)
+                    | Request::Join { .. }
                     | Request::ParseInvoice { .. }
-                    | Request::Scan
+                    | Request::RemovePin { .. }
+                    | Request::Scan { .. }
                     | Request::Send { .. }
                     | Request::SendOnchain { .. }
-                    | Request::Setup
-                    | Request::Update,
+                    | Request::SetPin { .. }
+                    | Request::Setup { .. }
+                    | Request::UnlockSetup { .. }
+                    | Request::Update { .. }
+                    | Request::VerifyPin { .. },
                 ),
             ) => model,
             (model, Some(Request::Address)) => {

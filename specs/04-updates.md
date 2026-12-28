@@ -227,7 +227,10 @@ leave only USB. The updater changes only by `just flash-updater`.
 ### The update
 
 - On the node, a person taps Update on the menu screen or the halted screen
-  (spec 01). Main then does these steps in order:
+  (spec 01). With an owner PIN set, the menu's button asks for it first; the
+  halted screen's does not, because an update is how a board that cannot start
+  is repaired, and only a signed image at or above the floor is installed
+  (spec 07). Main then does these steps in order:
   1. clears the count of boot restarts, as Join does (spec 00);
   2. erases `otadata`;
   3. stops the node if it runs: it drains what is in flight, as a halt does,

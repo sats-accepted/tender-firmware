@@ -34,6 +34,7 @@ use crate::pay::{
     CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
     SendFailReason, SendFee, default_routing_fee,
 };
+use crate::pin::{PinOutcome, PinSession, PinStatus};
 use crate::seed::Seed;
 use crate::settings::Updating;
 use crate::setup::{Found, Networks, Setup, View};
@@ -59,6 +60,7 @@ pub fn samples() -> Vec<Sample> {
         network: NETWORK,
         phase,
         tickets: Ticket::default(),
+        session: Box::new(PinSession::unset()),
     };
     let running_on = |readings: Readings, screen| {
         model(Phase::Running {
@@ -120,7 +122,7 @@ pub fn samples() -> Vec<Sample> {
     };
 
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(89);
+    let mut list = Vec::with_capacity(94);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -617,6 +619,29 @@ pub fn samples() -> Vec<Sample> {
             .answered(Answer::Update(erase()), NOW)
             .0,
     );
+    push(
+        "pin-enter",
+        digits(pin_set(Duration::ZERO, &[Button::Send]), "123"),
+    );
+    push(
+        "pin-locked",
+        pin_set(Duration::from_secs(90), &[Button::Send]),
+    );
+    push("pin-manage", managing());
+    push(
+        "pin-set",
+        digits(
+            tapped_on_status(PinStatus::Unset, &[Button::Settings, Button::Pin]),
+            "12",
+        ),
+    );
+    push(
+        "pin-remove-confirm",
+        managing()
+            .tapped(Button::RemovePin, NOW)
+            .0
+            .ticked(Time(NOW.0 + CONFIRM_GUARD)),
+    );
     push("seed-start", restoring(&[], &[]));
     push("seed-create-count", restoring(&[Button::Create], &[]));
     push(
@@ -694,6 +719,47 @@ pub fn samples() -> Vec<Sample> {
     list
 }
 
+/// The status sample with the gate at `status`, after taps on `buttons`.
+fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
+    let mut start = Model {
+        tickets: Ticket::default(),
+        session: Box::default(),
+        network: NETWORK,
+        phase: Phase::Running {
+            age: Synced::at(running().synced, NOW),
+            readings: running(),
+            screen: Screen::Status(Kept::Nothing),
+        },
+    };
+    start.pin_status(status, Duration::ZERO);
+    buttons
+        .iter()
+        .fold(start, |model, &button| model.tapped(button, NOW).0)
+}
+
+/// [`tapped_on_status`] with a PIN set and locked out for `locked_for`.
+fn pin_set(locked_for: Duration, buttons: &[Button]) -> Model {
+    tapped_on_status(PinStatus::Set { locked_for }, buttons)
+}
+
+/// `model` after taps typing `digits`.
+fn digits(model: Model, digits: &str) -> Model {
+    digits.chars().fold(model, |model, digit| {
+        model.tapped(Target::Key(Key::Char(digit)), NOW).0
+    })
+}
+
+/// The manage screen, once the PIN was entered.
+fn managing() -> Model {
+    let asked = pin_set(Duration::ZERO, &[Button::Settings, Button::Pin]);
+    let checking = digits(asked, "123456");
+    let ticket = Ticket::default();
+    let outcome = PinOutcome::Verified;
+    checking
+        .answered(Answer::PinVerified { outcome, ticket }, NOW)
+        .0
+}
+
 /// A send to the receive sample's address.
 fn onchain_payee() -> ParsedOnchain {
     ParsedOnchain {
@@ -729,6 +795,7 @@ fn backup(entropy: Entropy) -> Model {
 fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
         tickets: Ticket::default(),
+        session: Box::new(PinSession::unset()),
         network: NETWORK,
         phase: Phase::Seed(Seed::Start(None)),
     };
@@ -763,6 +830,7 @@ fn words(words: &[&str]) -> Vec<Target> {
 fn halted() -> Model {
     Model {
         tickets: Ticket::default(),
+        session: Box::new(PinSession::unset()),
         network: NETWORK,
         phase: Phase::Halted {
             error: "building the node with its state in VSS at http://192.0.2.1:8080: \
@@ -784,6 +852,7 @@ fn erase() -> NoUpdate {
 fn by_hand() -> Model {
     let status = Model {
         tickets: Ticket::default(),
+        session: Box::new(PinSession::unset()),
         network: NETWORK,
         phase: Phase::Running {
             age: Synced::at(running().synced, NOW),

@@ -14,7 +14,11 @@ use crate::boundary::{
 };
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
+use crate::onchain::OnchainStage;
 use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
+use crate::pin::{
+    self, GatedAction, PinEpoch, PinScreen, PinSession, PinStatus, PinUnlock, SetupGate,
+};
 use crate::seed::{Backup, Seed};
 use crate::settings::Updating;
 use crate::setup::{Joining, Setup};
@@ -36,16 +40,112 @@ pub struct Model {
     pub phase: Phase,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
     pub tickets: Ticket,
+    /// The owner PIN as the UI knows it, boxed to keep the model small.
+    pub(crate) session: Box<PinSession>,
 }
 
 impl Model {
     /// The model from the backer's first report, on `network`.
     #[must_use]
     pub fn new(network: Network, report: Report, now: Time) -> Self {
+        let session = Box::<PinSession>::default();
         Self {
             network,
-            phase: Phase::after(report, now, None),
+            phase: Phase::after(report, now, None, &session),
             tickets: Ticket::default(),
+            session,
+        }
+    }
+
+    /// Takes the gate's status, heard at the monotonic time `at`; its lockout runs from then.
+    pub fn pin_status(&mut self, status: PinStatus, at: Duration) {
+        self.session.heard(status, at);
+        self.follow_session();
+    }
+
+    /// A finger on the panel, or a script's tap or scan, at the monotonic time `at`, which
+    /// holds off the idle lock.
+    pub fn note_activity(&mut self, at: Duration) {
+        self.session.active(at);
+    }
+
+    /// The model at the monotonic time `at`: locked once idle for
+    /// [`crate::IDLE_LOCK_TIMEOUT`] with no request in flight, and a lockout's countdown
+    /// moved on.
+    #[inline(never)]
+    pub fn tick_mono(&mut self, at: Duration) {
+        let in_flight = self.in_flight();
+        if self.session.idled(in_flight, at) {
+            self.lock_now();
+        }
+        self.follow_session();
+    }
+
+    /// Ends any unlock and leaves the screens it opened, as the screen's sleep does (spec 07,
+    /// Unlocking and locking).
+    #[inline(never)]
+    pub fn lock_now(&mut self) {
+        let gated = match &self.phase {
+            Phase::Halted { restart, .. } => matches!(restart, Restart::PinUnlock(_)),
+            Phase::Running { screen, .. } => matches!(
+                screen,
+                Screen::Pay { .. }
+                    | Screen::Pin { .. }
+                    | Screen::Setup { .. }
+                    | Screen::Update { .. }
+            ),
+            Phase::Seed(_) | Phase::Starting { .. } => false,
+            Phase::Setup(_) | Phase::SetupLocked(_) => true,
+        };
+        if !(self.session.guards() && (self.session.unlocked || gated)) {
+            return;
+        }
+        self.session.relock();
+        match &mut self.phase {
+            Phase::Halted { restart, .. } => {
+                if matches!(restart, Restart::PinUnlock(_)) {
+                    *restart = Restart::Idle(Wifi::Offered);
+                }
+            }
+            Phase::Running { screen, .. } => {
+                if gated {
+                    screen.show_status();
+                }
+            }
+            Phase::Seed(_) | Phase::Starting { .. } => {}
+            phase @ (Phase::Setup(_) | Phase::SetupLocked(_)) => {
+                *phase = Phase::SetupLocked(Box::new(SetupGate::new(&self.session)));
+            }
+        }
+    }
+
+    fn follow_session(&mut self) {
+        match &mut self.phase {
+            Phase::Halted {
+                restart: Restart::PinUnlock(unlock),
+                ..
+            } => **unlock = (**unlock).clone().followed(&self.session),
+            Phase::Running {
+                screen: Screen::Pin { pin, .. },
+                ..
+            } => pin.followed(&self.session),
+            Phase::SetupLocked(gate) => **gate = (**gate).clone().followed(&self.session),
+            Phase::Halted { .. }
+            | Phase::Running { .. }
+            | Phase::Seed(_)
+            | Phase::Setup(_)
+            | Phase::Starting { .. } => {}
+        }
+    }
+
+    /// Whether a request the screen waits on is out, which holds off the idle lock.
+    fn in_flight(&self) -> bool {
+        match &self.phase {
+            Phase::Halted { restart, .. } => restart.asking() || restart.checking(),
+            Phase::Running { screen, .. } => screen.in_flight(),
+            Phase::Seed(_) | Phase::Starting { .. } => false,
+            Phase::Setup(setup) => setup.in_flight(),
+            Phase::SetupLocked(gate) => gate.waiting(),
         }
     }
 
@@ -58,30 +158,45 @@ impl Model {
     /// setup takes its own (spec 02). A target the screen does not show changes
     /// nothing.
     #[must_use]
+    // Out of line so the whole tap path does not sit on the UI loop's frame (`just frames`).
+    #[inline(never)]
     pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
         let Self {
             network,
             phase,
             tickets,
+            mut session,
         } = self;
-        let (phase, request) = match (target.into(), phase) {
+        let showed_status = phase.shows_status();
+        let (phase, mut request) = match (target.into(), phase) {
             (Target::Button(Button::Update), Phase::Halted { error, restart })
-                if !restart.asking() =>
+                if !restart.asking() && !restart.prompting() =>
             {
                 let restart = Restart::Update {
                     update: Updating::asked(now),
                     wifi: restart.wifi(),
                 };
-                (Phase::Halted { error, restart }, Some(Request::Update))
+                let request = Request::Update {
+                    epoch: PinEpoch::default(),
+                };
+                (Phase::Halted { error, restart }, Some(request))
             }
             (Target::Button(Button::Wifi), Phase::Halted { error, restart })
-                if !restart.asking() && restart.wifi() == Wifi::Offered =>
+                if !restart.asking() && !restart.prompting() && restart.wifi() == Wifi::Offered =>
             {
-                let restart = Restart::Setup(Joining::Asking {
-                    since: now,
-                    spinner: Spinner::at(now),
-                });
-                (Phase::Halted { error, restart }, Some(Request::Setup))
+                let (restart, request) = Restart::wifi_tapped(now, &session);
+                (Phase::Halted { error, restart }, request)
+            }
+            (
+                target,
+                Phase::Halted {
+                    error,
+                    restart: Restart::PinUnlock(unlock),
+                },
+            ) => {
+                let (restart, request) =
+                    halted_prompt_tapped(unlock, target, now, tickets, &mut session);
+                (Phase::Halted { error, restart }, request)
             }
             (
                 target,
@@ -91,7 +206,7 @@ impl Model {
                     screen,
                 },
             ) => {
-                let (screen, request) = screen.tapped(target, now, tickets);
+                let (screen, request) = screen.tapped(target, now, tickets, &mut session);
                 let phase = Phase::Running {
                     age,
                     readings,
@@ -107,23 +222,27 @@ impl Model {
                 let (setup, request) = setup.tapped(target, now);
                 (Phase::Setup(setup), request)
             }
+            (Target::Key(key), Phase::SetupLocked(mut gate)) => {
+                let request = gate.pressed(key, &session, now, tickets);
+                (Phase::SetupLocked(gate), request)
+            }
             (_, phase) => (phase, None),
         };
-        let tickets = match request {
-            Some(
-                Request::Activity { .. }
-                | Request::EstimateFee { .. }
-                | Request::Invoice { .. }
-                | Request::ParseInvoice { .. }
-                | Request::Send { .. }
-                | Request::SendOnchain { .. },
-            ) => tickets.next(),
+        if !showed_status && phase.shows_status() {
+            session.relock();
+        }
+        if let Some(request) = &mut request {
+            request.stamp(session.epoch);
+        }
+        let tickets = match &request {
+            Some(request) if request.ticketed() => tickets.next(),
             _ => tickets,
         };
         let model = Self {
             network,
             phase,
             tickets,
+            session,
         };
         (model, request)
     }
@@ -135,6 +254,7 @@ impl Model {
             network,
             phase,
             tickets,
+            session,
         } = self;
         match phase {
             Phase::Running {
@@ -147,7 +267,11 @@ impl Model {
                     },
             } => {
                 let ticket = tickets;
-                let request = Request::ParseInvoice { raw, ticket };
+                let request = Request::ParseInvoice {
+                    epoch: session.epoch,
+                    raw,
+                    ticket,
+                };
                 let phase = Phase::Running {
                     age,
                     readings,
@@ -165,6 +289,7 @@ impl Model {
                         network,
                         phase,
                         tickets: tickets.next(),
+                        session,
                     },
                     Some(request),
                 )
@@ -174,6 +299,7 @@ impl Model {
                     network,
                     phase,
                     tickets,
+                    session,
                 },
                 None,
             ),
@@ -187,6 +313,7 @@ impl Model {
             network,
             phase,
             tickets,
+            session,
         } = self;
         let phase = match phase {
             Phase::Running {
@@ -213,6 +340,7 @@ impl Model {
             network,
             phase,
             tickets,
+            session,
         }
     }
 
@@ -228,9 +356,33 @@ impl Model {
             network,
             phase,
             tickets,
+            mut session,
         } = self;
         let mut request = None;
         let phase = match (answer, phase) {
+            (
+                Answer::PinVerified { outcome, ticket },
+                Phase::Halted {
+                    error: halt,
+                    restart: Restart::PinUnlock(mut unlock),
+                },
+            ) => {
+                let restart = if unlock.answered(outcome, ticket, now, &mut session) {
+                    let (restart, asked) = Restart::wifi_tapped(now, &session);
+                    request = asked;
+                    restart
+                } else {
+                    Restart::PinUnlock(unlock)
+                };
+                Phase::Halted {
+                    error: halt,
+                    restart,
+                }
+            }
+            (Answer::PinVerified { outcome, ticket }, Phase::SetupLocked(mut gate)) => {
+                request = gate.verified(outcome, ticket, now, &mut session, tickets);
+                Phase::SetupLocked(gate)
+            }
             (
                 Answer::Setup(error),
                 Phase::Halted {
@@ -241,6 +393,12 @@ impl Model {
                 error: halt,
                 restart: Restart::Setup(Joining::Failed { error }),
             },
+            (Answer::SetupUnlocked { outcome, ticket }, Phase::SetupLocked(mut gate)) => {
+                match gate.unlocked(outcome, ticket, now, &mut session) {
+                    Some(unlocked) => Phase::Setup(Setup::opened(unlocked.scan, unlocked.filled)),
+                    None => Phase::SetupLocked(gate),
+                }
+            }
             (
                 Answer::Update(error),
                 Phase::Halted {
@@ -262,7 +420,7 @@ impl Model {
                     screen,
                 },
             ) => {
-                let (screen, asked) = screen.answered(answer, now, tickets);
+                let (screen, asked) = screen.answered(answer, now, tickets, &mut session);
                 request = asked;
                 Phase::Running {
                     age,
@@ -274,15 +432,18 @@ impl Model {
             (answer, Phase::Setup(setup)) => Phase::Setup(setup.took(answer, now)),
             (_, phase) => phase,
         };
-        let tickets = if request.is_some() {
-            tickets.next()
-        } else {
-            tickets
+        if let Some(request) = &mut request {
+            request.stamp(session.epoch);
+        }
+        let tickets = match &request {
+            Some(request) if request.ticketed() => tickets.next(),
+            _ => tickets,
         };
         let model = Self {
             network,
             phase,
             tickets,
+            session,
         };
         (model, request)
     }
@@ -291,20 +452,36 @@ impl Model {
     /// report the setup screen, a seed report the seed screens, and a halted report the halted
     /// screen's request; any other leaves them.
     #[must_use]
-    pub fn reported(self, report: Report, now: Time) -> Self {
+    pub fn reported(mut self, report: Report, now: Time) -> Self {
+        let (was_prompting, was) = (self.phase.prompts(), self.phase.locks_on_entry());
+        let session = &self.session;
         let phase = match (self.phase, report) {
             (Phase::Halted { restart, .. }, Report::Halted { error, on }) => Phase::Halted {
                 error,
                 restart: restart.after(on),
             },
-            (Phase::Running { screen, .. }, report) => Phase::after(report, now, Some(screen)),
+            (Phase::Running { screen, .. }, report) => {
+                Phase::after(report, now, Some(screen), session)
+            }
             (Phase::Seed(seed), Report::Seed { .. }) => Phase::Seed(seed),
-            (Phase::Setup(setup), Report::Setup { .. }) => Phase::Setup(setup),
+            // Setup entered through the PIN is still what the boot waits on.
+            (Phase::Setup(setup), Report::Setup { .. } | Report::SetupLocked) => {
+                Phase::Setup(setup)
+            }
+            (Phase::SetupLocked(gate), Report::SetupLocked) => Phase::SetupLocked(gate),
             (
-                Phase::Halted { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. },
+                Phase::Halted { .. }
+                | Phase::Seed(_)
+                | Phase::Setup(_)
+                | Phase::SetupLocked(_)
+                | Phase::Starting { .. },
                 report,
-            ) => Phase::after(report, now, None),
+            ) => Phase::after(report, now, None, session),
         };
+        let entered = phase.locks_on_entry().filter(|&place| was != Some(place));
+        if entered.is_some() || (was_prompting && !phase.prompts()) {
+            self.session.relock();
+        }
         Self { phase, ..self }
     }
 
@@ -312,8 +489,19 @@ impl Model {
     /// step then, an invoice's code hidden from its stated expiry, and an address request
     /// unanswered for [`ANSWER_WITHIN`], or an invoice request for [`INVOICE_WITHIN`], given up on.
     #[must_use]
-    pub fn ticked(self, now: Time) -> Self {
+    pub fn ticked(mut self, now: Time) -> Self {
+        let session = &mut self.session;
         let phase = match self.phase {
+            Phase::Halted {
+                error,
+                restart: Restart::PinUnlock(mut unlock),
+            } => {
+                unlock.ticked(now, session);
+                Phase::Halted {
+                    error,
+                    restart: Restart::PinUnlock(unlock),
+                }
+            }
             Phase::Halted {
                 error,
                 restart: Restart::Setup(Joining::Asking { since, .. }),
@@ -344,10 +532,14 @@ impl Model {
             } => Phase::Running {
                 age: Synced::at(readings.synced, now),
                 readings,
-                screen: screen.ticked(now),
+                screen: screen.ticked(now, session),
             },
             Phase::Seed(seed) => Phase::Seed(seed.ticked(now)),
             Phase::Setup(setup) => Phase::Setup(setup.ticked(now)),
+            Phase::SetupLocked(mut gate) => {
+                gate.ticked(now, session);
+                Phase::SetupLocked(gate)
+            }
             Phase::Starting { step, .. } => Phase::Starting {
                 spinner: Spinner::at(now),
                 step,
@@ -460,6 +652,8 @@ pub enum Phase {
     Seed(Seed),
     /// The boot waits on setup (spec 02).
     Setup(Setup),
+    /// The boot waits on setup behind the owner PIN (spec 07).
+    SetupLocked(Box<SetupGate>),
     /// The boot step under way, and the spinner while it is.
     Starting { spinner: Spinner, step: Step },
 }
@@ -470,6 +664,8 @@ pub enum Phase {
 pub enum Restart {
     /// Nothing asked since the halt.
     Idle(Wifi),
+    /// Wi-Fi tapped with a PIN set, which is asked for first (spec 07).
+    PinUnlock(Box<PinUnlock>),
     /// Setup asked for from a screen that showed Wi-Fi (spec 02).
     Setup(Joining),
     /// The updater asked for (spec 04).
@@ -480,8 +676,8 @@ impl Restart {
     /// After another halt report: a request kept, but one for setup on a halt that withholds it.
     fn after(self, on: Halt) -> Self {
         match (self, on) {
-            (asked @ Self::Setup(_), Halt::Other) => asked,
-            (Self::Idle(_) | Self::Setup(_), on) => Self::Idle(Wifi::from(on)),
+            (asked @ (Self::PinUnlock(_) | Self::Setup(_)), Halt::Other) => asked,
+            (Self::Idle(_) | Self::PinUnlock(_) | Self::Setup(_), on) => Self::Idle(Wifi::from(on)),
             (Self::Update { update, .. }, on) => Self::Update {
                 update,
                 wifi: Wifi::from(on),
@@ -505,8 +701,36 @@ impl Restart {
     pub(crate) const fn wifi(&self) -> Wifi {
         match self {
             Self::Idle(wifi) | Self::Update { wifi, .. } => *wifi,
-            Self::Setup(_) => Wifi::Offered,
+            Self::PinUnlock(_) | Self::Setup(_) => Wifi::Offered,
         }
+    }
+
+    /// Whether a PIN prompt shows in place of the halted screen's buttons.
+    const fn prompting(&self) -> bool {
+        matches!(self, Self::PinUnlock(_))
+    }
+
+    /// Whether a PIN check is out.
+    pub(crate) fn checking(&self) -> bool {
+        matches!(self, Self::PinUnlock(unlock) if unlock.checking())
+    }
+
+    /// The halted screen once Wi-Fi is tapped, or its PIN entered: the prompt where one is
+    /// needed, else setup asked for.
+    #[inline(never)]
+    fn wifi_tapped(now: Time, session: &PinSession) -> (Self, Option<Request>) {
+        if session.gated() {
+            let unlock = PinUnlock::new(session);
+            return (Self::PinUnlock(Box::new(unlock)), None);
+        }
+        let asking = Self::Setup(Joining::Asking {
+            since: now,
+            spinner: Spinner::at(now),
+        });
+        let request = Request::Setup {
+            epoch: PinEpoch::default(),
+        };
+        (asking, Some(request))
     }
 }
 
@@ -528,8 +752,41 @@ impl From<Halt> for Wifi {
 }
 
 impl Phase {
+    /// Whether a PIN screen or prompt shows.
+    const fn prompts(&self) -> bool {
+        match self {
+            Self::Halted { restart, .. } => restart.prompting(),
+            Self::Running { screen, .. } => matches!(screen, Screen::Pin { .. }),
+            Self::Seed(_) | Self::Setup(_) | Self::Starting { .. } => false,
+            Self::SetupLocked(_) => true,
+        }
+    }
+
+    /// Which of the places that lock on being entered this is, if any.
+    fn locks_on_entry(&self) -> Option<Locking> {
+        match self {
+            Self::Halted { .. } => Some(Locking::Halted),
+            Self::Running { .. } => self.shows_status().then_some(Locking::Status),
+            Self::Seed(_) => Some(Locking::Seed),
+            Self::Setup(_) => None,
+            Self::SetupLocked(_) => Some(Locking::SetupLocked),
+            Self::Starting { .. } => Some(Locking::Starting),
+        }
+    }
+
+    /// Whether the status screen shows, which locks.
+    const fn shows_status(&self) -> bool {
+        matches!(
+            self,
+            Self::Running {
+                screen: Screen::Status(_),
+                ..
+            }
+        )
+    }
+
     /// The phase `report` at `now` gives, a running one on `screen` if one was showing.
-    fn after(report: Report, now: Time, screen: Option<Screen>) -> Self {
+    fn after(report: Report, now: Time, screen: Option<Screen>, session: &PinSession) -> Self {
         match report {
             Report::Halted { error, on } => Self::Halted {
                 error,
@@ -544,11 +801,43 @@ impl Phase {
                 Seed::Backup(Backup::new(entropy))
             })),
             Report::Setup { filled, scan } => Self::Setup(Setup::opened(scan, filled)),
+            Report::SetupLocked => Self::SetupLocked(Box::new(SetupGate::new(session))),
             Report::Starting(step) => Self::Starting {
                 spinner: Spinner::at(now),
                 step,
             },
         }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Locking {
+    Halted,
+    Seed,
+    SetupLocked,
+    Starting,
+    Status,
+}
+
+/// A tap on the halted screen's PIN prompt, Back leaving it, which locks.
+#[inline(never)]
+fn halted_prompt_tapped(
+    mut unlock: Box<PinUnlock>,
+    target: Target,
+    now: Time,
+    ticket: Ticket,
+    session: &mut PinSession,
+) -> (Restart, Option<Request>) {
+    match target {
+        Target::Button(Button::Back) => {
+            session.relock();
+            (Restart::Idle(Wifi::Offered), None)
+        }
+        Target::Key(key) => {
+            let request = unlock.pressed(key, session, now, ticket);
+            (Restart::PinUnlock(unlock), request)
+        }
+        _ => (Restart::PinUnlock(unlock), None),
     }
 }
 
@@ -566,6 +855,9 @@ pub enum Screen {
     Invoice { invoicing: Invoicing, kept: Kept },
     /// The Lightning send flow, and what the status screen kept, for Back.
     Pay { pay: PayScreen, kept: Kept },
+    /// An owner PIN screen (spec 07), boxed to keep the screen small, and what the status screen
+    /// kept.
+    Pin { pin: Box<PinScreen>, kept: Kept },
     /// The receive screen, and the amount its visit's keypad typed, which Back drops.
     Receive {
         receive: Receive,
@@ -611,6 +903,7 @@ impl Screen {
                 },
             ) => left == right,
             (Self::Pay { pay: left, .. }, Self::Pay { pay: right, .. }) => left.same_shown(right),
+            (Self::Pin { pin: left, .. }, Self::Pin { pin: right, .. }) => left == right,
             (
                 Self::Receive {
                     amount: left_amount,
@@ -636,7 +929,13 @@ impl Screen {
     /// update screen does.
     /// An invoice answer is shown only by the invoice screen waiting for its ticket then, and an
     /// invoice's end only by the screen of that ticket and payment hash, or its explanation.
-    fn answered(self, answer: Answer, now: Time, next_ticket: Ticket) -> (Self, Option<Request>) {
+    fn answered(
+        self,
+        answer: Answer,
+        now: Time,
+        next_ticket: Ticket,
+        session: &mut PinSession,
+    ) -> (Self, Option<Request>) {
         let screen = match (answer, self) {
             (
                 Answer::Invoice { ticket, invoice },
@@ -687,6 +986,12 @@ impl Screen {
                     kept,
                 }
             }
+            (
+                answer @ (Answer::PinRemoved { .. }
+                | Answer::PinSet { .. }
+                | Answer::PinVerified { .. }),
+                Self::Pin { pin, kept },
+            ) => return pin::answered(pin, kept, answer, now, session),
             (Answer::Update(error), Self::Update { update, kept }) => Self::Update {
                 update: update.answered(error, now),
                 kept,
@@ -702,7 +1007,7 @@ impl Screen {
             ) => {
                 let invoicing = Invoicing::Shown { ticket, invoice };
                 let code = Self::Invoice { invoicing, kept };
-                let (code, request) = code.answered(answer, now, next_ticket);
+                let (code, request) = code.answered(answer, now, next_ticket, session);
                 return (code.explaining(fee), request);
             }
             (_, screen) => screen,
@@ -731,6 +1036,13 @@ impl Screen {
                 kept: Kept::Asking { since },
             } if waiting(since, now) => Self::Pay {
                 pay,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
+            Self::Pin {
+                pin,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Pin {
+                pin,
                 kept: address.map_or(Kept::Nothing, Kept::Address),
             },
             Self::Amount {
@@ -801,8 +1113,30 @@ impl Screen {
 
     /// The screen after a tap on `target` at `now`, and the request it makes, an invoice request
     /// taking `ticket`.
-    fn tapped(self, target: Target, now: Time, ticket: Ticket) -> (Self, Option<Request>) {
+    #[expect(clippy::too_many_lines, reason = "one arm per tap a screen takes")]
+    fn tapped(
+        self,
+        target: Target,
+        now: Time,
+        ticket: Ticket,
+        session: &mut PinSession,
+    ) -> (Self, Option<Request>) {
         match (target, self) {
+            (target, Self::Pin { pin, kept }) => {
+                pin::tapped(pin, kept, target, now, ticket, session)
+            }
+            (Target::Button(Button::Pin), Self::Settings(kept)) => {
+                (pin::manage(kept, session), None)
+            }
+            (Target::Button(Button::Send), Self::Status(kept)) if session.gated() => {
+                (pin::prompt(GatedAction::Send, kept, session), None)
+            }
+            (Target::Button(Button::Update), Self::Settings(kept)) if session.gated() => {
+                (pin::prompt(GatedAction::Update, kept, session), None)
+            }
+            (Target::Button(Button::Wifi), Self::Settings(kept)) if session.gated() => {
+                (pin::prompt(GatedAction::Wifi, kept, session), None)
+            }
             (Target::Button(Button::Activity), Self::Settings(kept)) => {
                 Self::open_activity(kept, now, ticket)
             }
@@ -877,14 +1211,18 @@ impl Screen {
                     update: Updating::asked(now),
                     kept,
                 },
-                Some(Request::Update),
+                Some(Request::Update {
+                    epoch: PinEpoch::default(),
+                }),
             ),
             (Target::Button(Button::Wifi), Self::Settings(kept)) => (
                 Self::Setup {
                     setup: Setup::by_hand(now),
                     kept,
                 },
-                Some(Request::Scan),
+                Some(Request::Scan {
+                    epoch: PinEpoch::default(),
+                }),
             ),
             (Target::Key(key), Self::Amount { amount, kept }) => (
                 Self::Amount {
@@ -929,7 +1267,53 @@ impl Screen {
         }
     }
 
-    fn ticked(self, now: Time) -> Self {
+    /// Whether a request the screen waits on is out.
+    fn in_flight(&self) -> bool {
+        match self {
+            Self::Activity { activity, .. } => {
+                matches!(**activity, ActivityScreen::Asking { .. })
+            }
+            Self::Invoice { invoicing, .. } => matches!(invoicing, Invoicing::Asking { .. }),
+            Self::Pay { pay, .. } => match pay {
+                PayScreen::Onchain(onchain) => {
+                    matches!(onchain.stage, OnchainStage::Sending { .. })
+                }
+                PayScreen::Parsing { .. } | PayScreen::Sending { .. } => true,
+                PayScreen::Camera { .. }
+                | PayScreen::CameraFailed { .. }
+                | PayScreen::Confirm { .. }
+                | PayScreen::SendAmount { .. }
+                | PayScreen::SendFailed { .. }
+                | PayScreen::Sent { .. } => false,
+            },
+            Self::Pin { pin, .. } => pin.waiting(),
+            Self::Receive { receive, .. } => matches!(receive, Receive::Asking { .. }),
+            Self::Setup { setup, .. } => setup.in_flight(),
+            Self::Update { update, .. } => update.asking(),
+            Self::Amount { .. } | Self::Settings(_) | Self::Status(_) | Self::Why { .. } => false,
+        }
+    }
+
+    /// Replaces the screen with the status screen, keeping what it kept.
+    fn show_status(&mut self) {
+        let screen = core::mem::replace(self, Self::Status(Kept::Nothing));
+        let kept = match screen {
+            Self::Activity { kept, .. }
+            | Self::Amount { kept, .. }
+            | Self::Invoice { kept, .. }
+            | Self::Pay { kept, .. }
+            | Self::Pin { kept, .. }
+            | Self::Settings(kept)
+            | Self::Setup { kept, .. }
+            | Self::Status(kept)
+            | Self::Update { kept, .. }
+            | Self::Why { kept, .. } => kept,
+            Self::Receive { receive, .. } => receive.kept(),
+        };
+        *self = Self::Status(kept);
+    }
+
+    fn ticked(self, now: Time, session: &mut PinSession) -> Self {
         match self {
             Self::Activity { mut activity, kept } => {
                 *activity = core::mem::replace(&mut *activity, ActivityScreen::Empty).ticked(now);
@@ -950,6 +1334,13 @@ impl Screen {
                 pay: pay.ticked(now),
                 kept: kept.ticked(now),
             },
+            Self::Pin { mut pin, kept } => {
+                pin.ticked(now, session);
+                Self::Pin {
+                    pin,
+                    kept: kept.ticked(now),
+                }
+            }
             Self::Receive { receive, amount } => Self::Receive {
                 receive: receive.ticked(now),
                 amount,
@@ -1246,6 +1637,8 @@ mod tests {
     use crate::boundary::{NoJoin, NoUpdate, Pending, Unsent};
     use crate::button::Bar;
     use crate::keyboard::Key;
+    use crate::pin::PinEpoch;
+    use crate::pin::PinStatus;
     use crate::sample::{NOW, address, samples};
     use crate::seed::{Stored, Storing};
     use crate::setup::{Joining, Networks, View};
@@ -1597,7 +1990,12 @@ mod tests {
     fn update_on_the_settings_screen_asks_and_back_returns_only_once_it_failed() {
         let settings = sample("settings").unwrap();
         let (asking, request) = settings.clone().tapped(Button::Update, NOW);
-        assert_eq!(request, Some(Request::Update));
+        assert_eq!(
+            request,
+            Some(Request::Update {
+                epoch: PinEpoch::default()
+            })
+        );
         assert_eq!(asking, sample("update-restarting").unwrap());
         assert_eq!(Bar::on(&asking), Bar::Empty);
         assert_eq!(
@@ -1644,7 +2042,12 @@ mod tests {
             ],
         );
         let (opened, request) = away.clone().tapped(Button::Wifi, NOW);
-        assert_eq!(request, Some(Request::Scan));
+        assert_eq!(
+            request,
+            Some(Request::Scan {
+                epoch: PinEpoch::default()
+            })
+        );
         assert!(matches!(
             &opened.phase,
             Phase::Running {
@@ -1659,7 +2062,12 @@ mod tests {
     fn wi_fi_on_the_halted_screen_asks_for_setup_and_shows_a_refusal() {
         let halted = sample("status-halted").unwrap();
         let (asking, request) = halted.tapped(Button::Wifi, NOW);
-        assert_eq!(request, Some(Request::Setup));
+        assert_eq!(
+            request,
+            Some(Request::Setup {
+                epoch: PinEpoch::default()
+            })
+        );
         let error = NoJoin::Store {
             reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
         };
@@ -1677,7 +2085,12 @@ mod tests {
     fn update_on_the_halted_screen_asks_and_a_refusal_shows_its_buttons_again() {
         let halted = sample("status-halted").unwrap();
         let (asking, request) = halted.clone().tapped(Button::Update, NOW);
-        assert_eq!(request, Some(Request::Update));
+        assert_eq!(
+            request,
+            Some(Request::Update {
+                epoch: PinEpoch::default()
+            })
+        );
         assert_eq!(asking, sample("status-halted-updating").unwrap());
         assert_eq!(Bar::on(&asking), Bar::Empty);
         for button in [Button::Update, Button::Wifi] {
@@ -1686,7 +2099,12 @@ mod tests {
         let refused = sample("status-halted-not-updated").unwrap();
         assert_eq!(Bar::on(&refused), Bar::on(&halted));
         let (again, request) = refused.tapped(Button::Wifi, NOW);
-        assert_eq!(request, Some(Request::Setup));
+        assert_eq!(
+            request,
+            Some(Request::Setup {
+                epoch: PinEpoch::default()
+            })
+        );
         assert_eq!(again, halted.tapped(Button::Wifi, NOW).0);
     }
 
@@ -1726,7 +2144,12 @@ mod tests {
                 (halted.clone(), None)
             );
             let (asking, request) = halted.tapped(Button::Update, NOW);
-            assert_eq!(request, Some(Request::Update));
+            assert_eq!(
+                request,
+                Some(Request::Update {
+                    epoch: PinEpoch::default()
+                })
+            );
             let refused = asking
                 .answered(Answer::Update(NoUpdate::Unsent(Unsent::Full)), NOW)
                 .0;
@@ -1750,9 +2173,11 @@ mod tests {
             .phase
         {
             Phase::Halted { restart, .. } => Some(restart),
-            Phase::Running { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => {
-                None
-            }
+            Phase::Running { .. }
+            | Phase::Seed(_)
+            | Phase::Setup(_)
+            | Phase::SetupLocked(_)
+            | Phase::Starting { .. } => None,
         };
         assert!(matches!(
             restart(Halt::Other),
@@ -1812,9 +2237,11 @@ mod tests {
         let receive = sample("receive").unwrap();
         let error = match &halted.phase {
             Phase::Halted { error, .. } => Some(error.clone()),
-            Phase::Running { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => {
-                None
-            }
+            Phase::Running { .. }
+            | Phase::Seed(_)
+            | Phase::Setup(_)
+            | Phase::SetupLocked(_)
+            | Phase::Starting { .. } => None,
         };
         assert_eq!(
             error.map(|error| receive.reported(
@@ -1833,10 +2260,14 @@ mod tests {
         let starting = sample("status-starting").unwrap();
         let running = sample("status-running").unwrap();
         let network = Network::Mutinynet;
+        let heard = |mut model: Model| {
+            model.pin_status(PinStatus::Unset, Duration::ZERO);
+            model
+        };
         let first = Model::new(network, Report::Starting(Step::Wifi), Time(Duration::ZERO));
-        assert_eq!(first, starting);
+        assert_eq!(heard(first), starting);
         let report = Report::Running(crate::sample::running());
-        assert_eq!(Model::new(network, report, NOW), running);
+        assert_eq!(heard(Model::new(network, report, NOW)), running);
     }
 
     #[test]
@@ -1899,6 +2330,11 @@ mod tests {
                 screen: Screen::Update { update, .. },
                 ..
             } => update.asking(),
+            Phase::Running {
+                screen: Screen::Pin { pin, .. },
+                ..
+            } => pin.waiting(),
+            Phase::SetupLocked(gate) => gate.waiting(),
             Phase::Seed(seed) => matches!(
                 seed,
                 Seed::Creating { .. }

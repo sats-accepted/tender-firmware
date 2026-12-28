@@ -6,7 +6,7 @@ use emlit_seed::words::Letter;
 use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
-use crate::model::{Invoicing, Model, Phase, Screen};
+use crate::model::{Invoicing, Model, Phase, Restart, Screen};
 use crate::onchain::OnchainStage;
 use crate::pay::PayScreen;
 use crate::receive;
@@ -88,6 +88,14 @@ impl Target {
                         },
                     ..
                 } => receive::on_fee(invoice, point).then_some(Self::Fee),
+                Phase::Halted {
+                    restart: Restart::PinUnlock(unlock),
+                    ..
+                } => unlock.at(point),
+                Phase::Running {
+                    screen: Screen::Pin { pin, .. },
+                    ..
+                } => pin.at(point),
                 Phase::Running {
                     screen: Screen::Setup { setup, .. },
                     ..
@@ -102,6 +110,7 @@ impl Target {
                     ..
                 } => status::at(point).map(Self::Button),
                 Phase::Seed(seed) => seed.at(point),
+                Phase::SetupLocked(gate) => gate.at(point),
                 Phase::Halted { .. } | Phase::Running { .. } | Phase::Starting { .. } => None,
             })
     }

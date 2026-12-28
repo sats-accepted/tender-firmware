@@ -11,6 +11,7 @@ use crate::frame::Frame;
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
 use crate::model::Time;
 use crate::pay::{NoSend, PayScreen, PayTap, SEND_SPINNER, SendFee, SentPayment, guard_elapsed};
+use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
 use crate::style::{BODY_FONT, GOOD, MUTED, TEXT, WAIT};
 use crate::target::Target;
@@ -395,6 +396,7 @@ impl Onchain {
             Request::SendOnchain {
                 amount: order.amount,
                 duplicate: order.duplicate,
+                epoch: PinEpoch::default(),
                 fee_rate: order.fee_rate,
                 parse_ticket: self.parse_ticket,
                 ticket: next_ticket,
@@ -472,6 +474,7 @@ fn short_txid(Txid(mut bytes): Txid) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::pin::PinEpoch;
     use core::time::Duration;
 
     use super::*;
@@ -540,6 +543,7 @@ mod tests {
         Request::SendOnchain {
             amount: order.amount,
             duplicate: order.duplicate,
+            epoch: PinEpoch::default(),
             fee_rate: order.fee_rate,
             parse_ticket: Ticket(1),
             ticket: Ticket(5),

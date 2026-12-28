@@ -273,9 +273,9 @@ itself, as Tender's does not):
 A running node halts in a fixed order:
 
 1. The halt screen shows immediately and is reported once. Main refuses all
-   further screen requests as halted except setup (spec 02) and update (spec
-   04), routing send refusals through the retained send-answer slot (spec 01)
-   so a waiting send screen never spins indefinitely.
+   further screen requests as halted except setup (spec 02), update (spec 04)
+   and the PIN check that setup asks for (spec 07), routing send refusals
+   through the retained send-answer slot (spec 01) so a waiting send screen never spins indefinitely.
 2. In-flight receive, send, and QR parse operations drain within one shared
    60 s deadline (`HALT_DRAIN`), logging those that finish and abandoning any
    that outlast it. Fee estimates and activity-page reads record nothing and
@@ -447,8 +447,8 @@ bounds, <= 30 s SNTP, and ~5 min for `VssStore`'s first request), the board
 restarts—or halts if stuck before reading its restart count. A multi-request
 startup that stalls partway through VSS or Esplora can also hit the 480 s
 deadline and restart. Once halted (by deadline or otherwise), boot takes no
-further steps except setup (spec 02) or update (spec 04), shows no second halt,
-stops any node that finishes starting late, and leaves Wi-Fi up on a deadline
+further steps except setup (spec 02), behind its PIN check (spec 07), or
+update (spec 04), shows no second halt, stops any node that finishes starting late, and leaves Wi-Fi up on a deadline
 halt until the stuck step returns.
 
 The Wi-Fi failures above and the 480 s boot deadline restart at most 3 times in

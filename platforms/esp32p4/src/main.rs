@@ -23,8 +23,8 @@ use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
     Answer, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, Report, Request, Step,
-    Ticket, chain,
+    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, PinOutcome, PinStatus,
+    Report, Request, Step, Ticket, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -315,6 +315,7 @@ fn main() -> Result<Infallible, Error> {
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let (ui, backer) = ui::boundary();
     let boot = Arc::new(Boot::new(backer.reporter()));
+    boot.reporter.pin_status(PinStatus::Unset);
     let deadline = Arc::clone(&boot);
     // Before bring_up's spawn_threads_in_psram, or this stack lands in PSRAM and its NVS writes
     // can panic (spec 00, Evidence).
@@ -1010,6 +1011,7 @@ fn serve(
             max_fee,
             parse_ticket,
             ticket,
+            ..
         } => forward_estimate(
             forward,
             ticket,
@@ -1028,17 +1030,21 @@ fn serve(
                 ticket,
                 invoice: Err(NoInvoice::Unsent(error)),
             }),
-        Request::Join(credentials) => {
+        Request::Join { credentials, .. } => {
             Some(setup::join(namespace, credentials, stored, || boot.zero()))
         }
-        Request::ParseInvoice { raw, ticket } => forward
+        Request::ParseInvoice { raw, ticket, .. } => forward
             .ask(node::NodeAsk::ParseInvoice { raw, ticket })
             .err()
             .map(|error| Answer::Parsed {
                 parsed: Err(NoParse::Unsent(error)),
                 ticket,
             }),
-        Request::Scan => {
+        Request::RemovePin { ticket, .. } => Some(Answer::PinRemoved {
+            outcome: Err(unstored_pin()),
+            ticket,
+        }),
+        Request::Scan { .. } => {
             // ESP-IDF refuses a scan while the station connects (spec 02, Evidence).
             if !wifi.driver().is_sta_connected().unwrap_or(false)
                 && let Err(error) = wifi.disconnect()
@@ -1052,6 +1058,7 @@ fn serve(
             max_fee,
             parse_ticket,
             ticket,
+            ..
         } => forward_send(
             forward,
             send_outbox,
@@ -1069,6 +1076,7 @@ fn serve(
             fee_rate,
             parse_ticket,
             ticket,
+            ..
         } => forward_send(
             forward,
             send_outbox,
@@ -1083,8 +1091,20 @@ fn serve(
                 ticket,
             },
         ),
-        Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
-        Request::Update => start_update(boot, forward, update),
+        Request::SetPin { ticket, .. } => Some(Answer::PinSet {
+            outcome: Err(unstored_pin()),
+            ticket,
+        }),
+        Request::Setup { .. } => Some(setup::ask(namespace, stored, || boot.zero())),
+        Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::Running)),
+            ticket,
+        }),
+        Request::Update { .. } => start_update(boot, forward, update),
+        Request::VerifyPin { ticket, .. } => Some(Answer::PinVerified {
+            outcome: PinOutcome::Refused(unstored_pin()),
+            ticket,
+        }),
     };
     if let Some(answer) = answer {
         answer_or_retain(backer, send_outbox, answer);
@@ -1145,6 +1165,12 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
     }
 }
 
+fn unstored_pin() -> NoPin {
+    NoPin::Write {
+        reason: "this build does not store a PIN".to_owned(),
+    }
+}
+
 /// The halted screen's Wi-Fi button gets the stored credentials, if `held`, Update restarts into
 /// the updater, and every other request gets the halt (specs 02 and 04).
 fn halted_answer(
@@ -1169,17 +1195,25 @@ fn halted_answer(
             ticket: *ticket,
             invoice: Err(NoInvoice::Elsewhere(Elsewhere::Halted)),
         },
-        Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
+        Request::Join { .. } => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
         Request::ParseInvoice { ticket, .. } => Answer::Parsed {
             parsed: Err(NoParse::NotServing),
             ticket: *ticket,
         },
-        Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
+        Request::RemovePin { ticket, .. } => Answer::PinRemoved {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
+        Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::NotServing),
             ticket: *ticket,
         },
-        Request::Setup => held.map_or_else(
+        Request::SetPin { ticket, .. } => Answer::PinSet {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
+        Request::Setup { .. } => held.map_or_else(
             || {
                 Answer::Setup(NoJoin::Store {
                     reason: "the boot halted before it read the stored credentials".to_owned(),
@@ -1187,9 +1221,17 @@ fn halted_answer(
             },
             |(namespace, stored)| setup::ask(namespace, stored, || boot.zero()),
         ),
-        Request::Update => match prepare_update(boot) {
+        Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
+        Request::Update { .. } => match prepare_update(boot) {
             Ok(()) => restart_into_updater(),
             Err(error) => Answer::Update(error),
+        },
+        Request::VerifyPin { ticket, .. } => Answer::PinVerified {
+            outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
         },
     }
 }

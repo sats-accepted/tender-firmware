@@ -18,6 +18,7 @@ use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, centred, figure, text, title};
 use crate::model::Time;
 use crate::onchain::{self, Onchain, OnchainFailReason, ParsedOnchain};
+use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
 use crate::style::{ACCENT, BAD, BODY_FONT, GOOD, MUTED, TEXT, WAIT};
 use crate::target::Target;
@@ -170,6 +171,8 @@ pub enum NoParse {
     Expired,
     #[error("Payment details in this QR disagree")]
     Inconsistent,
+    #[error("Locked: enter the PIN again")]
+    Locked,
     #[error("Not a Lightning invoice")]
     Malformed,
     #[error("No funds ready to send yet")]
@@ -184,6 +187,8 @@ pub enum NoParse {
     OwnInvoice,
     #[error("Could not read this QR")]
     Parser,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
     #[error("This QR requires an unsupported option")]
     RequiredParameter,
     #[error("Node is stopping")]
@@ -254,6 +259,8 @@ pub enum NoSend {
     Failed { reason: Option<SendFailReason> },
     #[error("Could not read wallet state; try again")]
     Kv,
+    #[error("Locked: enter the PIN again")]
+    Locked,
     #[error("Not connected to the Lightning provider; try again")]
     LspOffline,
     #[error("No funds ready to send yet")]
@@ -286,6 +293,8 @@ pub enum NoSend {
     OwnInvoice,
     #[error("Could not check payment state; try again")]
     PaymentRead,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
     #[error("Fee rate is now {estimate_sat_per_vb} sat/vB")]
     RateBelowEstimate { estimate_sat_per_vb: NonZeroU64 },
     #[error("Fee rate is {estimate_sat_per_vb} sat/vB (over {limit_sat_per_vb} sat/vB cap)")]
@@ -348,6 +357,7 @@ impl NoSend {
             | Self::DuplicateInFlight
             | Self::DuplicateRaced
             | Self::Expired
+            | Self::Locked
             | Self::NoChannel
             | Self::NoSpendableCoin
             | Self::NotRunning
@@ -359,6 +369,7 @@ impl NoSend {
             | Self::OtherNetwork
             | Self::OverMaximum { .. }
             | Self::OwnInvoice
+            | Self::PinDamaged
             | Self::RateBelowEstimate { .. }
             | Self::RateOverLimit { .. }
             | Self::Stale
@@ -1084,6 +1095,7 @@ fn open_confirm(
     };
     let request = Request::EstimateFee {
         amount: entered,
+        epoch: PinEpoch::default(),
         max_fee,
         parse_ticket,
         ticket: fee_ticket,
@@ -1153,6 +1165,7 @@ fn tap_confirm_pay(screen: PayScreen, now: Time, next_ticket: Ticket) -> PayTap 
     } else if !expired && ready && guard_elapsed(entered_at, now) {
         let request = Request::Send {
             amount: entered,
+            epoch: PinEpoch::default(),
             max_fee,
             parse_ticket,
             ticket: next_ticket,
@@ -1206,6 +1219,7 @@ fn tap_try_again(screen: PayScreen, now: Time, next_ticket: Ticket) -> PayTap {
     if failure.retryable() && ready && guard_elapsed(entered_at, now) {
         let request = Request::Send {
             amount: entered,
+            epoch: PinEpoch::default(),
             max_fee,
             parse_ticket,
             ticket: next_ticket,
@@ -1378,6 +1392,7 @@ pub(crate) fn draw(pay: &PayScreen, body: Body, frame: &mut Frame) {
 
 #[cfg(test)]
 mod tests {
+    use crate::pin::PinEpoch;
     use proptest::prelude::*;
 
     use super::*;
@@ -1400,6 +1415,7 @@ mod tests {
                 },
             },
             tickets: Ticket::default(),
+            session: Box::default(),
         }
     }
 
@@ -1465,6 +1481,7 @@ mod tests {
         assert_eq!(
             req,
             Some(Request::Send {
+                epoch: PinEpoch::default(),
                 amount: None,
                 max_fee: default_routing_fee(Msat(500_000)),
                 parse_ticket: Ticket(1),
@@ -1564,6 +1581,7 @@ mod tests {
         assert_eq!(
             req,
             Some(Request::Send {
+                epoch: PinEpoch::default(),
                 amount: entered,
                 max_fee,
                 parse_ticket: Ticket(1),
@@ -1614,6 +1632,7 @@ mod tests {
         assert_eq!(
             request,
             Some(Request::EstimateFee {
+                epoch: PinEpoch::default(),
                 amount: Typed::try_from(Sats(300)).ok(),
                 max_fee: default_routing_fee(Msat(300_000)),
                 parse_ticket: Ticket(1),
@@ -1738,6 +1757,7 @@ mod tests {
         assert_eq!(
             fixed.1,
             Some(Request::EstimateFee {
+                epoch: PinEpoch::default(),
                 amount: None,
                 max_fee: default_routing_fee(Msat(500_500)),
                 parse_ticket: Ticket(1),

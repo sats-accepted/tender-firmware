@@ -20,6 +20,7 @@ mod machine;
 mod model;
 mod onchain;
 mod pay;
+mod pin;
 mod receive;
 mod remote;
 mod sample;
@@ -69,6 +70,11 @@ pub use pay::{
     PayScreen, SCAN_TEXT_MAX, ScanText, ScanTextError, SendFailReason, SendFee, SentPayment,
     UnsupportedMethod, default_routing_fee, draw_roi_guide,
 };
+pub use pin::{
+    GatedAction, IDLE_LOCK_TIMEOUT, NoPin, Pin, PinDone, PinEntry, PinEpoch, PinOutcome, PinScreen,
+    PinStatus, PinUnlock, SETUP_UNLOCK_WITHIN, SetStep, SetupGate, UnlockNotice, UnlockStage,
+    Unlocked,
+};
 pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};
 pub use sleep::{PowerTransition, ScreenPower, TouchStep};
@@ -90,6 +96,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
     let body = layout::screen(&model.network.to_string(), Bar::on(model), frame);
     match &model.phase {
         Phase::Halted {
+            restart: Restart::PinUnlock(unlock),
+            ..
+        } => unlock.draw(body, frame),
+        Phase::Halted {
             restart: Restart::Setup(restart @ Joining::Asking { .. }),
             ..
         } => setup::draw_joining(restart, body, frame),
@@ -107,7 +117,9 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         } => update.draw(body, frame),
         Phase::Halted { error, restart } => {
             let why = match restart {
-                Restart::Idle(_) | Restart::Setup(Joining::Asking { .. }) => None,
+                Restart::Idle(_)
+                | Restart::PinUnlock(_)
+                | Restart::Setup(Joining::Asking { .. }) => None,
                 Restart::Setup(Joining::Failed { error }) => {
                     Some(format!("asking for setup: {}", chain(error)))
                 }
@@ -139,6 +151,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             ..
         } => pay::draw(pay, body, frame),
         Phase::Running {
+            screen: Screen::Pin { pin, .. },
+            ..
+        } => pin.draw(body, frame),
+        Phase::Running {
             screen: Screen::Receive { receive, amount },
             ..
         } => receive::draw(receive, *amount, body, frame),
@@ -152,6 +168,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         }
         | Phase::Setup(setup) => setup::draw(setup, body, frame),
         Phase::Seed(seed) => seed::draw(seed, body, frame),
+        Phase::SetupLocked(gate) => gate.draw(body, frame),
         Phase::Running {
             screen: Screen::Settings(_),
             ..

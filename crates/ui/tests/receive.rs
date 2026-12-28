@@ -9,7 +9,8 @@ use embedded_graphics::pixelcolor::RgbColor;
 use emlit_ui::{
     Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, InvoiceText, Invoicing, Kept, Model,
     Msat, Network, NoAddress, NoInvoice, Paid, ParseAddressError, PaymentHash, Pending, Phase,
-    Readings, Receive, Request, Sats, Screen, Synced, Ticket, Time, Typed, WIDTH, draw,
+    PinStatus, Readings, Receive, Report, Request, Sats, Screen, Step, Synced, Ticket, Time, Typed,
+    WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -34,11 +35,24 @@ fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> 
         .collect()
 }
 
+/// A model showing `phase`, on a board with no PIN.
+fn running(network: Network, phase: Phase) -> Model {
+    let mut model = Model::new(network, Report::Starting(Step::Wifi), Time(Duration::ZERO));
+    model.pin_status(PinStatus::Unset, Duration::ZERO);
+    model.phase = phase;
+    model
+}
+
+/// `model` on regtest.
+fn regtest(mut model: Model) -> Model {
+    model.network = Network::Regtest;
+    model
+}
+
 fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
-    Model {
-        network: Network::Mutinynet,
-        tickets: Ticket::default(),
-        phase: Phase::Running {
+    running(
+        Network::Mutinynet,
+        Phase::Running {
             age: Synced::Never,
             readings: Readings {
                 held: None,
@@ -54,7 +68,7 @@ fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
             },
             screen: Screen::Receive { receive, amount },
         },
-    }
+    )
 }
 
 /// The format bits' code for level M.
@@ -234,10 +248,7 @@ fn a_regtest_address_qr_code_scans_back_to_its_uri() -> Result<(), Box<dyn Error
         let mut frame = Frame::new();
         let plain = Address::new(address, Network::Regtest)?;
         draw(
-            &Model {
-                network: Network::Regtest,
-                ..receiving(Receive::Address(plain), None)
-            },
+            &regtest(receiving(Receive::Address(plain), None)),
             &mut frame,
         );
         assert_eq!(
@@ -254,10 +265,10 @@ fn a_regtest_address_qr_code_scans_back_to_its_uri() -> Result<(), Box<dyn Error
             let shown = Address::new(address, Network::Regtest)?;
             let mut frame = Frame::new();
             draw(
-                &Model {
-                    network: Network::Regtest,
-                    ..receiving(Receive::Address(shown), Some(Typed::try_from(Sats(sats))?))
-                },
+                &regtest(receiving(
+                    Receive::Address(shown),
+                    Some(Typed::try_from(Sats(sats))?),
+                )),
                 &mut frame,
             );
             let uri = format!("bitcoin:{}?amount={btc}", address.to_ascii_uppercase());
@@ -294,13 +305,10 @@ fn a_regtest_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
         )?;
         let mut frame = Frame::new();
         draw(
-            &Model {
-                network: Network::Regtest,
-                ..invoicing(Invoicing::Shown {
-                    ticket: Ticket(0),
-                    invoice,
-                })
-            },
+            &regtest(invoicing(Invoicing::Shown {
+                ticket: Ticket(0),
+                invoice,
+            })),
             &mut frame,
         );
         assert_eq!(scanned(&frame), [Ok((version, LEVEL_M, uri))]);
@@ -310,25 +318,26 @@ fn a_regtest_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn the_header_differs_between_mutinynet_and_regtest() {
-    let status = |network| Model {
-        network,
-        tickets: Ticket::default(),
-        phase: Phase::Running {
-            age: Synced::Never,
-            readings: Readings {
-                held: None,
-                peers: 0,
-                pending: Pending {
-                    closing: None,
-                    incoming: None,
-                    sending: None,
+    let status = |network| {
+        running(
+            network,
+            Phase::Running {
+                age: Synced::Never,
+                readings: Readings {
+                    held: None,
+                    peers: 0,
+                    pending: Pending {
+                        closing: None,
+                        incoming: None,
+                        sending: None,
+                    },
+                    spendable: Sats(0),
+                    synced: None,
+                    uncounted: false,
                 },
-                spendable: Sats(0),
-                synced: None,
-                uncounted: false,
+                screen: Screen::Status(Kept::Nothing),
             },
-            screen: Screen::Status(Kept::Nothing),
-        },
+        )
     };
     let mut mutinynet_frame = Frame::new();
     let mut regtest_frame = Frame::new();

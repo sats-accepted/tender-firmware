@@ -19,6 +19,7 @@ use crate::frame::{Frame, WIDTH};
 use crate::keyboard::{self, Key, Typing};
 use crate::layout::{Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
+use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
 use crate::style::{ACCENT, BAD, BODY_FONT, FAINT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
@@ -252,6 +253,12 @@ impl Setup {
         }
     }
 
+    /// Whether a join or a scan is out.
+    pub(crate) const fn in_flight(&self) -> bool {
+        matches!(self.view, View::Joining(Joining::Asking { .. }))
+            || matches!(self.networks, Networks::Asking { .. })
+    }
+
     /// Whether Back leaves setup from here; only for setup a person opened, as only it shows Back.
     pub(crate) fn leaves(&self) -> bool {
         self.view == View::Networks
@@ -306,7 +313,10 @@ impl Setup {
                             since: now,
                             spinner: Spinner::at(now),
                         };
-                        let request = Some(Request::Join(credentials));
+                        let request = Some(Request::Join {
+                            credentials,
+                            epoch: PinEpoch::default(),
+                        });
                         (networks, View::Joining(joining), request)
                     }
                     Err(_) => (networks, View::Password(entry), None),
@@ -374,8 +384,12 @@ impl Setup {
             | Answer::Invoice { .. }
             | Answer::Invoiced { .. }
             | Answer::Parsed { .. }
+            | Answer::PinRemoved { .. }
+            | Answer::PinSet { .. }
+            | Answer::PinVerified { .. }
             | Answer::Sent { .. }
             | Answer::Setup(_)
+            | Answer::SetupUnlocked { .. }
             | Answer::Update(_) => self,
         }
     }
@@ -455,7 +469,9 @@ impl Networks {
                     since: now,
                     spinner: Spinner::at(now),
                 },
-                Some(Request::Scan),
+                Some(Request::Scan {
+                    epoch: PinEpoch::default(),
+                }),
             ),
             (_, networks) => (networks, None),
         }
@@ -700,6 +716,7 @@ fn bars(rssi: i8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pin::PinEpoch;
     use emlit_wifi::Auth;
 
     fn point(ssid: &str, rssi: i8) -> Option<AccessPoint> {
@@ -787,7 +804,12 @@ mod tests {
     #[test]
     fn scan_asks_and_waits_without_buttons() {
         let (asking, request) = found(1).tapped(Button::Scan.into(), START);
-        assert_eq!(request, Some(Request::Scan));
+        assert_eq!(
+            request,
+            Some(Request::Scan {
+                epoch: PinEpoch::default()
+            })
+        );
         assert_eq!(asking.bar(Opened::Boot), Bar::Empty);
         let (again, request) = asking.clone().tapped(Button::Scan.into(), START);
         assert_eq!((again, request), (asking, None));
@@ -874,7 +896,7 @@ mod tests {
         let (joining, request) =
             typed(password(), "correct horse").tapped(Button::Join.into(), START);
         let credentials = match request {
-            Some(Request::Join(credentials)) => Some(credentials),
+            Some(Request::Join { credentials, .. }) => Some(credentials),
             _ => None,
         };
         assert_eq!(

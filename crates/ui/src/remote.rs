@@ -4,9 +4,10 @@ use embedded_graphics::prelude::Point;
 
 use crate::button::Button;
 use crate::keyboard::Key;
-use crate::model::{Model, Network, Phase, Screen};
+use crate::model::{Model, Network, Phase, Restart, Screen};
 use crate::onchain::Onchain;
 use crate::pay::PayScreen;
+use crate::pin::{GatedAction, PinDone, PinScreen, SetStep};
 use crate::setup::{Networks, Setup, View};
 use crate::target::Target;
 
@@ -21,9 +22,18 @@ impl Model {
     #[must_use]
     pub const fn capture(&self) -> Permission {
         match &self.phase {
-            Phase::Halted { .. } => Permission::Open,
+            Phase::Halted {
+                restart: Restart::Idle(_) | Restart::Setup(_) | Restart::Update { .. },
+                ..
+            } => Permission::Open,
+            Phase::Halted {
+                restart: Restart::PinUnlock(_),
+                ..
+            } => on_network(self.network),
             Phase::Running { screen, .. } => capture_running(self.network, screen),
-            Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => Permission::Withheld,
+            Phase::Seed(_) | Phase::Setup(_) | Phase::SetupLocked(_) | Phase::Starting { .. } => {
+                Permission::Withheld
+            }
         }
     }
 
@@ -43,6 +53,7 @@ impl Model {
             | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::Setup(_)
+            | Phase::SetupLocked(_)
             | Phase::Starting { .. } => Permission::Withheld,
         }
     }
@@ -56,9 +67,11 @@ impl Model {
                     .map_or(Permission::Open, |target| on(self.network, screen, target)),
                 Permission::Withheld => Permission::Withheld,
             },
-            Phase::Halted { .. } | Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => {
-                Permission::Withheld
-            }
+            Phase::Halted { .. }
+            | Phase::Seed(_)
+            | Phase::Setup(_)
+            | Phase::SetupLocked(_)
+            | Phase::Starting { .. } => Permission::Withheld,
         }
     }
 }
@@ -150,6 +163,7 @@ const fn capture_running(network: Network, screen: &Screen) -> Permission {
             }
             | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
+        Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
         Screen::Setup { setup, kept: _ } => wifi(setup),
     }
 }
@@ -232,8 +246,45 @@ const fn act_running(network: Network, screen: &Screen) -> Permission {
             }
             | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
+        Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
         Screen::Setup { setup, kept: _ } => wifi(setup),
         Screen::Update { update: _, kept: _ } => Permission::Withheld,
+    }
+}
+
+/// The PIN screens, which only a test network's may be seen or tapped.
+const fn pin_screen(network: Network, pin: &PinScreen) -> Permission {
+    match pin {
+        PinScreen::Done {
+            kind: PinDone::Failed(_) | PinDone::OutcomeUnknown | PinDone::Removed | PinDone::Set,
+        }
+        | PinScreen::Manage
+        | PinScreen::RemoveConfirm {
+            entered_at: _,
+            ready: _,
+        }
+        | PinScreen::Removing {
+            since: _,
+            spinner: _,
+            ticket: _,
+        }
+        | PinScreen::Set {
+            entry: _,
+            mismatched: _,
+            step:
+                SetStep::Confirm { first: _ }
+                | SetStep::EnterNew
+                | SetStep::Saving {
+                    since: _,
+                    spinner: _,
+                    ticket: _,
+                },
+        }
+        | PinScreen::Unlock {
+            action:
+                GatedAction::ManagePin | GatedAction::Send | GatedAction::Update | GatedAction::Wifi,
+            unlock: _,
+        } => on_network(network),
     }
 }
 
@@ -253,8 +304,24 @@ const fn wifi(Setup { networks, view }: &Setup) -> Permission {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per permission, every button listed"
+)]
 const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
     match (screen, target) {
+        // The sixth digit here restarts into the updater, which a script may not do (spec 05).
+        (Screen::Pin { pin, .. }, Target::Key(_))
+            if matches!(
+                &**pin,
+                PinScreen::Unlock {
+                    action: GatedAction::Update,
+                    ..
+                }
+            ) =>
+        {
+            Permission::Withheld
+        }
         (
             Screen::Activity { .. },
             Target::ActivityRow(_)
@@ -276,7 +343,18 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
             )
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
-        | (Screen::Settings(_), Target::Button(Button::Activity))
+        | (
+            Screen::Pin { .. },
+            Target::Button(
+                Button::Back
+                | Button::Cancel
+                | Button::ChangePin
+                | Button::Remove
+                | Button::RemovePin,
+            )
+            | Target::Key(Key::Backspace | Key::Char(_)),
+        )
+        | (Screen::Settings(_), Target::Button(Button::Activity | Button::Pin))
         | (Screen::Status(_), Target::Button(Button::Send)) => on_network(network),
         (Screen::Settings(_), Target::Button(Button::Wifi))
         | (Screen::Status(_), Target::Button(Button::Settings))
@@ -300,6 +378,7 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
             | Target::Button(
                 Button::Activity
                 | Button::Cancel
+                | Button::ChangePin
                 | Button::Create
                 | Button::Import
                 | Button::Install
@@ -308,7 +387,10 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
                 | Button::Next
                 | Button::Pay
                 | Button::PayRate(_)
+                | Button::Pin
                 | Button::Prev
+                | Button::Remove
+                | Button::RemovePin
                 | Button::Restore
                 | Button::ScanAgain
                 | Button::Send
@@ -335,6 +417,7 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
 
 #[cfg(test)]
 mod tests {
+    use core::time::Duration;
     use std::collections::BTreeSet;
 
     use emlit_seed::words::Letter;
@@ -343,7 +426,9 @@ mod tests {
     use super::*;
     use crate::boundary::Request;
     use crate::frame::{HEIGHT, WIDTH};
+    use crate::model::Kept;
     use crate::model::Time;
+    use crate::pin::{PinSession, PinStatus, SetupGate, prompt};
     use crate::sample::samples;
 
     fn points() -> impl Iterator<Item = Point> {
@@ -413,7 +498,7 @@ mod tests {
             ("receive-failed", Open, "Back blank"),
             ("receive-asking", Open, "Back blank"),
             ("receive-unanswered", Open, "Back blank"),
-            ("settings", Open, "Activity Back Wifi blank"),
+            ("settings", Open, "Activity Back Pin Wifi blank"),
             ("activity-asking", Open, "Back blank"),
             ("activity-list", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
             ("activity-list-utc", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
@@ -483,6 +568,11 @@ mod tests {
             ("status-halted-restarting", Open, ""),
             ("status-halted-updating", Open, ""),
             ("status-halted-not-updated", Open, ""),
+            ("pin-enter", Open, "Back blank key"),
+            ("pin-locked", Open, "Back blank"),
+            ("pin-manage", Open, "Back ChangePin RemovePin blank"),
+            ("pin-set", Open, "Back blank key"),
+            ("pin-remove-confirm", Open, "Cancel Remove blank"),
             ("seed-start", Withheld, ""),
             ("seed-create-count", Withheld, ""),
             ("seed-creating", Withheld, ""),
@@ -540,13 +630,17 @@ mod tests {
             Request::EstimateFee { .. } => "estimate",
             Request::Import(_) => "import",
             Request::Invoice { .. } => "invoice",
-            Request::Join(_) => "join",
+            Request::Join { .. } => "join",
             Request::ParseInvoice { .. } => "parse",
-            Request::Scan => "scan",
+            Request::RemovePin { .. } => "remove-pin",
+            Request::Scan { .. } => "scan",
             Request::Send { .. } => "send",
             Request::SendOnchain { .. } => "send-onchain",
-            Request::Setup => "setup",
-            Request::Update => "update",
+            Request::SetPin { .. } => "set-pin",
+            Request::Setup { .. } => "setup",
+            Request::UnlockSetup { .. } => "unlock-setup",
+            Request::Update { .. } => "update",
+            Request::VerifyPin { .. } => "verify-pin",
         }
     }
 
@@ -689,5 +783,81 @@ mod tests {
         let update = Target::Button(Button::Update);
         assert_eq!(on(Network::Mutinynet, &screen, update), Withheld);
         assert_eq!(act_running(Network::Mutinynet, &screen), Withheld);
+    }
+
+    fn running(network: Network, screen: Screen) -> Model {
+        let mut model = sample("status-running");
+        model.network = network;
+        let Phase::Running { screen: shown, .. } = &mut model.phase else {
+            panic!("{model:?}");
+        };
+        *shown = screen;
+        model
+    }
+
+    fn sample(name: &str) -> Model {
+        samples()
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .map(|sample| sample.model)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_script_may_leave_the_update_prompt_and_not_type_into_it() {
+        let session = PinSession::default();
+        let screen = prompt(GatedAction::Update, Kept::Nothing, &session);
+        let model = running(Network::Regtest, screen);
+        let acts: BTreeSet<_> = points()
+            .filter_map(|point| {
+                let target = Target::at(&model, point)?;
+                Some((format!("{target:?}"), model.act(point) == Open))
+            })
+            .collect();
+        let typed = |key: Key| (format!("{:?}", Target::Key(key)), false);
+        assert!(acts.contains(&typed(Key::Char('1'))), "{acts:?}");
+        assert!(
+            acts.contains(&("Button(Back)".to_owned(), true)),
+            "{acts:?}"
+        );
+        assert!(
+            acts.iter()
+                .all(|(target, open)| *open == (target == "Button(Back)")),
+            "{acts:?}"
+        );
+        let Phase::Running { screen, .. } = &model.phase else {
+            panic!("{model:?}");
+        };
+        for key in [Key::Char('1'), Key::Backspace] {
+            assert_eq!(on(Network::Regtest, screen, Target::Key(key)), Withheld);
+        }
+    }
+
+    #[test]
+    fn a_script_neither_sees_nor_taps_the_boot_setup_prompt() {
+        let mut model = sample("status-running");
+        model.phase = Phase::SetupLocked(Box::new(SetupGate::new(&PinSession::default())));
+        assert_eq!(model.capture(), Withheld);
+        assert!(points().all(|point| model.act(point) == Withheld));
+    }
+
+    #[test]
+    fn a_script_may_not_tap_the_halted_prompt() {
+        let mut model = sample("status-halted");
+        model.pin_status(
+            PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+            Duration::ZERO,
+        );
+        let (model, _) = model.tapped(Button::Wifi, crate::sample::NOW);
+        assert!(matches!(
+            model.phase,
+            Phase::Halted {
+                restart: Restart::PinUnlock(_),
+                ..
+            }
+        ));
+        assert!(points().all(|point| model.act(point) == Withheld));
     }
 }

@@ -1,0 +1,1366 @@
+//! Spec 07: the screen side of the owner PIN, its prompts and screens, and the lock that ends
+//! an unlock.
+
+use core::time::Duration;
+
+use embedded_graphics::Drawable;
+use embedded_graphics::prelude::{Point, Primitive};
+use embedded_graphics::primitives::{Circle, PrimitiveStyle};
+use emlit_pin::PIN_LEN;
+pub use emlit_pin::{Pin, PinEntry, PinEpoch, PinStatus};
+use emlit_wifi::Scan;
+
+use crate::amount_entry;
+use crate::boundary::{Answer, Elsewhere, Filled, NoScan, Request, Ticket, Unsent};
+use crate::button::{Bar, Button, Shown};
+use crate::causes::chain;
+use crate::frame::{Frame, WIDTH};
+use crate::keyboard::Key;
+use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, centred, text, title};
+use crate::model::{ANSWER_WITHIN, Kept, Screen, Time, waiting, within};
+use crate::pay::{PayScreen, guard_elapsed};
+use crate::settings::{self, Updating};
+use crate::setup::{Setup, live_if};
+use crate::spinner::Spinner;
+use crate::status::SPINNER;
+use crate::style::{ACCENT, BAD, BODY_FONT, MUTED, TEXT, WAIT};
+use crate::target::Target;
+use crate::text::{columns, wrap};
+
+/// How long without activity locks the screen again (spec 07, Unlocking and locking).
+pub const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long boot setup waits for its scan and credentials: past the 20 s a scan can take (spec
+/// 02, Boundaries).
+pub const SETUP_UNLOCK_WITHIN: Duration = Duration::from_secs(30);
+
+/// Why the board did not do what was asked of the PIN.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoPin {
+    #[error("PIN storage unreadable")]
+    Damaged,
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    /// The firmware's reading of the RNG's entropy source, as its text.
+    #[error("refusing to draw a salt: {reason}")]
+    Entropy { reason: String },
+    #[error("locked: enter the PIN again")]
+    Locked,
+    #[error("asking the board about the PIN")]
+    Unsent(#[source] Unsent),
+    /// The firmware's reason, as its text.
+    #[error("storing the PIN: {reason}")]
+    Write { reason: String },
+}
+
+/// How a check of a PIN came out.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PinOutcome {
+    /// Nothing was compared: a lockout still runs.
+    Locked {
+        retry_after: Duration,
+    },
+    Refused(NoPin),
+    Verified,
+    /// The next attempt waits `retry_after`, which may be zero.
+    Wrong {
+        retry_after: Duration,
+    },
+}
+
+/// What boot setup opens on once unlocked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unlocked {
+    pub filled: Option<Filled>,
+    pub scan: Result<Scan, NoScan>,
+}
+
+/// The idle time that locks the screen, apart from the screen's own sleep.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PinIdleTimer {
+    paused: bool,
+    since: Duration,
+}
+
+impl PinIdleTimer {
+    /// Whether it ran out at `at`. It stands still while a request is `in_flight`, and starts
+    /// over once none is.
+    fn expired(&mut self, in_flight: bool, at: Duration) -> bool {
+        if self.paused && !in_flight {
+            self.since = at;
+        }
+        self.paused = in_flight;
+        !in_flight && at.saturating_sub(self.since) >= IDLE_LOCK_TIMEOUT
+    }
+}
+
+/// What the UI holds of the PIN, whatever phase it is in. Its times are monotonic, since any
+/// fixed start.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct PinSession {
+    pub(crate) epoch: PinEpoch,
+    idle: PinIdleTimer,
+    /// The end of the lockout under way, converted from the gate's wait once, on receipt.
+    locked_until: Option<Duration>,
+    /// The monotonic time last heard.
+    at: Duration,
+    pub(crate) status: PinStatus,
+    pub(crate) unlocked: bool,
+}
+
+impl PinSession {
+    /// The session of a board with no PIN set.
+    pub(crate) fn unset() -> Self {
+        Self {
+            status: PinStatus::Unset,
+            ..Self::default()
+        }
+    }
+
+    /// Whether a lock means anything: only a board known to have no PIN lets everything through.
+    pub(crate) fn guards(&self) -> bool {
+        self.status != PinStatus::Unset
+    }
+
+    /// Whether a gated action needs the PIN screen first.
+    pub(crate) fn gated(&self) -> bool {
+        match self.status {
+            PinStatus::Damaged => true,
+            PinStatus::Set { .. } | PinStatus::Unknown => !self.unlocked,
+            PinStatus::Unset => false,
+        }
+    }
+
+    /// Ends any unlock; what was asked under it is refused from now on.
+    pub(crate) fn relock(&mut self) {
+        if self.guards() || self.unlocked {
+            self.epoch = PinEpoch(self.epoch.0.saturating_add(1));
+            self.unlocked = false;
+        }
+    }
+
+    pub(crate) fn active(&mut self, at: Duration) {
+        self.at = at;
+        self.idle.since = at;
+    }
+
+    /// Whether the idle time ran out at `at`, which starts it over.
+    pub(crate) fn idled(&mut self, in_flight: bool, at: Duration) -> bool {
+        self.at = at;
+        let expired = self.idle.expired(in_flight, at);
+        if expired {
+            self.idle.since = at;
+        }
+        expired
+    }
+
+    /// The gate's status, heard at `at`.
+    pub(crate) fn heard(&mut self, status: PinStatus, at: Duration) {
+        self.at = at;
+        self.status = status;
+        if matches!(status, PinStatus::Damaged | PinStatus::Unset) {
+            self.unlocked = false;
+        }
+        let locked_for = match status {
+            PinStatus::Damaged | PinStatus::Unknown | PinStatus::Unset => Duration::ZERO,
+            PinStatus::Set { locked_for } => locked_for,
+        };
+        self.wait(locked_for);
+    }
+
+    fn wait(&mut self, locked_for: Duration) {
+        self.locked_until = (!locked_for.is_zero()).then(|| self.at.saturating_add(locked_for));
+    }
+
+    /// The end of the lockout still running, and the whole seconds to it, rounded up.
+    fn lockout(&self) -> Option<(Duration, u64)> {
+        let until = self.locked_until.filter(|&until| until > self.at)?;
+        let left = until.saturating_sub(self.at);
+        let secs = left.as_nanos().div_ceil(1_000_000_000);
+        Some((until, u64::try_from(secs).unwrap_or(u64::MAX)))
+    }
+}
+
+/// A PIN prompt: the digits typed and where it stands.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinUnlock {
+    entry: PinEntry,
+    pub stage: UnlockStage,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnlockStage {
+    /// Waiting since `since` for the check that carried `ticket`.
+    Checking {
+        since: Time,
+        spinner: Spinner,
+        ticket: Ticket,
+    },
+    /// The stored PIN cannot be read, so nothing gated opens.
+    Damaged,
+    Entering {
+        notice: Option<UnlockNotice>,
+    },
+    /// No attempt until the monotonic time `until`, `shown_secs` away as drawn.
+    Locked {
+        shown_secs: u64,
+        until: Duration,
+    },
+}
+
+/// What the last attempt came to.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnlockNotice {
+    Failed(NoPin),
+    TimedOut,
+    Wrong,
+}
+
+impl PinUnlock {
+    pub(crate) fn new(session: &PinSession) -> Self {
+        let stage = UnlockStage::Entering { notice: None };
+        Self {
+            entry: PinEntry::new(),
+            stage,
+        }
+        .followed(session)
+    }
+
+    fn noticed(session: &PinSession, notice: UnlockNotice) -> Self {
+        let stage = UnlockStage::Entering {
+            notice: Some(notice),
+        };
+        Self {
+            entry: PinEntry::new(),
+            stage,
+        }
+        .followed(session)
+    }
+
+    /// The prompt as the session has it: damaged, waiting out a lockout, or open again.
+    pub(crate) fn followed(mut self, session: &PinSession) -> Self {
+        self.stage = match (self.stage, session.status) {
+            (_, PinStatus::Damaged) => UnlockStage::Damaged,
+            (stage @ UnlockStage::Checking { .. }, _) => stage,
+            (stage, _) => match (session.lockout(), stage) {
+                (Some((until, shown_secs)), _) => {
+                    self.entry.clear();
+                    UnlockStage::Locked { shown_secs, until }
+                }
+                (None, stage @ UnlockStage::Entering { .. }) => stage,
+                (None, _) => UnlockStage::Entering { notice: None },
+            },
+        };
+        self
+    }
+
+    pub(crate) const fn checking(&self) -> bool {
+        matches!(self.stage, UnlockStage::Checking { .. })
+    }
+
+    /// The prompt after a tap on `key`, the sixth digit asking with `ticket`.
+    pub(crate) fn pressed(
+        &mut self,
+        key: Key,
+        session: &PinSession,
+        now: Time,
+        ticket: Ticket,
+    ) -> Option<Request> {
+        if !matches!(self.stage, UnlockStage::Entering { .. }) {
+            return None;
+        }
+        let pin = typed(&mut self.entry, key);
+        self.stage = UnlockStage::Entering { notice: None };
+        pin.map(|pin| {
+            self.stage = UnlockStage::Checking {
+                since: now,
+                spinner: Spinner::at(now),
+                ticket,
+            };
+            Request::VerifyPin {
+                epoch: session.epoch,
+                pin,
+                ticket,
+            }
+        })
+    }
+
+    /// Takes the answer to the check under way; true once it unlocked.
+    pub(crate) fn answered(
+        &mut self,
+        outcome: PinOutcome,
+        answered: Ticket,
+        now: Time,
+        session: &mut PinSession,
+    ) -> bool {
+        let UnlockStage::Checking { since, ticket, .. } = self.stage else {
+            return false;
+        };
+        if ticket != answered || !waiting(since, now) {
+            return false;
+        }
+        *self = match outcome {
+            PinOutcome::Locked { retry_after } => {
+                session.relock();
+                session.wait(retry_after);
+                Self::new(session)
+            }
+            PinOutcome::Refused(NoPin::Damaged) => {
+                session.heard(PinStatus::Damaged, session.at);
+                Self::new(session)
+            }
+            PinOutcome::Refused(error) => Self::noticed(session, UnlockNotice::Failed(error)),
+            PinOutcome::Verified => {
+                session.unlocked = true;
+                session.wait(Duration::ZERO);
+                return true;
+            }
+            PinOutcome::Wrong { retry_after } => {
+                session.relock();
+                session.wait(retry_after);
+                Self::noticed(session, UnlockNotice::Wrong)
+            }
+        };
+        false
+    }
+
+    /// The prompt at `now`: a check on its spinner's step, or given up on, which locks.
+    pub(crate) fn ticked(&mut self, now: Time, session: &mut PinSession) {
+        let UnlockStage::Checking { since, ticket, .. } = self.stage else {
+            return;
+        };
+        if waiting(since, now) {
+            self.stage = UnlockStage::Checking {
+                since,
+                spinner: Spinner::at(now),
+                ticket,
+            };
+        } else {
+            session.relock();
+            *self = Self::noticed(session, UnlockNotice::TimedOut);
+        }
+    }
+
+    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+        matches!(self.stage, UnlockStage::Entering { .. })
+            .then(|| key_at(&self.entry, point))
+            .flatten()
+    }
+
+    pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
+        match &self.stage {
+            UnlockStage::Checking { spinner, .. } => {
+                title("Checking", WAIT, frame);
+                dots(PIN_LEN, frame);
+                spinner.draw(SPINNER, frame);
+            }
+            UnlockStage::Damaged => {
+                title("PIN", TEXT, frame);
+                body.paragraph("PIN storage unreadable", BAD, SUBTITLE, frame);
+            }
+            UnlockStage::Entering { notice } => {
+                title("Enter PIN", TEXT, frame);
+                let notice = notice.as_ref().map(|notice| match notice {
+                    UnlockNotice::Failed(error) => chain(error),
+                    UnlockNotice::TimedOut => "Timed out; try again".to_owned(),
+                    UnlockNotice::Wrong => "Wrong PIN".to_owned(),
+                });
+                entry(&self.entry, notice.as_deref(), frame);
+            }
+            UnlockStage::Locked { shown_secs, .. } => {
+                title("Enter PIN", TEXT, frame);
+                let wait = match (shown_secs / 60, shown_secs % 60) {
+                    (0, seconds) => format!("Try again in {seconds}s"),
+                    (minutes, seconds) => format!("Try again in {minutes}:{seconds:02}"),
+                };
+                dots(0, frame);
+                centred(&wait, BODY_FONT, BAD, NOTICE, frame);
+                amount_entry::draw_keys(|_| false, frame);
+            }
+        }
+    }
+}
+
+/// Boot setup behind the PIN (spec 07, Unlocking and locking).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SetupGate {
+    Unlock(PinUnlock),
+    /// Waiting since `since` for the scan and credentials asked with `ticket`.
+    Unlocking {
+        since: Time,
+        spinner: Spinner,
+        ticket: Ticket,
+    },
+}
+
+impl SetupGate {
+    pub(crate) fn new(session: &PinSession) -> Self {
+        Self::Unlock(PinUnlock::new(session))
+    }
+
+    pub(crate) const fn waiting(&self) -> bool {
+        match self {
+            Self::Unlock(unlock) => unlock.checking(),
+            Self::Unlocking { .. } => true,
+        }
+    }
+
+    pub(crate) fn followed(self, session: &PinSession) -> Self {
+        match self {
+            Self::Unlock(unlock) => Self::Unlock(unlock.followed(session)),
+            unlocking @ Self::Unlocking { .. } => unlocking,
+        }
+    }
+
+    pub(crate) fn pressed(
+        &mut self,
+        key: Key,
+        session: &PinSession,
+        now: Time,
+        ticket: Ticket,
+    ) -> Option<Request> {
+        match self {
+            Self::Unlock(unlock) => unlock.pressed(key, session, now, ticket),
+            Self::Unlocking { .. } => None,
+        }
+    }
+
+    /// Takes the answer to the check; once it unlocked, asks for what setup opens on with
+    /// `next`.
+    pub(crate) fn verified(
+        &mut self,
+        outcome: PinOutcome,
+        answered: Ticket,
+        now: Time,
+        session: &mut PinSession,
+        next: Ticket,
+    ) -> Option<Request> {
+        let Self::Unlock(unlock) = self else {
+            return None;
+        };
+        unlock.answered(outcome, answered, now, session).then(|| {
+            *self = Self::Unlocking {
+                since: now,
+                spinner: Spinner::at(now),
+                ticket: next,
+            };
+            Request::UnlockSetup {
+                epoch: session.epoch,
+                ticket: next,
+            }
+        })
+    }
+
+    /// What setup opens on, if `answer` is the one waited for at `now`; a refusal reopens the
+    /// prompt.
+    pub(crate) fn unlocked(
+        &mut self,
+        outcome: Result<Box<Unlocked>, NoPin>,
+        answered: Ticket,
+        now: Time,
+        session: &mut PinSession,
+    ) -> Option<Box<Unlocked>> {
+        let Self::Unlocking { since, ticket, .. } = *self else {
+            return None;
+        };
+        if ticket != answered || !within(SETUP_UNLOCK_WITHIN, since, now) {
+            return None;
+        }
+        match outcome {
+            Err(error) => {
+                session.relock();
+                *self = Self::Unlock(PinUnlock::noticed(session, UnlockNotice::Failed(error)));
+                None
+            }
+            Ok(unlocked) => Some(unlocked),
+        }
+    }
+
+    pub(crate) fn ticked(&mut self, now: Time, session: &mut PinSession) {
+        match self {
+            Self::Unlock(unlock) => unlock.ticked(now, session),
+            Self::Unlocking { since, spinner, .. } => {
+                if within(SETUP_UNLOCK_WITHIN, *since, now) {
+                    *spinner = Spinner::at(now);
+                } else {
+                    session.relock();
+                    *self = Self::Unlock(PinUnlock::noticed(session, UnlockNotice::TimedOut));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+        match self {
+            Self::Unlock(unlock) => unlock.at(point),
+            Self::Unlocking { .. } => None,
+        }
+    }
+
+    pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
+        match self {
+            Self::Unlock(unlock) => unlock.draw(body, frame),
+            Self::Unlocking { spinner, .. } => {
+                title("Unlocking", WAIT, frame);
+                text("scanning", BODY_FONT, MUTED, SUBTITLE, frame);
+                spinner.draw(SPINNER, frame);
+            }
+        }
+    }
+}
+
+/// What the PIN was asked for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatedAction {
+    ManagePin,
+    Send,
+    Update,
+    Wifi,
+}
+
+impl GatedAction {
+    /// The screen the unlock was asked for.
+    fn opened(self, kept: Kept, now: Time) -> (Screen, Option<Request>) {
+        match self {
+            Self::ManagePin => (screen(PinScreen::Manage, kept), None),
+            Self::Send => {
+                let pay = PayScreen::Camera { started: now };
+                (Screen::Pay { pay, kept }, None)
+            }
+            Self::Update => (
+                Screen::Update {
+                    update: Updating::asked(now),
+                    kept,
+                },
+                Some(Request::Update {
+                    epoch: PinEpoch::default(),
+                }),
+            ),
+            Self::Wifi => (
+                Screen::Setup {
+                    setup: Setup::by_hand(now),
+                    kept,
+                },
+                Some(Request::Scan {
+                    epoch: PinEpoch::default(),
+                }),
+            ),
+        }
+    }
+
+    /// The screen it was asked from.
+    fn left(self, kept: Kept) -> Screen {
+        match self {
+            Self::ManagePin | Self::Update | Self::Wifi => Screen::Settings(kept),
+            Self::Send => Screen::Status(kept),
+        }
+    }
+}
+
+/// The running node's PIN screens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PinScreen {
+    Done {
+        kind: PinDone,
+    },
+    Manage,
+    /// Remove is muted until the confirm guard passes.
+    RemoveConfirm {
+        entered_at: Time,
+        ready: bool,
+    },
+    Removing {
+        since: Time,
+        spinner: Spinner,
+        ticket: Ticket,
+    },
+    /// A new PIN, typed twice.
+    Set {
+        entry: PinEntry,
+        /// The two typed last differed.
+        mismatched: bool,
+        step: SetStep,
+    },
+    Unlock {
+        action: GatedAction,
+        unlock: PinUnlock,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SetStep {
+    Confirm {
+        first: Pin,
+    },
+    EnterNew,
+    Saving {
+        since: Time,
+        spinner: Spinner,
+        ticket: Ticket,
+    },
+}
+
+/// How a change of the PIN ended.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PinDone {
+    Failed(NoPin),
+    /// No answer within [`ANSWER_WITHIN`].
+    OutcomeUnknown,
+    Removed,
+    Set,
+}
+
+pub(crate) fn screen(pin: PinScreen, kept: Kept) -> Screen {
+    Screen::Pin {
+        pin: Box::new(pin),
+        kept,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn prompt(action: GatedAction, kept: Kept, session: &PinSession) -> Screen {
+    let unlock = PinUnlock::new(session);
+    screen(PinScreen::Unlock { action, unlock }, kept)
+}
+
+/// Menu, then PIN: a new PIN where there is none, else a fresh prompt.
+#[inline(never)]
+pub(crate) fn manage(kept: Kept, session: &mut PinSession) -> Screen {
+    if session.guards() {
+        session.relock();
+        prompt(GatedAction::ManagePin, kept, session)
+    } else {
+        screen(enter_new(false), kept)
+    }
+}
+
+fn enter_new(mismatched: bool) -> PinScreen {
+    PinScreen::Set {
+        entry: PinEntry::new(),
+        mismatched,
+        step: SetStep::EnterNew,
+    }
+}
+
+/// The running screen after a tap on a PIN screen.
+// Out of line so it stays off the UI loop's frame (`just frames`).
+#[inline(never)]
+pub(crate) fn tapped(
+    mut pin: Box<PinScreen>,
+    kept: Kept,
+    target: Target,
+    now: Time,
+    ticket: Ticket,
+    session: &mut PinSession,
+) -> (Screen, Option<Request>) {
+    let mut request = None;
+    let next = match (target, core::mem::replace(&mut *pin, PinScreen::Manage)) {
+        (Target::Button(Button::Back), PinScreen::Done { .. } | PinScreen::Manage) => {
+            return (Screen::Settings(kept), None);
+        }
+        (
+            Target::Button(Button::Back),
+            PinScreen::Set {
+                step: SetStep::Confirm { .. } | SetStep::EnterNew,
+                ..
+            },
+        ) => {
+            session.relock();
+            return (Screen::Settings(kept), None);
+        }
+        (Target::Button(Button::Back), PinScreen::Unlock { action, .. }) => {
+            session.relock();
+            return (action.left(kept), None);
+        }
+        (Target::Button(Button::Cancel), PinScreen::RemoveConfirm { .. }) => PinScreen::Manage,
+        (Target::Button(Button::ChangePin), PinScreen::Manage) => enter_new(false),
+        (Target::Button(Button::Remove), PinScreen::RemoveConfirm { entered_at, ready }) => {
+            if ready && guard_elapsed(entered_at, now) {
+                request = Some(Request::RemovePin {
+                    epoch: session.epoch,
+                    ticket,
+                });
+                PinScreen::Removing {
+                    since: now,
+                    spinner: Spinner::at(now),
+                    ticket,
+                }
+            } else {
+                PinScreen::RemoveConfirm { entered_at, ready }
+            }
+        }
+        (Target::Button(Button::RemovePin), PinScreen::Manage) => PinScreen::RemoveConfirm {
+            entered_at: now,
+            ready: false,
+        },
+        (
+            Target::Key(key),
+            PinScreen::Set {
+                mut entry,
+                mismatched,
+                step: step @ (SetStep::Confirm { .. } | SetStep::EnterNew),
+            },
+        ) => match (typed(&mut entry, key), step) {
+            (Some(second), SetStep::Confirm { first }) if first == second => {
+                request = Some(Request::SetPin {
+                    epoch: session.epoch,
+                    pin: second,
+                    ticket,
+                });
+                PinScreen::Set {
+                    entry,
+                    mismatched: false,
+                    step: SetStep::Saving {
+                        since: now,
+                        spinner: Spinner::at(now),
+                        ticket,
+                    },
+                }
+            }
+            (Some(_), SetStep::Confirm { .. }) => enter_new(true),
+            (Some(first), SetStep::EnterNew) => PinScreen::Set {
+                entry,
+                mismatched: false,
+                step: SetStep::Confirm { first },
+            },
+            (_, step) => PinScreen::Set {
+                mismatched: mismatched && entry.is_empty(),
+                entry,
+                step,
+            },
+        },
+        (Target::Key(key), PinScreen::Unlock { action, mut unlock }) => {
+            request = unlock.pressed(key, session, now, ticket);
+            PinScreen::Unlock { action, unlock }
+        }
+        (_, unchanged) => unchanged,
+    };
+    *pin = next;
+    (Screen::Pin { pin, kept }, request)
+}
+
+/// The running screen once a PIN screen is answered at `now`.
+#[inline(never)]
+pub(crate) fn answered(
+    mut pin: Box<PinScreen>,
+    kept: Kept,
+    answer: Answer,
+    now: Time,
+    session: &mut PinSession,
+) -> (Screen, Option<Request>) {
+    let done = |kind| PinScreen::Done { kind };
+    let next = match (answer, core::mem::replace(&mut *pin, PinScreen::Manage)) {
+        (
+            Answer::PinRemoved {
+                outcome,
+                ticket: answered,
+            },
+            PinScreen::Removing { since, ticket, .. },
+        ) if ticket == answered && waiting(since, now) => {
+            if let Err(error) = outcome {
+                done(PinDone::Failed(error))
+            } else {
+                session.heard(PinStatus::Unset, session.at);
+                done(PinDone::Removed)
+            }
+        }
+        (
+            Answer::PinSet {
+                outcome,
+                ticket: answered,
+            },
+            PinScreen::Set {
+                step: SetStep::Saving { since, ticket, .. },
+                ..
+            },
+        ) if ticket == answered && waiting(since, now) => {
+            if let Err(error) = outcome {
+                done(PinDone::Failed(error))
+            } else {
+                let locked_for = Duration::ZERO;
+                session.heard(PinStatus::Set { locked_for }, session.at);
+                session.unlocked = true;
+                done(PinDone::Set)
+            }
+        }
+        (Answer::PinVerified { outcome, ticket }, PinScreen::Unlock { action, mut unlock }) => {
+            if unlock.answered(outcome, ticket, now, session) {
+                return action.opened(kept, now);
+            }
+            PinScreen::Unlock { action, unlock }
+        }
+        (_, unchanged) => unchanged,
+    };
+    *pin = next;
+    (Screen::Pin { pin, kept }, None)
+}
+
+impl PinScreen {
+    pub(crate) const fn waiting(&self) -> bool {
+        match self {
+            Self::Done { .. }
+            | Self::Manage
+            | Self::RemoveConfirm { .. }
+            | Self::Set {
+                step: SetStep::Confirm { .. } | SetStep::EnterNew,
+                ..
+            } => false,
+            Self::Removing { .. }
+            | Self::Set {
+                step: SetStep::Saving { .. },
+                ..
+            } => true,
+            Self::Unlock { unlock, .. } => unlock.checking(),
+        }
+    }
+
+    pub(crate) fn followed(&mut self, session: &PinSession) {
+        if let Self::Unlock { unlock, .. } = self {
+            *unlock = unlock.clone().followed(session);
+        }
+    }
+
+    pub(crate) fn ticked(&mut self, now: Time, session: &mut PinSession) {
+        match self {
+            Self::Done { .. }
+            | Self::Manage
+            | Self::Set {
+                step: SetStep::Confirm { .. } | SetStep::EnterNew,
+                ..
+            } => {}
+            Self::RemoveConfirm { entered_at, ready } => *ready |= guard_elapsed(*entered_at, now),
+            Self::Removing { since, spinner, .. }
+            | Self::Set {
+                step: SetStep::Saving { since, spinner, .. },
+                ..
+            } => {
+                if waiting(*since, now) {
+                    *spinner = Spinner::at(now);
+                } else {
+                    *self = Self::Done {
+                        kind: PinDone::OutcomeUnknown,
+                    };
+                }
+            }
+            Self::Unlock { unlock, .. } => unlock.ticked(now, session),
+        }
+    }
+
+    pub(crate) fn bar(&self) -> Bar {
+        match self {
+            Self::Done { .. }
+            | Self::Manage
+            | Self::Set {
+                step: SetStep::Confirm { .. } | SetStep::EnterNew,
+                ..
+            }
+            | Self::Unlock { .. } => Bar::one(Button::Back),
+            Self::RemoveConfirm { ready, .. } => {
+                Bar::Two(Shown::Live(Button::Cancel), live_if(*ready, Button::Remove))
+            }
+            Self::Removing { .. }
+            | Self::Set {
+                step: SetStep::Saving { .. },
+                ..
+            } => Bar::Empty,
+        }
+    }
+
+    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+        match self {
+            Self::Manage => MANAGE
+                .into_iter()
+                .find(|(_, area)| area.contains(point))
+                .map(|(button, _)| Target::Button(button)),
+            Self::Set {
+                entry,
+                step: SetStep::Confirm { .. } | SetStep::EnterNew,
+                ..
+            } => key_at(entry, point),
+            Self::Unlock { unlock, .. } => unlock.at(point),
+            Self::Done { .. }
+            | Self::RemoveConfirm { .. }
+            | Self::Removing { .. }
+            | Self::Set { .. } => None,
+        }
+    }
+
+    pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
+        match self {
+            Self::Done { kind } => draw_done(kind, body, frame),
+            Self::Manage => {
+                title("PIN", TEXT, frame);
+                text("PIN is on", BODY_FONT, MUTED, SUBTITLE, frame);
+                for (button, area) in MANAGE {
+                    button.draw(area, ACCENT, frame);
+                }
+            }
+            Self::RemoveConfirm { .. } => {
+                title("Remove PIN?", WAIT, frame);
+                body.paragraph(
+                    "Anyone at the screen could then send and change Wi-Fi.",
+                    TEXT,
+                    SUBTITLE,
+                    frame,
+                );
+            }
+            Self::Removing { spinner, .. }
+            | Self::Set {
+                step: SetStep::Saving { spinner, .. },
+                ..
+            } => {
+                title("Storing", WAIT, frame);
+                spinner.draw(SPINNER, frame);
+            }
+            Self::Set {
+                entry: typed,
+                mismatched,
+                step,
+            } => {
+                let heading = match step {
+                    SetStep::Confirm { .. } => "Repeat PIN",
+                    SetStep::EnterNew | SetStep::Saving { .. } => "New PIN",
+                };
+                title(heading, TEXT, frame);
+                let notice = mismatched.then_some("PINs did not match");
+                entry(typed, notice, frame);
+            }
+            Self::Unlock { unlock, .. } => unlock.draw(body, frame),
+        }
+    }
+}
+
+fn draw_done(kind: &PinDone, body: Body, frame: &mut Frame) {
+    match kind {
+        PinDone::Failed(error) => body.failure("Not done", &chain(error), frame),
+        PinDone::OutcomeUnknown => body.failure(
+            "No answer",
+            &format!(
+                "no answer from the board in {} s; the PIN may or may not have changed",
+                ANSWER_WITHIN.as_secs()
+            ),
+            frame,
+        ),
+        PinDone::Removed => title("PIN removed", TEXT, frame),
+        PinDone::Set => title("PIN set", TEXT, frame),
+    }
+}
+
+/// The manage screen's buttons, below the line under its title.
+const MANAGE: [(Button, embedded_graphics::primitives::Rectangle); 2] = [
+    (Button::ChangePin, settings::row(1)),
+    (Button::RemovePin, settings::row(2)),
+];
+
+/// The PIN the digit on `key` completes, if it does.
+fn typed(entry: &mut PinEntry, key: Key) -> Option<Pin> {
+    match key {
+        Key::Backspace => {
+            entry.pop();
+            None
+        }
+        Key::Char(digit) => u8::try_from(digit)
+            .ok()
+            .and_then(|digit| entry.push(digit).ok().flatten()),
+        Key::Layer | Key::Shift | Key::Show | Key::Space => None,
+    }
+}
+
+/// Every digit is live, and delete while there is a digit to take.
+fn live(entry: &PinEntry, key: Key) -> bool {
+    key != Key::Backspace || !entry.is_empty()
+}
+
+fn key_at(entry: &PinEntry, point: Point) -> Option<Target> {
+    amount_entry::keys()
+        .find(|(_, area)| area.contains(point))
+        .map(|(key, _)| key)
+        .filter(|&key| live(entry, key))
+        .map(Target::Key)
+}
+
+const DOT: u32 = 14;
+const DOT_STEP: i32 = 28;
+const DOTS_TOP: i32 = BODY + 48;
+const NOTICE: i32 = DOTS_TOP + 32;
+/// As many as end above the keypad.
+const NOTICE_ROWS: usize = 2;
+
+/// A mark per digit of the PIN, `filled` of them filled; never a digit.
+fn dots(filled: usize, frame: &mut Frame) {
+    let left = (WIDTH.cast_signed() - (DOT_STEP * 5 + DOT.cast_signed())) / 2;
+    for (at, x) in (0..PIN_LEN).zip((0..).map(|column| left + column * DOT_STEP)) {
+        let style = if at < filled {
+            PrimitiveStyle::with_fill(ACCENT)
+        } else {
+            PrimitiveStyle::with_stroke(MUTED, 2)
+        };
+        let Ok(()) = Circle::new(Point::new(x, DOTS_TOP), DOT)
+            .into_styled(style)
+            .draw(frame);
+    }
+}
+
+/// The marks, the line under them and the keypad.
+fn entry(typed: &PinEntry, notice: Option<&str>, frame: &mut Frame) {
+    dots(typed.len(), frame);
+    if let Some(notice) = notice {
+        for (line, row) in wrap(notice, columns(BODY_FONT, LINE), NOTICE_ROWS)
+            .iter()
+            .zip(0..)
+        {
+            text(line, BODY_FONT, BAD, NOTICE + row * LINE_HEIGHT, frame);
+        }
+    }
+    amount_entry::draw_keys(|key| live(typed, key), frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use super::*;
+    use crate::boundary::{Halt, Report};
+    use crate::model::{Model, Phase};
+    use crate::pay::ScanText;
+    use crate::sample::{NOW, address, samples};
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn sample(name: &str) -> Model {
+        samples()
+            .into_iter()
+            .find(|sample| sample.name == name)
+            .map(|sample| sample.model)
+            .unwrap()
+    }
+
+    fn set(name: &str, locked_for: Duration) -> Model {
+        let mut model = sample(name);
+        model.pin_status(PinStatus::Set { locked_for }, Duration::ZERO);
+        model
+    }
+
+    fn tap(model: Model, button: Button) -> Model {
+        model.tapped(button, NOW).0
+    }
+
+    /// Six digits typed into the prompt, and the request the sixth makes.
+    fn enter(model: Model) -> (Model, Option<Request>) {
+        "123456".chars().fold((model, None), |(model, _), digit| {
+            model.tapped(Target::Key(Key::Char(digit)), NOW)
+        })
+    }
+
+    fn verified(model: Model, request: Option<&Request>) -> (Model, Option<Request>) {
+        let Some(&Request::VerifyPin { ticket, .. }) = request else {
+            panic!("{request:?}");
+        };
+        let outcome = PinOutcome::Verified;
+        model.answered(Answer::PinVerified { outcome, ticket }, NOW)
+    }
+
+    fn screen_of(model: &Model) -> &Screen {
+        match &model.phase {
+            Phase::Running { screen, .. } => screen,
+            phase => panic!("{phase:?}"),
+        }
+    }
+
+    fn prompted(model: &Model) -> Option<&UnlockStage> {
+        match screen_of(model) {
+            Screen::Pin { pin, .. } => match &**pin {
+                PinScreen::Unlock { unlock, .. } => Some(&unlock.stage),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn shows_status(model: &Model) -> bool {
+        matches!(screen_of(model), Screen::Status(_))
+    }
+
+    #[test]
+    fn a_verified_pin_opens_the_camera_and_the_status_screen_locks_it_again() {
+        let (checking, request) = enter(tap(set("status-running", Duration::ZERO), Button::Send));
+        let (camera, asked) = verified(checking, request.as_ref());
+        assert!(matches!(screen_of(&camera), Screen::Pay { .. }));
+        assert_eq!(asked, None);
+        let unlocked = camera.session.epoch;
+        let (_, parse) = camera
+            .clone()
+            .scanned(ScanText::new("lntbs1".to_owned()).unwrap(), NOW);
+        assert!(
+            matches!(parse, Some(Request::ParseInvoice { epoch, .. }) if epoch == unlocked),
+            "{parse:?}"
+        );
+        let status = tap(camera, Button::Back);
+        assert!(shows_status(&status));
+        assert!(status.session.epoch > unlocked);
+        assert!(prompted(&tap(status, Button::Send)).is_some());
+    }
+
+    #[test]
+    fn an_answer_for_another_ticket_leaves_the_prompt_checking() {
+        let (checking, _) = enter(tap(set("status-running", Duration::ZERO), Button::Send));
+        let stale = Answer::PinVerified {
+            outcome: PinOutcome::Verified,
+            ticket: Ticket(u32::MAX),
+        };
+        let (after, _) = checking.clone().answered(stale, NOW);
+        assert_eq!(after, checking);
+    }
+
+    #[test]
+    fn a_kept_address_survives_the_pin_screens_and_the_idle_lock() {
+        let asking = tap(
+            tap(
+                tap(set("status-running", Duration::ZERO), Button::Receive),
+                Button::Address,
+            ),
+            Button::Back,
+        );
+        assert!(matches!(
+            screen_of(&asking),
+            Screen::Status(Kept::Asking { .. })
+        ));
+        let prompt = tap(asking, Button::Send);
+        let (answered, _) = prompt.answered(Answer::Address(address()), NOW);
+        let kept = Kept::Address(address().unwrap());
+        assert!(matches!(screen_of(&answered), Screen::Pin { kept: held, .. } if *held == kept));
+        let back = tap(answered.clone(), Button::Back);
+        assert_eq!(screen_of(&back), &Screen::Status(kept.clone()));
+        let mut idle = answered;
+        idle.tick_mono(IDLE_LOCK_TIMEOUT);
+        assert_eq!(screen_of(&idle), &Screen::Status(kept));
+    }
+
+    #[test]
+    fn a_lockout_ends_when_it_would_have_however_often_the_prompt_is_reopened() {
+        let locked = set("status-running", 90 * SECOND);
+        let mut first = tap(locked, Button::Send);
+        first.tick_mono(30 * SECOND);
+        let mut reopened = tap(tap(first, Button::Back), Button::Send);
+        reopened.tick_mono(31 * SECOND);
+        assert_eq!(
+            prompted(&reopened),
+            Some(&UnlockStage::Locked {
+                shown_secs: 59,
+                until: 90 * SECOND
+            })
+        );
+        reopened.note_activity(89 * SECOND);
+        reopened.tick_mono(90 * SECOND);
+        assert_eq!(
+            prompted(&reopened),
+            Some(&UnlockStage::Entering { notice: None })
+        );
+    }
+
+    #[test]
+    fn sixty_idle_seconds_lock_setup_and_an_on_chain_confirmation() {
+        for name in ["setup-by-hand", "pay-onchain-confirm"] {
+            let mut model = set(name, Duration::ZERO);
+            let before = model.session.epoch;
+            model.tick_mono(IDLE_LOCK_TIMEOUT.saturating_sub(SECOND));
+            assert_eq!(model.session.epoch, before, "{name}");
+            model.tick_mono(IDLE_LOCK_TIMEOUT);
+            assert!(shows_status(&model), "{name}");
+            assert!(model.session.epoch > before, "{name}");
+        }
+    }
+
+    #[test]
+    fn activity_restarts_the_idle_timeout() {
+        let mut model = set("pay-onchain-confirm", Duration::ZERO);
+        model.note_activity(50 * SECOND);
+        model.tick_mono(109 * SECOND);
+        assert!(!shows_status(&model));
+        model.tick_mono(110 * SECOND);
+        assert!(shows_status(&model));
+    }
+
+    #[test]
+    fn a_request_in_flight_holds_the_idle_lock_off_and_its_end_starts_it_afresh() {
+        let mut model = set("invoice-asking", Duration::ZERO);
+        model.session.unlocked = true;
+        model.tick_mono(70 * SECOND);
+        assert!(model.session.unlocked);
+        let Screen::Invoice {
+            invoicing: crate::model::Invoicing::Asking { ticket, .. },
+            ..
+        } = screen_of(&model)
+        else {
+            panic!("{model:?}");
+        };
+        let refused = Answer::Invoice {
+            ticket: *ticket,
+            invoice: Err(crate::boundary::NoInvoice::Busy),
+        };
+        let (mut model, _) = model.answered(refused, NOW);
+        model.tick_mono(71 * SECOND);
+        model.tick_mono(130 * SECOND);
+        assert!(model.session.unlocked);
+        model.tick_mono(131 * SECOND);
+        assert!(!model.session.unlocked);
+    }
+
+    #[test]
+    fn setup_at_boot_opens_only_once_the_pin_is_entered_and_idling_closes_it() {
+        let mut model = Model::new(crate::model::Network::Mutinynet, Report::SetupLocked, NOW);
+        model.pin_status(
+            PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+            Duration::ZERO,
+        );
+        let (checking, request) = enter(model);
+        let (unlocking, request) = verified(checking, request.as_ref());
+        let Some(Request::UnlockSetup { epoch, ticket }) = request else {
+            panic!("{request:?}");
+        };
+        assert_eq!(epoch, unlocking.session.epoch);
+        let outcome = Ok(Box::new(Unlocked {
+            filled: None,
+            scan: Ok(emlit_wifi::Scan::default()),
+        }));
+        let (mut open, _) = unlocking
+            .clone()
+            .answered(Answer::SetupUnlocked { outcome, ticket }, NOW);
+        assert!(matches!(open.phase, Phase::Setup(_)));
+        open = open.reported(Report::SetupLocked, NOW);
+        assert!(matches!(open.phase, Phase::Setup(_)));
+        open.tick_mono(IDLE_LOCK_TIMEOUT);
+        assert!(matches!(open.phase, Phase::SetupLocked(_)));
+
+        let late = unlocking.ticked(Time(NOW.0 + SETUP_UNLOCK_WITHIN));
+        assert!(late.session.epoch > epoch);
+        let outcome = Ok(Box::new(Unlocked {
+            filled: None,
+            scan: Ok(emlit_wifi::Scan::default()),
+        }));
+        let (after, _) = late
+            .clone()
+            .answered(Answer::SetupUnlocked { outcome, ticket }, NOW);
+        assert_eq!(after, late);
+    }
+
+    #[test]
+    fn halted_wi_fi_asks_for_the_pin_and_halted_update_does_not() {
+        let halted = set("status-halted", Duration::ZERO);
+        let (_, update) = halted.clone().tapped(Button::Update, NOW);
+        assert!(matches!(update, Some(Request::Update { .. })), "{update:?}");
+        let (checking, request) = enter(tap(halted, Button::Wifi));
+        let (asking, setup) = verified(checking, request.as_ref());
+        assert!(
+            matches!(setup, Some(Request::Setup { epoch }) if epoch == asking.session.epoch),
+            "{setup:?}"
+        );
+        let report = Report::Halted {
+            error: String::new(),
+            on: Halt::Other,
+        };
+        assert!(matches!(
+            asking.reported(report, NOW).phase,
+            Phase::Halted { .. }
+        ));
+    }
+
+    #[test]
+    fn with_no_pin_set_nothing_is_gated_or_locked() {
+        let mut model = tap(sample("status-running"), Button::Send);
+        assert!(matches!(screen_of(&model), Screen::Pay { .. }));
+        model.tick_mono(IDLE_LOCK_TIMEOUT);
+        assert!(matches!(screen_of(&model), Screen::Pay { .. }));
+        assert_eq!(model.session.epoch, PinEpoch::default());
+    }
+
+    fn halt() -> Report {
+        Report::Halted {
+            error: String::new(),
+            on: Halt::Other,
+        }
+    }
+
+    #[test]
+    fn a_halt_ends_an_unlock() {
+        let (checking, request) = enter(tap(set("status-running", Duration::ZERO), Button::Send));
+        let (camera, _) = verified(checking, request.as_ref());
+        let (asking, request) = camera.reported(halt(), NOW).tapped(Button::Wifi, NOW);
+        assert_eq!(request, None);
+        assert!(matches!(
+            asking.phase,
+            Phase::Halted {
+                restart: crate::model::Restart::PinUnlock(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_halt_that_takes_a_prompt_away_locks() {
+        let prompt = tap(set("status-running", Duration::ZERO), Button::Send);
+        let before = prompt.session.epoch;
+        assert!(prompt.reported(halt(), NOW).session.epoch > before);
+    }
+
+    #[test]
+    fn a_wrong_pin_or_a_lockout_ends_the_epoch() {
+        let outcomes = [
+            PinOutcome::Locked {
+                retry_after: SECOND,
+            },
+            PinOutcome::Wrong {
+                retry_after: Duration::ZERO,
+            },
+        ];
+        for outcome in outcomes {
+            let (checking, request) =
+                enter(tap(set("status-running", Duration::ZERO), Button::Send));
+            let Some(Request::VerifyPin { epoch, ticket, .. }) = request else {
+                panic!("{request:?}");
+            };
+            let (after, _) = checking.answered(Answer::PinVerified { outcome, ticket }, NOW);
+            assert!(after.session.epoch > epoch);
+        }
+    }
+
+    #[test]
+    fn no_unlock_outlasts_the_pin_being_gone_or_damaged() {
+        for status in [PinStatus::Damaged, PinStatus::Unset] {
+            let mut model = set("status-running", Duration::ZERO);
+            model.session.unlocked = true;
+            model.pin_status(status, Duration::ZERO);
+            assert!(!model.session.unlocked, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn a_scan_under_way_holds_the_idle_lock_off() {
+        let mut model = set("setup-by-hand", Duration::ZERO);
+        model = tap(model, Button::Scan);
+        model.session.unlocked = true;
+        model.tick_mono(IDLE_LOCK_TIMEOUT);
+        assert!(model.session.unlocked);
+    }
+
+    #[test]
+    fn the_first_digit_clears_that_the_two_differed() {
+        let manage = tap(tap(sample("status-running"), Button::Settings), Button::Pin);
+        let differed = "123456654321".chars().fold(manage, |model, digit| {
+            model.tapped(Target::Key(Key::Char(digit)), NOW).0
+        });
+        let shown = |model: &Model| match screen_of(model) {
+            Screen::Pin { pin, .. } => matches!(
+                **pin,
+                PinScreen::Set {
+                    mismatched: true,
+                    ..
+                }
+            ),
+            _ => false,
+        };
+        assert!(shown(&differed));
+        assert!(!shown(&differed.tapped(Target::Key(Key::Char('1')), NOW).0));
+    }
+}

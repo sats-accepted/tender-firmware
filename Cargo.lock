@@ -1000,6 +1000,7 @@ dependencies = [
  "bech32",
  "crc32fast",
  "embedded-graphics",
+ "emlit-pin",
  "emlit-seed",
  "emlit-update",
  "emlit-wifi",

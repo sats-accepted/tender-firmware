@@ -12,14 +12,15 @@ use crate::activity::ActivityPage;
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use crate::boundary::{
-    Answer, Halt, NoActivity, NoAddress, NoInvoice, Paid, Pending, Readings, Report, Request,
-    Ticket,
+    Answer, Filled, Halt, NoActivity, NoAddress, NoInvoice, Paid, Pending, Readings, Report,
+    Request, Ticket,
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
 use crate::pay::{
     FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice, ScanText, SendFee, SentPayment,
 };
+use crate::pin::{Pin, PinOutcome, PinStatus, Unlocked};
 use crate::sample;
 
 /// Joining Wi-Fi, from the image's start.
@@ -234,6 +235,15 @@ enum PendingSend {
     Refuse(NoSend),
 }
 
+/// What a PIN request asked, decided when it came.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PinAsk {
+    Removed,
+    Set,
+    Unlocked,
+    Verified(bool),
+}
+
 /// The fake node, as of its last request. Its times are since this run of the image started,
 /// `origin` after the first.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -277,6 +287,10 @@ pub struct Fake {
     scenario: Scenario,
     /// When the scan not yet answered was asked for.
     scanning: Option<Duration>,
+    /// The owner PIN, which outlives a restart as the stored one does.
+    pin: Option<Pin>,
+    /// The latest PIN request not yet answered.
+    pin_asked: Option<(Ticket, PinAsk)>,
 }
 
 impl Fake {
@@ -297,6 +311,8 @@ impl Fake {
             parsing: None,
             paying: None,
             pending: None,
+            pin: None,
+            pin_asked: None,
             restart: None,
             scenario,
             scanning: None,
@@ -306,16 +322,31 @@ impl Fake {
         }
     }
 
+    /// What the gate would publish: no lockout, which the fake does not keep.
+    #[must_use]
+    pub const fn pin_status(&self) -> PinStatus {
+        match self.pin {
+            None => PinStatus::Unset,
+            Some(_) => PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+        }
+    }
+
     /// The fake once the UI asks for `request` at `elapsed` since the image first started. A
     /// request while one of its kind is out is the same request, but an invoice's, which is busy.
     /// An address or an invoice goes unanswered
     /// before the node runs, a scan or a join unless setup or the node shows, a request for
     /// setup unless halted, and an update unless the node runs or halted.
+    #[expect(clippy::too_many_lines, reason = "one arm per request")]
     #[must_use]
     pub fn asked(self, request: &Request, elapsed: Duration) -> Self {
         let elapsed = elapsed.saturating_sub(self.origin);
         let report = self.report(elapsed);
-        let setup = matches!(report, Report::Running(_) | Report::Setup { .. });
+        let setup = matches!(
+            report,
+            Report::Running(_) | Report::Setup { .. } | Report::SetupLocked
+        );
         let halted = matches!(report, Report::Halted { .. });
         let seed = matches!(report, Report::Seed { .. });
         match request {
@@ -353,8 +384,8 @@ impl Fake {
                 }
             }
             Request::Invoice { .. } => self,
-            Request::Join(_) => self.restarting(setup, elapsed, Scenario::Boot),
-            Request::ParseInvoice { raw, ticket } => match self.parsing {
+            Request::Join { .. } => self.restarting(setup, elapsed, Scenario::Boot),
+            Request::ParseInvoice { raw, ticket, .. } => match self.parsing {
                 None => Self {
                     parsing: Some((elapsed, *ticket, raw.clone())),
                     ..self
@@ -364,7 +395,12 @@ impl Fake {
                     ..self
                 },
             },
-            Request::Scan => Self {
+            Request::RemovePin { ticket, .. } => Self {
+                pin: None,
+                pin_asked: Some((*ticket, PinAsk::Removed)),
+                ..self
+            },
+            Request::Scan { .. } => Self {
                 scanning: self.scanning.or(setup.then_some(elapsed)),
                 ..self
             },
@@ -399,10 +435,26 @@ impl Fake {
             Request::SendOnchain { ticket, .. } => {
                 self.sends(elapsed, *ticket, PendingSend::Refuse(NoSend::Stale))
             }
-            Request::Setup => self.restarting(halted, elapsed, Scenario::Setup),
-            Request::Update => {
+            Request::SetPin { pin, ticket, .. } => Self {
+                pin: Some(pin.clone()),
+                pin_asked: Some((*ticket, PinAsk::Set)),
+                ..self
+            },
+            Request::Setup { .. } => self.restarting(halted, elapsed, Scenario::Setup),
+            Request::UnlockSetup { ticket, .. } => Self {
+                pin_asked: Some((*ticket, PinAsk::Unlocked)),
+                ..self
+            },
+            Request::Update { .. } => {
                 let taken = halted || matches!(report, Report::Running(_));
                 self.restarting(taken, elapsed, Scenario::Boot)
+            }
+            Request::VerifyPin { pin, ticket, .. } => {
+                let matched = self.pin.as_ref() == Some(pin);
+                Self {
+                    pin_asked: Some((*ticket, PinAsk::Verified(matched))),
+                    ..self
+                }
             }
         }
     }
@@ -432,6 +484,7 @@ impl Fake {
     /// The fake at `elapsed` since the image first started: its report then, and an answer due
     /// by then, if any, a scan's before an address's. A Join, a request for setup or an update
     /// restarts it [`RESTARTED`] later, into a boot that joins or one that opens setup.
+    #[expect(clippy::too_many_lines, reason = "one step per answer that can be due")]
     #[must_use]
     pub fn at(self, elapsed: Duration) -> (Self, Report, Option<Answer>) {
         let since = elapsed.saturating_sub(self.origin);
@@ -444,6 +497,7 @@ impl Fake {
                 asked: self.scenario == Scenario::Halted,
                 boot: Time(self.boot.0 + restart),
                 origin: self.origin + restart,
+                pin: self.pin,
                 ..Self::new(scenario, self.boot)
             };
             return restarted.at(elapsed);
@@ -459,6 +513,14 @@ impl Fake {
             };
             let report = fake.report(elapsed);
             return (fake, report, Some(Answer::Create(Ok(created(count)))));
+        }
+        if let Some(answer) = self.pin_answer() {
+            let fake = Self {
+                pin_asked: None,
+                ..self
+            };
+            let report = fake.report(elapsed);
+            return (fake, report, Some(answer));
         }
         if let Some((fake, answer)) = self.take_busy() {
             let report = fake.report(elapsed);
@@ -531,6 +593,43 @@ impl Fake {
         };
         let report = fake.report(elapsed);
         (fake, report, answer)
+    }
+
+    /// The answer to the PIN request out, given at once.
+    fn pin_answer(&self) -> Option<Answer> {
+        let (ticket, asked) = self.pin_asked?;
+        Some(match asked {
+            PinAsk::Removed => Answer::PinRemoved {
+                outcome: Ok(()),
+                ticket,
+            },
+            PinAsk::Set => Answer::PinSet {
+                outcome: Ok(()),
+                ticket,
+            },
+            PinAsk::Unlocked => Answer::SetupUnlocked {
+                outcome: Ok(Box::new(Unlocked {
+                    filled: self.filled(),
+                    scan: Ok(sample::access_points()),
+                })),
+                ticket,
+            },
+            PinAsk::Verified(matched) => Answer::PinVerified {
+                outcome: if matched {
+                    PinOutcome::Verified
+                } else {
+                    PinOutcome::Wrong {
+                        retry_after: Duration::ZERO,
+                    }
+                },
+                ticket,
+            },
+        })
+    }
+
+    /// What setup opens filled with: the stored credentials, if a person asked for it.
+    fn filled(&self) -> Option<Filled> {
+        self.asked.then(|| sample::stored(None)).flatten()
     }
 
     fn take_busy(&self) -> Option<(Self, Answer)> {
@@ -788,13 +887,11 @@ impl Fake {
         } else if self.scenario == Scenario::Setup {
             if elapsed < SCANNED {
                 Report::Starting(Step::Wifi)
+            } else if self.pin.is_some() {
+                Report::SetupLocked
             } else {
                 Report::Setup {
-                    filled: if self.asked {
-                        sample::stored(None)
-                    } else {
-                        None
-                    },
+                    filled: self.filled(),
                     scan: Ok(sample::access_points()),
                 }
             }
@@ -871,6 +968,7 @@ mod tests {
     use super::*;
     use crate::frame::Frame;
     use crate::model::{Model, Network};
+    use crate::pin::PinEpoch;
     use crate::sample::samples;
     use crate::{Button, draw};
 
@@ -895,6 +993,7 @@ mod tests {
             Report::Halted { .. }
             | Report::Seed { .. }
             | Report::Setup { .. }
+            | Report::SetupLocked
             | Report::Starting(_) => None,
         }
     }
@@ -1254,7 +1353,12 @@ mod tests {
     #[test]
     fn a_scan_is_answered_as_long_after_as_the_board_took() {
         let asked = SCANNED + ms(1_000);
-        let fake = Fake::new(Scenario::Setup, BOOT).asked(&Request::Scan, asked);
+        let fake = Fake::new(Scenario::Setup, BOOT).asked(
+            &Request::Scan {
+                epoch: PinEpoch::default(),
+            },
+            asked,
+        );
         assert_eq!(fake.clone().at(just_before(asked + SCAN)).2, None);
         let (fake, _, answer) = fake.at(asked + SCAN);
         assert_eq!(answer, Some(Answer::Scan(Ok(sample::access_points()))));
@@ -1263,19 +1367,39 @@ mod tests {
 
     #[test]
     fn a_scan_is_answered_only_while_setup_or_the_node_shows() {
-        let early = Fake::new(Scenario::Setup, BOOT).asked(&Request::Scan, ms(1_000));
+        let early = Fake::new(Scenario::Setup, BOOT).asked(
+            &Request::Scan {
+                epoch: PinEpoch::default(),
+            },
+            ms(1_000),
+        );
         assert_eq!(early.at(SCANNED + SCAN * 2).2, None);
-        let running = Fake::new(Scenario::Boot, BOOT).asked(&Request::Scan, ms(40_000));
+        let running = Fake::new(Scenario::Boot, BOOT).asked(
+            &Request::Scan {
+                epoch: PinEpoch::default(),
+            },
+            ms(40_000),
+        );
         assert!(matches!(running.at(ms(60_000)).2, Some(Answer::Scan(_))));
         let halted = WIFI + CLOCK + VSS_DOWN;
-        let stopped = Fake::new(Scenario::Halted, BOOT).asked(&Request::Scan, halted);
+        let stopped = Fake::new(Scenario::Halted, BOOT).asked(
+            &Request::Scan {
+                epoch: PinEpoch::default(),
+            },
+            halted,
+        );
         assert_eq!(stopped.at(halted + SCAN * 2).2, None);
     }
 
     #[test]
     fn a_request_for_setup_while_halted_restarts_into_setup() {
         let halted = WIFI + CLOCK + VSS_DOWN;
-        let fake = Fake::new(Scenario::Halted, BOOT).asked(&Request::Setup, halted);
+        let fake = Fake::new(Scenario::Halted, BOOT).asked(
+            &Request::Setup {
+                epoch: PinEpoch::default(),
+            },
+            halted,
+        );
         let restart = halted + RESTARTED;
         assert!(matches!(
             fake.clone().at(just_before(restart)).1,
@@ -1295,7 +1419,12 @@ mod tests {
         let halted = WIFI + CLOCK + VSS_DOWN;
         let running = ms(40_000);
         for (scenario, asked) in [(Scenario::Halted, halted), (Scenario::Boot, running)] {
-            let fake = Fake::new(scenario, BOOT).asked(&Request::Update, asked);
+            let fake = Fake::new(scenario, BOOT).asked(
+                &Request::Update {
+                    epoch: PinEpoch::default(),
+                },
+                asked,
+            );
             let restart = asked + RESTARTED;
             assert_eq!(
                 fake.clone().at(just_before(restart)).1,
@@ -1306,7 +1435,12 @@ mod tests {
                 Fake::new(Scenario::Boot, BOOT).at(STARTED).1
             );
         }
-        let setup = Fake::new(Scenario::Setup, BOOT).asked(&Request::Update, SCANNED);
+        let setup = Fake::new(Scenario::Setup, BOOT).asked(
+            &Request::Update {
+                epoch: PinEpoch::default(),
+            },
+            SCANNED,
+        );
         assert_eq!(setup, Fake::new(Scenario::Setup, BOOT));
     }
 
@@ -1316,7 +1450,13 @@ mod tests {
         let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
         let fake = credentials.map(|(ssid, password)| {
             let credentials = emlit_wifi::Credentials { ssid, password };
-            Fake::new(Scenario::Setup, BOOT).asked(&Request::Join(credentials), joined)
+            Fake::new(Scenario::Setup, BOOT).asked(
+                &Request::Join {
+                    credentials,
+                    epoch: PinEpoch::default(),
+                },
+                joined,
+            )
         });
         let restart = joined + RESTARTED;
         let reports = fake.map(|fake| {
@@ -1387,6 +1527,7 @@ mod tests {
             let raw = ScanText::new(text).expect("valid scan text");
             let fake = Fake::new(Scenario::Boot, BOOT).asked(
                 &Request::ParseInvoice {
+                    epoch: PinEpoch::default(),
                     raw,
                     ticket: Ticket(1),
                 },
@@ -1430,6 +1571,7 @@ mod tests {
         let raw = ScanText::new("lntbs5u1test").expect("valid scan text");
         let fake = Fake::new(Scenario::Boot, BOOT).asked(
             &Request::ParseInvoice {
+                epoch: PinEpoch::default(),
                 raw,
                 ticket: Ticket(1),
             },
@@ -1440,6 +1582,7 @@ mod tests {
         let send_at = synced + PARSED;
         let fake = fake.asked(
             &Request::Send {
+                epoch: PinEpoch::default(),
                 amount: None,
                 max_fee: Msat(55_000),
                 parse_ticket: Ticket(1),
@@ -1465,6 +1608,7 @@ mod tests {
         let amountless = ScanText::new("amountless").expect("valid scan text");
         let fake = fake.asked(
             &Request::ParseInvoice {
+                epoch: PinEpoch::default(),
                 raw: amountless,
                 ticket: Ticket(3),
             },
@@ -1475,6 +1619,7 @@ mod tests {
         let too_much = Typed::try_from(Sats(HELD.0)).ok();
         let over = fake.asked(
             &Request::Send {
+                epoch: PinEpoch::default(),
                 amount: too_much,
                 max_fee: Msat(55_000),
                 parse_ticket: Ticket(3),
@@ -1501,6 +1646,7 @@ mod tests {
         let fake = Fake::new(Scenario::Boot, BOOT)
             .asked(
                 &Request::ParseInvoice {
+                    epoch: PinEpoch::default(),
                     raw: first_raw,
                     ticket: Ticket(1),
                 },
@@ -1508,6 +1654,7 @@ mod tests {
             )
             .asked(
                 &Request::ParseInvoice {
+                    epoch: PinEpoch::default(),
                     raw: second_raw,
                     ticket: Ticket(2),
                 },
@@ -1534,6 +1681,7 @@ mod tests {
         let fake = fake
             .asked(
                 &Request::Send {
+                    epoch: PinEpoch::default(),
                     amount: None,
                     max_fee: Msat(55_000),
                     parse_ticket: Ticket(1),
@@ -1543,6 +1691,7 @@ mod tests {
             )
             .asked(
                 &Request::Send {
+                    epoch: PinEpoch::default(),
                     amount: None,
                     max_fee: Msat(55_000),
                     parse_ticket: Ticket(1),
@@ -1572,6 +1721,7 @@ mod tests {
         let synced = STARTED + FIRST_SYNC;
         let stale = Fake::new(Scenario::Boot, BOOT).asked(
             &Request::Send {
+                epoch: PinEpoch::default(),
                 amount: Typed::try_from(Sats(100)).ok(),
                 max_fee: Msat(51_000),
                 parse_ticket: Ticket(99),
@@ -1590,6 +1740,7 @@ mod tests {
         let fixed = ScanText::new("lntbs5u1test").expect("valid scan text");
         let fake = Fake::new(Scenario::Boot, BOOT).asked(
             &Request::ParseInvoice {
+                epoch: PinEpoch::default(),
                 raw: fixed,
                 ticket: Ticket(2),
             },
@@ -1598,6 +1749,7 @@ mod tests {
         let (fake, _, _) = fake.at(synced + PARSED);
         let given = fake.clone().asked(
             &Request::Send {
+                epoch: PinEpoch::default(),
                 amount: Typed::try_from(Sats(100)).ok(),
                 max_fee: Msat(51_000),
                 parse_ticket: Ticket(2),
@@ -1616,6 +1768,7 @@ mod tests {
         let amountless = ScanText::new("amountless").expect("valid scan text");
         let fake = fake.asked(
             &Request::ParseInvoice {
+                epoch: PinEpoch::default(),
                 raw: amountless,
                 ticket: Ticket(4),
             },
@@ -1624,6 +1777,7 @@ mod tests {
         let (fake, _, _) = fake.at(synced + PARSED * 2);
         let missing = fake.asked(
             &Request::Send {
+                epoch: PinEpoch::default(),
                 amount: None,
                 max_fee: Msat(51_000),
                 parse_ticket: Ticket(4),
@@ -1644,6 +1798,7 @@ mod tests {
     fn send_fails_after_vss_down_in_address_fails_and_not_serving_in_halted() {
         let synced = STARTED + FIRST_SYNC;
         let req = Request::Send {
+            epoch: PinEpoch::default(),
             amount: Typed::try_from(Sats(100)).ok(),
             max_fee: Msat(51_000),
             parse_ticket: Ticket(1),

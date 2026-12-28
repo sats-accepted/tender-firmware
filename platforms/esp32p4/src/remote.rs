@@ -97,7 +97,7 @@ impl<'a> Hands<'a> {
     #[inline(never)]
     pub(crate) fn read(
         &mut self,
-        model: Model,
+        mut model: Model,
         power: &mut ScreenPower,
         now: Time,
         at: Duration,
@@ -121,6 +121,10 @@ impl<'a> Hands<'a> {
         };
         let ask = || self.desk.and_then(Desk::ask);
         let sampled = self.script.sampled(&model, finger, panel, ask);
+        // A wake's swallowed touch counts too, as it does for the screen.
+        if sampled.activity || matches!(finger, Ok(Some(_))) {
+            model.note_activity(at);
+        }
         let transition = if sampled.activity {
             touched.then(power.note_activity(at))
         } else {

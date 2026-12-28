@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use emlit_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoScan, NoSend, NoStore, Request,
+    NoPin, NoScan, NoSend, NoStore, PinOutcome, Request,
 };
 
 use crate::Phase;
@@ -125,18 +125,34 @@ fn refuse(request: &Request) -> Option<Answer> {
             ticket: *ticket,
             invoice: Err(NoInvoice::Elsewhere(Elsewhere::Halted)),
         }),
-        Request::Join(_) => Some(Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted))),
+        Request::Join { .. } => Some(Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted))),
         Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
             parsed: Err(NoParse::NotServing),
             ticket: *ticket,
         }),
-        Request::Scan => Some(Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted)))),
+        Request::RemovePin { ticket, .. } => Some(Answer::PinRemoved {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
+        Request::Scan { .. } => Some(Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted)))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
             outcome: Err(NoSend::NotServing),
             ticket: *ticket,
         }),
-        Request::Setup => Some(Answer::Setup(NoJoin::Elsewhere(Elsewhere::Halted))),
-        Request::Update => None,
+        Request::SetPin { ticket, .. } => Some(Answer::PinSet {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
+        Request::Setup { .. } => Some(Answer::Setup(NoJoin::Elsewhere(Elsewhere::Halted))),
+        Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
+        Request::Update { .. } => None,
+        Request::VerifyPin { ticket, .. } => Some(Answer::PinVerified {
+            outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
     }
 }
 
@@ -144,6 +160,7 @@ fn refuse(request: &Request) -> Option<Answer> {
 mod tests {
     use emlit_seed::Entropy;
     use emlit_seed::words::Count;
+    use emlit_ui::PinEpoch;
     use emlit_ui::{
         Msat, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, Sats, ScanText, Ticket, Typed,
     };
@@ -172,27 +189,39 @@ mod tests {
                 ticket: Ticket(3),
                 amount,
             },
-            Request::Join(credentials()),
+            Request::Join {
+                credentials: credentials(),
+                epoch: PinEpoch::default(),
+            },
             Request::ParseInvoice {
+                epoch: PinEpoch::default(),
                 raw,
                 ticket: Ticket(5),
             },
-            Request::Scan,
+            Request::Scan {
+                epoch: PinEpoch::default(),
+            },
             Request::Send {
+                epoch: PinEpoch::default(),
                 amount: Some(amount),
                 max_fee: Msat(1_000),
                 parse_ticket: Ticket(5),
                 ticket: Ticket(9),
             },
             Request::SendOnchain {
+                epoch: PinEpoch::default(),
                 amount: OnchainAmount::All,
                 duplicate: OnchainDuplicate::Refuse,
                 fee_rate: OnchainFeeChoice::Default,
                 parse_ticket: Ticket(5),
                 ticket: Ticket(9),
             },
-            Request::Setup,
-            Request::Update,
+            Request::Setup {
+                epoch: PinEpoch::default(),
+            },
+            Request::Update {
+                epoch: PinEpoch::default(),
+            },
         ]
     }
 
@@ -258,6 +287,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one assertion per request")]
     fn stopping_refuses_every_non_update_request_and_ignores_duplicate_update() {
         let entropy = Entropy::Twelve([7; 16]);
         let amount = Typed::try_from(Sats(1)).expect("valid amount");
@@ -299,11 +329,15 @@ mod tests {
                 })),
             ),
             (
-                Request::Join(credentials()),
+                Request::Join {
+                    credentials: credentials(),
+                    epoch: PinEpoch::default(),
+                },
                 Incoming::Refuse(Some(Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)))),
             ),
             (
                 Request::ParseInvoice {
+                    epoch: PinEpoch::default(),
                     raw,
                     ticket: Ticket(5),
                 },
@@ -313,13 +347,16 @@ mod tests {
                 })),
             ),
             (
-                Request::Scan,
+                Request::Scan {
+                    epoch: PinEpoch::default(),
+                },
                 Incoming::Refuse(Some(Answer::Scan(Err(NoScan::Elsewhere(
                     Elsewhere::Halted,
                 ))))),
             ),
             (
                 Request::Send {
+                    epoch: PinEpoch::default(),
                     amount: Some(amount),
                     max_fee: Msat(1_000),
                     parse_ticket: Ticket(5),
@@ -332,6 +369,7 @@ mod tests {
             ),
             (
                 Request::SendOnchain {
+                    epoch: PinEpoch::default(),
                     amount: OnchainAmount::All,
                     duplicate: OnchainDuplicate::Refuse,
                     fee_rate: OnchainFeeChoice::Default,
@@ -344,10 +382,17 @@ mod tests {
                 })),
             ),
             (
-                Request::Setup,
+                Request::Setup {
+                    epoch: PinEpoch::default(),
+                },
                 Incoming::Refuse(Some(Answer::Setup(NoJoin::Elsewhere(Elsewhere::Halted)))),
             ),
-            (Request::Update, Incoming::Refuse(None)),
+            (
+                Request::Update {
+                    epoch: PinEpoch::default(),
+                },
+                Incoming::Refuse(None),
+            ),
         ];
         for (request, expected) in cases {
             assert_eq!(state.incoming(&request), expected);

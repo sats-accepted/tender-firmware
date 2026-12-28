@@ -64,9 +64,10 @@ screen can set one.
 
 - The sixth digit submits the PIN. The screen shows a mark per digit, never
   the digit.
-- A match unlocks until the screen locks. It locks on return to Status, after
-  60 s without a touch while no request is in flight, when the screen sleeps,
-  on leaving the PIN prompt, when a PIN check times out, and on every restart.
+- A match unlocks until the screen locks. It locks on return to Status, when
+  the node halts, after 60 s without a touch (a remote tap counts, spec 05)
+  while no request is in flight, when the screen sleeps, on leaving the PIN
+  prompt, when a PIN check times out, and on every restart.
 - Entering Menu, then PIN, with a PIN set asks for it again, unlocked or not.
 - Each gated request says which unlock it was made under, and main refuses one
   made under any other. The UI's state alone is never what allows an action.

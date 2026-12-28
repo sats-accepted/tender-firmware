@@ -14,6 +14,7 @@ use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::model::{Network, Step, Time};
 use crate::onchain::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice};
 use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
+use crate::pin::{NoPin, Pin, PinEpoch, PinOutcome, Unlocked};
 use crate::text;
 
 /// What the backer last reported: each report replaces the one before.
@@ -37,6 +38,9 @@ pub enum Report {
         filled: Option<Filled>,
         scan: Result<Scan, NoScan>,
     },
+    /// The boot waits on setup behind the owner PIN, neither scanned nor handed credentials
+    /// (spec 07).
+    SetupLocked,
     Starting(Step),
 }
 
@@ -103,6 +107,7 @@ pub enum Request {
     /// answered with `ticket`.
     EstimateFee {
         amount: Option<Typed>,
+        epoch: PinEpoch,
         max_fee: Msat,
         parse_ticket: Ticket,
         ticket: Ticket,
@@ -113,14 +118,24 @@ pub enum Request {
     /// A Lightning invoice for `amount`, answered with `ticket`.
     Invoice { ticket: Ticket, amount: Typed },
     /// Store these credentials and restart the board (spec 02); answered only if it cannot.
-    Join(Credentials),
+    Join {
+        credentials: Credentials,
+        epoch: PinEpoch,
+    },
     /// Parse a scanned QR payload, answered with `ticket`.
-    ParseInvoice { raw: ScanText, ticket: Ticket },
+    ParseInvoice {
+        epoch: PinEpoch,
+        raw: ScanText,
+        ticket: Ticket,
+    },
+    /// Remove the owner PIN, answered with `ticket` (spec 07).
+    RemovePin { epoch: PinEpoch, ticket: Ticket },
     /// The access points in range (spec 02).
-    Scan,
+    Scan { epoch: PinEpoch },
     /// Send a payment for the parsed invoice bound to `parse_ticket`, answered with `ticket`.
     Send {
         amount: Option<Typed>,
+        epoch: PinEpoch,
         max_fee: Msat,
         parse_ticket: Ticket,
         ticket: Ticket,
@@ -129,15 +144,82 @@ pub enum Request {
     SendOnchain {
         amount: OnchainAmount,
         duplicate: OnchainDuplicate,
+        epoch: PinEpoch,
         fee_rate: OnchainFeeChoice,
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    /// Store this owner PIN, answered with `ticket` (spec 07).
+    SetPin {
+        epoch: PinEpoch,
+        pin: Pin,
+        ticket: Ticket,
+    },
     /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
     /// it cannot.
-    Setup,
+    Setup { epoch: PinEpoch },
+    /// The scan and stored credentials boot setup opens on, once the PIN is entered, answered
+    /// with `ticket` (spec 07).
+    UnlockSetup { epoch: PinEpoch, ticket: Ticket },
     /// Restart into the updater (spec 04); answered only if it cannot.
-    Update,
+    Update { epoch: PinEpoch },
+    /// Compare this with the owner PIN, answered with `ticket` (spec 07).
+    VerifyPin {
+        epoch: PinEpoch,
+        pin: Pin,
+        ticket: Ticket,
+    },
+}
+
+impl Request {
+    /// The request as made under the unlock of `now`. The screens that build a gated request
+    /// do not know it, so every one of them passes through here.
+    pub(crate) fn stamp(&mut self, now: PinEpoch) {
+        match self {
+            Self::Acknowledge(_)
+            | Self::Activity { .. }
+            | Self::Address
+            | Self::Create(_)
+            | Self::Import(_)
+            | Self::Invoice { .. } => {}
+            Self::EstimateFee { epoch, .. }
+            | Self::Join { epoch, .. }
+            | Self::ParseInvoice { epoch, .. }
+            | Self::RemovePin { epoch, .. }
+            | Self::Scan { epoch }
+            | Self::Send { epoch, .. }
+            | Self::SendOnchain { epoch, .. }
+            | Self::SetPin { epoch, .. }
+            | Self::Setup { epoch }
+            | Self::UnlockSetup { epoch, .. }
+            | Self::Update { epoch }
+            | Self::VerifyPin { epoch, .. } => *epoch = now,
+        }
+    }
+
+    /// Whether it takes a ticket that no later request may carry.
+    pub(crate) const fn ticketed(&self) -> bool {
+        match self {
+            Self::Acknowledge(_)
+            | Self::Address
+            | Self::Create(_)
+            | Self::Import(_)
+            | Self::Join { .. }
+            | Self::Scan { .. }
+            | Self::Setup { .. }
+            | Self::Update { .. } => false,
+            Self::Activity { .. }
+            | Self::EstimateFee { .. }
+            | Self::Invoice { .. }
+            | Self::ParseInvoice { .. }
+            | Self::RemovePin { .. }
+            | Self::Send { .. }
+            | Self::SendOnchain { .. }
+            | Self::SetPin { .. }
+            | Self::UnlockSetup { .. }
+            | Self::VerifyPin { .. } => true,
+        }
+    }
 }
 
 /// The backer's answer to a [`Request`], or why it has none.
@@ -174,6 +256,21 @@ pub enum Answer {
         parsed: Result<ParsedDestination, NoParse>,
         ticket: Ticket,
     },
+    /// The answer to the removal that carried `ticket`.
+    PinRemoved {
+        outcome: Result<(), NoPin>,
+        ticket: Ticket,
+    },
+    /// The answer to the new PIN that carried `ticket`.
+    PinSet {
+        outcome: Result<(), NoPin>,
+        ticket: Ticket,
+    },
+    /// The answer to the check that carried `ticket`.
+    PinVerified {
+        outcome: PinOutcome,
+        ticket: Ticket,
+    },
     Scan(Result<Scan, NoScan>),
     /// The answer to the send request that carried `ticket`.
     Sent {
@@ -181,6 +278,11 @@ pub enum Answer {
         ticket: Ticket,
     },
     Setup(NoJoin),
+    /// The answer to the boot-setup unlock that carried `ticket`.
+    SetupUnlocked {
+        outcome: Result<Box<Unlocked>, NoPin>,
+        ticket: Ticket,
+    },
     Update(NoUpdate),
 }
 
@@ -400,6 +502,10 @@ pub enum NoCreate {
 pub enum NoJoin {
     #[error("the board does not take it now")]
     Elsewhere(#[source] Elsewhere),
+    #[error("locked: enter the PIN again")]
+    Locked,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
     #[error("setup already shows")]
     Showing,
     /// ESP-IDF's error, as its text (spec 02, Boundaries).
@@ -444,6 +550,10 @@ pub enum NoUpdate {
     /// The firmware's error, as its text.
     #[error("erasing otadata: {reason}")]
     Erase { reason: String },
+    #[error("locked: enter the PIN again")]
+    Locked,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
     #[error("asking for the updater")]
     Unsent(#[source] Unsent),
 }
@@ -456,6 +566,10 @@ pub enum NoScan {
     Driver { reason: String },
     #[error("the board does not take it now")]
     Elsewhere(#[source] Elsewhere),
+    #[error("locked: enter the PIN again")]
+    Locked,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
     #[error("asking for a scan")]
     Unsent(#[source] Unsent),
 }

@@ -6,7 +6,7 @@ use emlit_boot::stacks::Thread;
 use emlit_esp32p4::ui::{Backer, Stopped};
 use emlit_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoScan, NoSend, NoStore, NoUpdate, Request,
+    NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request,
 };
 use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
@@ -147,18 +147,34 @@ pub fn wait(
                 ticket,
                 invoice: Err(NoInvoice::Elsewhere(Elsewhere::WifiSetup)),
             },
-            Request::Join(credentials) => join(nvs, credentials, stored, &zero),
+            Request::Join { credentials, .. } => join(nvs, credentials, stored, &zero),
             Request::ParseInvoice { ticket, .. } => Answer::Parsed {
                 parsed: Err(NoParse::NotServing),
                 ticket,
             },
-            Request::Scan => Answer::Scan(scan(wifi)),
+            Request::RemovePin { ticket, .. } => Answer::PinRemoved {
+                outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
+                ticket,
+            },
+            Request::Scan { .. } => Answer::Scan(scan(wifi)),
             Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
                 outcome: Err(NoSend::NotServing),
                 ticket,
             },
-            Request::Setup => Answer::Setup(NoJoin::Showing),
-            Request::Update => Answer::Update(NoUpdate::Elsewhere(Elsewhere::WifiSetup)),
+            Request::SetPin { ticket, .. } => Answer::PinSet {
+                outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
+                ticket,
+            },
+            Request::Setup { .. } => Answer::Setup(NoJoin::Showing),
+            Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
+                outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
+                ticket,
+            },
+            Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(Elsewhere::WifiSetup)),
+            Request::VerifyPin { ticket, .. } => Answer::PinVerified {
+                outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::WifiSetup)),
+                ticket,
+            },
         };
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");

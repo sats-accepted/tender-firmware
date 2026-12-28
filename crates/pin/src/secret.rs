@@ -52,7 +52,7 @@ impl fmt::Debug for Pin {
 }
 
 /// The digits typed so far, always fewer than [`PIN_LEN`].
-#[derive(Default, Zeroize, ZeroizeOnDrop)]
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
 pub struct PinEntry {
     digits: [u8; PIN_LEN],
     len: u8,
@@ -105,6 +105,14 @@ impl PinEntry {
         self.len == 0
     }
 }
+
+impl PartialEq for PinEntry {
+    fn eq(&self, other: &Self) -> bool {
+        (self.digits.ct_eq(&other.digits) & self.len.ct_eq(&other.len)).into()
+    }
+}
+
+impl Eq for PinEntry {}
 
 impl fmt::Debug for PinEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

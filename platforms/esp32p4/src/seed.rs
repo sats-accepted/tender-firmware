@@ -9,7 +9,7 @@ use emlit_seed::words::Count;
 use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use emlit_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoScan, NoSend, NoStore, NoUpdate, Request, chain,
+    NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request, chain,
 };
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
@@ -84,18 +84,34 @@ pub fn wait(
                 ticket,
                 invoice: Err(NoInvoice::Elsewhere(Elsewhere::SeedSetup)),
             },
-            Request::Join(_) => Answer::Join(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
+            Request::Join { .. } => Answer::Join(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
             Request::ParseInvoice { ticket, .. } => Answer::Parsed {
                 parsed: Err(NoParse::NotServing),
                 ticket,
             },
-            Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
+            Request::RemovePin { ticket, .. } => Answer::PinRemoved {
+                outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
+                ticket,
+            },
+            Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
             Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
                 outcome: Err(NoSend::NotServing),
                 ticket,
             },
-            Request::Setup => Answer::Setup(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
-            Request::Update => Answer::Update(NoUpdate::Elsewhere(Elsewhere::SeedSetup)),
+            Request::SetPin { ticket, .. } => Answer::PinSet {
+                outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
+                ticket,
+            },
+            Request::Setup { .. } => Answer::Setup(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
+            Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
+                outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
+                ticket,
+            },
+            Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(Elsewhere::SeedSetup)),
+            Request::VerifyPin { ticket, .. } => Answer::PinVerified {
+                outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::SeedSetup)),
+                ticket,
+            },
         };
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");

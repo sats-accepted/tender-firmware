@@ -20,6 +20,10 @@ use crate::pay::{
     ParsedInvoice, PayScreen, SCAN_TIMEOUT, ScanText, SendFailReason, SendFee, SentPayment,
     UnsupportedMethod,
 };
+use crate::pin::{
+    IDLE_LOCK_TIMEOUT, NoPin, PinOutcome, PinScreen, PinStatus, SETUP_UNLOCK_WITHIN, SetStep,
+    Unlocked,
+};
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::settings::{self, Updating};
 use crate::setup::{Joining, Networks, Setup, View};
@@ -270,6 +274,53 @@ fn estimate_answer() -> impl Strategy<Value = Answer> {
     (ticket, estimate).prop_map(|(ticket, estimate)| Answer::EstimatedFee { estimate, ticket })
 }
 
+fn no_pin() -> impl Strategy<Value = NoPin> {
+    prop_oneof![
+        Just(NoPin::Damaged),
+        elsewhere().prop_map(NoPin::Elsewhere),
+        Just(NoPin::Locked),
+        text().prop_map(|reason| NoPin::Write { reason }),
+        unsent().prop_map(NoPin::Unsent),
+    ]
+}
+
+fn pin_answer() -> impl Strategy<Value = Answer> {
+    let ticket = || prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    let wait = || (0..120_u64).prop_map(Duration::from_secs);
+    let outcome = || prop_oneof![no_pin().prop_map(Err), Just(Ok(()))];
+    let verified = prop_oneof![
+        Just(PinOutcome::Verified),
+        wait().prop_map(|retry_after| PinOutcome::Wrong { retry_after }),
+        wait().prop_map(|retry_after| PinOutcome::Locked { retry_after }),
+        no_pin().prop_map(PinOutcome::Refused),
+    ];
+    let unlocked = prop_oneof![
+        no_pin().prop_map(Err),
+        scan().prop_map(|scan| Ok(Box::new(Unlocked {
+            filled: None,
+            scan: Ok(scan),
+        }))),
+    ];
+    prop_oneof![
+        (ticket(), verified).prop_map(|(ticket, outcome)| Answer::PinVerified { outcome, ticket }),
+        (ticket(), outcome()).prop_map(|(ticket, outcome)| Answer::PinSet { outcome, ticket }),
+        (ticket(), outcome()).prop_map(|(ticket, outcome)| Answer::PinRemoved { outcome, ticket }),
+        (ticket(), unlocked)
+            .prop_map(|(ticket, outcome)| Answer::SetupUnlocked { outcome, ticket }),
+    ]
+}
+
+fn pin_status() -> impl Strategy<Value = PinStatus> {
+    prop_oneof![
+        Just(PinStatus::Damaged),
+        (0..120_u64).prop_map(|secs| PinStatus::Set {
+            locked_for: Duration::from_secs(secs),
+        }),
+        Just(PinStatus::Unknown),
+        Just(PinStatus::Unset),
+    ]
+}
+
 fn answer() -> BoxedStrategy<Answer> {
     let address = prop_oneof![
         Just(sample_address()),
@@ -294,6 +345,7 @@ fn answer() -> BoxedStrategy<Answer> {
         estimate_answer(),
         no_join().prop_map(Answer::Setup),
         no_update().prop_map(Answer::Update),
+        pin_answer(),
     ]
     .boxed()
 }
@@ -348,6 +400,7 @@ fn report() -> BoxedStrategy<Report> {
             prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)]
         )
             .prop_map(|(filled, scan)| Report::Setup { filled, scan }),
+        Just(Report::SetupLocked),
         step.prop_map(Report::Starting),
     ]
     .boxed()
@@ -358,6 +411,7 @@ fn report() -> BoxedStrategy<Report> {
 enum Input {
     Answer(Answer),
     CameraFailed(CameraError),
+    PinStatus(PinStatus),
     Press(Point),
     Release,
     Report(Report),
@@ -403,6 +457,7 @@ fn input() -> impl Strategy<Value = Input> {
         1 => Just(Input::Release),
         2 => report().prop_map(Input::Report),
         1 => scan_text().prop_map(Input::Scan),
+        1 => pin_status().prop_map(Input::PinStatus),
         4 => point().prop_map(Input::Tap),
         1 => Just(Input::Wait),
     ]
@@ -433,6 +488,7 @@ fn gap() -> impl Strategy<Value = Duration> {
         3 => (0..500_u64).prop_map(Duration::from_millis),
         1 => (0..20_000_u64).prop_map(Duration::from_millis),
         1 => prop::sample::select(edges),
+        1 => prop::sample::select(vec![IDLE_LOCK_TIMEOUT, SETUP_UNLOCK_WITHIN]),
     ]
 }
 
@@ -518,7 +574,7 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
-        Request::Join(_) => matches!(
+        Request::Join { .. } => matches!(
             phase,
             Phase::Running {
                 screen: Screen::Setup { .. },
@@ -535,10 +591,17 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
-        Request::Scan => matches!(
+        Request::RemovePin { .. } => matches!(
             phase,
             Phase::Running {
-                screen: Screen::Settings(_) | Screen::Setup { .. },
+                screen: Screen::Pin { pin, .. },
+                ..
+            } if matches!(**pin, PinScreen::RemoveConfirm { .. })
+        ),
+        Request::Scan { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Settings(_) | Screen::Setup { .. } | Screen::Pin { .. },
                 ..
             } | Phase::Setup(_)
         ),
@@ -565,10 +628,18 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 OnchainStage::Confirm { .. } | OnchainStage::Failed { .. }
             )
         ),
-        Request::Setup => matches!(
+        Request::SetPin { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pin { pin, .. },
+                ..
+            } if matches!(**pin, PinScreen::Set { step: SetStep::Confirm { .. }, .. })
+        ),
+        Request::Setup { .. } => matches!(
             phase,
             Phase::Halted {
                 restart: Restart::Idle(Wifi::Offered)
+                    | Restart::PinUnlock(_)
                     | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered)
                     | Restart::Update {
                         update: Updating::Failed { .. } | Updating::Unanswered,
@@ -577,7 +648,8 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
-        Request::Update => matches!(
+        Request::UnlockSetup { .. } => matches!(phase, Phase::SetupLocked(_)),
+        Request::Update { .. } => matches!(
             phase,
             Phase::Halted {
                 restart: Restart::Idle(_)
@@ -588,10 +660,25 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                     },
                 ..
             } | Phase::Running {
-                screen: Screen::Settings(_),
+                screen: Screen::Settings(_) | Screen::Pin { .. },
                 ..
             }
         ),
+        Request::VerifyPin { .. } => {
+            matches!(
+                phase,
+                Phase::Halted {
+                    restart: Restart::PinUnlock(_),
+                    ..
+                } | Phase::SetupLocked(_)
+            ) || matches!(
+                phase,
+                Phase::Running {
+                    screen: Screen::Pin { pin, .. },
+                    ..
+                } if matches!(**pin, PinScreen::Unlock { .. })
+            )
+        }
     }
 }
 
@@ -713,6 +800,23 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             | Phase::Setup(setup),
         ) => setup_takes(answer, setup),
         (answer, Phase::Seed(seed)) => seed_takes(answer, seed),
+        (
+            Answer::PinRemoved { .. } | Answer::PinSet { .. } | Answer::PinVerified { .. },
+            Phase::Running {
+                screen: Screen::Pin { pin, .. },
+                ..
+            },
+        ) => pin.waiting(),
+        (
+            Answer::PinVerified { .. },
+            Phase::Halted {
+                restart: restart @ Restart::PinUnlock(_),
+                ..
+            },
+        ) => restart.checking(),
+        (Answer::PinVerified { .. } | Answer::SetupUnlocked { .. }, Phase::SetupLocked(gate)) => {
+            gate.waiting()
+        }
         _ => false,
     }
 }
@@ -731,8 +835,12 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Invoice { .. }
         | Answer::Invoiced { .. }
         | Answer::Parsed { .. }
+        | Answer::PinRemoved { .. }
+        | Answer::PinSet { .. }
+        | Answer::PinVerified { .. }
         | Answer::Sent { .. }
         | Answer::Setup(_)
+        | Answer::SetupUnlocked { .. }
         | Answer::Update(_) => false,
     }
 }
@@ -778,6 +886,9 @@ fn waits_for_an_address(model: &Model) -> bool {
                 ..
             } | Screen::Receive {
                 receive: Receive::Asking { .. },
+                ..
+            } | Screen::Pin {
+                kept: Kept::Asking { .. },
                 ..
             } | Screen::Invoice {
                 kept: Kept::Asking { .. },
@@ -917,7 +1028,11 @@ fn code_shown_only_from(
     end_shown_only_from(taken, before, after)
 }
 
-fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestCaseError> {
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
+fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestCaseError> {
+    if sample.is_some() {
+        ui.model.note_activity(monotonic(ui.now));
+    }
     let (touch, tapped) = ui.touch.sampled(&ui.model, sample);
     if sample.is_none() {
         prop_assert_eq!(touch, Touch::Up);
@@ -943,11 +1058,11 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
                     prop_assert_eq!(*ticket, previous.tickets);
                     (ui.asked, ui.setup, ui.update, Some((*ticket, ui.now)))
                 }
-                Request::Setup => {
+                Request::Setup { .. } => {
                     prop_assert!(ui.setup.is_none_or(ended), "setup again at {:?}", ui.now);
                     (ui.asked, Some(ui.now), ui.update, ui.invoice)
                 }
-                Request::Update => {
+                Request::Update { .. } => {
                     let restart_ended = |since| restart_given_up(since, ui.now);
                     prop_assert!(
                         ui.update.is_none_or(restart_ended),
@@ -961,11 +1076,15 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
                 | Request::Create(_)
                 | Request::EstimateFee { .. }
                 | Request::Import(_)
-                | Request::Join(_)
+                | Request::Join { .. }
                 | Request::ParseInvoice { .. }
-                | Request::Scan
+                | Request::RemovePin { .. }
+                | Request::Scan { .. }
                 | Request::Send { .. }
-                | Request::SendOnchain { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
+                | Request::SendOnchain { .. }
+                | Request::SetPin { .. }
+                | Request::UnlockSetup { .. }
+                | Request::VerifyPin { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
             }
         }
     };
@@ -975,8 +1094,12 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
             | Request::EstimateFee { .. }
             | Request::Invoice { .. }
             | Request::ParseInvoice { .. }
+            | Request::RemovePin { .. }
             | Request::Send { .. }
-            | Request::SendOnchain { .. },
+            | Request::SendOnchain { .. }
+            | Request::SetPin { .. }
+            | Request::UnlockSetup { .. }
+            | Request::VerifyPin { .. },
         ) => previous.tickets.next(),
         _ => previous.tickets,
     };
@@ -1039,15 +1162,28 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
             }
         )
     };
-    let tickets = match request {
-        None => before.tickets,
+    let (tickets, setup, update) = match request {
+        None => (before.tickets, setup, update),
+        Some(Request::EstimateFee { ticket, .. }) => {
+            prop_assert_eq!(ticket, before.tickets);
+            prop_assert!(!opens_confirm(&before) && opens_confirm(&model));
+            (before.tickets.next(), setup, update)
+        }
         Some(request) => {
             prop_assert!(
-                matches!(request, Request::EstimateFee { ticket, .. } if ticket == before.tickets),
+                asks_from(&request, &before.phase),
                 "{request:?} from an answer"
             );
-            prop_assert!(!opens_confirm(&before) && opens_confirm(&model));
-            before.tickets.next()
+            match request {
+                Request::Scan { .. } => (before.tickets, setup, update),
+                Request::Setup { .. } => (before.tickets, Some(ui.now), update),
+                Request::UnlockSetup { ticket, .. } => {
+                    prop_assert_eq!(ticket, before.tickets);
+                    (before.tickets.next(), setup, update)
+                }
+                Request::Update { .. } => (before.tickets, setup, Some(ui.now)),
+                _ => return Err(TestCaseError::fail(format!("{request:?} from an answer"))),
+            }
         }
     };
     prop_assert_eq!(model.tickets, tickets);
@@ -1183,6 +1319,11 @@ fn step(ui: Ui, input: Input) -> Result<(Ui, Vec<Request>), TestCaseError> {
             },
             vec![],
         ),
+        Input::PinStatus(status) => {
+            let mut ui = ui;
+            ui.model.pin_status(status, monotonic(ui.now));
+            (ui, vec![])
+        }
         Input::Press(at) => {
             let (ui, request) = sampled(ui, Some(at))?;
             (ui, request.into_iter().collect())
@@ -1203,12 +1344,21 @@ fn step(ui: Ui, input: Input) -> Result<(Ui, Vec<Request>), TestCaseError> {
         }
         Input::Wait => (ui, vec![]),
     };
-    Ok((ticked(ui)?, requests))
+    let mut ui = ticked(ui)?;
+    ui.model.tick_mono(monotonic(ui.now));
+    Ok((ui, requests))
+}
+
+/// The time since the image started, as the shell's monotonic clock would tell it.
+fn monotonic(now: Time) -> Duration {
+    now.0.saturating_sub(BOOT.0)
 }
 
 fn first(report: Report) -> Ui {
+    let mut model = Model::new(Network::Mutinynet, report, BOOT);
+    model.pin_status(PinStatus::Unset, Duration::ZERO);
     Ui {
-        model: Model::new(Network::Mutinynet, report, BOOT),
+        model,
         touch: Touch::Up,
         now: BOOT,
         asked: None,
@@ -1225,6 +1375,8 @@ struct Backed {
     ui: Ui,
     last: Report,
     elapsed: Duration,
+    /// The PIN status the UI last heard.
+    fake_status: PinStatus,
 }
 
 /// One turn of the UI-only image's loops: the fake reports and answers, then the UI takes the
@@ -1232,7 +1384,11 @@ struct Backed {
 fn turned(backed: Backed, (gap, input): (Duration, Input)) -> Result<Backed, TestCaseError> {
     let elapsed = backed.elapsed + gap;
     let (fake, report, answer) = backed.fake.at(elapsed);
-    let ui = later(backed.ui, gap);
+    let fake_status = fake.pin_status();
+    let mut ui = later(backed.ui, gap);
+    if fake.pin_status() != backed.fake_status {
+        ui.model.pin_status(fake.pin_status(), monotonic(ui.now));
+    }
     let ui = if report == backed.last {
         ui
     } else {
@@ -1251,6 +1407,7 @@ fn turned(backed: Backed, (gap, input): (Duration, Input)) -> Result<Backed, Tes
         ui,
         last: report,
         elapsed,
+        fake_status,
     })
 }
 
@@ -1461,7 +1618,7 @@ proptest! {
         touches in prop::collection::vec((gap(), touch()), 1..200),
     ) {
         let (fake, report, _) = Fake::new(scenario, BOOT).at(Duration::ZERO);
-        let backed = Backed { fake, ui: first(report.clone()), last: report, elapsed: Duration::ZERO };
+        let backed = Backed { fake, ui: first(report.clone()), last: report, elapsed: Duration::ZERO, fake_status: PinStatus::Unset };
         touches.into_iter().try_fold(backed, turned)?;
     }
 }

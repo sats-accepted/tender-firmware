@@ -110,6 +110,11 @@ cannot enter any of these well.
 
 ### When setup opens
 
+- With an owner PIN set (spec 07), a boot that opens setup, the menu's Wi-Fi
+  button and the halted screen's one each ask for the PIN first, and nothing
+  below scans, shows the stored credentials or marks them until it is entered.
+  A lock while setup shows at boot returns to the prompt, and from the menu
+  returns to Status.
 - A boot with no stored credentials starts the station, scans, and shows the
   setup screen.
 - A boot whose stored value asks for setup starts the station, scans, and
@@ -248,7 +253,8 @@ with the same room; while the node is still answering the last address request,
 the next one finds that queue full and fails as a full queue does (spec 01).
 
 Assumes: the C6 scans and joins as ESP-Hosted forwards the calls, and a person
-who opens setup can read and type the password.
+who opens setup can read and type the password. With an owner PIN set, only
+someone who knows it gets that far (spec 07).
 
 Exposure: with flash encryption off, the NVS entry is plain text in the
 board's flash. Anyone holding the board can read it over USB with `espflash`,
