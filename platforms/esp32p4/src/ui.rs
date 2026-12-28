@@ -25,7 +25,7 @@ use crate::remote::{Desk, Hands};
 pub const STACK: usize = 16 * 1024;
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
-/// As [`POLL`], while the screen sleeps.
+/// As [`POLL`], while the screen sleeps; a tap shorter than this can fall between reads (spec 01).
 const SLEEP_POLL: Duration = Duration::from_millis(50);
 /// Caps viewfinder panel blits at 4 fps to avoid interfering with C6 Wi-Fi (spec 06, Behavior).
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
