@@ -23,7 +23,8 @@ use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
     Answer, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, Report, Request, Step, Ticket, chain,
+    NoJoin, NoParse, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, Report, Request, Step,
+    Ticket, chain,
 };
 use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
@@ -1062,10 +1063,26 @@ fn serve(
                 ticket,
             },
         ),
-        Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
-            outcome: Err(NoSend::NotServing),
+        Request::SendOnchain {
+            amount,
+            duplicate,
+            fee_rate,
+            parse_ticket,
             ticket,
-        }),
+        } => forward_send(
+            forward,
+            send_outbox,
+            ticket,
+            node::NodeAsk::SendOnchain {
+                order: OnchainOrder {
+                    amount,
+                    duplicate,
+                    fee_rate,
+                },
+                parse_ticket,
+                ticket,
+            },
+        ),
         Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
         Request::Update => start_update(boot, forward, update),
     };

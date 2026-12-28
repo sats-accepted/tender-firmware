@@ -931,6 +931,7 @@ dependencies = [
  "log",
  "ring",
  "secp256k1",
+ "tender-core",
  "tender-node",
  "thiserror 2.0.21",
  "tokio",

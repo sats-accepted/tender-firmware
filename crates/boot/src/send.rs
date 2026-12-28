@@ -4,8 +4,8 @@ use core::fmt;
 use core::num::NonZeroU64;
 
 use emlit_ui::{
-    FeeEstimate, Msat, NoParse, NoSend, OnchainFailReason, Sats, SendFailReason, SendFee,
-    SentPayment, Ticket, Txid, Typed, UnsupportedMethod, default_routing_fee,
+    FeeEstimate, Msat, NoParse, NoSend, OnchainFailReason, OnchainFeeChoice, Sats, SendFailReason,
+    SendFee, SentPayment, Ticket, Txid, Typed, UnsupportedMethod, default_routing_fee,
 };
 
 /// 1:1 mirror of Tender's `SendState`, free of payloads and `Display` strings.
@@ -762,6 +762,33 @@ pub const fn fail_reason_tag(reason: Option<SendFailReason>) -> &'static str {
     }
 }
 
+/// The id the attempts of one held on-chain send go under.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IntentId<I> {
+    id: I,
+    last_fee_rate: Option<OnchainFeeChoice>,
+}
+
+impl<I: Copy> IntentId<I> {
+    #[must_use]
+    pub const fn new(id: I) -> Self {
+        Self {
+            id,
+            last_fee_rate: None,
+        }
+    }
+
+    /// The id of an attempt at `fee_rate`: a fresh one if the attempt before named another rate,
+    /// as Tender refuses an id of another request.
+    pub fn attempt(&mut self, fee_rate: OnchainFeeChoice, mint: impl FnOnce() -> I) -> I {
+        if self.last_fee_rate.is_some_and(|last| last != fee_rate) {
+            self.id = mint();
+        }
+        self.last_fee_rate = Some(fee_rate);
+        self.id
+    }
+}
+
 /// Parsed invoice held while the user confirms or retries a send.
 struct PendingPayable<P> {
     invoice_amount: Option<Msat>,
@@ -844,6 +871,18 @@ impl<P> SendSlot<P> {
             .as_ref()
             .filter(|pending| pending.parse_ticket == parse_ticket)
             .map(|pending| &pending.payable)
+    }
+
+    /// What is still bound to `parse_ticket`, to amend for an attempt, unless a send is under way.
+    pub fn held_mut(&mut self, busy: bool, parse_ticket: Ticket) -> Result<&mut P, NoSend> {
+        if busy {
+            return Err(NoSend::Busy);
+        }
+        self.pending
+            .as_mut()
+            .filter(|pending| pending.parse_ticket == parse_ticket)
+            .map(|pending| &mut pending.payable)
+            .ok_or(NoSend::Stale)
     }
 
     /// Validates busy state, ticket binding, fixed/amountless amount, and exact default fee cap.
@@ -2069,6 +2108,32 @@ mod tests {
             slot.finish(Ticket(3), &Err(failure));
             assert_eq!(slot.payable(Ticket(3)).is_some(), kept, "{failure:?}");
         }
+    }
+
+    #[test]
+    fn an_onchain_id_is_reused_until_an_attempt_names_another_rate() {
+        let named = |rate| OnchainFeeChoice::Named(NonZeroU64::new(rate).unwrap());
+        let mut intent = IntentId::new(1);
+        let attempts = [
+            (OnchainFeeChoice::Default, 2, 1),
+            (OnchainFeeChoice::Default, 3, 1),
+            (named(30), 4, 4),
+            (named(30), 5, 4),
+            (named(40), 6, 6),
+        ];
+        for (fee_rate, fresh, id) in attempts {
+            assert_eq!(intent.attempt(fee_rate, || fresh), id, "{fee_rate:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_intent_is_amended_only_under_its_ticket_with_no_send_under_way() {
+        let mut slot = SendSlot::default();
+        assert_eq!(slot.held_mut(false, Ticket(1)), Err(NoSend::Stale));
+        slot.store(Ticket(1), None, 7_u8).unwrap();
+        assert_eq!(slot.held_mut(true, Ticket(1)), Err(NoSend::Busy));
+        assert_eq!(slot.held_mut(false, Ticket(2)), Err(NoSend::Stale));
+        assert_eq!(slot.held_mut(false, Ticket(1)), Ok(&mut 7));
     }
 
     #[test]

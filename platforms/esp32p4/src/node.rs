@@ -2,6 +2,9 @@
 //! RGS.
 
 use core::fmt;
+use core::future::Future;
+use core::num::NonZeroU64;
+use core::pin::Pin;
 use core::task::Waker;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,38 +25,47 @@ use emlit_boot::node::{
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
 use emlit_boot::send::{
-    EstimateOutcome, FollowOutcome, ParseOutcome, PayOutcome, RawFeeError, RawFeeEstimate,
-    RawFollowError, RawFollowOutcome, RawParseError, RawPayError, RawScanError, RawSendEnd,
-    RawSendNodeError, RawSendState, SendHalt, SendSlot, classify_estimate, classify_follow,
-    classify_parse, classify_pay, fail_reason_tag, fee_error_tag, parse_refusal_tag,
-    send_fail_reason_from_code, send_refusal_tag,
+    EstimateOutcome, FollowOutcome, IntentId, OnchainPollOutcome, ParseOutcome, PayOutcome,
+    RawFeeError, RawFeeEstimate, RawFollowError, RawFollowOutcome, RawOnchainFailReason,
+    RawOnchainNodeError, RawOnchainPayment, RawOnchainReadError, RawOnchainRefused,
+    RawOnchainSendReason, RawParseError, RawPayError, RawRateRefused, RawScanError, RawSendEnd,
+    RawSendNodeError, RawSendState, RawSignedState, SendHalt, SendSlot, classify_estimate,
+    classify_follow, classify_onchain_payment, classify_onchain_send, classify_parse, classify_pay,
+    fail_reason_tag, fee_error_tag, parse_refusal_tag, send_fail_reason_from_code,
+    send_refusal_tag,
 };
 use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
     Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice,
-    NoParse, NoPayment, NoSend, Paid, ParsedDestination, ParsedInvoice, Report, Sats, ScanText,
-    Ticket, Time, Typed, UnsupportedMethod, chain,
+    NoParse, NoPayment, NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder,
+    Paid, ParsedDestination, ParsedInvoice, ParsedOnchain, Report, Sats, ScanText, SendFee,
+    SentPayment, Ticket, Time, Typed, UnsupportedMethod, chain,
 };
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
+use tender_core::scan::{Destination, destination};
+use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::bitcoin::hashes::Hash;
-use tender_node::bitcoin::secp256k1;
+use tender_node::bitcoin::{Address, secp256k1};
 use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     ActivityCursor, ActivityEntry, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
-    DEFAULT_EXPIRY_SECS, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded,
-    FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError, LnSendActivityStatus,
-    LockReportError, LogSink, Lsp, MaxActivityEntries, MaxLiquidityFee, MaxOnchainFeeRate,
-    MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, Network, NetworkGraphCapacity, Next,
-    NodeError, OnchainActivityStatus, OnchainSendActivityStatus, ParseInvoiceError, PayError,
-    Payable, PaymentHash, PendingPart, Receivable, ReceiveError, RoutingFeeError,
-    RoutingFeeEstimate, ScanError, SendEnd, SendState, Settings, SettingsError,
-    SocketAddressParseError, SpliceInActivityStatus, StartError, StatusError, StopError,
-    StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError,
-    Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
+    DEFAULT_EXPIRY_SECS, DuplicateSend, EntropyError, EsploraLimits, EsploraSyncConcurrency,
+    EventsEnded, ExactAmount, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError,
+    LnSendActivityStatus, LockReportError, LogSink, Lsp, MaxActivityEntries, MaxLiquidityFee,
+    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, NamedRate, Network,
+    NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus, OnchainAmount as SendAmount,
+    OnchainPayment, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
+    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState, ParseInvoiceError,
+    PayError, Payable, PaymentHash, PendingPart, RateRefused, Receivable, ReceiveError,
+    RoutingFeeError, RoutingFeeEstimate, SatPerVb, ScanError, SendEnd, SendState, Settings,
+    SettingsError, SettleError, SignedSend, SignedState, SocketAddressParseError,
+    SpliceInActivityStatus, StartError, StatusError, StopError, StuckSendAfter, Subscription,
+    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus,
+    ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -117,6 +129,9 @@ const POLL: Duration = Duration::from_secs(1);
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
 /// Shared deadline a halt gives in-flight receive, send, and parse tasks (spec 00, Failure Modes).
 const HALT_DRAIN: Duration = Duration::from_secs(60);
+/// How often a follower re-reads a send still negotiating, so none waits on an event alone (spec
+/// 01, Screens).
+const ONCHAIN_REPOLL: Duration = Duration::from_secs(3);
 
 /// What main forwards from the UI to the node.
 pub enum NodeAsk {
@@ -145,6 +160,11 @@ pub enum NodeAsk {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    SendOnchain {
+        order: OnchainOrder,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
 }
 
 impl NodeAsk {
@@ -156,6 +176,7 @@ impl NodeAsk {
             Self::Invoice { .. } => "invoice",
             Self::ParseInvoice { .. } => "parse",
             Self::Send { .. } => "send",
+            Self::SendOnchain { .. } => "send-onchain",
         }
     }
 }
@@ -568,15 +589,29 @@ struct Following {
 
 /// The one send followed, bound to `parse_ticket`; `ui_ticket` is `None` once superseded.
 struct FollowingSend {
-    amount: Msat,
-    handle: JoinHandle<Result<SendEnd, FollowError>>,
+    handle: JoinHandle<FollowOutput>,
     parse_ticket: Ticket,
     ui_ticket: Option<Ticket>,
 }
 
+/// What a send's follower ends with.
+enum FollowOutput {
+    Bolt11 {
+        amount: Msat,
+        ended: Result<SendEnd, FollowError>,
+    },
+    OnChain(OnchainEnd),
+}
+
+/// Where an on-chain send stands, with the fail-stop an error carried.
+struct OnchainEnd {
+    outcome: OnchainPollOutcome,
+    stop: Option<FailStop>,
+}
+
 /// The single-slot QR parse under way, for the request that took `ticket`.
 struct Parsing {
-    handle: JoinHandle<Result<Payable, ParseFailure>>,
+    handle: JoinHandle<Result<Destination, ParseFailure>>,
     ticket: Ticket,
 }
 
@@ -589,33 +624,69 @@ struct Receiving {
 
 /// The one send hand-over under way, bound to `parse_ticket` and `ticket`.
 struct Sending {
-    amount: Msat,
-    handle: JoinHandle<Result<Attempt, PayError>>,
+    handle: JoinHandle<Box<SendOutput>>,
     parse_ticket: Ticket,
-    payment_hash: PaymentHash,
     ticket: Ticket,
 }
 
-/// Why a scanned QR yields no payable: Tender's parse, or the send preflight after it.
+type HandOver = Result<(Attempt, OnchainPayment), OnchainSendError>;
+
+/// What a send's hand-over ends with.
+enum SendOutput {
+    Bolt11 {
+        amount: Msat,
+        payment_hash: PaymentHash,
+        result: Result<Attempt, PayError>,
+    },
+    OnChain {
+        events: Subscription,
+        id: OnchainSendId,
+        result: Result<HandOver, Stopped<FailStop, HandOver>>,
+    },
+}
+
+/// What the send slot holds for the parsed QR.
+enum PendingDestination {
+    Bolt11(Box<Payable>),
+    OnChain {
+        address: Address<NetworkUnchecked>,
+        id: IntentId<OnchainSendId>,
+    },
+}
+
+/// One `Wallet::send_onchain`, as checked and ready to make.
+struct OnchainAttempt {
+    address: Address<NetworkUnchecked>,
+    amount: SendAmount,
+    duplicate: DuplicateSend,
+    fee_rate: Option<NamedRate>,
+    id: OnchainSendId,
+}
+
+/// Why a scanned QR yields no payable: the parse, or the send preflight after it.
 enum ParseFailure {
+    Clock,
     Invoice(ParseInvoiceError),
     Preflight(Box<PayError>),
+    Scan(Box<ScanError>),
 }
 
 impl ParseFailure {
     fn raw(&self) -> RawParseError {
         match self {
+            Self::Clock => RawParseError::Clock,
             Self::Invoice(error) => raw_parse_error(error),
             Self::Preflight(error) => RawParseError::Preflight {
                 source: raw_pay_error(error),
             },
+            Self::Scan(error) => RawParseError::Scan(raw_scan_error(error)),
         }
     }
 
     fn pay_source(&self) -> Option<&PayError> {
         match self {
             Self::Invoice(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
-            Self::Invoice(_) => None,
+            Self::Clock | Self::Invoice(_) | Self::Scan(_) => None,
             Self::Preflight(source) => Some(source),
         }
     }
@@ -631,7 +702,7 @@ struct SendLoop {
     estimates: Outbox<Answer>,
     latest: Option<Ticket>,
     outbox: Outbox<Answer>,
-    slot: SendSlot<Payable>,
+    slot: SendSlot<PendingDestination>,
 }
 
 /// Whether a halt's shared drain of in-flight receive, send, and parse tasks ran out.
@@ -807,30 +878,40 @@ fn drain_send(
         return Drained::Clear;
     };
     let (joined, drained) = waited(runtime, handle, within);
-    match (joined, drained) {
-        (Err(_), Drained::Abandoned) => {
+    match joined.map(|output| *output) {
+        Err(_) if drained == Drained::Abandoned => {
             log::warn!(
                 "abandoned send for ticket {} after {HALT_DRAIN:?}",
                 ticket.0
             );
         }
-        (Err(_), Drained::Clear) => {
+        Err(_) => {
             log::warn!(
                 "send for ticket {} ended without result while stopping",
                 ticket.0
             );
         }
-        (Ok(Err(error)), _) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
+        Ok(SendOutput::Bolt11 {
+            result: Err(error), ..
+        }) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
             PayOutcome::Halt => {
                 log::warn!("send for ticket {} hit fail-stop while stopping", ticket.0);
             }
-            PayOutcome::Refused(refusal) => log::warn!(
-                "send refused: {} retryable={}",
-                send_refusal_tag(refusal),
-                refusal.retryable()
-            ),
+            PayOutcome::Refused(refusal) => log_refusal(refusal),
         },
-        (Ok(Ok(_)), _) => log::info!("send for ticket {} handed over while stopping", ticket.0),
+        Ok(SendOutput::Bolt11 { result: Ok(_), .. }) => {
+            log::info!("send for ticket {} handed over while stopping", ticket.0);
+        }
+        Ok(SendOutput::OnChain { result, .. }) => {
+            match hand_over_end(&result, fail_stop.is_set()).outcome {
+                OnchainPollOutcome::Halt(_) => {
+                    log::warn!("send for ticket {} hit fail-stop while stopping", ticket.0);
+                }
+                OnchainPollOutcome::KeepWaiting => log::info!("onchain send negotiating"),
+                OnchainPollOutcome::Refused(refusal) => log_onchain_end(&Err(refusal)),
+                OnchainPollOutcome::Sent(payment) => log_onchain_end(&Ok(payment)),
+            }
+        }
     }
     drained
 }
@@ -1655,6 +1736,22 @@ fn handle_ask(
                 max_fee,
             )?;
         }
+        NodeAsk::SendOnchain {
+            order,
+            parse_ticket,
+            ticket,
+        } => {
+            ask_send_onchain(
+                runtime,
+                wallet,
+                tasks,
+                send_loop,
+                fail_stop,
+                parse_ticket,
+                ticket,
+                order,
+            )?;
+        }
     }
     Ok(())
 }
@@ -1792,7 +1889,11 @@ fn ask_estimate(
         |estimating| &mut estimating.handle,
         fail_stop,
     )?;
-    match send_loop.slot.payable(parse_ticket) {
+    let held = send_loop.slot.payable(parse_ticket);
+    match held.and_then(|held| match held {
+        PendingDestination::Bolt11(payable) => Some(payable),
+        PendingDestination::OnChain { .. } => None,
+    }) {
         None => {
             log::warn!(
                 "fee estimate for ticket {}: invoice no longer held",
@@ -1804,7 +1905,7 @@ fn ask_estimate(
             tasks.estimate = Some(spawn_estimate(
                 runtime,
                 wallet,
-                payable.clone(),
+                Payable::clone(payable),
                 amount.map(Msat::from),
                 max_fee,
                 ticket,
@@ -1835,44 +1936,25 @@ fn ask_send(
     }
     send_loop.latest = Some(ticket);
     send_loop.outbox.supersede(ticket);
-    if tasks
-        .follow_send
-        .as_ref()
-        .is_some_and(|following| following.parse_ticket != parse_ticket)
-    {
-        unfollow_or_fail_stop(
-            runtime,
-            &mut tasks.follow_send,
-            |following| &mut following.handle,
-            fail_stop,
-        )?;
-    }
-    match send_loop
+    unfollow_other_send(runtime, tasks, fail_stop, parse_ticket)?;
+    let prepared = send_loop
         .slot
         .prepare(tasks.send.is_some(), parse_ticket, amount, max_fee)
-    {
+        .and_then(|prepared| match prepared.payable {
+            PendingDestination::Bolt11(payable) => Ok((Payable::clone(payable), prepared)),
+            PendingDestination::OnChain { .. } => Err(NoSend::Stale),
+        });
+    match prepared {
         Err(refusal) => {
-            log::warn!(
-                "send refused: {} retryable={}",
-                send_refusal_tag(refusal),
-                refusal.retryable()
-            );
-            offer_send(
-                &mut send_loop.outbox,
-                ticket,
-                Answer::Sent {
-                    outcome: Err(refusal),
-                    ticket,
-                },
-            );
+            log_refusal(refusal);
+            refuse_send(&mut send_loop.outbox, ticket, refusal);
         }
-        Ok(prepared) => {
+        Ok((payable, prepared)) => {
             log::info!(
                 "send attempt: amount={} msat max_fee={} msat",
                 prepared.amount.0,
                 prepared.max_fee.0
             );
-            let payable = prepared.payable.clone();
             let payment_hash = payable.invoice().payment_hash();
             tasks.send = Some(spawn_send(
                 runtime,
@@ -1888,6 +1970,177 @@ fn ask_send(
         }
     }
     Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "send ask handler takes the loop's task slots, send state, fail-stop cell, and ask fields"
+)]
+#[inline(never)]
+fn ask_send_onchain(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    fail_stop: &FailStopCell,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+    order: OnchainOrder,
+) -> Result<(), FailStop> {
+    if let Some(cause) = fail_stop.get() {
+        return Err(cause);
+    }
+    send_loop.latest = Some(ticket);
+    send_loop.outbox.supersede(ticket);
+    unfollow_other_send(runtime, tasks, fail_stop, parse_ticket)?;
+    let busy = tasks.send.is_some();
+    match onchain_attempt(&mut send_loop.slot, busy, parse_ticket, order) {
+        Err(refusal) => {
+            log_onchain_end(&Err(refusal));
+            refuse_send(&mut send_loop.outbox, ticket, refusal);
+        }
+        Ok(attempt) => {
+            log_onchain_attempt(order);
+            tasks.send = Some(spawn_send_onchain(
+                runtime,
+                wallet,
+                fail_stop,
+                attempt,
+                parse_ticket,
+                ticket,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Stops the follower of a send to anything but what `parse_ticket` parsed.
+fn unfollow_other_send(
+    runtime: &Runtime,
+    tasks: &mut WalletTasks,
+    fail_stop: &FailStopCell,
+    parse_ticket: Ticket,
+) -> Result<(), FailStop> {
+    if tasks
+        .follow_send
+        .as_ref()
+        .is_some_and(|following| following.parse_ticket != parse_ticket)
+    {
+        unfollow_or_fail_stop(
+            runtime,
+            &mut tasks.follow_send,
+            |following| &mut following.handle,
+            fail_stop,
+        )?;
+    }
+    Ok(())
+}
+
+fn refuse_send(outbox: &mut Outbox<Answer>, ticket: Ticket, refusal: NoSend) {
+    offer_send(
+        outbox,
+        ticket,
+        Answer::Sent {
+            outcome: Err(refusal),
+            ticket,
+        },
+    );
+}
+
+fn log_refusal(refusal: NoSend) {
+    log::warn!(
+        "send refused: {} retryable={}",
+        send_refusal_tag(refusal),
+        refusal.retryable()
+    );
+}
+
+/// What to ask of `Wallet::send_onchain` for `order`, under the held intent's id.
+fn onchain_attempt(
+    slot: &mut SendSlot<PendingDestination>,
+    busy: bool,
+    parse_ticket: Ticket,
+    order: OnchainOrder,
+) -> Result<OnchainAttempt, NoSend> {
+    let amount = match order.amount {
+        OnchainAmount::All => SendAmount::All,
+        OnchainAmount::Exact(sats) => Sats::from(sats)
+            .0
+            .checked_mul(1_000)
+            .and_then(|msat| ExactAmount::try_from(tender_node::Msat(msat)).ok())
+            .map(SendAmount::Exact)
+            // Only an amount past every coin there is: its millisatoshis overflow.
+            .ok_or(NoSend::AmountOverLimit {
+                limit: Msat(u64::MAX),
+            })?,
+    };
+    let fee_rate = match order.fee_rate {
+        OnchainFeeChoice::Default => None,
+        OnchainFeeChoice::Named(rate) => Some(NamedRate {
+            // A `NonZeroU64` is never refused.
+            rate: SatPerVb::new(rate.get()).map_err(|_| NoSend::SendFailed)?,
+            below_estimate: false,
+        }),
+    };
+    let PendingDestination::OnChain { address, id } = slot.held_mut(busy, parse_ticket)? else {
+        return Err(NoSend::Stale);
+    };
+    Ok(OnchainAttempt {
+        address: address.clone(),
+        amount,
+        duplicate: match order.duplicate {
+            OnchainDuplicate::Allow => DuplicateSend::Allow,
+            OnchainDuplicate::Refuse => DuplicateSend::Refuse,
+        },
+        fee_rate,
+        id: id.attempt(order.fee_rate, mint_onchain_send_id),
+    })
+}
+
+/// Logs the order without the address (spec 05, Console observability).
+fn log_onchain_attempt(order: OnchainOrder) {
+    let amount = match order.amount {
+        OnchainAmount::All => "all".to_owned(),
+        OnchainAmount::Exact(sats) => format!("{} sat", Sats::from(sats).0),
+    };
+    let rate = match order.fee_rate {
+        OnchainFeeChoice::Default => "default".to_owned(),
+        OnchainFeeChoice::Named(rate) => format!("{rate} sat/vB"),
+    };
+    let duplicate = match order.duplicate {
+        OnchainDuplicate::Allow => "allow",
+        OnchainDuplicate::Refuse => "refuse",
+    };
+    log::info!("onchain send attempt: amount={amount} rate={rate} dup={duplicate}");
+}
+
+/// Logs where an on-chain send ended, without the address (spec 05, Console observability).
+fn log_onchain_end(end: &Result<SentPayment, NoSend>) {
+    match *end {
+        Err(NoSend::OnchainFailed { reason }) => {
+            log::warn!("onchain send failed: reason={reason:?}");
+        }
+        Err(refusal) => log::warn!(
+            "onchain send refused: {} retryable={}",
+            send_refusal_tag(refusal),
+            refusal.retryable()
+        ),
+        Ok(SentPayment::Bolt11 { .. }) => {}
+        Ok(SentPayment::OnChain { amount, fee, txid }) => {
+            let known = |sats: Option<u64>| sats.map_or("unknown".to_owned(), |n| n.to_string());
+            let fee = match fee {
+                SendFee::Sats(sats) => Some(Sats::from(sats).0),
+                SendFee::UnderOneSat | SendFee::Zero => Some(0),
+                SendFee::Unknown => None,
+            };
+            let txid = tender_node::bitcoin::Txid::from_byte_array(txid.0);
+            log::info!(
+                "onchain send confirming: amount={} sat fee={} sat txid={txid}",
+                known(amount.map(|amount| amount.0)),
+                known(fee),
+            );
+        }
+    }
 }
 
 #[inline(never)]
@@ -1917,26 +2170,65 @@ fn finish_parse(
             }
             ParseOutcome::Refused(refusal) => Err(refusal),
         },
-        Ok(Ok(payable)) => {
-            let parsed_invoice = parsed_invoice(&payable);
-            match send_loop.slot.store(ticket, parsed_invoice.amount, payable) {
-                Ok(()) => Ok(parsed_invoice),
-                Err(refusal) => Err(refusal),
-            }
-        }
+        Ok(Ok(found)) => hold(&mut send_loop.slot, ticket, found),
     };
     match &parsed {
-        Ok(invoice) => match invoice.amount {
+        Ok(ParsedDestination::Bolt11(invoice)) => match invoice.amount {
             Some(amount) => log::info!("send parse ok: amount={} msat", amount.0),
             None => log::info!("send parse ok: amount=none msat"),
         },
+        Ok(ParsedDestination::OnChain(payee)) => match payee.asked {
+            Some(asked) => log::info!("onchain parse ok: asked={} sat", asked.0),
+            None => log::info!("onchain parse ok: asked=none sat"),
+        },
         Err(refusal) => log::warn!("send parse refused: {}", parse_refusal_tag(*refusal)),
     }
-    let parsed = parsed.map(ParsedDestination::Bolt11);
     if let Err(error) = answerer.answer(Answer::Parsed { parsed, ticket }) {
         log::warn!("answering the UI: {error}");
     }
     Ok(())
+}
+
+/// Holds what a QR parsed to for the send the screen may ask for.
+#[inline(never)]
+fn hold(
+    slot: &mut SendSlot<PendingDestination>,
+    ticket: Ticket,
+    found: Destination,
+) -> Result<ParsedDestination, NoParse> {
+    match found {
+        Destination::Bolt11(payable) => {
+            let invoice = parsed_invoice(&payable);
+            let held = PendingDestination::Bolt11(Box::new(payable));
+            slot.store(ticket, invoice.amount, held)?;
+            Ok(ParsedDestination::Bolt11(invoice))
+        }
+        Destination::OnChain(payee) => {
+            let asked = payee.asked().map(|sat| Sats(sat.0));
+            let held = PendingDestination::OnChain {
+                address: payee.address().as_unchecked().clone(),
+                id: IntentId::new(mint_onchain_send_id()),
+            };
+            // `store` refuses the zero an on-chain QR may ask for, as it does an invoice's.
+            let asked_msat = asked.map(|sats| Msat(sats.0.saturating_mul(1_000)));
+            slot.store(ticket, asked_msat, held)?;
+            Ok(ParsedDestination::OnChain(ParsedOnchain {
+                address: payee.address().to_string(),
+                asked,
+            }))
+        }
+    }
+}
+
+fn mint_onchain_send_id() -> OnchainSendId {
+    let mut bytes = [0; 32];
+    // SAFETY: `bytes` is valid for writes of its length, the length passed (ESP-IDF v5.5.2
+    // `components/esp_hw_support/include/esp_random.h:43`).
+    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
+    unsafe {
+        esp_idf_svc::sys::esp_fill_random(bytes.as_mut_ptr().cast(), bytes.len());
+    }
+    OnchainSendId(bytes)
 }
 
 #[inline(never)]
@@ -1997,80 +2289,99 @@ fn finish_send(
     if let Some(cause) = fail_stop.get() {
         return Err(FailStopReason::Recorded(cause));
     }
-    let is_latest = send_loop.latest == Some(sending.ticket);
-    match joined {
+    let ui_ticket = (send_loop.latest == Some(sending.ticket)).then_some(sending.ticket);
+    let outcome = match joined.map(|output| *output) {
         Err(_) => {
-            let refusal = NoSend::Unknown;
-            log::warn!(
-                "send refused: {} retryable={}",
-                send_refusal_tag(refusal),
-                refusal.retryable()
-            );
-            let outcome = Err(refusal);
-            send_loop.slot.finish(sending.parse_ticket, &outcome);
-            if is_latest {
-                offer_send(
-                    &mut send_loop.outbox,
-                    sending.ticket,
-                    Answer::Sent {
-                        outcome,
-                        ticket: sending.ticket,
-                    },
-                );
-            }
+            log_refusal(NoSend::Unknown);
+            Err(NoSend::Unknown)
         }
-        Ok(Err(error)) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
-            PayOutcome::Halt => return Err(fail_stop_cause(fail_stop, Some(&error))),
-            PayOutcome::Refused(refusal) => {
-                log::warn!(
-                    "send refused: {} retryable={}",
-                    send_refusal_tag(refusal),
-                    refusal.retryable()
-                );
-                let outcome = Err(refusal);
-                send_loop.slot.finish(sending.parse_ticket, &outcome);
-                if is_latest {
-                    offer_send(
-                        &mut send_loop.outbox,
-                        sending.ticket,
-                        Answer::Sent {
-                            outcome,
-                            ticket: sending.ticket,
-                        },
-                    );
+        Ok(SendOutput::Bolt11 {
+            amount,
+            payment_hash,
+            result,
+        }) => match result {
+            Err(error) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
+                PayOutcome::Halt => return Err(fail_stop_cause(fail_stop, Some(&error))),
+                PayOutcome::Refused(refusal) => {
+                    log_refusal(refusal);
+                    Err(refusal)
                 }
+            },
+            Ok(_attempt) => {
+                if make_way(runtime, tasks, fail_stop, ui_ticket)? {
+                    tasks.follow_send = Some(spawn_follow_send(
+                        runtime,
+                        wallet,
+                        amount,
+                        sending.parse_ticket,
+                        payment_hash,
+                        ui_ticket,
+                    ));
+                }
+                return Ok(());
             }
         },
-        Ok(Ok(_attempt)) => {
-            if is_latest {
-                unfollow_or_fail_stop(
-                    runtime,
-                    &mut tasks.follow_send,
-                    |following| &mut following.handle,
-                    fail_stop,
-                )
-                .map_err(FailStopReason::Recorded)?;
-                tasks.follow_send = Some(spawn_follow_send(
-                    runtime,
-                    wallet,
-                    sending.amount,
-                    sending.parse_ticket,
-                    sending.payment_hash,
-                    Some(sending.ticket),
-                ));
-            } else if tasks.follow_send.is_none() {
-                tasks.follow_send = Some(spawn_follow_send(
-                    runtime,
-                    wallet,
-                    sending.amount,
-                    sending.parse_ticket,
-                    sending.payment_hash,
-                    None,
-                ));
+        Ok(SendOutput::OnChain { events, id, result }) => {
+            let end = hand_over_end(&result, fail_stop.is_set());
+            match end.outcome {
+                OnchainPollOutcome::Halt(_) => {
+                    return Err(onchain_stop_cause(fail_stop, end.stop));
+                }
+                OnchainPollOutcome::KeepWaiting => {
+                    log::info!("onchain send negotiating");
+                    if make_way(runtime, tasks, fail_stop, ui_ticket)? {
+                        tasks.follow_send = Some(spawn_follow_onchain(
+                            runtime,
+                            wallet,
+                            fail_stop,
+                            events,
+                            id,
+                            sending.parse_ticket,
+                            ui_ticket,
+                        ));
+                    }
+                    return Ok(());
+                }
+                OnchainPollOutcome::Refused(refusal) => {
+                    log_onchain_end(&Err(refusal));
+                    Err(refusal)
+                }
+                OnchainPollOutcome::Sent(sent) => {
+                    log_onchain_end(&Ok(sent));
+                    Ok(sent)
+                }
             }
         }
+    };
+    send_loop.slot.finish(sending.parse_ticket, &outcome);
+    if let Some(ticket) = ui_ticket {
+        offer_send(
+            &mut send_loop.outbox,
+            ticket,
+            Answer::Sent { outcome, ticket },
+        );
     }
     Ok(())
+}
+
+/// Whether a new follower may take the slot: the latest send's replaces the one there, an older
+/// send's takes it only if free.
+fn make_way(
+    runtime: &Runtime,
+    tasks: &mut WalletTasks,
+    fail_stop: &FailStopCell,
+    ui_ticket: Option<Ticket>,
+) -> Result<bool, FailStopReason> {
+    if ui_ticket.is_some() {
+        unfollow_or_fail_stop(
+            runtime,
+            &mut tasks.follow_send,
+            |following| &mut following.handle,
+            fail_stop,
+        )
+        .map_err(FailStopReason::Recorded)?;
+    }
+    Ok(tasks.follow_send.is_none())
 }
 
 #[inline(never)]
@@ -2086,41 +2397,16 @@ fn finish_follow_send(
     else {
         return Ok(());
     };
-    let raw = match &joined {
-        Err(_) => RawFollowOutcome::Joined,
-        Ok(Err(error)) => RawFollowOutcome::Error(raw_follow_error(error)),
-        Ok(Ok(end)) => RawFollowOutcome::End(raw_send_end(*end)),
-    };
-    let outcome = match classify_follow(raw, following.amount, fail_stop.is_set()) {
-        FollowOutcome::Halt(SendHalt::EventsEnded) => {
-            if let Ok(Err(FollowError::Ended { source, .. })) = joined {
-                return Err(FollowHalt::EventsEnded(source));
-            }
-            if let Some(ended) = wallet.events_ended() {
-                return Err(FollowHalt::EventsEnded(ended));
-            }
-            Err(NoSend::Unknown)
-        }
-        FollowOutcome::Halt(SendHalt::FailStopped) => {
-            let pay_source = match &joined {
-                Ok(Err(FollowError::Payment(pay))) => Some(pay),
-                _ => None,
+    let outcome = match joined {
+        Err(_) => followed_bolt11(wallet, Msat(0), RawFollowOutcome::Joined, None, fail_stop)?,
+        Ok(FollowOutput::Bolt11 { amount, ended }) => {
+            let raw = match &ended {
+                Err(error) => RawFollowOutcome::Error(raw_follow_error(error)),
+                Ok(end) => RawFollowOutcome::End(raw_send_end(*end)),
             };
-            return Err(FollowHalt::FailStopped(fail_stop_cause(
-                fail_stop, pay_source,
-            )));
+            followed_bolt11(wallet, amount, raw, ended.err(), fail_stop)?
         }
-        FollowOutcome::Refused(refusal) => {
-            if !matches!(refusal, NoSend::Failed { .. }) {
-                log::warn!(
-                    "send refused: {} retryable={}",
-                    send_refusal_tag(refusal),
-                    refusal.retryable()
-                );
-            }
-            Err(refusal)
-        }
-        FollowOutcome::Sent(sent) => Ok(sent),
+        Ok(FollowOutput::OnChain(end)) => followed_onchain(wallet, end, fail_stop)?,
     };
     send_loop.slot.finish(following.parse_ticket, &outcome);
     if let Some(ticket) = following.ui_ticket {
@@ -2131,6 +2417,99 @@ fn finish_follow_send(
         );
     }
     Ok(())
+}
+
+fn followed_bolt11(
+    wallet: &Wallet,
+    amount: Msat,
+    raw: RawFollowOutcome,
+    error: Option<FollowError>,
+    fail_stop: &FailStopCell,
+) -> Result<Result<SentPayment, NoSend>, FollowHalt> {
+    Ok(match classify_follow(raw, amount, fail_stop.is_set()) {
+        FollowOutcome::Halt(SendHalt::EventsEnded) => {
+            if let Some(FollowError::Ended { source, .. }) = error {
+                return Err(FollowHalt::EventsEnded(source));
+            }
+            if let Some(ended) = wallet.events_ended() {
+                return Err(FollowHalt::EventsEnded(ended));
+            }
+            Err(NoSend::Unknown)
+        }
+        FollowOutcome::Halt(SendHalt::FailStopped) => {
+            let pay_source = match &error {
+                Some(FollowError::Payment(pay)) => Some(pay),
+                _ => None,
+            };
+            return Err(FollowHalt::FailStopped(fail_stop_cause(
+                fail_stop, pay_source,
+            )));
+        }
+        FollowOutcome::Refused(refusal) => {
+            if !matches!(refusal, NoSend::Failed { .. }) {
+                log_refusal(refusal);
+            }
+            Err(refusal)
+        }
+        FollowOutcome::Sent(sent) => Ok(sent),
+    })
+}
+
+/// The follower has logged its own end, as an abort can drop the result before the node reads it.
+fn followed_onchain(
+    wallet: &Wallet,
+    OnchainEnd { outcome, stop }: OnchainEnd,
+    fail_stop: &FailStopCell,
+) -> Result<Result<SentPayment, NoSend>, FollowHalt> {
+    if fail_stop.is_set() {
+        return Err(FollowHalt::FailStopped(onchain_stop_cause(fail_stop, stop)));
+    }
+    match outcome {
+        OnchainPollOutcome::Halt(SendHalt::EventsEnded) => wallet
+            .events_ended()
+            .map_or(Ok(Err(NoSend::Unknown)), |ended| {
+                Err(FollowHalt::EventsEnded(ended))
+            }),
+        OnchainPollOutcome::Halt(SendHalt::FailStopped) => {
+            Err(FollowHalt::FailStopped(onchain_stop_cause(fail_stop, stop)))
+        }
+        // The follower never ends on a wait.
+        OnchainPollOutcome::KeepWaiting => Ok(Err(NoSend::Unknown)),
+        OnchainPollOutcome::Refused(refusal) => Ok(Err(refusal)),
+        OnchainPollOutcome::Sent(sent) => Ok(Ok(sent)),
+    }
+}
+
+fn onchain_stop_cause(fail_stop: &FailStopCell, carried: Option<FailStop>) -> FailStopReason {
+    fail_stop
+        .get()
+        .or(carried)
+        .map_or(FailStopReason::Unrecorded, FailStopReason::Recorded)
+}
+
+/// Where a finished hand-over leaves its send.
+fn hand_over_end(
+    result: &Result<HandOver, Stopped<FailStop, HandOver>>,
+    fail_stopped: bool,
+) -> OnchainEnd {
+    match result {
+        Err(Stopped { cause, .. }) => OnchainEnd {
+            outcome: OnchainPollOutcome::Halt(SendHalt::FailStopped),
+            stop: Some(cause.clone()),
+        },
+        Ok(Err(error)) => OnchainEnd {
+            outcome: match classify_onchain_send(&raw_onchain_reason(error.reason()), fail_stopped)
+            {
+                PayOutcome::Halt => OnchainPollOutcome::Halt(SendHalt::FailStopped),
+                PayOutcome::Refused(refusal) => OnchainPollOutcome::Refused(refusal),
+            },
+            stop: carried_stop(error.reason()),
+        },
+        Ok(Ok((_, payment))) => OnchainEnd {
+            outcome: classify_onchain_payment(Ok(Some(raw_onchain_payment(payment))), fail_stopped),
+            stop: None,
+        },
+    }
 }
 
 fn finish_receive(
@@ -2258,16 +2637,28 @@ fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &Sc
     let wallet = Arc::clone(wallet);
     let raw = raw.as_str().to_owned();
     let handle = runtime.spawn(async move {
-        let payable = wallet
-            .parse_invoice(raw)
-            .await
-            .map_err(ParseFailure::Invoice)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|error| {
+                log::warn!("reading the clock to parse a QR: {}", chain(&error));
+                ParseFailure::Clock
+            })?;
+        let payable = match destination(&raw, NETWORK, now) {
+            Ok(Destination::Bolt11(payable)) => payable,
+            Ok(found @ Destination::OnChain(_)) => return Ok(found),
+            // Tender's own parse also says whether an expired invoice was paid or is in flight.
+            Err(ScanError::Expired { .. }) => wallet
+                .parse_invoice(raw)
+                .await
+                .map_err(ParseFailure::Invoice)?,
+            Err(error) => return Err(ParseFailure::Scan(Box::new(error))),
+        };
         // Refuses at scan time what `Wallet::send` would refuse; it still checks at `Pay`.
         wallet
             .preflight_send(&payable, None, None)
             .await
             .map_err(|error| ParseFailure::Preflight(Box::new(error)))?;
-        Ok(payable)
+        Ok(Destination::Bolt11(payable))
     });
     Parsing { handle, ticket }
 }
@@ -2309,13 +2700,156 @@ fn spawn_send(
     let wallet = Arc::clone(wallet);
     let amount_arg = override_amount.map(|msat| tender_node::Msat(msat.0));
     let fee_arg = Some(MaxRoutingFee(tender_node::Msat(max_fee.0)));
-    let handle = runtime.spawn(async move { wallet.send(payable, amount_arg, fee_arg).await });
+    let handle = runtime.spawn(async move {
+        let result = wallet.send(payable, amount_arg, fee_arg).await;
+        Box::new(SendOutput::Bolt11 {
+            amount,
+            payment_hash,
+            result,
+        })
+    });
     Sending {
-        amount,
         handle,
         parse_ticket,
-        payment_hash,
         ticket,
+    }
+}
+
+#[inline(never)]
+fn spawn_send_onchain(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    fail_stop: &FailStopCell,
+    OnchainAttempt {
+        address,
+        amount,
+        duplicate,
+        fee_rate,
+        id,
+    }: OnchainAttempt,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+) -> Sending {
+    // Before the send, so no event of it is missed.
+    let events = wallet.subscribe();
+    let wallet = Arc::clone(wallet);
+    let fail_stop = fail_stop.clone();
+    let handle = runtime.spawn(async move {
+        let wake = fail_stop.notified();
+        // Boxed and type-erased, as `spawn_activity`'s read is.
+        let work: Pin<Box<dyn Future<Output = HandOver> + Send + '_>> =
+            Box::pin(wallet.send_onchain(id, address, amount, fee_rate, duplicate));
+        let result = until_fail_stop(work, wake, || fail_stop.get()).await;
+        Box::new(SendOutput::OnChain { events, id, result })
+    });
+    Sending {
+        handle,
+        parse_ticket,
+        ticket,
+    }
+}
+
+#[inline(never)]
+fn spawn_follow_onchain(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    fail_stop: &FailStopCell,
+    events: Subscription,
+    id: OnchainSendId,
+    parse_ticket: Ticket,
+    ui_ticket: Option<Ticket>,
+) -> FollowingSend {
+    let wallet = Arc::clone(wallet);
+    let fail_stop = fail_stop.clone();
+    let handle = runtime.spawn(async move {
+        let wake = fail_stop.notified();
+        let work: Pin<Box<dyn Future<Output = OnchainEnd> + Send + '_>> =
+            Box::pin(follow_onchain(&wallet, &fail_stop, events, id));
+        let end = until_fail_stop(work, wake, || fail_stop.get())
+            .await
+            .unwrap_or_else(|Stopped { cause, .. }| OnchainEnd {
+                outcome: OnchainPollOutcome::Halt(SendHalt::FailStopped),
+                stop: Some(cause),
+            });
+        match end.outcome {
+            OnchainPollOutcome::Halt(_) | OnchainPollOutcome::KeepWaiting => {}
+            OnchainPollOutcome::Refused(refusal) => log_onchain_end(&Err(refusal)),
+            OnchainPollOutcome::Sent(sent) => log_onchain_end(&Ok(sent)),
+        }
+        FollowOutput::OnChain(end)
+    });
+    FollowingSend {
+        handle,
+        parse_ticket,
+        ui_ticket,
+    }
+}
+
+/// Reads the send's record until it is signed or failed; an event only says when to read.
+async fn follow_onchain(
+    wallet: &Wallet,
+    fail_stop: &FailStopCell,
+    mut events: Subscription,
+    id: OnchainSendId,
+) -> OnchainEnd {
+    loop {
+        let (read, stop) = read_onchain(wallet, id).await;
+        let outcome = classify_onchain_payment(read, fail_stop.is_set());
+        if outcome != OnchainPollOutcome::KeepWaiting {
+            return OnchainEnd { outcome, stop };
+        }
+        if let Ok(true) =
+            tokio::time::timeout(ONCHAIN_REPOLL, ended_or_woken(&mut events, id)).await
+        {
+            return OnchainEnd {
+                outcome: OnchainPollOutcome::Halt(SendHalt::EventsEnded),
+                stop: None,
+            };
+        }
+    }
+}
+
+type OnchainRead = (
+    Result<Option<RawOnchainPayment>, RawOnchainReadError>,
+    Option<FailStop>,
+);
+
+// Out of line and boxed, so Tender's read and record stay off the follower's frame.
+#[inline(never)]
+fn read_onchain(
+    wallet: &Wallet,
+    id: OnchainSendId,
+) -> Pin<Box<dyn Future<Output = OnchainRead> + Send + '_>> {
+    // Type-erased, so the read's poll is not inlined here.
+    let work: Pin<
+        Box<dyn Future<Output = Result<Option<OnchainPayment>, OnchainSendError>> + Send + '_>,
+    > = Box::pin(wallet.onchain_payment(id));
+    Box::pin(async move {
+        match work.await {
+            Ok(payment) => (Ok(payment.as_ref().map(raw_onchain_payment)), None),
+            Err(error) => (
+                Err(raw_onchain_read_error(error.reason())),
+                carried_stop(error.reason()),
+            ),
+        }
+    })
+}
+
+/// Waits for an event of send `id`, or a lag that may have dropped one; true if no more come.
+async fn ended_or_woken(events: &mut Subscription, id: OnchainSendId) -> bool {
+    loop {
+        match events.next().await {
+            Next::Ended => return true,
+            Next::Event(
+                WalletEvent::OnchainPaymentBumpFailed { id: of, .. }
+                | WalletEvent::OnchainPaymentConfirmed { id: of, .. }
+                | WalletEvent::OnchainPaymentConfirming { id: of, .. }
+                | WalletEvent::OnchainPaymentConflicted { id: of, .. }
+                | WalletEvent::OnchainPaymentFailed { id: of, .. },
+            ) if of == id => return false,
+            Next::Event(_) => {}
+            Next::Lagged(_) => return false,
+        }
     }
 }
 
@@ -2347,10 +2881,9 @@ fn spawn_follow_send(
             }
             Err(_) => {}
         }
-        ended
+        FollowOutput::Bolt11 { amount, ended }
     });
     FollowingSend {
-        amount,
         handle,
         parse_ticket,
         ui_ticket,
@@ -2596,6 +3129,158 @@ const fn raw_scan_error(error: &ScanError) -> RawScanError {
             RawScanError::UnsupportedMethod(raw_method(*method))
         }
         ScanError::WrongNetwork { .. } => RawScanError::WrongNetwork,
+    }
+}
+
+const fn raw_onchain_node_error(error: NodeError) -> RawOnchainNodeError {
+    match error {
+        NodeError::FailStopped => RawOnchainNodeError::FailStopped,
+        _ => RawOnchainNodeError::Other,
+    }
+}
+
+const fn raw_settle_error(error: &SettleError) -> RawOnchainNodeError {
+    match error {
+        SettleError::Broadcast { source, .. } | SettleError::Prepared { source, .. } => {
+            raw_onchain_node_error(*source)
+        }
+        SettleError::Activity { .. }
+        | SettleError::Ask { .. }
+        | SettleError::CorruptPrepared { .. }
+        | SettleError::Kv(_) => RawOnchainNodeError::Other,
+    }
+}
+
+/// The fail-stop inside an on-chain send's error, if it carries one.
+fn carried_stop(reason: &OnchainSendReason) -> Option<FailStop> {
+    match reason {
+        OnchainSendReason::FailStopped(stop) => Some((**stop).clone()),
+        OnchainSendReason::Unsettled { why, .. } => carried_stop(why),
+        _ => None,
+    }
+}
+
+/// A rate as whole sat/vB, rounded up; no estimate is zero.
+fn whole_rate(rate: SatPerVb) -> NonZeroU64 {
+    NonZeroU64::new(rate.get()).unwrap_or(NonZeroU64::MIN)
+}
+
+fn raw_rate_refused(refused: RateRefused) -> RawRateRefused {
+    match refused {
+        RateRefused::BelowEstimate { estimate, .. } => RawRateRefused::BelowEstimate {
+            estimate_sat_per_vb: whole_rate(estimate.sat_per_vb_ceil()),
+        },
+        RateRefused::OverLimit { estimate, limit } => RawRateRefused::OverLimit {
+            estimate_sat_per_vb: whole_rate(estimate.sat_per_vb_ceil()),
+            limit_sat_per_vb: whole_rate(limit.0),
+        },
+    }
+}
+
+const fn raw_onchain_refused<Tx>(refused: &OnchainRefused<Tx>) -> RawOnchainRefused {
+    match refused {
+        OnchainRefused::BelowDust { limit, .. } => RawOnchainRefused::BelowDust {
+            limit: Sats(limit.0),
+        },
+        OnchainRefused::ChannelUnusable => RawOnchainRefused::ChannelUnusable,
+        OnchainRefused::CloseUnresolved => RawOnchainRefused::CloseUnresolved,
+        OnchainRefused::NoSpendableCoin { .. } => RawOnchainRefused::NoSpendableCoin,
+        OnchainRefused::NothingToSend { .. } => RawOnchainRefused::NothingToSend,
+        OnchainRefused::OverMaximum { max, .. } => {
+            RawOnchainRefused::OverMaximum { max: Sats(max.0) }
+        }
+        OnchainRefused::SpliceUnlocked(_) => RawOnchainRefused::SpliceUnlocked,
+    }
+}
+
+fn raw_onchain_reason(reason: &OnchainSendReason) -> RawOnchainSendReason {
+    match reason {
+        OnchainSendReason::BuiltUnrecorded(_) => RawOnchainSendReason::BuiltUnrecorded,
+        OnchainSendReason::CannotSendDirect { source, .. } => {
+            RawOnchainSendReason::CannotSendDirect {
+                source: raw_onchain_node_error(*source),
+            }
+        }
+        OnchainSendReason::CannotSplice { source, .. } => RawOnchainSendReason::CannotSplice {
+            source: raw_onchain_node_error(*source),
+        },
+        OnchainSendReason::Decide(_) => RawOnchainSendReason::Decide,
+        OnchainSendReason::DirectRefused { source, .. } => RawOnchainSendReason::DirectRefused {
+            source: raw_onchain_node_error(*source),
+        },
+        OnchainSendReason::DirectVersionExhausted => RawOnchainSendReason::DirectVersionExhausted,
+        OnchainSendReason::DuplicateInFlight { .. } => RawOnchainSendReason::DuplicateInFlight,
+        OnchainSendReason::Entropy(_) => RawOnchainSendReason::Entropy,
+        OnchainSendReason::FailStopped(_) => RawOnchainSendReason::FailStopped,
+        OnchainSendReason::Lost(_) => RawOnchainSendReason::Lost,
+        OnchainSendReason::Offline => RawOnchainSendReason::Offline,
+        OnchainSendReason::OtherNetwork { .. } => RawOnchainSendReason::OtherNetwork,
+        OnchainSendReason::OtherRequest { .. } => RawOnchainSendReason::OtherRequest,
+        OnchainSendReason::Rate(refused) => RawOnchainSendReason::Rate(raw_rate_refused(*refused)),
+        OnchainSendReason::Refused(refused) => {
+            RawOnchainSendReason::Refused(raw_onchain_refused(refused))
+        }
+        OnchainSendReason::SignedUnrecorded(_) => RawOnchainSendReason::SignedUnrecorded,
+        OnchainSendReason::SlotTaken { .. } => RawOnchainSendReason::SlotTaken,
+        OnchainSendReason::SpliceRefused { source, .. } => RawOnchainSendReason::SpliceRefused {
+            source: raw_onchain_node_error(*source),
+        },
+        OnchainSendReason::StateUnknown { .. } => RawOnchainSendReason::StateUnknown,
+        OnchainSendReason::Underway { .. } => RawOnchainSendReason::Underway,
+        OnchainSendReason::Unfinished(_) => RawOnchainSendReason::Unfinished,
+        OnchainSendReason::Unread(source) => RawOnchainSendReason::Unread {
+            source: raw_settle_error(source),
+        },
+        OnchainSendReason::Unrecorded(_) => RawOnchainSendReason::Unrecorded,
+        OnchainSendReason::Unsettled { why, source } => RawOnchainSendReason::Unsettled {
+            why: Box::new(raw_onchain_reason(why)),
+            source: raw_settle_error(source),
+        },
+    }
+}
+
+fn raw_onchain_read_error(reason: &OnchainSendReason) -> RawOnchainReadError {
+    match raw_onchain_reason(reason) {
+        RawOnchainSendReason::FailStopped
+        | RawOnchainSendReason::Unread {
+            source: RawOnchainNodeError::FailStopped,
+        } => RawOnchainReadError::FailStopped,
+        _ => RawOnchainReadError::Other,
+    }
+}
+
+const fn raw_onchain_fail_reason(reason: OnchainSendFailure) -> RawOnchainFailReason {
+    match reason {
+        OnchainSendFailure::CannotInitiateRbf => RawOnchainFailReason::CannotInitiateRbf,
+        OnchainSendFailure::ChannelClosing => RawOnchainFailReason::ChannelClosing,
+        OnchainSendFailure::ContributionInvalid => RawOnchainFailReason::ContributionInvalid,
+        OnchainSendFailure::CounterpartyAborted => RawOnchainFailReason::CounterpartyAborted,
+        OnchainSendFailure::FeeRateTooLow => RawOnchainFailReason::FeeRateTooLow,
+        OnchainSendFailure::Interrupted => RawOnchainFailReason::Interrupted,
+        OnchainSendFailure::LocallyCanceled => RawOnchainFailReason::LocallyCanceled,
+        OnchainSendFailure::NegotiationError => RawOnchainFailReason::NegotiationError,
+        OnchainSendFailure::PeerDisconnected => RawOnchainFailReason::PeerDisconnected,
+        OnchainSendFailure::Refused => RawOnchainFailReason::Refused,
+        OnchainSendFailure::Unknown => RawOnchainFailReason::Unknown,
+    }
+}
+
+fn raw_onchain_payment(payment: &OnchainPayment) -> RawOnchainPayment {
+    match payment.state {
+        OnchainSendState::Failed(reason) => {
+            RawOnchainPayment::Failed(raw_onchain_fail_reason(reason))
+        }
+        OnchainSendState::Negotiating => RawOnchainPayment::Negotiating,
+        OnchainSendState::Signed(SignedSend { state, version }) => RawOnchainPayment::Signed {
+            state: match state {
+                SignedState::Confirmed { .. } => RawSignedState::Confirmed,
+                SignedState::Confirming => RawSignedState::Confirming,
+                SignedState::Conflicted => RawSignedState::Conflicted,
+            },
+            amount: payment.built_amount.map(|sat| Sats(sat.0)),
+            fee: version.cost.map(|cost| Sats(cost.fee.0)),
+            txid: emlit_ui::Txid(version.txid.to_byte_array()),
+        },
     }
 }
 
