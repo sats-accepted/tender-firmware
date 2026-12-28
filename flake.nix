@@ -112,6 +112,7 @@
             openssl
             # Nix tooling
             nixfmt
+            shellcheck
             statix
             deadnix
           ]);

@@ -220,6 +220,7 @@ lint:
 # Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
 test:
     PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}}
+    scripts/test-commit-msg.sh
     scripts/test-regtest-env.sh
     python3 -B scripts/test-regtest-board.py
 
