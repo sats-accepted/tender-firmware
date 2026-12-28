@@ -1268,8 +1268,234 @@ class TestRunSleep(unittest.TestCase):
         self.assertEqual(MOD.parse_args(["sleep", "--env-file", "e"]).command, "sleep")
 
 
+class FakePinBoard:
+    """Logs what a board does for each step of `run_pin`: its screens, its PIN and its count of
+    wrong attempts, which outlive a reset."""
+
+    def __init__(self, pin=None, state=None, cooldown_s=30, gated=True, dead=(), drop=None):
+        self.pin = pin
+        # What the boot read says instead of the PIN's presence.
+        self.state = state
+        self.cooldown_s = cooldown_s
+        self.gated = gated
+        # Taps that do nothing before the first reset after the stage's own.
+        self.dead = dead
+        # A line the board never logs.
+        self.drop = drop
+        self.attempts = 0
+        self.resets = 0
+        self.screen = "status"
+        self.typed = ""
+        self.first = None
+        self.lines = []
+        self.steps = []
+        self.sent = 0
+        self.shots = "out"
+
+    def log(self, line):
+        if self.drop is None or not line.startswith(self.drop):
+            self.lines.append(line)
+
+    def done(self, line):
+        self.steps.append(line)
+        at = self.sent = len(self.lines)
+        if line == "reset":
+            self.resets += 1
+            self.screen, self.typed = "status", ""
+            self.log("rst:0x1 (POWERON)")
+            self.log(f"owner PIN: {self.state or ('unset' if self.pin is None else 'set')}")
+            self.log(
+                f"node {'03' + 'ab' * 32}: running true, lsp_connected true, graph, "
+                "spendable 1 msat pending 0 msat held 0 sat uncounted false, "
+                "balance synced at Some(1)"
+            )
+        elif line.startswith("scan "):
+            if self.screen != "camera":
+                raise MOD.CaseFailed(f"scan on the {self.screen} screen")
+            self.screen = "refused"
+            self.log("send parse refused: Malformed")
+            self.log("camera thread exiting: stack high-water mark 1 B free of 2 B")
+        return MOD.Report(True, at, "")
+
+    def tap(self, point):
+        self.steps.append(f"tap {point[0]} {point[1]}")
+        at = self.sent = len(self.lines)
+        if self.resets == 1 and point in self.dead:
+            return at
+        digits = {MOD.key(digit): digit for digit in "0123456789"}
+        if self.screen in ("new", "repeat", "send-pin", "menu-pin") and point in digits:
+            self.typed += digits[point]
+            if len(self.typed) == 6:
+                self.entered()
+            return at
+        move = {
+            ("status", MOD.RECEIVE): "amount",
+            ("status", MOD.SEND): "send-pin" if self.pin and self.gated else "camera",
+            ("status", MOD.MENU): "menu",
+            ("address", MOD.BACK): "status",
+            ("menu", MOD.ACTIVITY): "activity",
+            ("menu", MOD.MENU_PIN): "menu-pin" if self.pin else "new",
+            ("menu", MOD.BACK): "status",
+            ("activity", MOD.BACK): "menu",
+            ("done", MOD.BACK): "menu",
+            ("refused", MOD.LEFT): "status",
+            ("manage", MOD.REMOVE_PIN): "remove",
+        }
+        if self.screen == "amount" and point == MOD.ADDRESS:
+            self.screen = "address"
+            self.log("new on-chain address bcrt1qexample")
+        elif self.screen == "remove" and point == MOD.RIGHT:
+            self.pin, self.screen = None, "done"
+            self.log("pin removed")
+        else:
+            self.screen = move.get((self.screen, point), self.screen)
+            if point == MOD.ACTIVITY and self.screen == "activity":
+                self.log("activity page of 1 entries for ticket 1")
+        return at
+
+    def entered(self):
+        typed, self.typed = self.typed, ""
+        if self.screen == "new":
+            self.first, self.screen = typed, "repeat"
+        elif self.screen == "repeat":
+            self.pin, self.screen = typed, "done"
+            self.log("pin stored (401 ms)")
+        elif typed == self.pin:
+            self.attempts = 0
+            self.screen = "camera" if self.screen == "send-pin" else "manage"
+            self.log("pin verified (402 ms)")
+        else:
+            self.attempts += 1
+            cooldown_s = self.cooldown_s if self.attempts == 4 else 0
+            self.log(
+                f"pin wrong: attempts={self.attempts}, cooldown={cooldown_s}s (403 ms)"
+            )
+
+    def shot(self, name):
+        self.steps.append(f"shot {name}")
+        return MOD.Codes((), "")
+
+    def find(self, _seconds, since, needle):
+        for index in range(self.sent if since == "-" else since, len(self.lines)):
+            if needle in self.lines[index]:
+                return self.lines[index], index + 1
+        return None
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise MOD.CaseFailed(f"no line holding {needle!r}")
+        return found[0]
+
+
+class TestRunPin(unittest.TestCase):
+    def run_pin(self, board):
+        sleeps = []
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            MOD.run_pin(MOD.BoardSession(board), sleep=sleeps.append)
+        return sleeps, out.getvalue(), err.getvalue()
+
+    def test_the_whole_run_passes(self):
+        board = FakePinBoard()
+        sleeps, out, err = self.run_pin(board)
+        self.assertEqual(out, "PASS pin: set_ms=401 verify_ms=402 wrong_ms=403 shots=out\n")
+        self.assertEqual(err, "")
+        self.assertIsNone(board.pin)
+        self.assertEqual((board.screen, board.resets), ("status", 1))
+        self.assertEqual(sleeps.count(30), 1)
+        self.assertEqual(
+            [step for step in board.steps if step.startswith(("shot ", "scan "))],
+            [
+                "shot pin-enter",
+                "shot pin-locked",
+                f"scan {MOD.GARBAGE_QR}",
+                "shot pin-manage",
+            ],
+        )
+
+    def test_a_fourth_wrong_pin_without_its_lockout_fails_and_is_cleaned_up(self):
+        board = FakePinBoard(cooldown_s=0)
+        with self.assertRaisesRegex(
+            MOD.CaseFailed, r"expected \(attempts, cooldown\) \(4, 30\), got \(4, 0\)"
+        ):
+            self.run_pin(board)
+        self.assertIsNone(board.pin)
+        self.assertEqual(board.resets, 2)
+
+    def test_a_failure_with_the_pin_set_removes_it(self):
+        for options, pattern in (
+            ({"drop": "new on-chain address"}, "new on-chain address"),
+            ({"gated": False}, "pin wrong"),
+            ({"drop": "camera thread"}, "camera thread exiting"),
+            ({"drop": "pin stored"}, "pin stored"),
+        ):
+            with self.subTest(pattern=pattern):
+                board = FakePinBoard(**options)
+                with self.assertRaisesRegex(MOD.CaseFailed, pattern):
+                    self.run_pin(board)
+                self.assertIsNone(board.pin)
+                self.assertEqual(board.resets, 2)
+
+    def test_a_failed_cleanup_is_reported_and_keeps_the_first_error(self):
+        board = FakePinBoard(drop="pin verified")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaisesRegex(MOD.CaseFailed, "no line holding 'pin verified'"):
+                MOD.run_pin(MOD.BoardSession(board), sleep=lambda _s: None)
+        self.assertIn("pin cleanup failed, the board may still hold the PIN 123456", err.getvalue())
+
+    def test_a_failure_before_the_pin_is_set_removes_nothing(self):
+        board = FakePinBoard(dead=(MOD.MENU_PIN,))
+        with self.assertRaisesRegex(MOD.CaseFailed, "pin stored"):
+            self.run_pin(board)
+        self.assertEqual(board.resets, 2)
+        self.assertNotIn(f"tap {MOD.REMOVE_PIN[0]} {MOD.REMOVE_PIN[1]}", board.steps)
+
+    def test_a_board_not_unset_is_refused_before_any_tap(self):
+        for board, state in (
+            (FakePinBoard(pin="000000"), "set"),
+            (FakePinBoard(state="damaged"), "damaged"),
+        ):
+            with self.subTest(state=state):
+                with self.assertRaisesRegex(MOD.CaseFailed, f"the PIN is {state}, not unset"):
+                    self.run_pin(board)
+                self.assertEqual(board.steps, ["reset"])
+
+    def test_pin_lines_are_parsed(self):
+        prefix = "I (1) emlit_esp32p4::pin: "
+        self.assertEqual(MOD.parse_pin_state_line(prefix + "owner PIN: unset\r"), "unset")
+        self.assertEqual(MOD.parse_pin_stored_line(prefix + "pin stored (412 ms)\r"), 412)
+        self.assertEqual(MOD.parse_pin_verified_line(prefix + "pin verified (398 ms)"), 398)
+        self.assertEqual(
+            MOD.parse_pin_wrong_line(prefix + "pin wrong: attempts=4, cooldown=30s (399 ms)"),
+            (4, 30, 399),
+        )
+        MOD.parse_pin_removed_line(prefix + "pin removed\r")
+        for parse, pattern in (
+            (MOD.parse_pin_state_line, "no PIN state"),
+            (MOD.parse_pin_stored_line, "no stored PIN"),
+            (MOD.parse_pin_verified_line, "no verified PIN"),
+            (MOD.parse_pin_wrong_line, "no wrong PIN"),
+            (MOD.parse_pin_removed_line, "no removed PIN"),
+        ):
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(MOD.ProtocolError, pattern):
+                    parse(prefix + "owner PIN: writing NVS key")
+
+    def test_parse_args_takes_pin(self):
+        self.assertEqual(MOD.parse_args(["pin", "--env-file", "e"]).command, "pin")
+
+
 class TestRunSuite(unittest.TestCase):
-    STAGES = ("run_smoke", "run_send", "run_onchain_send", "run_activity", "run_force_close")
+    STAGES = (
+        "run_smoke",
+        "run_send",
+        "run_onchain_send",
+        "run_activity",
+        "run_pin",
+        "run_force_close",
+    )
 
     def run_suite(self, failing=None):
         ran = []

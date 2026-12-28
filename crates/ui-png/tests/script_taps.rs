@@ -23,7 +23,7 @@ const SHARED: [Aim; 6] = [
     ("ADDRESS", "amount-typed", Target::Button(Button::Address)),
 ];
 
-const REGTEST_ONLY: [Aim; 21] = [
+const REGTEST_ONLY: [Aim; 30] = [
     ("ACTIVITY", "settings", Target::Button(Button::Activity)),
     (
         "ACTIVITY_BACK_PAGED",
@@ -49,6 +49,27 @@ const REGTEST_ONLY: [Aim; 21] = [
     ("BACK", "activity-list-short", Target::Button(Button::Back)),
     ("BACK", "pay-sent", Target::Button(Button::Back)),
     ("BACK", "settings", Target::Button(Button::Back)),
+    ("BACK", "pin-enter", Target::Button(Button::Back)),
+    ("BACK", "pin-locked", Target::Button(Button::Back)),
+    ("BACK", "pin-manage", Target::Button(Button::Back)),
+    ("BACK", "pin-set", Target::Button(Button::Back)),
+    (
+        "CHANGE_PIN",
+        "pin-manage",
+        Target::Button(Button::ChangePin),
+    ),
+    ("LEFT", "pin-remove-confirm", Target::Button(Button::Cancel)),
+    ("MENU_PIN", "settings", Target::Button(Button::Pin)),
+    (
+        "REMOVE_PIN",
+        "pin-manage",
+        Target::Button(Button::RemovePin),
+    ),
+    (
+        "RIGHT",
+        "pin-remove-confirm",
+        Target::Button(Button::Remove),
+    ),
     ("LEFT", "pay-camera-failed", Target::Button(Button::Back)),
     ("LEFT", "pay-parse-failed", Target::Button(Button::Back)),
     ("MENU", "status-running", Target::Button(Button::Settings)),
@@ -90,7 +111,13 @@ fn the_regtest_scripts_points_land_on_their_targets() -> Result<(), Box<dyn Erro
     checked(
         REGTEST,
         &aims,
-        &["amount-typed", "pay-amount-typed", "pay-onchain-amount"],
+        &[
+            "amount-typed",
+            "pay-amount-typed",
+            "pay-onchain-amount",
+            "pin-enter",
+            "pin-set",
+        ],
     )
 }
 

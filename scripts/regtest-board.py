@@ -55,6 +55,10 @@ MIN_ONCHAIN_SPENDABLE_MSAT = 65_000_000
 # Past the 400 ms guard on `Pay` (spec 01) and the redraws before and after it.
 GUARD_S = 2.0
 GARBAGE_QR = "not-a-payment-request"
+TEST_PIN = "123456"
+WRONG_PIN = "654321"
+# Cooldown after each of the first four wrong PINs, the last one a lockout (spec 07).
+WRONG_COOLDOWNS_S = [0, 0, 0, 30]
 
 # The header bar, blank on every screen: a tap there only wakes a sleeping one.
 WAKE = (160, 20)
@@ -64,7 +68,7 @@ ADDRESS = (160, 444)
 INVOICE = (260, 444)
 BACK = (160, 444)
 SEND = (237, 444)
-# The two-button bar: Back or Cancel on the left, ScanAgain, Next or Pay on the right.
+# The two-button bar: Back or Cancel on the left, ScanAgain, Next, Pay or Remove on the right.
 LEFT = (83, 444)
 RIGHT = (237, 444)
 # `Next`, the right of `Back`, `Send all` and `Next` on the on-chain amount screen.
@@ -76,7 +80,11 @@ ACTIVITY_TOGGLE = (268, 68)
 ACTIVITY_ROW_0 = (160, 122)
 # Back on a list of more than one screen, left of Prev and Next.
 ACTIVITY_BACK_PAGED = (57, 444)
-# The amount screens' keypad.
+# The menu's PIN button, and the PIN manage screen's two.
+MENU_PIN = (160, 284)
+CHANGE_PIN = (160, 164)
+REMOVE_PIN = (160, 224)
+# The keypad of the amount and PIN screens.
 KEYS = {
     "0": (160, 384),
     "1": (59, 216),
@@ -142,6 +150,11 @@ ONCHAIN_CONFIRMING_RE = re.compile(
 
 ESTIMATE_RE = re.compile(r"Est\. fee (<1 sat|[0-9,]+ sat|unavailable) for ticket [0-9]+$")
 ACTIVITY_PAGE_RE = re.compile(r"activity page of ([0-9]+) entries for ticket [0-9]+$")
+PIN_STATE_RE = re.compile(r"owner PIN: (damaged|set|unknown|unset)$")
+PIN_STORED_RE = re.compile(r"pin stored \(([0-9]+) ms\)$")
+PIN_VERIFIED_RE = re.compile(r"pin verified \(([0-9]+) ms\)$")
+PIN_WRONG_RE = re.compile(r"pin wrong: attempts=([0-9]+), cooldown=([0-9]+)s \(([0-9]+) ms\)$")
+PIN_REMOVED_RE = re.compile(r"pin removed$")
 
 QR_PREFIX = "bitcoin:?lightning="
 # The boot ROM's line, one at every reset.
@@ -646,6 +659,27 @@ def parse_activity_page_line(line):
     return int(_fields(ACTIVITY_PAGE_RE, line, "activity page")[0])
 
 
+def parse_pin_state_line(line):
+    return _fields(PIN_STATE_RE, line, "PIN state")[0]
+
+
+def parse_pin_stored_line(line):
+    return int(_fields(PIN_STORED_RE, line, "stored PIN")[0])
+
+
+def parse_pin_verified_line(line):
+    return int(_fields(PIN_VERIFIED_RE, line, "verified PIN")[0])
+
+
+def parse_pin_wrong_line(line):
+    """The attempts counted, the cooldown in s and the check's time in ms."""
+    return tuple(int(word) for word in _fields(PIN_WRONG_RE, line, "wrong PIN"))
+
+
+def parse_pin_removed_line(line):
+    _fields(PIN_REMOVED_RE, line, "removed PIN")
+
+
 def default_max_fee_msat(amount_msat):
     """The board's routing-fee cap, 1% plus 50 sat (spec 01)."""
     return amount_msat // 100 + 50_000
@@ -895,10 +929,13 @@ def parse_args(argv):
         "activity", parents=[shared], help="the activity screens, after smoke and send"
     )
     sub.add_parser(
+        "pin", parents=[shared], help="the owner PIN set, gating, locking out and removed"
+    )
+    sub.add_parser(
         "sleep", parents=[shared], help="the screen sleeps, and a tap wakes it"
     )
     sub.add_parser(
-        "suite", parents=[shared], help="smoke, send, onchain-send, activity, then force-close"
+        "suite", parents=[shared], help="smoke, send, onchain-send, activity, pin, then force-close"
     )
     args = parser.parse_args(words)
     defaults = {
@@ -1741,12 +1778,144 @@ def run_sleep(session):
     print(f"PASS sleep: shots={board.shots}", flush=True)
 
 
+def _type_pin(board, pin):
+    """Taps the six digits of `pin`; where the log stood at the last."""
+    return [board.tap(key(digit)) for digit in pin][-1]
+
+
+def _verify_pin(board, sleep):
+    """Enters the test PIN on a prompt; where the log stood then, and the check's time in ms."""
+    since = _type_pin(board, TEST_PIN)
+    ms = parse_pin_verified_line(board.wait(LOGGED_S, since, "pin verified"))
+    sleep(SETTLE_S)
+    return since, ms
+
+
+def _pin_state(session):
+    """What the boot read of the PIN said, after `session.home()`."""
+    return parse_pin_state_line(session.board.wait(LOGGED_S, session.booted, "owner PIN: "))
+
+
+def _remove_pin(board, sleep, shot=None):
+    """From the status screen, unlocks the PIN menu and removes the test PIN."""
+    board.tap(MENU)
+    board.tap(MENU_PIN)
+    _verify_pin(board, sleep)
+    if shot is not None:
+        board.shot(shot)
+    board.tap(REMOVE_PIN)
+    sleep(GUARD_S)
+    since = board.tap(RIGHT)
+    parse_pin_removed_line(board.wait(LOGGED_S, since, "pin removed"))
+    sleep(SETTLE_S)
+    board.tap(BACK)
+    board.tap(BACK)
+
+
+def _clean_up_pin(session, sleep):
+    """Restarts the board and removes the test PIN, if it still holds one. Reports a failure
+    instead of raising it, so the stage's own error stands."""
+    try:
+        # A reset already reported must not end the cleanup too.
+        session.booted = None
+        session.home()
+        state = _pin_state(session)
+        if state == "unset":
+            return
+        if state != "set":
+            raise CaseFailed(f"the PIN is {state}")
+        # A lockout starts over at boot.
+        sleep(WRONG_COOLDOWNS_S[-1] + SETTLE_S)
+        session.board.tap(WAKE)
+        _remove_pin(session.board, sleep)
+    except DriverError as error:
+        print(
+            f"pin cleanup failed, the board may still hold the PIN {TEST_PIN}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _locked_stage(session, sleep):
+    """What a set PIN leaves open and what it gates; the times of a right and a wrong check."""
+    board = session.board
+
+    # Receiving and past activity ask for no PIN.
+    board.tap(RECEIVE)
+    since = board.tap(ADDRESS)
+    board.wait(ADDRESS_S, since, "new on-chain address ")
+    board.tap(BACK)
+    board.tap(MENU)
+    since = board.tap(ACTIVITY)
+    entries = parse_activity_page_line(board.wait(ACTIVITY_S, since, "activity page of "))
+    sleep(SETTLE_S)
+    board.tap(BACK if entries <= ACTIVITY_ROWS else ACTIVITY_BACK_PAGED)
+    board.tap(BACK)
+
+    board.tap(SEND)
+    sleep(SETTLE_S)
+    board.shot("pin-enter")
+    for attempt, cooldown_s in enumerate(WRONG_COOLDOWNS_S, start=1):
+        since = _type_pin(board, WRONG_PIN)
+        line = board.wait(LOGGED_S, since, "pin wrong: ")
+        attempts, waits_s, wrong_ms = parse_pin_wrong_line(line)
+        if (attempts, waits_s) != (attempt, cooldown_s):
+            raise CaseFailed(
+                f"expected (attempts, cooldown) {(attempt, cooldown_s)}, "
+                f"got {(attempts, waits_s)}"
+            )
+        sleep(SETTLE_S)
+    board.shot("pin-locked")
+    sleep(WRONG_COOLDOWNS_S[-1])
+    since, verify_ms = _verify_pin(board, sleep)
+    # Only the camera screen takes a scan, and the board logs nothing when its camera opens.
+    _expect_parse_refusal(board, GARBAGE_QR, "Malformed")
+    board.wait(LOGGED_S, since, "camera thread exiting")
+    board.tap(LEFT)
+
+    _remove_pin(board, sleep, shot="pin-manage")
+    return verify_ms, wrong_ms
+
+
+def run_pin(session, sleep=time.sleep):
+    board = session.board
+    session.home()
+    state = _pin_state(session)
+    if state != "unset":
+        raise CaseFailed(
+            f"the PIN is {state}, not unset: remove it on the board, or erase NVS (spec 07)"
+        )
+
+    board.tap(WAKE)
+    removed = False
+    try:
+        board.tap(MENU)
+        board.tap(MENU_PIN)
+        _type_pin(board, TEST_PIN)
+        since = _type_pin(board, TEST_PIN)
+        set_ms = parse_pin_stored_line(board.wait(LOGGED_S, since, "pin stored"))
+        sleep(SETTLE_S)
+        board.tap(BACK)
+        board.tap(BACK)
+        verify_ms, wrong_ms = _locked_stage(session, sleep)
+        removed = True
+    finally:
+        if not removed:
+            _clean_up_pin(session, sleep)
+    session.unasked_reset()
+    print(
+        f"PASS pin: set_ms={set_ms} verify_ms={verify_ms} wrong_ms={wrong_ms} shots={board.shots}",
+        flush=True,
+    )
+
+
 def run_suite(session, clients, sleep=time.sleep):
     stages = (
         ("smoke", lambda: run_smoke(session, clients)),
         ("send", lambda: run_send(session, clients, sleep=sleep)),
         ("onchain-send", lambda: run_onchain_send(session, clients, sleep=sleep)),
         ("activity", lambda: run_activity(session, clients, sleep=sleep)),
+        ("pin", lambda: run_pin(session, sleep=sleep)),
         ("force-close", lambda: run_force_close(session, clients)),
     )
     for name, stage in stages:
@@ -1769,6 +1938,7 @@ def main(argv):
             "activity": run_activity,
             "force-close": run_force_close,
             "onchain-send": run_onchain_send,
+            "pin": lambda session, _clients: run_pin(session),
             "send": run_send,
             "sleep": lambda session, _clients: run_sleep(session),
             "smoke": run_smoke,
