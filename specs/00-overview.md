@@ -552,7 +552,8 @@ halts with both errors.
   PSRAM (costing ~64 ms per received payment in PSRAM). The firmware builds
   with `opt-level = "z"`, except `chacha20-poly1305`, `bitcoin_hashes`, and
   `bitcoin-io` at `opt-level = 3` (~50 ms faster received payment for ~8 KB;
-  building the whole image at 3 overflows the flash slot).
+  building the whole image at 3 overflows the flash slot), and `sha2` at
+  `opt-level = 3` for the owner PIN's key derivation (spec 07).
 - **Graph & routing budgets:** syncing a 5,000-node / 25,000-channel mainnet
   graph peaks at ~10.2 MB PSRAM (including ~1.5 MB snapshot) and settles under
   9.5 MB. Mainnet routing takes ~0.7 s median from random payers (~0.05 s from
