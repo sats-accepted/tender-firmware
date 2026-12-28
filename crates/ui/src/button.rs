@@ -1,10 +1,14 @@
 //! Specs 01, 02, 03 and 04, Screens: the buttons a tap acts on, across a screen's bottom.
 
+use std::borrow::Cow;
+
+use core::num::NonZeroU64;
+
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::model::{Model, Phase, Screen, Wifi};
 use crate::setup::Opened;
-use crate::style::{ACCENT, HEADING_FONT, MUTED};
+use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::Rgb565;
@@ -40,8 +44,10 @@ pub enum Button {
     Networks,
     /// On to the password screen or send confirmation, or the activity list's next screen.
     Next,
-    /// Confirms and initiates a Lightning send.
+    /// Confirms and initiates a send.
     Pay,
+    /// Repeats an on-chain send at this many sat/vB.
+    PayRate(NonZeroU64),
     /// The activity list's screen before.
     Prev,
     Receive,
@@ -50,8 +56,12 @@ pub enum Button {
     Scan,
     /// Reopens the camera scan screen after a scan or parse failure.
     ScanAgain,
-    /// Opens the camera scan screen to send a Lightning payment.
+    /// Opens the camera scan screen to send a payment.
     Send,
+    /// Picks every spendable coin as an on-chain send's amount.
+    SendAll,
+    /// Repeats an on-chain send beside an identical one still in flight.
+    SendAnyway,
     /// Opens the menu screen.
     Settings,
     /// Retries a retryable definitive send failure.
@@ -84,6 +94,8 @@ pub enum Bar {
 }
 
 pub(crate) const HEIGHT: u32 = 48;
+/// The longest label drawn in the heading font; a longer one is drawn in the body's.
+const HEADING_LABEL_MAX: usize = 12;
 /// Where a lone button is drawn and a tap on it lands.
 pub const AREA: Rectangle = Rectangle::new(
     Point::new(MARGIN, BOTTOM - HEIGHT.cast_signed()),
@@ -242,17 +254,23 @@ impl Button {
             .alignment(Alignment::Center)
             .baseline(Baseline::Middle)
             .build();
+        let label = self.label();
+        let font = if label.len() > HEADING_LABEL_MAX {
+            BODY_FONT
+        } else {
+            HEADING_FONT
+        };
         let Ok(_) = Text::with_text_style(
-            self.label(),
+            &label,
             area.center(),
-            MonoTextStyle::new(HEADING_FONT, color),
+            MonoTextStyle::new(font, color),
             centred,
         )
         .draw(frame);
     }
 
-    const fn label(self) -> &'static str {
-        match self {
+    fn label(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             Self::Activity => "Activity",
             Self::Address => "Address",
             Self::Back => "Back",
@@ -267,12 +285,15 @@ impl Button {
             Self::Networks => "Networks",
             Self::Next => "Next",
             Self::Pay => "Pay",
+            Self::PayRate(rate) => return Cow::Owned(format!("Pay {rate} sat/vB")),
             Self::Prev => "Prev",
             Self::Receive => "Receive",
             Self::Restore => "Restore",
             Self::Scan => "Scan",
             Self::ScanAgain => "Scan again",
             Self::Send => "Send",
+            Self::SendAll => "Send all",
+            Self::SendAnyway => "Send anyway",
             Self::Settings => "Settings",
             Self::TryAgain => "Try again",
             Self::TwelveWords => "12 words",
@@ -280,7 +301,7 @@ impl Button {
             Self::Update => "Update",
             Self::Wifi => "Wi-Fi",
             Self::Written => "Written down",
-        }
+        })
     }
 }
 
@@ -319,6 +340,12 @@ mod tests {
         let pay_guarded = Bar::Two(Shown::Live(Button::Cancel), Shown::Muted(Button::Pay));
         let pay_retry = Bar::two(Button::Back, Button::TryAgain);
         let pay_scan_again = Bar::two(Button::Back, Button::ScanAgain);
+        let onchain_amount = Bar::three(Button::Back, Button::SendAll, Button::Next);
+        let onchain_rate = Bar::two(
+            Button::Back,
+            Button::PayRate(NonZeroU64::MIN.saturating_add(39)),
+        );
+        let onchain_duplicate = Bar::two(Button::Back, Button::SendAnyway);
         assert_eq!(
             bars,
             [
@@ -383,6 +410,11 @@ mod tests {
                 ("pay-sent-under-1-sat", back),
                 ("pay-failed-retryable", pay_retry),
                 ("pay-failed-terminal", back),
+                ("pay-onchain-amount", onchain_amount),
+                ("pay-onchain-confirm", pay_confirm),
+                ("pay-onchain-rate-over-limit", onchain_rate),
+                ("pay-onchain-duplicate", onchain_duplicate),
+                ("pay-onchain-sent", back),
                 ("pay-camera-failed", pay_scan_again),
                 ("pay-parse-failed", pay_scan_again),
                 ("setup-networks", paged),

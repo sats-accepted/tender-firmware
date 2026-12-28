@@ -1,10 +1,11 @@
 //! Spec 01, Screens: pure QR-parse, fee-estimate, send and follow classification and pending-invoice slot.
 
 use core::fmt;
+use core::num::NonZeroU64;
 
 use emlit_ui::{
-    FeeEstimate, Msat, NoParse, NoSend, SendFailReason, SendFee, SentPayment, Ticket, Typed,
-    UnsupportedMethod, default_routing_fee,
+    FeeEstimate, Msat, NoParse, NoSend, OnchainFailReason, Sats, SendFailReason, SendFee,
+    SentPayment, Ticket, Txid, Typed, UnsupportedMethod, default_routing_fee,
 };
 
 /// 1:1 mirror of Tender's `SendState`, free of payloads and `Display` strings.
@@ -123,6 +124,134 @@ pub enum RawFeeError {
     OtherNetwork,
     Shutdown,
     Unexpected,
+}
+
+/// Whether a `NodeError` inside an on-chain send's error is the fail-stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawOnchainNodeError {
+    FailStopped,
+    Other,
+}
+
+/// 1:1 mirror of both Tender `RateRefused` variants, rates rounded up to whole sat/vB.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawRateRefused {
+    BelowEstimate {
+        estimate_sat_per_vb: NonZeroU64,
+    },
+    OverLimit {
+        estimate_sat_per_vb: NonZeroU64,
+        limit_sat_per_vb: NonZeroU64,
+    },
+}
+
+/// 1:1 mirror of all 7 Tender on-chain `Refused` variants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawOnchainRefused {
+    BelowDust { limit: Sats },
+    ChannelUnusable,
+    CloseUnresolved,
+    NoSpendableCoin,
+    NothingToSend,
+    OverMaximum { max: Sats },
+    SpliceUnlocked,
+}
+
+/// 1:1 mirror of all 24 Tender `OnchainSendReason` variants, stripped of addresses and causes
+/// but the fail-stop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RawOnchainSendReason {
+    BuiltUnrecorded,
+    CannotSendDirect {
+        source: RawOnchainNodeError,
+    },
+    CannotSplice {
+        source: RawOnchainNodeError,
+    },
+    Decide,
+    DirectRefused {
+        source: RawOnchainNodeError,
+    },
+    DirectVersionExhausted,
+    DuplicateInFlight,
+    Entropy,
+    FailStopped,
+    Lost,
+    Offline,
+    OtherNetwork,
+    OtherRequest,
+    Rate(RawRateRefused),
+    Refused(RawOnchainRefused),
+    SignedUnrecorded,
+    SlotTaken,
+    SpliceRefused {
+        source: RawOnchainNodeError,
+    },
+    StateUnknown,
+    Underway,
+    Unfinished,
+    Unread {
+        source: RawOnchainNodeError,
+    },
+    Unrecorded,
+    Unsettled {
+        why: Box<Self>,
+        source: RawOnchainNodeError,
+    },
+}
+
+/// 1:1 mirror of all 11 Tender `OnchainSendFailure` variants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawOnchainFailReason {
+    CannotInitiateRbf,
+    ChannelClosing,
+    ContributionInvalid,
+    CounterpartyAborted,
+    FeeRateTooLow,
+    Interrupted,
+    LocallyCanceled,
+    NegotiationError,
+    PeerDisconnected,
+    Refused,
+    Unknown,
+}
+
+/// 1:1 mirror of Tender's `SignedState`, without the confirmation count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawSignedState {
+    Confirmed,
+    Confirming,
+    Conflicted,
+}
+
+/// An on-chain send's record as read: Tender's `OnchainSendState` and what the screen shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawOnchainPayment {
+    Failed(RawOnchainFailReason),
+    Negotiating,
+    Signed {
+        state: RawSignedState,
+        /// What arrives at the address.
+        amount: Option<Sats>,
+        fee: Option<Sats>,
+        txid: Txid,
+    },
+}
+
+/// Why an on-chain send's record could not be read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawOnchainReadError {
+    FailStopped,
+    Other,
+}
+
+/// What the follower of an on-chain send does after a read of its record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnchainPollOutcome {
+    Halt(SendHalt),
+    KeepWaiting,
+    Refused(NoSend),
+    Sent(SentPayment),
 }
 
 /// Disposition of a finished fee estimate.
@@ -342,6 +471,139 @@ pub const fn classify_pay(error: RawPayError, fail_stopped: bool) -> PayOutcome 
     }
 }
 
+/// Maps a failed `Wallet::send_onchain` with fail-stop precedence over every variant.
+#[must_use]
+pub fn classify_onchain_send(reason: &RawOnchainSendReason, fail_stopped: bool) -> PayOutcome {
+    if fail_stopped {
+        return PayOutcome::Halt;
+    }
+    match reason {
+        RawOnchainSendReason::BuiltUnrecorded
+        | RawOnchainSendReason::SignedUnrecorded
+        | RawOnchainSendReason::StateUnknown
+        | RawOnchainSendReason::Unfinished => PayOutcome::Refused(NoSend::Unknown),
+        RawOnchainSendReason::CannotSendDirect { source }
+        | RawOnchainSendReason::CannotSplice { source }
+        | RawOnchainSendReason::DirectRefused { source }
+        | RawOnchainSendReason::SpliceRefused { source } => {
+            unless_fail_stopped(*source, NoSend::SendFailed)
+        }
+        RawOnchainSendReason::Decide
+        | RawOnchainSendReason::Entropy
+        | RawOnchainSendReason::Lost => PayOutcome::Refused(NoSend::SendFailed),
+        RawOnchainSendReason::DirectVersionExhausted => {
+            PayOutcome::Refused(NoSend::DirectVersionExhausted)
+        }
+        RawOnchainSendReason::DuplicateInFlight => PayOutcome::Refused(NoSend::DuplicateInFlight),
+        RawOnchainSendReason::FailStopped => PayOutcome::Halt,
+        RawOnchainSendReason::Offline => PayOutcome::Refused(NoSend::LspOffline),
+        RawOnchainSendReason::OtherNetwork => PayOutcome::Refused(NoSend::OtherNetwork),
+        RawOnchainSendReason::OtherRequest => PayOutcome::Refused(NoSend::Stale),
+        RawOnchainSendReason::Rate(refused) => PayOutcome::Refused(rate_refusal(*refused)),
+        RawOnchainSendReason::Refused(refused) => PayOutcome::Refused(onchain_refusal(*refused)),
+        RawOnchainSendReason::SlotTaken => PayOutcome::Refused(NoSend::Busy),
+        RawOnchainSendReason::Underway => PayOutcome::Refused(NoSend::AlreadyPending),
+        RawOnchainSendReason::Unread { source } => unless_fail_stopped(*source, NoSend::Unknown),
+        RawOnchainSendReason::Unrecorded => PayOutcome::Refused(NoSend::RecordFailed),
+        // The record still reads as negotiating, so `why` decides nothing but a halt.
+        RawOnchainSendReason::Unsettled { why, source } => {
+            match classify_onchain_send(why, fail_stopped) {
+                PayOutcome::Halt => PayOutcome::Halt,
+                PayOutcome::Refused(_) => unless_fail_stopped(*source, NoSend::Unknown),
+            }
+        }
+    }
+}
+
+const fn unless_fail_stopped(source: RawOnchainNodeError, refusal: NoSend) -> PayOutcome {
+    match source {
+        RawOnchainNodeError::FailStopped => PayOutcome::Halt,
+        RawOnchainNodeError::Other => PayOutcome::Refused(refusal),
+    }
+}
+
+const fn rate_refusal(refused: RawRateRefused) -> NoSend {
+    match refused {
+        RawRateRefused::BelowEstimate {
+            estimate_sat_per_vb,
+        } => NoSend::RateBelowEstimate {
+            estimate_sat_per_vb,
+        },
+        RawRateRefused::OverLimit {
+            estimate_sat_per_vb,
+            limit_sat_per_vb,
+        } => NoSend::RateOverLimit {
+            estimate_sat_per_vb,
+            limit_sat_per_vb,
+        },
+    }
+}
+
+const fn onchain_refusal(refused: RawOnchainRefused) -> NoSend {
+    match refused {
+        RawOnchainRefused::BelowDust { limit } => NoSend::BelowDust { limit },
+        RawOnchainRefused::ChannelUnusable => NoSend::Unusable,
+        RawOnchainRefused::CloseUnresolved => NoSend::CloseUnresolved,
+        RawOnchainRefused::NoSpendableCoin => NoSend::NoSpendableCoin,
+        RawOnchainRefused::NothingToSend => NoSend::NothingToSend,
+        RawOnchainRefused::OverMaximum { max } => NoSend::OverMaximum { max },
+        RawOnchainRefused::SpliceUnlocked => NoSend::SpliceUnlocked,
+    }
+}
+
+const fn onchain_fail_reason(reason: RawOnchainFailReason) -> OnchainFailReason {
+    match reason {
+        RawOnchainFailReason::CannotInitiateRbf => OnchainFailReason::CannotInitiateRbf,
+        RawOnchainFailReason::ChannelClosing => OnchainFailReason::ChannelClosing,
+        RawOnchainFailReason::ContributionInvalid => OnchainFailReason::ContributionInvalid,
+        RawOnchainFailReason::CounterpartyAborted => OnchainFailReason::CounterpartyAborted,
+        RawOnchainFailReason::FeeRateTooLow => OnchainFailReason::FeeRateTooLow,
+        RawOnchainFailReason::Interrupted => OnchainFailReason::Interrupted,
+        RawOnchainFailReason::LocallyCanceled => OnchainFailReason::LocallyCanceled,
+        RawOnchainFailReason::NegotiationError => OnchainFailReason::NegotiationError,
+        RawOnchainFailReason::PeerDisconnected => OnchainFailReason::PeerDisconnected,
+        RawOnchainFailReason::Refused => OnchainFailReason::Refused,
+        RawOnchainFailReason::Unknown => OnchainFailReason::Unknown,
+    }
+}
+
+/// Maps a read of an on-chain send's record, the one `Wallet::send_onchain` returns included,
+/// with fail-stop precedence over every state.
+#[must_use]
+pub fn classify_onchain_payment(
+    payment: Result<Option<RawOnchainPayment>, RawOnchainReadError>,
+    fail_stopped: bool,
+) -> OnchainPollOutcome {
+    if fail_stopped {
+        return OnchainPollOutcome::Halt(SendHalt::FailStopped);
+    }
+    match payment {
+        Err(RawOnchainReadError::FailStopped) => OnchainPollOutcome::Halt(SendHalt::FailStopped),
+        Err(RawOnchainReadError::Other) | Ok(None) => OnchainPollOutcome::Refused(NoSend::Unknown),
+        Ok(Some(RawOnchainPayment::Failed(reason))) => {
+            OnchainPollOutcome::Refused(NoSend::OnchainFailed {
+                reason: onchain_fail_reason(reason),
+            })
+        }
+        Ok(Some(RawOnchainPayment::Negotiating)) => OnchainPollOutcome::KeepWaiting,
+        Ok(Some(RawOnchainPayment::Signed {
+            state,
+            amount,
+            fee,
+            txid,
+        })) => match state {
+            RawSignedState::Confirmed | RawSignedState::Confirming => {
+                OnchainPollOutcome::Sent(SentPayment::OnChain {
+                    amount,
+                    fee: SendFee::from(fee.map(|fee| Msat(fee.0.saturating_mul(1_000)))),
+                    txid,
+                })
+            }
+            RawSignedState::Conflicted => OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
+        },
+    }
+}
+
 /// Maps a raw follow outcome with fail-stop precedence over every variant.
 #[must_use]
 pub fn classify_follow(
@@ -356,10 +618,12 @@ pub fn classify_follow(
         RawFollowOutcome::End(RawSendEnd::Failed { reason }) => {
             FollowOutcome::Refused(NoSend::Failed { reason })
         }
-        RawFollowOutcome::End(RawSendEnd::Succeeded { fee }) => FollowOutcome::Sent(SentPayment {
-            amount,
-            fee: SendFee::from(fee),
-        }),
+        RawFollowOutcome::End(RawSendEnd::Succeeded { fee }) => {
+            FollowOutcome::Sent(SentPayment::Bolt11 {
+                amount,
+                fee: SendFee::from(fee),
+            })
+        }
         RawFollowOutcome::Error(RawFollowError::Ended) => {
             FollowOutcome::Halt(SendHalt::EventsEnded)
         }
@@ -441,24 +705,37 @@ pub const fn send_refusal_tag(error: NoSend) -> &'static str {
         NoSend::AmountMissing => "AmountMissing",
         NoSend::AmountOverLimit { .. } => "AmountOverLimit",
         NoSend::AmountZero => "AmountZero",
+        NoSend::BelowDust { .. } => "BelowDust",
         NoSend::Busy => "Busy",
+        NoSend::CloseUnresolved => "CloseUnresolved",
+        NoSend::DirectVersionExhausted => "DirectVersionExhausted",
+        NoSend::DuplicateInFlight => "DuplicateInFlight",
         NoSend::DuplicateRaced => "DuplicateRaced",
         NoSend::Expired => "Expired",
         NoSend::Failed { .. } => "Failed",
         NoSend::Kv => "Kv",
+        NoSend::LspOffline => "LspOffline",
         NoSend::NoChannel => "NoChannel",
         NoSend::NoRoute => "NoRoute",
         NoSend::NoSnapshot => "NoSnapshot",
+        NoSend::NoSpendableCoin => "NoSpendableCoin",
         NoSend::NotRunning => "NotRunning",
         NoSend::NotServing => "NotServing",
+        NoSend::NothingToSend => "NothingToSend",
+        NoSend::OnchainConflicted => "OnchainConflicted",
+        NoSend::OnchainFailed { .. } => "OnchainFailed",
         NoSend::OtherAlreadyPaid => "OtherAlreadyPaid",
         NoSend::OtherAlreadyPending => "OtherAlreadyPending",
         NoSend::OtherNetwork => "OtherNetwork",
+        NoSend::OverMaximum { .. } => "OverMaximum",
         NoSend::OwnInvoice => "OwnInvoice",
         NoSend::PaymentRead => "PaymentRead",
+        NoSend::RateBelowEstimate { .. } => "RateBelowEstimate",
+        NoSend::RateOverLimit { .. } => "RateOverLimit",
         NoSend::RecordFailed => "RecordFailed",
         NoSend::SendFailed => "SendFailed",
         NoSend::SendOverLimit { .. } => "SendOverLimit",
+        NoSend::SpliceUnlocked => "SpliceUnlocked",
         NoSend::Stale => "Stale",
         NoSend::Stopping => "Stopping",
         NoSend::Unknown => "Unknown",
@@ -605,11 +882,12 @@ impl<P> SendSlot<P> {
         })
     }
 
-    /// Clears the slot on a terminal outcome only if it still holds `finished_parse_ticket`.
+    /// Clears the slot on an outcome that keeps nothing to resend, only if it still holds
+    /// `finished_parse_ticket`.
     pub fn finish(&mut self, finished_parse_ticket: Ticket, outcome: &Result<SentPayment, NoSend>) {
         let terminal = match outcome {
             Ok(_) => true,
-            Err(error) => !error.retryable(),
+            Err(error) => !error.keeps_slot(),
         };
         if terminal
             && self
@@ -663,24 +941,37 @@ mod tests {
         | NoSend::AmountMissing
         | NoSend::AmountOverLimit { .. }
         | NoSend::AmountZero
+        | NoSend::BelowDust { .. }
         | NoSend::Busy
+        | NoSend::CloseUnresolved
+        | NoSend::DirectVersionExhausted
+        | NoSend::DuplicateInFlight
         | NoSend::DuplicateRaced
         | NoSend::Expired
         | NoSend::Failed { .. }
         | NoSend::Kv
+        | NoSend::LspOffline
         | NoSend::NoChannel
         | NoSend::NoRoute
         | NoSend::NoSnapshot
+        | NoSend::NoSpendableCoin
         | NoSend::NotRunning
         | NoSend::NotServing
+        | NoSend::NothingToSend
+        | NoSend::OnchainConflicted
+        | NoSend::OnchainFailed { .. }
         | NoSend::OtherAlreadyPaid
         | NoSend::OtherAlreadyPending
         | NoSend::OtherNetwork
+        | NoSend::OverMaximum { .. }
         | NoSend::OwnInvoice
         | NoSend::PaymentRead
+        | NoSend::RateBelowEstimate { .. }
+        | NoSend::RateOverLimit { .. }
         | NoSend::RecordFailed
         | NoSend::SendFailed
         | NoSend::SendOverLimit { .. }
+        | NoSend::SpliceUnlocked
         | NoSend::Stale
         | NoSend::Stopping
         | NoSend::Unknown
@@ -1221,7 +1512,7 @@ mod tests {
             let outcome = RawFollowOutcome::End(RawSendEnd::Succeeded { fee });
             assert_eq!(
                 classify_follow(outcome, amount, false),
-                FollowOutcome::Sent(SentPayment {
+                FollowOutcome::Sent(SentPayment::Bolt11 {
                     amount,
                     fee: expected_fee,
                 })
@@ -1355,6 +1646,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one entry per refusal")]
     fn parse_and_send_refusal_tags_match_exact_names() {
         let parse_tags = [
             (NoParse::AlreadyPaid, "AlreadyPaid"),
@@ -1444,9 +1736,338 @@ mod tests {
             (NoSend::Unsent(Unsent::Closed), "Unsent"),
             (NoSend::Unsent(Unsent::Full), "Unsent"),
             (NoSend::Unusable, "Unusable"),
+            (NoSend::BelowDust { limit: Sats(1) }, "BelowDust"),
+            (NoSend::CloseUnresolved, "CloseUnresolved"),
+            (NoSend::DirectVersionExhausted, "DirectVersionExhausted"),
+            (NoSend::DuplicateInFlight, "DuplicateInFlight"),
+            (NoSend::LspOffline, "LspOffline"),
+            (NoSend::NoSpendableCoin, "NoSpendableCoin"),
+            (NoSend::NothingToSend, "NothingToSend"),
+            (NoSend::OnchainConflicted, "OnchainConflicted"),
+            (
+                NoSend::OnchainFailed {
+                    reason: OnchainFailReason::Unknown,
+                },
+                "OnchainFailed",
+            ),
+            (NoSend::OverMaximum { max: Sats(1) }, "OverMaximum"),
+            (
+                NoSend::RateBelowEstimate {
+                    estimate_sat_per_vb: NonZeroU64::MIN,
+                },
+                "RateBelowEstimate",
+            ),
+            (
+                NoSend::RateOverLimit {
+                    estimate_sat_per_vb: NonZeroU64::MIN,
+                    limit_sat_per_vb: NonZeroU64::MIN,
+                },
+                "RateOverLimit",
+            ),
+            (NoSend::SpliceUnlocked, "SpliceUnlocked"),
         ];
         for (error, tag) in send_tags {
             assert_eq!(send_refusal_tag(error), tag);
+        }
+    }
+
+    const _: fn(RawOnchainSendReason) = |value| match value {
+        RawOnchainSendReason::BuiltUnrecorded
+        | RawOnchainSendReason::CannotSendDirect { .. }
+        | RawOnchainSendReason::CannotSplice { .. }
+        | RawOnchainSendReason::Decide
+        | RawOnchainSendReason::DirectRefused { .. }
+        | RawOnchainSendReason::DirectVersionExhausted
+        | RawOnchainSendReason::DuplicateInFlight
+        | RawOnchainSendReason::Entropy
+        | RawOnchainSendReason::FailStopped
+        | RawOnchainSendReason::Lost
+        | RawOnchainSendReason::Offline
+        | RawOnchainSendReason::OtherNetwork
+        | RawOnchainSendReason::OtherRequest
+        | RawOnchainSendReason::Rate(
+            RawRateRefused::BelowEstimate { .. } | RawRateRefused::OverLimit { .. },
+        )
+        | RawOnchainSendReason::Refused(
+            RawOnchainRefused::BelowDust { .. }
+            | RawOnchainRefused::ChannelUnusable
+            | RawOnchainRefused::CloseUnresolved
+            | RawOnchainRefused::NoSpendableCoin
+            | RawOnchainRefused::NothingToSend
+            | RawOnchainRefused::OverMaximum { .. }
+            | RawOnchainRefused::SpliceUnlocked,
+        )
+        | RawOnchainSendReason::SignedUnrecorded
+        | RawOnchainSendReason::SlotTaken
+        | RawOnchainSendReason::SpliceRefused { .. }
+        | RawOnchainSendReason::StateUnknown
+        | RawOnchainSendReason::Underway
+        | RawOnchainSendReason::Unfinished
+        | RawOnchainSendReason::Unread { .. }
+        | RawOnchainSendReason::Unrecorded
+        | RawOnchainSendReason::Unsettled { .. } => {}
+    };
+
+    fn all_onchain_send_cases() -> Vec<(RawOnchainSendReason, PayOutcome)> {
+        use RawOnchainSendReason as Reason;
+        let refused = PayOutcome::Refused;
+        let other = RawOnchainNodeError::Other;
+        let rate = |sat_per_vb| NonZeroU64::new(sat_per_vb).expect("positive rate");
+        let refusal = |raw, expected| (Reason::Refused(raw), refused(expected));
+        vec![
+            (Reason::BuiltUnrecorded, refused(NoSend::Unknown)),
+            (
+                Reason::CannotSendDirect { source: other },
+                refused(NoSend::SendFailed),
+            ),
+            (
+                Reason::CannotSplice { source: other },
+                refused(NoSend::SendFailed),
+            ),
+            (Reason::Decide, refused(NoSend::SendFailed)),
+            (
+                Reason::DirectRefused { source: other },
+                refused(NoSend::SendFailed),
+            ),
+            (
+                Reason::DirectVersionExhausted,
+                refused(NoSend::DirectVersionExhausted),
+            ),
+            (
+                Reason::DuplicateInFlight,
+                refused(NoSend::DuplicateInFlight),
+            ),
+            (Reason::Entropy, refused(NoSend::SendFailed)),
+            (Reason::FailStopped, PayOutcome::Halt),
+            (Reason::Lost, refused(NoSend::SendFailed)),
+            (Reason::Offline, refused(NoSend::LspOffline)),
+            (Reason::OtherNetwork, refused(NoSend::OtherNetwork)),
+            (Reason::OtherRequest, refused(NoSend::Stale)),
+            (
+                Reason::Rate(RawRateRefused::BelowEstimate {
+                    estimate_sat_per_vb: rate(30),
+                }),
+                refused(NoSend::RateBelowEstimate {
+                    estimate_sat_per_vb: rate(30),
+                }),
+            ),
+            (
+                Reason::Rate(RawRateRefused::OverLimit {
+                    estimate_sat_per_vb: rate(40),
+                    limit_sat_per_vb: rate(25),
+                }),
+                refused(NoSend::RateOverLimit {
+                    estimate_sat_per_vb: rate(40),
+                    limit_sat_per_vb: rate(25),
+                }),
+            ),
+            refusal(
+                RawOnchainRefused::BelowDust { limit: Sats(330) },
+                NoSend::BelowDust { limit: Sats(330) },
+            ),
+            refusal(RawOnchainRefused::ChannelUnusable, NoSend::Unusable),
+            refusal(RawOnchainRefused::CloseUnresolved, NoSend::CloseUnresolved),
+            refusal(RawOnchainRefused::NoSpendableCoin, NoSend::NoSpendableCoin),
+            refusal(RawOnchainRefused::NothingToSend, NoSend::NothingToSend),
+            refusal(
+                RawOnchainRefused::OverMaximum { max: Sats(7) },
+                NoSend::OverMaximum { max: Sats(7) },
+            ),
+            refusal(RawOnchainRefused::SpliceUnlocked, NoSend::SpliceUnlocked),
+            (Reason::SignedUnrecorded, refused(NoSend::Unknown)),
+            (Reason::SlotTaken, refused(NoSend::Busy)),
+            (
+                Reason::SpliceRefused { source: other },
+                refused(NoSend::SendFailed),
+            ),
+            (Reason::StateUnknown, refused(NoSend::Unknown)),
+            (Reason::Underway, refused(NoSend::AlreadyPending)),
+            (Reason::Unfinished, refused(NoSend::Unknown)),
+            (Reason::Unread { source: other }, refused(NoSend::Unknown)),
+            (Reason::Unrecorded, refused(NoSend::RecordFailed)),
+            (
+                Reason::Unsettled {
+                    why: Box::new(Reason::Offline),
+                    source: other,
+                },
+                refused(NoSend::Unknown),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_onchain_send_error_maps_and_a_fail_stop_takes_precedence() {
+        for (reason, expected) in all_onchain_send_cases() {
+            assert_eq!(
+                classify_onchain_send(&reason, false),
+                expected,
+                "{reason:?}"
+            );
+            assert_eq!(classify_onchain_send(&reason, true), PayOutcome::Halt);
+        }
+    }
+
+    #[test]
+    fn a_fail_stop_inside_an_onchain_error_halts_however_deep() {
+        use RawOnchainSendReason as Reason;
+        let source = RawOnchainNodeError::FailStopped;
+        let unsettled = |why, source| Reason::Unsettled {
+            why: Box::new(why),
+            source,
+        };
+        let halting = [
+            Reason::CannotSendDirect { source },
+            Reason::CannotSplice { source },
+            Reason::DirectRefused { source },
+            Reason::SpliceRefused { source },
+            Reason::Unread { source },
+            unsettled(Reason::Offline, source),
+            unsettled(Reason::FailStopped, RawOnchainNodeError::Other),
+            unsettled(
+                unsettled(Reason::DirectRefused { source }, RawOnchainNodeError::Other),
+                RawOnchainNodeError::Other,
+            ),
+        ];
+        for reason in halting {
+            assert_eq!(
+                classify_onchain_send(&reason, false),
+                PayOutcome::Halt,
+                "{reason:?}"
+            );
+        }
+    }
+
+    fn signed(state: RawSignedState, fee: Option<u64>) -> RawOnchainPayment {
+        RawOnchainPayment::Signed {
+            state,
+            amount: Some(Sats(9_000)),
+            fee: fee.map(Sats),
+            txid: Txid([3; 32]),
+        }
+    }
+
+    #[test]
+    fn every_onchain_record_state_maps_and_a_fail_stop_takes_precedence() {
+        let sent = |fee| {
+            OnchainPollOutcome::Sent(SentPayment::OnChain {
+                amount: Some(Sats(9_000)),
+                fee,
+                txid: Txid([3; 32]),
+            })
+        };
+        let two_sats = SendFee::from(Some(Msat(2_000)));
+        let cases = [
+            (
+                Ok(Some(RawOnchainPayment::Negotiating)),
+                OnchainPollOutcome::KeepWaiting,
+            ),
+            (
+                Ok(Some(signed(RawSignedState::Confirming, Some(2)))),
+                sent(two_sats),
+            ),
+            (
+                Ok(Some(signed(RawSignedState::Confirmed, Some(0)))),
+                sent(SendFee::Zero),
+            ),
+            (
+                Ok(Some(signed(RawSignedState::Confirmed, None))),
+                sent(SendFee::Unknown),
+            ),
+            (
+                Ok(Some(signed(RawSignedState::Conflicted, None))),
+                OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
+            ),
+            (Ok(None), OnchainPollOutcome::Refused(NoSend::Unknown)),
+            (
+                Err(RawOnchainReadError::Other),
+                OnchainPollOutcome::Refused(NoSend::Unknown),
+            ),
+            (
+                Err(RawOnchainReadError::FailStopped),
+                OnchainPollOutcome::Halt(SendHalt::FailStopped),
+            ),
+        ];
+        for (read, expected) in cases {
+            assert_eq!(classify_onchain_payment(read, false), expected, "{read:?}");
+            assert_eq!(
+                classify_onchain_payment(read, true),
+                OnchainPollOutcome::Halt(SendHalt::FailStopped)
+            );
+        }
+    }
+
+    #[test]
+    fn every_onchain_failure_reason_is_retryable_under_its_own_name() {
+        use OnchainFailReason as Shown;
+        use RawOnchainFailReason as Raw;
+        let reasons = [
+            (Raw::CannotInitiateRbf, Shown::CannotInitiateRbf),
+            (Raw::ChannelClosing, Shown::ChannelClosing),
+            (Raw::ContributionInvalid, Shown::ContributionInvalid),
+            (Raw::CounterpartyAborted, Shown::CounterpartyAborted),
+            (Raw::FeeRateTooLow, Shown::FeeRateTooLow),
+            (Raw::Interrupted, Shown::Interrupted),
+            (Raw::LocallyCanceled, Shown::LocallyCanceled),
+            (Raw::NegotiationError, Shown::NegotiationError),
+            (Raw::PeerDisconnected, Shown::PeerDisconnected),
+            (Raw::Refused, Shown::Refused),
+            (Raw::Unknown, Shown::Unknown),
+        ];
+        for (raw, reason) in reasons {
+            let outcome = classify_onchain_payment(Ok(Some(RawOnchainPayment::Failed(raw))), false);
+            let failure = NoSend::OnchainFailed { reason };
+            assert_eq!(outcome, OnchainPollOutcome::Refused(failure));
+            assert!(failure.retryable());
+        }
+    }
+
+    /// LDK can report a splice's failure before the record shows it, and a retry under the same
+    /// id can be woken by the failure of the attempt before it, so only the read decides.
+    #[test]
+    fn a_failed_wake_up_reading_negotiating_keeps_waiting_until_a_read_shows_failed() {
+        let reads = [
+            RawOnchainPayment::Negotiating,
+            RawOnchainPayment::Failed(RawOnchainFailReason::PeerDisconnected),
+        ]
+        .map(|read| classify_onchain_payment(Ok(Some(read)), false));
+        assert_eq!(
+            reads,
+            [
+                OnchainPollOutcome::KeepWaiting,
+                OnchainPollOutcome::Refused(NoSend::OnchainFailed {
+                    reason: OnchainFailReason::PeerDisconnected
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_slot_outlives_every_refusal_that_offers_another_send() {
+        let rate = NonZeroU64::MIN;
+        let outcomes = [
+            (NoSend::DuplicateInFlight, true),
+            (
+                NoSend::RateBelowEstimate {
+                    estimate_sat_per_vb: rate,
+                },
+                true,
+            ),
+            (
+                NoSend::RateOverLimit {
+                    estimate_sat_per_vb: rate,
+                    limit_sat_per_vb: rate,
+                },
+                true,
+            ),
+            (NoSend::LspOffline, true),
+            (NoSend::OnchainConflicted, false),
+            (NoSend::NothingToSend, false),
+        ];
+        for (failure, kept) in outcomes {
+            let mut slot = SendSlot::default();
+            assert_eq!(slot.store(Ticket(3), Some(Msat(500_000)), ()), Ok(()));
+            slot.finish(Ticket(3), &Err(failure));
+            assert_eq!(slot.payable(Ticket(3)).is_some(), kept, "{failure:?}");
         }
     }
 
@@ -1572,7 +2193,7 @@ mod tests {
         );
         slot.finish(
             t2,
-            &Ok(SentPayment {
+            &Ok(SentPayment::Bolt11 {
                 amount: msat_amt,
                 fee: SendFee::Zero,
             }),

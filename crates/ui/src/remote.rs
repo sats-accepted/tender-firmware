@@ -5,6 +5,7 @@ use embedded_graphics::prelude::Point;
 use crate::button::Button;
 use crate::keyboard::Key;
 use crate::model::{Model, Network, Phase, Screen};
+use crate::onchain::Onchain;
 use crate::pay::PayScreen;
 use crate::setup::{Networks, Setup, View};
 use crate::target::Target;
@@ -96,6 +97,14 @@ const fn capture_running(network: Network, screen: &Screen) -> Permission {
         } => Permission::Open,
         Screen::Pay { pay, kept: _ } => match pay {
             PayScreen::Camera { started: _ } => Permission::Withheld,
+            PayScreen::Onchain(onchain) => {
+                let Onchain {
+                    payee: _,
+                    parse_ticket: _,
+                    stage: _,
+                } = &**onchain;
+                on_network(network)
+            }
             PayScreen::CameraFailed { reason: _ }
             | PayScreen::Confirm {
                 amount: _,
@@ -169,6 +178,14 @@ const fn act_running(network: Network, screen: &Screen) -> Permission {
             kept: _,
         } => Permission::Open,
         Screen::Pay { pay, kept: _ } => match pay {
+            PayScreen::Onchain(onchain) => {
+                let Onchain {
+                    payee: _,
+                    parse_ticket: _,
+                    stage: _,
+                } = &**onchain;
+                on_network(network)
+            }
             PayScreen::Camera { started: _ }
             | PayScreen::CameraFailed { reason: _ }
             | PayScreen::Confirm {
@@ -251,7 +268,10 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
                 | Button::Cancel
                 | Button::Next
                 | Button::Pay
+                | Button::PayRate(_)
                 | Button::ScanAgain
+                | Button::SendAll
+                | Button::SendAnyway
                 | Button::TryAgain,
             )
             | Target::Key(Key::Backspace | Key::Char(_)),
@@ -287,10 +307,13 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
                 | Button::Networks
                 | Button::Next
                 | Button::Pay
+                | Button::PayRate(_)
                 | Button::Prev
                 | Button::Restore
                 | Button::ScanAgain
                 | Button::Send
+                | Button::SendAll
+                | Button::SendAnyway
                 | Button::Settings
                 | Button::TryAgain
                 | Button::TwelveWords
@@ -435,6 +458,11 @@ mod tests {
             ("pay-sent-under-1-sat", Open, "Back blank"),
             ("pay-failed-retryable", Open, "Back TryAgain blank"),
             ("pay-failed-terminal", Open, "Back blank"),
+            ("pay-onchain-amount", Open, "Back Next SendAll blank key"),
+            ("pay-onchain-confirm", Open, "Cancel Pay blank"),
+            ("pay-onchain-rate-over-limit", Open, "Back PayRate(40) blank"),
+            ("pay-onchain-duplicate", Open, "Back SendAnyway blank"),
+            ("pay-onchain-sent", Open, "Back blank"),
             ("pay-camera-failed", Open, "Back ScanAgain blank"),
             ("pay-parse-failed", Open, "Back ScanAgain blank"),
             ("setup-networks", Withheld, ""),
@@ -516,6 +544,7 @@ mod tests {
             Request::ParseInvoice { .. } => "parse",
             Request::Scan => "scan",
             Request::Send { .. } => "send",
+            Request::SendOnchain { .. } => "send-onchain",
             Request::Setup => "setup",
             Request::Update => "update",
         }
@@ -540,7 +569,15 @@ mod tests {
             .collect();
         assert_eq!(
             asked,
-            BTreeSet::from(["activity", "address", "estimate", "invoice", "scan", "send"])
+            BTreeSet::from([
+                "activity",
+                "address",
+                "estimate",
+                "invoice",
+                "scan",
+                "send",
+                "send-onchain"
+            ])
         );
     }
 

@@ -7,6 +7,7 @@ use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
 use crate::model::{Invoicing, Model, Phase, Screen};
+use crate::onchain::OnchainStage;
 use crate::pay::PayScreen;
 use crate::receive;
 use crate::settings;
@@ -65,6 +66,20 @@ impl Target {
                         },
                     ..
                 } => amount_entry::at(*amount, point).map(Self::Key),
+                Phase::Running {
+                    screen:
+                        Screen::Pay {
+                            pay: PayScreen::Onchain(onchain),
+                            ..
+                        },
+                    ..
+                } => match onchain.stage {
+                    OnchainStage::Amount { typed } => amount_entry::at(typed, point).map(Self::Key),
+                    OnchainStage::Confirm { .. }
+                    | OnchainStage::Failed { .. }
+                    | OnchainStage::Sending { .. }
+                    | OnchainStage::Sent { .. } => None,
+                },
                 Phase::Running {
                     screen:
                         Screen::Invoice {

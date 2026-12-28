@@ -5,6 +5,7 @@ use core::time::Duration;
 use embedded_graphics::prelude::Point;
 
 use crate::model::{Invoicing, Model, Phase, Receive, Screen};
+use crate::onchain::OnchainStage;
 use crate::pay::PayScreen;
 use crate::settings::Updating;
 
@@ -207,6 +208,12 @@ fn allows_sleep(model: &Model) -> bool {
                 | Invoicing::Unwatched { .. } => true,
             },
             Screen::Pay { pay, .. } => match pay {
+                PayScreen::Onchain(onchain) => match onchain.stage {
+                    OnchainStage::Confirm { .. } | OnchainStage::Sending { .. } => false,
+                    OnchainStage::Amount { .. }
+                    | OnchainStage::Failed { .. }
+                    | OnchainStage::Sent { .. } => true,
+                },
                 PayScreen::Camera { .. }
                 | PayScreen::Confirm { expired: false, .. }
                 | PayScreen::Parsing { .. }
@@ -556,6 +563,7 @@ mod tests {
         "pay-confirm",
         "pay-confirm-guarded",
         "pay-sending",
+        "pay-onchain-confirm",
         "setup-networks",
         "setup-networks-more",
         "setup-scanning",

@@ -131,7 +131,7 @@ fn refuse(request: &Request) -> Option<Answer> {
             ticket: *ticket,
         }),
         Request::Scan => Some(Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted)))),
-        Request::Send { ticket, .. } => Some(Answer::Sent {
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
             outcome: Err(NoSend::NotServing),
             ticket: *ticket,
         }),
@@ -144,7 +144,9 @@ fn refuse(request: &Request) -> Option<Answer> {
 mod tests {
     use emlit_seed::Entropy;
     use emlit_seed::words::Count;
-    use emlit_ui::{Msat, Sats, ScanText, Ticket, Typed};
+    use emlit_ui::{
+        Msat, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, Sats, ScanText, Ticket, Typed,
+    };
     use emlit_wifi::Credentials;
 
     use super::*;
@@ -179,6 +181,13 @@ mod tests {
             Request::Send {
                 amount: Some(amount),
                 max_fee: Msat(1_000),
+                parse_ticket: Ticket(5),
+                ticket: Ticket(9),
+            },
+            Request::SendOnchain {
+                amount: OnchainAmount::All,
+                duplicate: OnchainDuplicate::Refuse,
+                fee_rate: OnchainFeeChoice::Default,
                 parse_ticket: Ticket(5),
                 ticket: Ticket(9),
             },
@@ -313,6 +322,19 @@ mod tests {
                 Request::Send {
                     amount: Some(amount),
                     max_fee: Msat(1_000),
+                    parse_ticket: Ticket(5),
+                    ticket: Ticket(9),
+                },
+                Incoming::Refuse(Some(Answer::Sent {
+                    outcome: Err(NoSend::NotServing),
+                    ticket: Ticket(9),
+                })),
+            ),
+            (
+                Request::SendOnchain {
+                    amount: OnchainAmount::All,
+                    duplicate: OnchainDuplicate::Refuse,
+                    fee_rate: OnchainFeeChoice::Default,
                     parse_ticket: Ticket(5),
                     ticket: Ticket(9),
                 },

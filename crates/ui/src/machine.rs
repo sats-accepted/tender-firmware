@@ -2,6 +2,7 @@
 //! answers and time drive the view model on the host, as the shell's loop does, behind an
 //! arbitrary backer or the fake node, and the rules below hold after every step.
 
+use core::num::NonZeroU64;
 use core::time::Duration;
 
 use emlit_seed::Entropy;
@@ -13,9 +14,11 @@ use crate::amount_entry;
 use crate::fake::{Route, made};
 use crate::invoice::{Invoice, PaymentHash};
 use crate::model::{Invoicing, Restart, Wifi};
+use crate::onchain::{OnchainStage, ParsedOnchain};
 use crate::pay::{
-    CONFIRM_GUARD, CameraError, FeeEstimate, NoParse, NoSend, PARSE_TIMEOUT, ParsedInvoice,
-    PayScreen, SCAN_TIMEOUT, ScanText, SendFailReason, SendFee, SentPayment, UnsupportedMethod,
+    CONFIRM_GUARD, CameraError, FeeEstimate, NoParse, NoSend, PARSE_TIMEOUT, ParsedDestination,
+    ParsedInvoice, PayScreen, SCAN_TIMEOUT, ScanText, SendFailReason, SendFee, SentPayment,
+    UnsupportedMethod,
 };
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::settings::{self, Updating};
@@ -25,7 +28,7 @@ use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
     NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid,
     Pending, Phase, Point, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step,
-    Ticket, Time, Touch, Typed, Unsent, WIDTH, draw, sample_address,
+    Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -210,6 +213,16 @@ fn parsed_answer() -> impl Strategy<Value = Answer> {
         Just(Err(NoParse::UnsupportedMethod(UnsupportedMethod::Lnurl))),
         Just(Err(NoParse::ZeroAmount)),
     ];
+    let onchain = prop::option::of(0_u64..100_000).prop_map(|asked| {
+        Ok(ParsedDestination::OnChain(ParsedOnchain {
+            address: "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg".to_owned(),
+            asked: asked.map(Sats),
+        }))
+    });
+    let parsed = prop_oneof![
+        3 => parsed.prop_map(|parsed| parsed.map(ParsedDestination::Bolt11)),
+        1 => onchain,
+    ];
     let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
     (ticket, parsed).prop_map(|(ticket, parsed)| Answer::Parsed { parsed, ticket })
 }
@@ -217,11 +230,23 @@ fn parsed_answer() -> impl Strategy<Value = Answer> {
 fn sent_answer() -> impl Strategy<Value = Answer> {
     let outcome = prop_oneof![
         (1_u64..100_000_000, prop::option::of(0_u64..50_000)).prop_map(|(amount, fee)| {
-            Ok(SentPayment {
+            Ok(SentPayment::Bolt11 {
                 amount: Msat(amount),
                 fee: SendFee::from(fee.map(Msat)),
             })
         }),
+        prop::option::of(1_u64..100_000).prop_map(|amount| {
+            Ok(SentPayment::OnChain {
+                amount: amount.map(Sats),
+                fee: SendFee::Unknown,
+                txid: Txid([7; 32]),
+            })
+        }),
+        Just(Err(NoSend::DuplicateInFlight)),
+        Just(Err(NoSend::RateOverLimit {
+            estimate_sat_per_vb: NonZeroU64::MIN.saturating_add(39),
+            limit_sat_per_vb: NonZeroU64::MIN.saturating_add(24),
+        })),
         Just(Err(NoSend::AlreadyPaid)),
         Just(Err(NoSend::Busy)),
         Just(Err(NoSend::Failed {
@@ -453,6 +478,7 @@ fn activity_answer() -> impl Strategy<Value = Answer> {
 }
 
 /// The phases each request comes from (specs 01, 02, 03 and 04, Screens).
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn asks_from(request: &Request, phase: &Phase) -> bool {
     match request {
         Request::Acknowledge(_) | Request::Create(_) | Request::Import(_) => {
@@ -525,6 +551,19 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 },
                 ..
             }
+        ),
+        Request::SendOnchain { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Onchain(onchain),
+                    ..
+                },
+                ..
+            } if matches!(
+                onchain.stage,
+                OnchainStage::Confirm { .. } | OnchainStage::Failed { .. }
+            )
         ),
         Request::Setup => matches!(
             phase,
@@ -617,6 +656,20 @@ fn takes(answer: &Answer, model: &Model) -> bool {
                 ..
             },
         ) => ticket == asked,
+        (
+            Answer::Sent { ticket, .. },
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Onchain(onchain),
+                        ..
+                    },
+                ..
+            },
+        ) => matches!(
+            &onchain.stage,
+            OnchainStage::Sending { ticket: asked, .. } if asked == ticket
+        ),
         (
             Answer::Invoiced {
                 ticket,
@@ -911,7 +964,8 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
                 | Request::Join(_)
                 | Request::ParseInvoice { .. }
                 | Request::Scan
-                | Request::Send { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
+                | Request::Send { .. }
+                | Request::SendOnchain { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
             }
         }
     };
@@ -921,7 +975,8 @@ fn sampled(ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), TestC
             | Request::EstimateFee { .. }
             | Request::Invoice { .. }
             | Request::ParseInvoice { .. }
-            | Request::Send { .. },
+            | Request::Send { .. }
+            | Request::SendOnchain { .. },
         ) => previous.tickets.next(),
         _ => previous.tickets,
     };

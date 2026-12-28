@@ -1062,6 +1062,10 @@ fn serve(
                 ticket,
             },
         ),
+        Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
+            outcome: Err(NoSend::NotServing),
+            ticket,
+        }),
         Request::Setup => Some(setup::ask(namespace, stored, || boot.zero())),
         Request::Update => start_update(boot, forward, update),
     };
@@ -1154,7 +1158,7 @@ fn halted_answer(
             ticket: *ticket,
         },
         Request::Scan => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
-        Request::Send { ticket, .. } => Answer::Sent {
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::NotServing),
             ticket: *ticket,
         },

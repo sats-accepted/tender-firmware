@@ -18,6 +18,7 @@ mod layout;
 #[cfg(test)]
 mod machine;
 mod model;
+mod onchain;
 mod pay;
 mod receive;
 mod remote;
@@ -59,10 +60,14 @@ pub use fake::{Fake, Scenario, same};
 pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+pub use onchain::{
+    Onchain, OnchainAmount, OnchainDuplicate, OnchainFailReason, OnchainFeeChoice, OnchainOrder,
+    OnchainStage, ParsedOnchain,
+};
 pub use pay::{
-    CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen, SCAN_TEXT_MAX,
-    ScanText, ScanTextError, SendFailReason, SendFee, SentPayment, UnsupportedMethod,
-    default_routing_fee, draw_roi_guide,
+    CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice,
+    PayScreen, SCAN_TEXT_MAX, ScanText, ScanTextError, SendFailReason, SendFee, SentPayment,
+    UnsupportedMethod, default_routing_fee, draw_roi_guide,
 };
 pub use remote::Permission;
 pub use sample::{Sample, address as sample_address, samples};

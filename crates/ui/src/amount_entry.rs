@@ -1,6 +1,6 @@
 //! Spec 01, Screens: the amount screen, its keypad and the amount typed on it.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoTextStyle;
@@ -10,7 +10,7 @@ use embedded_graphics::primitives::{
 };
 use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
 
-use crate::amount::{Msat, Sats};
+use crate::amount::{Msat, PositiveSats, Sats};
 use crate::button;
 use crate::frame::Frame;
 use crate::keyboard::Key;
@@ -56,6 +56,12 @@ impl From<Typed> for Msat {
     /// At most 999,999,999,000, so the product never overflows.
     fn from(typed: Typed) -> Self {
         Self(u64::from(typed.0.get()) * 1000)
+    }
+}
+
+impl From<Typed> for PositiveSats {
+    fn from(typed: Typed) -> Self {
+        Self::from(NonZeroU64::from(typed.0))
     }
 }
 

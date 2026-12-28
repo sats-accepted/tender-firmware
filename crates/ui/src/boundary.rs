@@ -12,7 +12,8 @@ use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::model::{Network, Step, Time};
-use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedInvoice, ScanText, SentPayment};
+use crate::onchain::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice};
+use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
 use crate::text;
 
 /// What the backer last reported: each report replaces the one before.
@@ -124,6 +125,14 @@ pub enum Request {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    /// Send on chain to the parsed address bound to `parse_ticket`, answered with `ticket`.
+    SendOnchain {
+        amount: OnchainAmount,
+        duplicate: OnchainDuplicate,
+        fee_rate: OnchainFeeChoice,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
     /// it cannot.
     Setup,
@@ -162,7 +171,7 @@ pub enum Answer {
     Join(NoJoin),
     /// The answer to the parse request that carried `ticket`.
     Parsed {
-        parsed: Result<ParsedInvoice, NoParse>,
+        parsed: Result<ParsedDestination, NoParse>,
         ticket: Ticket,
     },
     Scan(Result<Scan, NoScan>),

@@ -32,8 +32,8 @@ use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
     Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice,
-    NoParse, NoPayment, NoSend, Paid, ParsedInvoice, Report, Sats, ScanText, Ticket, Time, Typed,
-    UnsupportedMethod, chain,
+    NoParse, NoPayment, NoSend, Paid, ParsedDestination, ParsedInvoice, Report, Sats, ScanText,
+    Ticket, Time, Typed, UnsupportedMethod, chain,
 };
 
 use esp_idf_svc::io::vfs::MountedEventfs;
@@ -1932,6 +1932,7 @@ fn finish_parse(
         },
         Err(refusal) => log::warn!("send parse refused: {}", parse_refusal_tag(*refusal)),
     }
+    let parsed = parsed.map(ParsedDestination::Bolt11);
     if let Err(error) = answerer.answer(Answer::Parsed { parsed, ticket }) {
         log::warn!("answering the UI: {error}");
     }

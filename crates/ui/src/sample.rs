@@ -1,5 +1,6 @@
 //! Spec 01, the iteration loop: fixed models the host renders and the UI-only image shows.
 
+use core::num::NonZeroU64;
 use core::time::Duration;
 
 use emlit_seed::Entropy;
@@ -24,6 +25,10 @@ use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
+};
+use crate::onchain::{
+    Onchain, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, OnchainStage,
+    ParsedOnchain,
 };
 use crate::pay::{
     CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
@@ -491,6 +496,55 @@ pub fn samples() -> Vec<Sample> {
             ticket: Ticket(2),
         }),
     );
+    let onchain = |stage| {
+        pay(PayScreen::Onchain(Box::new(Onchain {
+            payee: onchain_payee(),
+            parse_ticket: Ticket(1),
+            stage,
+        })))
+    };
+    let failed = |failure| {
+        onchain(OnchainStage::Failed {
+            entered_at: guarded_done,
+            failure,
+            order: OnchainOrder {
+                amount: OnchainAmount::All,
+                duplicate: OnchainDuplicate::Refuse,
+                fee_rate: OnchainFeeChoice::Default,
+            },
+            ready: true,
+        })
+    };
+    push(
+        "pay-onchain-amount",
+        onchain(OnchainStage::Amount {
+            typed: Typed::try_from(Sats(50_000)).ok(),
+        }),
+    );
+    push(
+        "pay-onchain-confirm",
+        onchain(OnchainStage::Confirm {
+            amount: OnchainAmount::All,
+            entered_at: guarded_done,
+            ready: true,
+        }),
+    );
+    push(
+        "pay-onchain-rate-over-limit",
+        failed(NoSend::RateOverLimit {
+            estimate_sat_per_vb: NonZeroU64::MIN.saturating_add(39),
+            limit_sat_per_vb: NonZeroU64::MIN.saturating_add(24),
+        }),
+    );
+    push("pay-onchain-duplicate", failed(NoSend::DuplicateInFlight));
+    push(
+        "pay-onchain-sent",
+        onchain(OnchainStage::Sent {
+            amount: Some(Sats(50_000)),
+            fee: SendFee::from(Some(Msat(300_000))),
+            txid: Txid([0x7e; 32]),
+        }),
+    );
     push(
         "pay-camera-failed",
         pay(PayScreen::CameraFailed {
@@ -638,6 +692,14 @@ pub fn samples() -> Vec<Sample> {
         }),
     );
     list
+}
+
+/// A send to the receive sample's address.
+fn onchain_payee() -> ParsedOnchain {
+    ParsedOnchain {
+        address: "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg".to_owned(),
+        asked: None,
+    }
 }
 
 /// BIP 39's published English test vectors, never a real seed (spec 03, Secrets).

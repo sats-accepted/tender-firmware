@@ -115,7 +115,8 @@ impl Model {
                 | Request::EstimateFee { .. }
                 | Request::Invoice { .. }
                 | Request::ParseInvoice { .. }
-                | Request::Send { .. },
+                | Request::Send { .. }
+                | Request::SendOnchain { .. },
             ) => tickets.next(),
             _ => tickets,
         };

@@ -40,6 +40,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::ParseInvoice { .. }
                     | Request::Scan
                     | Request::Send { .. }
+                    | Request::SendOnchain { .. }
                     | Request::Setup
                     | Request::Update,
                 ),

@@ -55,6 +55,12 @@ impl PositiveSats {
     }
 }
 
+impl From<NonZeroU64> for PositiveSats {
+    fn from(sats: NonZeroU64) -> Self {
+        Self(sats)
+    }
+}
+
 impl From<PositiveSats> for Sats {
     fn from(PositiveSats(sats): PositiveSats) -> Self {
         Self(sats.get())

@@ -17,7 +17,9 @@ use crate::boundary::{
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
 use crate::model::{Network, Step, Time};
-use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedInvoice, ScanText, SendFee, SentPayment};
+use crate::pay::{
+    FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice, ScanText, SendFee, SentPayment,
+};
 use crate::sample;
 
 /// Joining Wi-Fi, from the image's start.
@@ -372,12 +374,6 @@ impl Fake {
                 ticket,
                 ..
             } => {
-                if self.sending.is_some() {
-                    return Self {
-                        send_busy: Some(*ticket),
-                        ..self
-                    };
-                }
                 let pending = match self.scenario {
                     Scenario::AddressFails => PendingSend::Refuse(NoSend::RecordFailed),
                     Scenario::Halted | Scenario::Setup => PendingSend::Refuse(NoSend::NotServing),
@@ -397,16 +393,31 @@ impl Fake {
                         _ => PendingSend::Refuse(NoSend::Stale),
                     },
                 };
-                Self {
-                    sending: Some((elapsed, *ticket, pending)),
-                    ..self
-                }
+                self.sends(elapsed, *ticket, pending)
+            }
+            // The fake parses no on-chain destination, so none is held to send to.
+            Request::SendOnchain { ticket, .. } => {
+                self.sends(elapsed, *ticket, PendingSend::Refuse(NoSend::Stale))
             }
             Request::Setup => self.restarting(halted, elapsed, Scenario::Setup),
             Request::Update => {
                 let taken = halted || matches!(report, Report::Running(_));
                 self.restarting(taken, elapsed, Scenario::Boot)
             }
+        }
+    }
+
+    /// The fake with `pending` in flight, or `ticket` to answer as busy if a send already is.
+    fn sends(self, elapsed: Duration, ticket: Ticket, pending: PendingSend) -> Self {
+        match self.sending {
+            None => Self {
+                sending: Some((elapsed, ticket, pending)),
+                ..self
+            },
+            Some(_) => Self {
+                send_busy: Some(ticket),
+                ..self
+            },
         }
     }
 
@@ -612,6 +623,7 @@ impl Fake {
             ..self
         };
         let report = fake.report(elapsed);
+        let parsed = parsed.map(ParsedDestination::Bolt11);
         (fake, report, Some(Answer::Parsed { parsed, ticket }))
     }
 
@@ -671,7 +683,7 @@ impl Fake {
                     } else {
                         let spent = self.spent.saturating_add(total.div_ceil(1_000));
                         (
-                            Ok(SentPayment {
+                            Ok(SentPayment::Bolt11 {
                                 amount,
                                 fee: SendFee::from(Some(FAKE_SEND_FEE)),
                             }),
@@ -1388,7 +1400,7 @@ mod tests {
         assert!(matches!(
             fixed,
             Some(Answer::Parsed {
-                parsed: Ok(ref inv),
+                parsed: Ok(ParsedDestination::Bolt11(ref inv)),
                 ticket: Ticket(1),
             }) if inv.amount == Some(Msat(500_000))
         ));
@@ -1397,7 +1409,7 @@ mod tests {
         assert!(matches!(
             amountless,
             Some(Answer::Parsed {
-                parsed: Ok(ref inv),
+                parsed: Ok(ParsedDestination::Bolt11(ref inv)),
                 ticket: Ticket(1),
             }) if inv.amount.is_none()
         ));
@@ -1440,7 +1452,7 @@ mod tests {
         assert_eq!(
             answer,
             Some(Answer::Sent {
-                outcome: Ok(SentPayment {
+                outcome: Ok(SentPayment::Bolt11 {
                     amount: Msat(500_000),
                     fee: SendFee::from(Some(FAKE_SEND_FEE)),
                 }),

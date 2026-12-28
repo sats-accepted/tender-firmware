@@ -2,19 +2,22 @@
 //! input-redacting error contract.
 
 use core::fmt;
+use core::num::NonZeroU64;
 use core::time::Duration;
 
 use embedded_graphics::Drawable;
 use embedded_graphics::prelude::{Point, Primitive};
 use embedded_graphics::primitives::{Line, PrimitiveStyle};
 
-use crate::amount::{Msat, PositiveSats};
+use crate::activity::Txid;
+use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::{self, Typed};
 use crate::boundary::{Answer, Request, Ticket, Unsent};
 use crate::button::{Bar, Button, Shown};
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, centred, figure, text, title};
 use crate::model::Time;
+use crate::onchain::{self, Onchain, OnchainFailReason, ParsedOnchain};
 use crate::spinner::Spinner;
 use crate::style::{ACCENT, BAD, BODY_FONT, GOOD, MUTED, TEXT, WAIT};
 use crate::target::Target;
@@ -39,7 +42,7 @@ const ROI_RIGHT: i32 = 262;
 const ROI_BOTTOM: i32 = 294;
 const ROI_ARM: i32 = 24;
 const ROI_STROKE: u32 = 2;
-const SEND_SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, 240);
+pub(crate) const SEND_SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, 240);
 const AMOUNT_TOP: i32 = BODY + 40;
 const DESCRIPTION_ROWS: usize = 3;
 
@@ -233,8 +236,16 @@ pub enum NoSend {
     AmountOverLimit { limit: Msat },
     #[error("Amount must be above 0 sat")]
     AmountZero,
+    #[error("Amount is below the {limit} minimum for this address")]
+    BelowDust { limit: Sats },
     #[error("Another payment is in flight; try again")]
     Busy,
+    #[error("A closed channel is still settling; try again later")]
+    CloseUnresolved,
+    #[error("Too many send attempts; scan again")]
+    DirectVersionExhausted,
+    #[error("An identical on-chain send is already in flight")]
+    DuplicateInFlight,
     #[error("Payment was already made or is in flight")]
     DuplicateRaced,
     #[error("This invoice has expired")]
@@ -243,32 +254,53 @@ pub enum NoSend {
     Failed { reason: Option<SendFailReason> },
     #[error("Could not read wallet state; try again")]
     Kv,
+    #[error("Not connected to the Lightning provider; try again")]
+    LspOffline,
     #[error("No funds ready to send yet")]
     NoChannel,
     #[error("No route found within the fee limit")]
     NoRoute,
     #[error("Network graph not ready yet; try again")]
     NoSnapshot,
+    #[error("No confirmed funds can be spent yet")]
+    NoSpendableCoin,
     #[error("Node is not running")]
     NotRunning,
     #[error("Node is not ready")]
     NotServing,
+    #[error("Nothing is left to send once the fee is paid")]
+    NothingToSend,
+    #[error("Another transaction spent these funds; check your balance")]
+    OnchainConflicted,
+    #[error("The on-chain send did not go through; try again")]
+    OnchainFailed { reason: OnchainFailReason },
     #[error("Another invoice in this QR was already paid")]
     OtherAlreadyPaid,
     #[error("Another invoice in this QR is already in flight")]
     OtherAlreadyPending,
     #[error("Invoice is for another network")]
     OtherNetwork,
+    #[error("Over the {max} this wallet can send on chain now")]
+    OverMaximum { max: Sats },
     #[error("Can't pay your own invoice")]
     OwnInvoice,
     #[error("Could not check payment state; try again")]
     PaymentRead,
+    #[error("Fee rate is now {estimate_sat_per_vb} sat/vB")]
+    RateBelowEstimate { estimate_sat_per_vb: NonZeroU64 },
+    #[error("Fee rate is {estimate_sat_per_vb} sat/vB (over {limit_sat_per_vb} sat/vB cap)")]
+    RateOverLimit {
+        estimate_sat_per_vb: NonZeroU64,
+        limit_sat_per_vb: NonZeroU64,
+    },
     #[error("Could not save payment state; try again")]
     RecordFailed,
     #[error("Payment could not be sent; try again")]
     SendFailed,
     #[error("No route found; at most {} can be sent now, fees included", .limit.floored())]
     SendOverLimit { limit: Msat },
+    #[error("The last channel change is still confirming; try again")]
+    SpliceUnlocked,
     #[error("Invoice is no longer active; scan again")]
     Stale,
     #[error("Node is stopping")]
@@ -311,30 +343,55 @@ impl NoSend {
             | Self::AmountMissing
             | Self::AmountOverLimit { .. }
             | Self::AmountZero
+            | Self::BelowDust { .. }
+            | Self::DirectVersionExhausted
+            | Self::DuplicateInFlight
             | Self::DuplicateRaced
             | Self::Expired
             | Self::NoChannel
+            | Self::NoSpendableCoin
             | Self::NotRunning
             | Self::NotServing
+            | Self::NothingToSend
+            | Self::OnchainConflicted
             | Self::OtherAlreadyPaid
             | Self::OtherAlreadyPending
             | Self::OtherNetwork
+            | Self::OverMaximum { .. }
             | Self::OwnInvoice
+            | Self::RateBelowEstimate { .. }
+            | Self::RateOverLimit { .. }
             | Self::Stale
             | Self::Stopping
             | Self::Unknown => false,
             Self::Busy
+            | Self::CloseUnresolved
             | Self::Failed { .. }
             | Self::Kv
+            | Self::LspOffline
             | Self::NoRoute
             | Self::NoSnapshot
+            | Self::OnchainFailed { .. }
             | Self::PaymentRead
             | Self::RecordFailed
             | Self::SendFailed
             | Self::SendOverLimit { .. }
+            | Self::SpliceUnlocked
             | Self::Unsent(_)
             | Self::Unusable => true,
         }
+    }
+
+    /// Whether the parsed destination stays held, for a retry or a confirmed override.
+    #[must_use]
+    pub const fn keeps_slot(&self) -> bool {
+        self.retryable()
+            || matches!(
+                self,
+                Self::DuplicateInFlight
+                    | Self::RateBelowEstimate { .. }
+                    | Self::RateOverLimit { .. }
+            )
     }
 }
 
@@ -402,11 +459,26 @@ impl From<Msat> for FeeEstimate {
     }
 }
 
-/// Outcome shown on [`PayScreen::Sent`].
+/// Outcome of a send, shown on the sent screen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SentPayment {
-    pub amount: Msat,
-    pub fee: SendFee,
+pub enum SentPayment {
+    Bolt11 {
+        amount: Msat,
+        fee: SendFee,
+    },
+    OnChain {
+        /// What arrives at the address; `None` if the wallet did not record it.
+        amount: Option<Sats>,
+        fee: SendFee,
+        txid: Txid,
+    },
+}
+
+/// What a scanned QR payload asks to pay.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ParsedDestination {
+    Bolt11(ParsedInvoice),
+    OnChain(ParsedOnchain),
 }
 
 /// Sanitized parsed BOLT 11 invoice metadata displayed before sending.
@@ -457,7 +529,7 @@ pub(crate) enum PayTap {
     Stay(PayScreen, Option<Request>),
 }
 
-/// The eight screens of the Lightning send flow (spec 01, Screens).
+/// The screens of the send flow (spec 01, Screens).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PayScreen {
     Camera {
@@ -479,6 +551,8 @@ pub enum PayScreen {
         parse_ticket: Ticket,
         ready: bool,
     },
+    /// The on-chain screens, boxed to keep the screen small on the stack.
+    Onchain(Box<Onchain>),
     Parsing {
         asked: Time,
         spinner: Spinner,
@@ -515,7 +589,7 @@ pub enum PayScreen {
     },
 }
 
-const fn guard_elapsed(entered_at: Time, now: Time) -> bool {
+pub(crate) const fn guard_elapsed(entered_at: Time, now: Time) -> bool {
     now.0.saturating_sub(entered_at.0).as_nanos() >= CONFIRM_GUARD.as_nanos()
 }
 
@@ -548,6 +622,7 @@ impl PayScreen {
                     Shown::Muted(Button::Pay)
                 },
             ),
+            Self::Onchain(onchain) => onchain.bar(),
             Self::SendAmount { amount, .. } => Bar::Two(
                 Shown::Live(Button::Back),
                 if amount.is_some() {
@@ -611,6 +686,7 @@ impl PayScreen {
                     && left_fee == right_fee
                     && left_ready == right_ready
             }
+            (Self::Onchain(left), Self::Onchain(right)) => left.same_shown(right),
             (Self::Parsing { spinner: left, .. }, Self::Parsing { spinner: right, .. }) => {
                 left == right
             }
@@ -734,23 +810,25 @@ impl PayScreen {
                     ..
                 },
             ) if ticket == asked => {
+                let failed = |failure| Self::SendFailed {
+                    amount,
+                    entered,
+                    entered_at: now,
+                    failure,
+                    max_fee,
+                    parse_ticket,
+                    ready: false,
+                    ticket,
+                };
                 let screen = match outcome {
-                    Ok(sent) => Self::Sent {
-                        amount: sent.amount,
-                        fee: sent.fee,
-                    },
-                    Err(failure) => Self::SendFailed {
-                        amount,
-                        entered,
-                        entered_at: now,
-                        failure,
-                        max_fee,
-                        parse_ticket,
-                        ready: false,
-                        ticket,
-                    },
+                    Ok(SentPayment::Bolt11 { amount, fee }) => Self::Sent { amount, fee },
+                    Ok(SentPayment::OnChain { .. }) => failed(NoSend::Unknown),
+                    Err(failure) => failed(failure),
                 };
                 (screen, None)
+            }
+            (Answer::Sent { ticket, outcome }, Self::Onchain(onchain)) => {
+                (onchain.sent(outcome, ticket, now), None)
             }
             (_, screen) => (screen, None),
         }
@@ -759,6 +837,7 @@ impl PayScreen {
     #[inline(never)]
     pub(crate) fn tapped(self, target: Target, now: Time, next_ticket: Ticket) -> PayTap {
         match (target, self) {
+            (target, Self::Onchain(onchain)) => onchain.tapped(target, now, next_ticket),
             (
                 Target::Button(Button::Back),
                 Self::Camera { .. }
@@ -845,19 +924,8 @@ impl PayScreen {
                 parse_ticket,
                 ready: guard_elapsed(entered_at, now),
             },
-            Self::Parsing { asked, ticket, .. } => {
-                if timed_out(asked, now, PARSE_TIMEOUT) {
-                    Self::CameraFailed {
-                        reason: CameraFail::Unanswered,
-                    }
-                } else {
-                    Self::Parsing {
-                        asked,
-                        spinner: Spinner::at(now),
-                        ticket,
-                    }
-                }
-            }
+            Self::Onchain(onchain) => onchain.ticked(now),
+            Self::Parsing { asked, ticket, .. } => ticked_parsing(asked, ticket, now),
             Self::SendAmount {
                 amount,
                 invoice,
@@ -917,6 +985,20 @@ impl PayScreen {
     }
 }
 
+fn ticked_parsing(asked: Time, ticket: Ticket, now: Time) -> PayScreen {
+    if timed_out(asked, now, PARSE_TIMEOUT) {
+        PayScreen::CameraFailed {
+            reason: CameraFail::Unanswered,
+        }
+    } else {
+        PayScreen::Parsing {
+            asked,
+            spinner: Spinner::at(now),
+            ticket,
+        }
+    }
+}
+
 fn tap_amount_key(
     amount: Option<Typed>,
     key: crate::keyboard::Key,
@@ -945,7 +1027,7 @@ fn tap_amount_key(
 
 /// The screen a parse answer for `ticket` opens.
 fn opened(
-    parsed: Result<ParsedInvoice, NoParse>,
+    parsed: Result<ParsedDestination, NoParse>,
     ticket: Ticket,
     now: Time,
     next_ticket: Ticket,
@@ -956,7 +1038,9 @@ fn opened(
     };
     match parsed {
         Err(error) => refused(error),
-        Ok(invoice) => match invoice.amount {
+        Ok(ParsedDestination::OnChain(payee)) => onchain::opened(payee, ticket, now)
+            .map_or_else(|| refused(NoParse::ZeroAmount), |screen| (screen, None)),
+        Ok(ParsedDestination::Bolt11(invoice)) => match invoice.amount {
             Some(Msat(0)) => refused(NoParse::ZeroAmount),
             Some(amount) => {
                 let invoice = Box::new(invoice);
@@ -1257,6 +1341,7 @@ pub(crate) fn draw(pay: &PayScreen, body: Body, frame: &mut Frame) {
                 text("Invoice expired", BODY_FONT, BAD, y, frame);
             }
         }
+        PayScreen::Onchain(onchain) => onchain.draw(body, frame),
         PayScreen::Parsing { spinner, .. } => {
             title("Checking", WAIT, frame);
             spinner.draw(SEND_SPINNER, frame);
@@ -1618,7 +1703,11 @@ mod tests {
         };
         let zero = parsing.clone().answered(
             Answer::Parsed {
-                parsed: Ok(ParsedInvoice::new(Some(Msat(0)), None, EXPIRES)),
+                parsed: Ok(ParsedDestination::Bolt11(ParsedInvoice::new(
+                    Some(Msat(0)),
+                    None,
+                    EXPIRES,
+                ))),
                 ticket: Ticket(1),
             },
             T0,
@@ -1636,7 +1725,11 @@ mod tests {
 
         let fixed = parsing.clone().answered(
             Answer::Parsed {
-                parsed: Ok(ParsedInvoice::new(Some(Msat(500_500)), None, EXPIRES)),
+                parsed: Ok(ParsedDestination::Bolt11(ParsedInvoice::new(
+                    Some(Msat(500_500)),
+                    None,
+                    EXPIRES,
+                ))),
                 ticket: Ticket(1),
             },
             T0,
@@ -1669,7 +1762,9 @@ mod tests {
 
         let amountless = parsing.answered(
             Answer::Parsed {
-                parsed: Ok(ParsedInvoice::new(None, None, EXPIRES)),
+                parsed: Ok(ParsedDestination::Bolt11(ParsedInvoice::new(
+                    None, None, EXPIRES,
+                ))),
                 ticket: Ticket(1),
             },
             T0,
@@ -1853,6 +1948,46 @@ mod tests {
         ];
         assert!(terminal.iter().all(|err| !err.retryable()));
         assert!(retryable.iter().all(NoSend::retryable));
+    }
+
+    #[test]
+    fn overrides_keep_the_destination_without_counting_as_retries() {
+        let rate = NonZeroU64::MIN;
+        for failure in [
+            NoSend::DuplicateInFlight,
+            NoSend::RateBelowEstimate {
+                estimate_sat_per_vb: rate,
+            },
+            NoSend::RateOverLimit {
+                estimate_sat_per_vb: rate,
+                limit_sat_per_vb: rate,
+            },
+        ] {
+            assert!(!failure.retryable(), "{failure:?}");
+            assert!(failure.keeps_slot(), "{failure:?}");
+        }
+        for failure in [
+            NoSend::BelowDust { limit: Sats(1) },
+            NoSend::DirectVersionExhausted,
+            NoSend::NoSpendableCoin,
+            NoSend::NothingToSend,
+            NoSend::OnchainConflicted,
+            NoSend::OverMaximum { max: Sats(1) },
+        ] {
+            assert!(!failure.retryable(), "{failure:?}");
+            assert!(!failure.keeps_slot(), "{failure:?}");
+        }
+        for failure in [
+            NoSend::CloseUnresolved,
+            NoSend::LspOffline,
+            NoSend::OnchainFailed {
+                reason: OnchainFailReason::Unknown,
+            },
+            NoSend::SpliceUnlocked,
+        ] {
+            assert!(failure.retryable(), "{failure:?}");
+            assert!(failure.keeps_slot(), "{failure:?}");
+        }
     }
 
     #[test]

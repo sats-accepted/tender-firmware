@@ -130,8 +130,9 @@ node, and `espflash` locks that node already (External evidence).
     row, and the time toggle
   - on the send screens (`Camera`, `Parsing`, `SendAmount`, `Confirm`,
     `Sending`, `Sent`, `SendFailed`, and `CameraFailed`), on mutinynet and
-    regtest: `Back`, `Cancel`, `Next`, `Pay`, `ScanAgain`, `TryAgain`, and the
-    amount keypad keys (`Key::Char(_)` and `Key::Backspace`)
+    regtest: `Back`, `Cancel`, `Next`, `Pay`, `PayRate`, `ScanAgain`,
+    `SendAll`, `SendAnyway`, `TryAgain`, and the amount keypad keys
+    (`Key::Char(_)` and `Key::Backspace`)
 
   A point that lands on nothing is allowed on open screens. `Cancel` and `Next`
   stay strictly withheld on all setup, seed setup, and update screens.
@@ -273,6 +274,15 @@ node, and `espflash` locks that node already (External evidence).
   - `send succeeded: amount=<N> msat fee=<F|unknown> msat`
   - `send refused: <variant> retryable=<bool>`
   - `send failed: reason=<variant|none>`
+- On-chain sends add these, none holding the scanned text or the address:
+  - `onchain parse ok: asked=<N|none> sat`
+  - `onchain send attempt: amount=<all|N sat> rate=<default|R sat/vB>
+    dup=<refuse|allow>`
+  - `onchain send negotiating`
+  - `onchain send confirming: amount=<N|unknown> sat fee=<F|unknown> sat
+    txid=<txid>`
+  - `onchain send refused: <variant> retryable=<bool>`
+  - `onchain send failed: reason=<variant>`
 - Automated mutinynet faucet tests pay an invoice only after verifying both
   that the shot's QR decodes to `bitcoin:?lightning=` plus the uppercased
   invoice logged since the tap and that the console logged the invoice as

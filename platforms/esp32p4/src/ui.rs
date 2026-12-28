@@ -179,7 +179,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
             ticket: *ticket,
         },
         Request::Scan => Answer::Scan(Err(NoScan::Unsent(error))),
-        Request::Send { ticket, .. } => Answer::Sent {
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::Unsent(error)),
             ticket: *ticket,
         },
