@@ -17,17 +17,17 @@ existing phrase typed on the touchscreen. Either way the seed goes to one
 NVS entry, the board restarts, and the boot builds the node from that
 entry. Only the boot reads the seed, as only the boot joins Wi-Fi.
 
-**Rejected: a development seed compiled in beside the screens.** Two paths
-to the same state, one of which no user takes, as with Wi-Fi credentials
-(spec 02). The development node's phrase is typed once on the board; NVS
-survives `just flash` (spec 02, Evidence), so it stays.
+**Rejected: a development seed compiled in beside the screens.** As with
+Wi-Fi credentials (spec 02), it makes two paths to the same state, and no
+user takes one of them. The development node's phrase is typed once on the
+board. NVS survives `just flash` (spec 02, Evidence), so the phrase stays.
 
 **Rejected: a BIP 39 passphrase.** Every passphrase "generates a valid
-seed" (Evidence), so a mistyped one opens an empty node with no error, on
-a store of its own (Evidence). Stored in NVS beside the phrase it adds
-nothing, as anyone who reads one reads both (Boundaries, Exposure). Typed
-at every boot it would stop the board from coming back on its own after a
-reset, which spec 00's restarts and a panic's reboot rely on. The
+seed" (Evidence), so a mistyped one opens an empty node on a store of its
+own, with no error (Evidence). A passphrase stored in NVS beside the phrase
+adds nothing, because anyone who reads one reads both (Boundaries, Exposure).
+A passphrase typed at every boot would stop the board from coming back on its
+own after a reset, which spec 00's restarts and a panic's reboot rely on. The
 development node runs without one, so an import with one would not be the
 same node.
 
@@ -57,12 +57,12 @@ stays until the maintainer erases NVS by hand (Failure Modes).
 leaves one match would then pick a wrong word without a tap, where a
 person reading the highlighted word catches it.
 
-**Rejected: seed setup after Wi-Fi.** The node is the only thing that
-needs the seed, so setup could wait until just before it starts. Before
-Wi-Fi, a board with no seed shows no network activity before it has one,
-generation does not share the boot with a station that ESP-Hosted may
-restart (spec 00, Evidence), and a board without a seed fails at once
-rather than after the join and the clock wait.
+**Rejected: seed setup after Wi-Fi.** The node is the only thing that needs
+the seed, so setup could wait until just before the node starts. Doing setup
+before Wi-Fi means a board with no seed shows no network activity until it has
+one, generation does not share the boot with a station that ESP-Hosted may
+restart (spec 00, Evidence), and a board without a seed fails at once, not
+after the join and the clock wait.
 
 **Rejected: building the node in the boot that set up the seed.** A
 restart costs a few seconds and leaves one way to the node: from the seed
@@ -76,83 +76,86 @@ adds to the typed path and cannot replace it.
 
 ### The stored seed
 
-- The board stores a seed in NVS namespace `emlit` under key `seed0`, the
-  digit naming its slot, as one value: a format version, whether its backup is
-  shown or acknowledged, and its entropy, 16 bytes for 12 words or 32 for 24.
-  The value is 18 or 34 bytes.
-- The value is written whole, in one write and commit, so a reset during
-  it leaves the old value or the new one, never a mix (spec 02, Evidence).
+- The board stores a seed in NVS namespace `emlit` under key `seed0`, where
+  the digit names its slot. It is one value: a format version, whether its
+  backup is shown or acknowledged, and its entropy, 16 bytes for 12 words or
+  32 for 24. The value is 18 or 34 bytes.
+- The value is written whole, in one write and commit, so a reset during the
+  write leaves the old value or the new one, never a mix (spec 02, Evidence).
   Only main writes it (Boundaries).
-- A stored seed is never replaced or erased by the firmware. The one
-  change it takes is its backup going from shown to acknowledged, with the
+- The firmware never replaces or erases a stored seed. The only change a
+  stored seed takes is its backup going from shown to acknowledged, with the
   same entropy.
-- The firmware initialises NVS without ever erasing it. A partition that
-  ESP-IDF finds with no free page, or of a newer format, halts the boot as
-  a halt on the seed, naming ESP-IDF's code, where esp-idf-svc's default
-  would erase the whole partition and the seed with it (Evidence).
-- A value NVS returns that does not parse, of a format version the
-  firmware does not know, a length other than 18 or 34 bytes, or a backup
-  byte other than the two defined, halts the boot with why, naming the
-  length and any version it read, never the contents. An empty value has
-  no version, and one longer than any version's is not read. It is never
-  treated as absent: a new seed over it could destroy the only copy of the
-  old one.
-- A boot that cannot read the value for any reason but its absence halts
-  with why, as for spec 02's credentials.
-- NVS itself can turn a damaged value into an absent one. ESP-IDF erases
-  an entry whose header fails its CRC, as it loads the page or looks the
-  key up, and a blob whose data fails its CRC as it reads it, then reports
-  the key not found (Evidence). The boot then opens the seed screen as on a
-  board that never had a seed, and the firmware cannot tell the two apart.
-  The phrase on paper is the defence: restoring it brings back the node.
-- The node is built only from a seed this boot read from NVS, never from
-  one setup holds in memory.
+- The firmware initialises NVS without ever erasing it. If ESP-IDF finds a
+  partition with no free page, or of a newer format, the boot halts as a halt
+  on the seed and names ESP-IDF's code. esp-idf-svc's default would instead
+  erase the whole partition and the seed with it (Evidence).
+- A value NVS returns halts the boot with why if it does not parse, has a
+  format version the firmware does not know, has a length other than 18 or 34
+  bytes, or has a backup byte other than the two defined. The message names
+  the length and any version it read, never the contents. An empty value has
+  no version, and a value longer than any version's is not read. Such a value
+  is never treated as absent: a new seed over it could destroy the only copy
+  of the old one.
+- A boot that cannot read the value for any reason but its absence halts with
+  why, as for spec 02's credentials.
+- NVS itself can turn a damaged value into an absent one. ESP-IDF erases an
+  entry whose header fails its CRC, as it loads the page or looks the key up.
+  It also erases a blob whose data fails its CRC as it reads it. It then
+  reports the key not found (Evidence). The boot then opens the seed screen
+  as on a board that never had a seed, and the firmware cannot tell the two
+  apart. The phrase on paper is the defence: restoring it brings back the
+  node.
+- The node is built only from a seed this boot read from NVS, never from one
+  setup holds in memory.
 
 ### Where setup sits in the boot
 
-- The boot reads the seed after it opens the namespace and before it
-  starts Wi-Fi. With no seed stored it shows the seed screen; with one
-  whose backup is shown, the backup screen, with the same words; with one
-  acknowledged, it goes on to Wi-Fi.
-- While the boot waits on a seed screen it is in setup's phase (spec 02):
-  the 480 s deadline does not run in it, and only Acknowledge and Import
-  change the restart count. The phase ends in their restart, or in a halt
-  if the UI stops.
+- The boot reads the seed after it opens the namespace and before it starts
+  Wi-Fi. With no seed stored, it shows the seed screen. With a seed whose
+  backup is shown, it shows the backup screen, with the same words. With an
+  acknowledged seed, it goes on to Wi-Fi.
+- While the boot waits on a seed screen it is in setup's phase (spec 02): the
+  480 s deadline does not run in it, and only Acknowledge and Import change
+  the restart count. The phase ends in their restart, or in a halt if the UI
+  stops.
 - Seed setup needs the screen and the touch controller. If either did not
   come up, the boot halts with that reason.
-- Acknowledge and Import set the restart count to zero, then store the
-  seed, then restart the board, as Join does (spec 02). A reset between
-  the two writes leaves the old value with a count of zero.
+- Acknowledge and Import set the restart count to zero, then store the seed,
+  then restart the board, as Join does (spec 02). A reset between the two
+  writes leaves the old value with a count of zero.
 - A request to store finds the slot as setup left it, or as an earlier
-  request it gave up on left it. Acknowledge of the shown seed, or Import of
-  entropy the slot already holds acknowledged, stores nothing more and
-  restarts as if it had stored. Create that finds a seed with its backup
-  shown draws nothing and answers with that seed, whatever count it asked
-  for, as the next boot would show its words anyway. Any other request that
-  finds a different value is refused and stores nothing, as a seed is never
-  replaced.
+  request that setup gave up on left it:
+  - Acknowledge of the shown seed, or Import of entropy the slot already
+    holds acknowledged, stores nothing more and restarts as if it had stored.
+  - Create that finds a seed with its backup shown draws nothing and answers
+    with that seed, whatever count it asked for, because the next boot would
+    show its words anyway.
+  - Any other request that finds a different value is refused and stores
+    nothing, because a seed is never replaced.
 - A halt on the seed shows the halted screen without its Wi-Fi button
-  (spec 02): setup restarts into the same halt. It is a halt on
-  initialising NVS, reading the seed, setting one up, or provisioning the
-  node from it and the build's configuration (URLs, LSP node id and address,
-  Esplora limits, and VSS store id derivation), a missing or unparseable
-  value included, as all of them come before Wi-Fi.
+  (spec 02), because setup restarts into the same halt. A halt on the seed is
+  a halt on initialising NVS, reading the seed, setting one up, or
+  provisioning the node from it and the build's configuration (URLs, LSP node
+  id and address, Esplora limits, and VSS store id derivation). A missing or
+  unparseable value is included. All of these halts come before Wi-Fi.
 - A board with neither a seed nor Wi-Fi credentials sets up the seed,
   restarts, opens Wi-Fi setup, and restarts again into the join.
 
 ### Generating
 
-- Create asks first for the word count, 12 or 24, as Restore does. It
-  then reads back the RNG's SAR ADC entropy source and refuses to generate
-  unless it is on (Constraints). It then takes the count's entropy, 16
-  bytes or 32, from `esp_fill_random` and nothing else, never falling back
-  to another source. A refusal shows why on the seed screen, and Restore
-  stays offered. With no answer within 15 s the seed screen says so. A
-  seed that comes after opens its backup screen from any seed screen but
-  a backup or the restart after one, as it is stored and an import over
-  it is refused, and a refusal that comes after replaces the seed
-  screen's line.
-- The seed is stored, its backup shown, before any of its words is drawn.
+- Create asks first for the word count, 12 or 24, as Restore does. It then
+  reads back the RNG's SAR ADC entropy source and refuses to generate unless
+  the source is on (Constraints). It then takes the count's entropy, 16 bytes
+  or 32, from `esp_fill_random` and nothing else, never falling back to
+  another source. A refusal shows why on the seed screen, and Restore stays
+  offered. With no answer within 15 s the seed screen says so. A seed that
+  arrives after that opens its backup screen from any seed screen except a
+  backup screen or the restart that follows one, because the seed is stored
+  and an import over it is refused. A refusal that arrives after that
+  replaces the seed screen's line.
+- The seed is stored, with its backup marked shown, before any of its words is
+  drawn.
 - The backup screen shows the words, then "Written down". Its tap stores
   the backup as acknowledged and restarts. No screen shows the words
   after that.
@@ -194,16 +197,15 @@ adds to the typed path and cannot replace it.
 
 ### Secrets
 
-- No log, panic message, `Debug` impl or console output carries a word,
-  the letters typed, or the entropy. A type holding any of them prints
-  through `Debug` as its count only. Errors
-  name a word's position, a count or a length, never a word. bip39's
-  `Mnemonic` prints its words through `Display` (Evidence), so it is never
-  formatted.
+- No log, panic message, `Debug` impl or console output carries a word, the
+  letters typed, or the entropy. A type holding any of them prints through
+  `Debug` as its count only. Errors name a word's position, a count or a
+  length, never a word. bip39's `Mnemonic` prints its words through `Display`
+  (Evidence), so it is never formatted.
 - Only the backup, word and review screens draw words (spec 01). Samples,
   goldens and the fake use a published BIP 39 test vector.
-- The console logs whether a seed is stored and its backup state, and the
-  word count, never more.
+- The console logs whether a seed is stored, its backup state, and the word
+  count, never more.
 
 ### Screens
 
@@ -212,7 +214,7 @@ adds to the typed path and cannot replace it.
 - **Seed.** That the node has no seed, and Create and Restore. A refused
   Create's reason, or that nothing answered within 15 s, shows under the
   text.
-- **Backup.** The words numbered, twelve to a page in two columns of six;
+- **Backup.** The words numbered, twelve to a page in two columns of six.
   24 words page with a More button, as on the review screen. A line saying
   they are shown only this once, and "Written down" across the bottom,
   beside More with 24 words.
@@ -225,7 +227,7 @@ adds to the typed path and cannot replace it.
   backspace key, seven to a row, in four rows. Its keys are wider than the
   password keyboard's (spec 02), as seven columns span the line where that
   keyboard has ten.
-- **Review.** The words numbered, twelve to a page, in two columns of six;
+- **Review.** The words numbered, twelve to a page, in two columns of six.
   24 words page with a More button. Import across the bottom.
 - **Restarting.** After Acknowledge and after Import, a screen saying the
   board restarts, until it does. If the seed could not be stored, or
@@ -238,64 +240,63 @@ adds to the typed path and cannot replace it.
 Owns: the seed's NVS entry, the seed screens, the word matching, and the
 choice at boot between seed setup and going on.
 
-Does not own: the RNG's entropy source, which spec 00 turns on at boot;
-the restart count and the 480 s deadline, spec 00's; Wi-Fi, spec 02's; the
-panel, touch and rendering, spec 01's.
+Does not own: the RNG's entropy source, which spec 00 turns on at boot, the
+restart count and the 480 s deadline, which are spec 00's, Wi-Fi, which is
+spec 02's, or the panel, touch and rendering, which are spec 01's.
 
-The UI asks main, not the node, to create a seed, to acknowledge its
-backup and to import a phrase, as requests across spec 01's boundary. A
-create is answered by the words to back up or why there are none;
-acknowledge and import by the restart, or by why the seed could not be
-stored. NVS writes run on main, whose stack is in internal RAM (spec 02,
+The UI asks main, not the node, to create a seed, to acknowledge its backup
+and to import a phrase, as requests across spec 01's boundary. A create is
+answered by the words to back up, or by why there are none. Acknowledge and
+import are answered by the restart, or by why the seed could not be stored.
+NVS writes run on main, whose stack is in internal RAM (spec 02,
 Constraints), never on the UI's thread.
 
-Assumes: a person who creates a seed writes down its words before the tap;
-a person who restores types the words of a phrase they hold.
+Assumes: a person who creates a seed writes down its words before the tap,
+and a person who restores types the words of a phrase they hold.
 
-Exposure: with flash encryption off, the seed's entropy is plain text in
-NVS, as spec 02's Wi-Fi password is (spec 00, Open Questions,
-Provisioning). Anyone holding the board reads it over USB with espflash
-(inferred, as for spec 02's credentials). Anyone who sees the screen
-during the backup or a restore sees the words, and until the tap a reset
-shows the backup again. eFuses and flash encryption are the maintainer's.
+Exposure: with flash encryption off, the seed's entropy is plain text in NVS,
+as spec 02's Wi-Fi password is (spec 00, Open Questions, Provisioning).
+Anyone holding the board can read it over USB with espflash (inferred, as for
+spec 02's credentials). Anyone who sees the screen during the backup or a
+restore sees the words, and until the tap a reset shows the backup again.
+eFuses and flash encryption are the maintainer's.
 
 ## Failure Modes
 
-- **No screen or touch at seed setup:** the boot halts with the reason;
-  nothing can enter or show a seed.
-- **The ADC source reads off at Create:** generation is refused and says
-  why; Restore still works. Nothing random was drawn for a seed.
-- **A reset during generation, before the store:** nothing is stored and
-  no word was shown; the next boot opens the seed screen.
-- **A reset during the backup screen:** the backup stays shown; the next
+- **No screen or touch at seed setup:** the boot halts with the reason,
+  because nothing can enter or show a seed.
+- **The ADC source reads off at Create:** generation is refused and says why.
+  Restore still works. Nothing random was drawn for a seed.
+- **A reset during generation, before the store:** nothing is stored and no
+  word was shown. The next boot opens the seed screen.
+- **A reset during the backup screen:** the backup stays shown, and the next
   boot shows the same words. The node has not run on the seed, so no funds
   can be on it.
-- **A reset between the acknowledgement's write and the restart:** the
-  next boot finds the backup acknowledged and starts the node.
-- **Storing fails:** the restarting screen says why and returns to the
-  backup or review screen. The seed's value is as it was; the restart count
-  may already be zero.
-- **A stored value that will not parse:** the boot halts with its length
-  and any version it read. The funds stay with whoever holds the phrase.
-  Recovering is the maintainer's, by hand: read the value out over USB, or
+- **A reset between the acknowledgement's write and the restart:** the next
+  boot finds the backup acknowledged and starts the node.
+- **Storing fails:** the restarting screen says why and returns to the backup
+  or review screen. The seed's value is as it was, but the restart count may
+  already be zero.
+- **A stored value that will not parse:** the boot halts with its length and
+  any version it read. The funds stay with whoever holds the phrase.
+  Recovery is the maintainer's, by hand: read the value out over USB, or
   erase the NVS partition and restore the phrase.
-- **NVS erases a damaged seed:** the boot finds no seed and opens the
-  seed screen. Restore brings back the node from the phrase on paper;
-  Create makes another node, and the old one's funds stay with the phrase.
-- **NVS will not initialise:** the boot halts naming ESP-IDF's code,
-  without the Wi-Fi button, and nothing is erased: the seed is still on
-  flash. Recovering is the maintainer's, by hand, never a recipe's. For a
-  newer format, flash the image that wrote it. Otherwise read the
-  partition out over USB (`espflash read-flash 0x9000 0x6000`, the `nvs`
-  row of `partitions.csv`) and read `seed0` from it with ESP-IDF's
-  `nvs_tool.py`, or erase the partition and restore the phrase from paper.
-- **A mistyped import whose checksum passes:** one wrong word among the
-  first 11 of 12 still leaves the written last word offered one time in 16
-  (Evidence). The node is then another node: it opens a VSS store of its
-  own, empty, and the store of the intended seed is untouched (Evidence).
-  It shows a node id and balance the person does not expect. The funds
-  stay with the intended seed; erasing the wrong one is the maintainer's,
-  by hand.
+- **NVS erases a damaged seed:** the boot finds no seed and opens the seed
+  screen. Restore brings back the node from the phrase on paper. Create makes
+  another node, and the old one's funds stay with the phrase.
+- **NVS will not initialise:** the boot halts, names ESP-IDF's code, and
+  shows no Wi-Fi button. Nothing is erased, so the seed is still on flash.
+  Recovery is the maintainer's, by hand, never a recipe's. For a newer
+  format, flash the image that wrote it. Otherwise read the partition out
+  over USB (`espflash read-flash 0x9000 0x6000`, the `nvs` row of
+  `partitions.csv`) and read `seed0` from it with ESP-IDF's `nvs_tool.py`, or
+  erase the partition and restore the phrase from paper.
+- **A mistyped import whose checksum passes:** with one wrong word among the
+  first 11 of 12, the written last word is still offered one time in 16
+  (Evidence). The node is then another node: it opens its own empty VSS
+  store, and the store of the intended seed is untouched (Evidence). It shows
+  a node id and balance the person does not expect. The funds stay with the
+  intended seed. Erasing the wrong one is the maintainer's, by hand.
 - **The UI stops during seed setup:** the boot halts with that reason.
 
 ## Constraints
@@ -303,31 +304,35 @@ shows the backup again. eFuses and flash encryption are the maintainer's.
 - NVS keys are at most 15 characters (spec 02, Evidence).
 - The UI's thread has a 16 KiB stack in internal RAM (spec 01). Matching,
   the live letters and the last word's candidates are computed from the
-  static word list, the live letters as a set of 26 bits; the candidates,
+  static word list, the live letters as a set of 26 bits. The candidates,
   at most 128, are kept on the heap.
 - Generation draws only after the firmware has switched the source on as it
   starts (spec 00, Behavior), from `esp_fill_random`, which paces its reads
-  (spec 00, Evidence). The source's output looks the same whether it is on
-  or off (spec 00, Evidence), so the check reads the bits that turn it on,
-  never the output: the ADC's APB, function and `LP_ADC` clock gates, the
-  digital controller's clock, SAR1's power forced on, SAR1 under that
-  controller, and the controller's trigger timer and its selection, each
-  as `bootloader_random_enable` leaves it or, for the `LP_ADC` gate, as it
-  is at reset (Evidence). It leaves out the analog `ENT` bit, which only an
-  analog I2C read reaches.
-- The check loads those fields from six memory-mapped registers with
-  volatile reads, as esp-idf-sys binds no accessor for them (Evidence).
-  This `unsafe` is not an ESP-IDF call, where `AGENTS.md` (Style) allows
-  firmware `unsafe`; this spec makes the exception, and the reads have no
-  side effect. It reads the ADC's and `LP_ADC`'s registers only once
-  their APB and `LP_ADC` clock gates read on, as what a read of a
+  (spec 00, Evidence). The source's output looks the same whether it is on or
+  off (spec 00, Evidence), so the check reads the bits that turn it on, never
+  the output. It checks each of the following, as `bootloader_random_enable`
+  leaves it or, for the `LP_ADC` gate, as it is at reset (Evidence):
+  - the ADC's APB, function and `LP_ADC` clock gates
+  - the digital controller's clock
+  - SAR1's power forced on
+  - SAR1 under that controller
+  - the controller's trigger timer and its selection
+
+  The check leaves out the analog `ENT` bit, which only an analog I2C read
+  reaches.
+- The check loads those fields from six memory-mapped registers with volatile
+  reads, because esp-idf-sys binds no accessor for them (Evidence). This
+  `unsafe` is not an ESP-IDF call, which is where `AGENTS.md` (Style) allows
+  firmware `unsafe`. This spec makes the exception, and the reads have no
+  side effect. The check reads the ADC's and `LP_ADC`'s registers only once
+  their APB and `LP_ADC` clock gates read on, because what a read of a
   peripheral with its clock gated returns was not checked. The gates
   themselves sit in `HP_SYS_CLKRST` and `LPPERI`, which ESP-IDF reads and
-  writes with no gate of their own set first (Evidence); the TRM was not
-  checked for one.
-- Nothing else drives the ADC (spec 00, Behavior): an ESP-IDF ADC driver
-  resets it as it claims it and gates its clock as it releases it,
-  turning the source off (Evidence).
+  writes without first setting a gate for them (Evidence). The TRM was not
+  checked for such a gate.
+- Nothing else drives the ADC (spec 00, Behavior). An ESP-IDF ADC driver
+  resets it when it claims it and gates its clock when it releases it,
+  which turns the source off (Evidence).
 - NVS writes run on main, in one blob write and commit (spec 02).
 
 ## Evidence
