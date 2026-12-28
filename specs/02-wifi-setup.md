@@ -3,16 +3,16 @@
 ## Motivation
 
 The node needs a 2.4 GHz network to reach its peers, VSS and its chain
-source (spec 00). Compiled into the image, the network's name and password
-tie every image to one network, put the password wherever the image is
-built, and mean a new network costs a rebuild and a two-minute flash. A
-person holding the board should be able to choose a network on its
-touchscreen, once, and have the board remember it.
+source (spec 00). If the network's name and password are compiled into the
+image, every image is tied to one network, the password is wherever the image
+is built, and a new network costs a rebuild and a two-minute flash. A person
+holding the board should be able to choose a network on its touchscreen, once,
+and have the board remember it.
 
-The mechanism is a setup screen that lists the networks a scan finds, a
-keyboard for the password (and for the name of a hidden network), and one
-NVS entry holding what was entered. The boot joins from that entry, and
-only the boot joins: Join stores what was entered and restarts the board.
+The mechanism has three parts: a setup screen that lists the networks a scan
+finds, a keyboard for the password (and for the name of a hidden network), and
+one NVS entry that holds what was entered. The boot joins from that entry, and
+only the boot joins. Join stores what was entered and restarts the board.
 Setup opens when there is no entry, when credentials just entered fail to
 associate, and by hand from the menu and halted screens.
 
@@ -20,36 +20,35 @@ associate, and by hand from the menu and halted screens.
 the same form as the keyboard, so it adds to the typed path and cannot
 replace it.
 
-**Rejected: credentials compiled in as a development default.** Two paths
-to the same state, one of which no user takes, so the typed path would be
-tested only by whoever remembers to clear the default.
+**Rejected: credentials compiled in as a development default.** It makes two
+paths to the same state, and no user takes one of them. The typed path would
+be tested only by whoever remembers to clear the default.
 
 **Rejected: a provisioning access point or BLE.** Both need a phone and an
-app or a captive portal, and the C6 would run as an access point or BLE
-peripheral through ESP-Hosted, unmeasured on this board. The board has a
-touchscreen.
+app or a captive portal. The C6 would also have to run as an access point or
+BLE peripheral through ESP-Hosted, which is unmeasured on this board. The
+board has a touchscreen.
 
-**Rejected: choosing setup from the disconnect reason alone.** No reason
-code means wrong credentials on its own (Evidence). ESP-IDF lists 15, 201
-and 204 as possibly a wrong password, but 204 is also low signal, and 201
-is also an access point that is off or out of range. 202 (AUTH_FAIL) ends
-about one boot in ten on this board with correct credentials (spec 00,
-Evidence). A board whose router reboots, or that draws a 202, would open
-setup and wait for a person who is not there. So the rule turns on whether
-the credentials have ever joined, and the reason is only shown.
+**Rejected: choosing setup from the disconnect reason alone.** No reason code
+means wrong credentials on its own (Evidence). ESP-IDF lists 15, 201 and 204
+as possibly a wrong password, but 204 is also low signal, and 201 is also an
+access point that is off or out of range. 202 (AUTH_FAIL) ends about one boot
+in ten on this board with correct credentials (spec 00, Evidence). A board
+whose router reboots, or that draws a 202, would open setup and wait for a
+person who is not there. The rule therefore depends on whether the
+credentials have ever joined, and the reason is only shown.
 
 **Rejected: joining in the boot that showed setup.** A 202 clears with a
-restart, which resets the C6 (spec 00, Evidence); a retry in the same boot
-may draw it again and read as a wrong password. A restart after Join costs
-a few seconds and leaves one way to join, from NVS at boot.
+restart, which resets the C6 (spec 00, Evidence). A retry in the same boot
+may draw it again and look like a wrong password. A restart after Join costs
+a few seconds and leaves one way to join: from NVS at boot.
 
 **Rejected: open networks.** The node reaches VSS over plain HTTP, and
 VSS's token can be replayed for a day by anyone who sees one request (spec
 00, Boundaries). On an open network that is anyone in radio range. WEP and
-WPA (TKIP) are broken, and the station's threshold refuses them
-(Evidence). Enterprise networks need an identity, a CA certificate and often a
-client certificate, none of which a keyboard on a 3.5-inch screen enters
-well.
+WPA (TKIP) are broken, and the station's threshold refuses them (Evidence).
+Enterprise networks need an identity, a CA certificate and often a client
+certificate. A keyboard on a 3.5-inch screen cannot enter any of these well.
 
 ## Behavior
 
@@ -59,52 +58,53 @@ well.
   password of 8 to 63 printable ASCII characters, or exactly 64 hexadecimal
   digits (Evidence). Anything else is refused where it is entered or read,
   never truncated.
-- Credentials are either proven, having joined at least once, or unproven.
+- Credentials are either proven (they have joined at least once) or unproven.
 - The board stores at most one set, in NVS namespace `emlit` under key
   `wifi`, as one value: a format version, whether it is proven, whether a
-  person asked for setup, the SSID and the password. Changing any of them
+  person asked for setup, the SSID and the password. A change to any of them
   writes the whole value again, so a reset during the write leaves the old
   value or the new one, never a mix.
 - Join on the setup screen, and the halted screen's Wi-Fi button, set the
-  boot's restart count to zero, as the count bounds restarts nobody asked
-  for. Join then stores the credentials with no setup asked for, and
-  restarts the board. They are stored unproven, unless they are the stored
-  proven ones unchanged, which stay proven. A reset between the two writes
-  leaves the old value with a count of zero.
+  boot's restart count to zero, because the count bounds restarts nobody asked
+  for. Join then stores the credentials with no setup asked for, and restarts
+  the board. It stores them as unproven. The exception is the stored proven
+  credentials entered unchanged, which stay proven. A reset between the two
+  writes leaves the old value with a count of zero.
 - A boot marks its credentials proven once the station has an address.
-- A stored value that does not parse, a format version the firmware does
-  not know, an SSID or a password outside the bounds above, is treated as
-  no credentials. The console logs why, naming the version and lengths and
-  never the contents, and the value stays until setup stores a new one.
-- A boot that cannot open the namespace, or cannot read the value for any
-  reason but its absence, halts with why, as setup could not store what it
+- A stored value is treated as no credentials if it does not parse, has a
+  format version the firmware does not know, or has an SSID or a password
+  outside the bounds above. The console logs why, naming the version and
+  lengths and never the contents. The value stays until setup stores a new
+  one.
+- A boot halts with why if it cannot open the namespace, or cannot read the
+  value for any reason but its absence, because setup could not store what it
   entered.
 - No log, panic message or `Debug` impl carries the password, and only the
   password screen draws it, while Show is on. A password type prints as
   redacted through `Debug`. The console logs the SSID of the network being
-  joined or stored, but in an image built for remote control names none
-  (spec 05), and of the scan only how many networks it found.
-- The station is configured with the stored SSID and password, accepting
+  joined or stored, but an image built for remote control names none
+  (spec 05). Of a scan, the console logs only how many networks the scan found.
+- The station is configured with the stored SSID and password and accepts
   WPA2-Personal or stronger. A WPA/WPA2, WPA2/WPA3 or WPA3 access point
-  joins under that threshold; an open, WEP or WPA-only one does not. The
+  joins under that threshold. An open, WEP or WPA-only one does not. The
   password's bounds are WPA2's on every network, WPA3-only ones included.
 - The Wi-Fi driver is initialised with its own NVS storage off, so the
-  driver keeps its configuration in RAM rather than writing another copy.
+  driver keeps its configuration in RAM and writes no other copy.
 
 ### The joined station
 
 - Right after the station starts, its power save is set to none
-  (`WIFI_PS_NONE`), so the radio does not sleep between beacons. A refusal
-  is logged and the boot goes on.
+  (`WIFI_PS_NONE`), so the radio does not sleep between beacons. If the call
+  is refused, the refusal is logged and the boot goes on.
 - The running node counts as offline while the LSP is disconnected and the
   last sync, as the status screen ages it, is at least 300 s old. A node
   that has never synced counts the time it has run instead.
 - While the node is offline and the station reports itself associated and
-  addressed, main asks the C6 for the access point's record, at the first
-  link check that finds it so and then at most once every 60 s. Going back
-  online resets the limit. The console logs the channel and RSSI the C6
-  answered with, or the call's error, and never the SSID. The probe only
-  observes: it neither reconnects nor restarts.
+  addressed, main asks the C6 for the access point's record. It asks at the
+  first link check that finds this state, and then at most once every 60 s.
+  Going back online resets the limit. The console logs the channel and RSSI
+  the C6 answered with, or the call's error, and never the SSID. The probe
+  only observes: it does not reconnect or restart.
 
 ### When setup opens
 
@@ -117,85 +117,86 @@ well.
   station has not associated within its 15 s. The boot then disconnects
   the station before it scans, as ESP-IDF refuses a scan while the station
   is connecting (Evidence).
-- A boot whose unproven credentials fail to associate shows the setup screen
-  as above, with the disconnect reason: in words as ESP-IDF's tables read
-  it, a question where they allow another cause (Evidence), and as its
-  code. Join stores them again and restarts.
-- A boot whose proven credentials fail to associate is a failed join, as
-  spec 00 Failure Modes describes: it restarts under the count, then halts.
+- If a boot's unproven credentials fail to associate, it shows the setup
+  screen as above, with the disconnect reason. The reason is shown as its
+  code and in words, as ESP-IDF's tables read it, phrased as a question where
+  they allow another cause (Evidence). Join stores the credentials again and
+  restarts.
+- If a boot's proven credentials fail to associate, that is a failed join, as
+  spec 00 Failure Modes describes: the board restarts under the count, then
+  halts.
 - A station that does not report started, or associates without an address,
-  is a failed join whichever credentials it holds, as a restart is what
-  clears both faults (spec 00, Evidence). The unproven credentials survive
-  the restart in NVS, and the boot after it tries them again.
-- The menu screen (spec 01) has a Wi-Fi button that opens setup while
-  the node runs. Setup opened this way has Back on the networks screen,
-  which returns to the menu screen with nothing stored. Its Join
-  restarts the board, which stops the node as any reset does (spec 00,
-  Failure Modes).
-- The halted screen, but on a halt on the seed (spec 03) or the version
-  floor (spec 04), has a Wi-Fi button that marks the stored value as asking
-  for setup and restarts the board, as a halt has no station to scan with
-  (spec 00, Failure Modes). A request unanswered for 15 s fails, as a scan
-  does, and the halted screen says so.
+  is a failed join whichever credentials it holds, because a restart is what
+  clears both faults (spec 00, Evidence). Unproven credentials survive the
+  restart in NVS, and the next boot tries them again.
+- The menu screen (spec 01) has a Wi-Fi button that opens setup while the
+  node runs. Setup opened this way has Back on the networks screen, which
+  returns to the menu screen with nothing stored. Its Join restarts the
+  board, which stops the node as any reset does (spec 00, Failure Modes).
+- The halted screen has a Wi-Fi button, except on a halt on the seed
+  (spec 03) or the version floor (spec 04). The button marks the stored value
+  as asking for setup and restarts the board, because a halt has no station
+  to scan with (spec 00, Failure Modes). A request unanswered for 15 s fails,
+  as a scan does, and the halted screen says so.
 - The starting screen has no Wi-Fi button: the boot is joining.
-- Setup opened by the boot has no Back, as the boot has no network to
+- Setup opened by the boot has no Back, because the boot has no network to
   return to.
-- The network name and password screens have a Networks button, which
-  returns to the networks screen with the scan it showed and nothing
-  stored, however setup opened.
+- The network name and password screens have a Networks button. However
+  setup was opened, it returns to the networks screen with the scan that
+  screen showed, and stores nothing.
 
 ### The boot while setup shows
 
-- While the boot waits on the setup screen, or on spec 03's seed screens,
-  it is in a phase of its own. The 480 s deadline does not run in it and
-  the restart count does not change but by Join, or by spec 03's
-  Acknowledge and Import. The phase ends in their restart, or in a halt if
-  the UI stops (below).
-  A scan that fails in it shows its error, and Scan tries again.
-- Setup at boot needs the screen and the touch controller. If either did
-  not come up, or the UI stops, the boot halts with that reason instead of
+- While the boot waits on the setup screen, or on spec 03's seed screens, it
+  is in a phase of its own. The 480 s deadline does not run in this phase.
+  Only Join, or spec 03's Acknowledge and Import, changes the restart count.
+  The phase ends in their restart, or in a halt if the UI stops (below). A
+  scan that fails in this phase shows its error, and Scan tries again.
+- Setup at boot needs the screen and the touch controller. If either did not
+  come up, or the UI stops, the boot halts with that reason instead of
   waiting for taps that cannot come.
-- A running node is never restarted by a Wi-Fi fault (spec 00): only a
-  person's Join restarts it.
+- A Wi-Fi fault never restarts a running node (spec 00). Only a person's Join
+  restarts it.
 
 ### Screens
 
 - Every setup screen keeps the header naming the network the node runs on
   (spec 01, Screens).
-- **Networks.** A scan's result, one row per SSID, the strongest access
-  point of each, strongest first. A row shows the SSID, its signal as one
-  to four bars, and whether it is supported. Rows that do not fit page with
-  a More button; a Scan button scans again. Networks that are open, WEP,
-  WPA-only or enterprise are drawn muted and take no taps. The last row is
-  "Other network", for a hidden SSID. A scan shows a spinner while it runs,
-  "No networks found" when it finds none, and the error when it fails.
-- An SSID is drawn in the font's glyphs: a character the font lacks is drawn
-  as `?`, and one too long for its row is cut with an ellipsis. Two rows
-  that draw alike are still two networks, chosen by position.
+- **Networks.** A scan's result: one row per SSID, showing that SSID's
+  strongest access point, with the strongest first. A row shows the SSID, its
+  signal as one to four bars, and whether it is supported. Rows that do not
+  fit page with a More button. A Scan button scans again. Networks that are
+  open, WEP, WPA-only or enterprise are drawn muted and take no taps. The
+  last row is "Other network", for a hidden SSID. A scan shows a spinner
+  while it runs, "No networks found" when it finds none, and the error when
+  it fails.
+- An SSID is drawn in the font's glyphs. A character the font lacks is drawn
+  as `?`, and an SSID too long for its row is cut with an ellipsis. Two rows
+  that look the same are still two networks, chosen by position.
 - **Network name.** For Other network: "Other network" as the title, a
   field, a line under it stating its bounds, the keyboard without Show, and
   Networks and Next. Next is muted and takes no taps until the field holds
-  an SSID, and opens the password screen for it. The field takes printable
-  ASCII only, so a hidden SSID with other bytes cannot be entered.
-- The Other network row is the networks screen's last, after every page of
-  networks, and shows when a scan finds none.
-- **Password.** The SSID as the title, a masked field, a Show key that
-  draws the password plainly until tapped again or the screen is left, the
+  an SSID. It opens the password screen for that SSID. The field takes
+  printable ASCII only, so a hidden SSID with other bytes cannot be entered.
+- The Other network row is the last row of the networks screen, after every
+  page of networks. It also shows when a scan finds none.
+- **Password.** The SSID as the title, a masked field, a Show key that draws
+  the password in plain text until tapped again or the screen is left, the
   keyboard, and Networks and Join. Join is drawn muted and takes no taps
-  until the password is within its bounds, and a line under the field
-  states them.
-- **Keyboard.** Four layers, lower case, upper case, digits with common
-  symbols, and the other symbols, together printable ASCII (0x20 to 0x7E).
-  Letters in QWERTY order, ten columns of keys, a shift key that also
-  switches between the two symbol layers, a key between letters and
-  symbols, space and backspace. A layer stays until changed. A field
-  ignores keys once full: 32 characters for an SSID, 64 for a password, and
-  shows its end when longer than its line.
+  until the password is within its bounds, and a line under the field states
+  them.
+- **Keyboard.** Four layers: lower case, upper case, digits with common
+  symbols, and the other symbols. Together they are printable ASCII (0x20 to
+  0x7E). The keyboard has letters in QWERTY order, ten columns of keys, a
+  shift key that also switches between the two symbol layers, a key that
+  switches between letters and symbols, space and backspace. A layer stays
+  until changed. A field ignores keys once full (32 characters for an SSID,
+  64 for a password) and shows its end when it is longer than its line.
 - **Restarting.** After Join, and after the halted screen's Wi-Fi button, a
-  screen saying the board restarts, until it does. If the credentials could
-  not be stored, or nothing answers within 15 s, it says so instead and
-  offers Networks; after the halted screen's Wi-Fi button, the halted
-  screen comes back with why after its error, and offers Wi-Fi again.
+  screen says the board restarts, until it does. If the credentials could not
+  be stored, or nothing answers within 15 s, the screen says so instead and
+  offers Networks. After the halted screen's Wi-Fi button, the halted screen
+  instead comes back with the reason after its error, and offers Wi-Fi again.
 - A tap is as spec 01 defines it, on whichever key or button the press
   landed on.
 
@@ -206,27 +207,29 @@ setup screens, and the choice between setup, restart and halt after a join
 fails.
 
 Does not own: the join's bounds, the restart count and the 480 s deadline,
-which stay spec 00's; the panel, touch reading and rendering, which stay
+which stay spec 00's, and the panel, touch reading and rendering, which stay
 spec 01's.
 
-The UI asks the Wi-Fi's owner, not the node, for a scan, a join and setup,
-as requests across spec 01's boundary. A scan's answer is at most 20
-access points (Constraints) or why there are none, ESP-IDF's error carried
-as its text, as the core cannot name ESP-IDF's error type; a join or setup
-request is answered by the restart, or by why the value could not be
-stored. NVS writes run on the
-thread that owns Wi-Fi, whose stack is in internal RAM (Evidence), never on
-the node's or the UI's; a halted boot's thread waits for that request
-rather than only for a reset. That thread takes every request, and passes
-an address request on to the node's thread over a queue of its own with
-the same room, so one finds it full while the node is still answering the
-last, and fails as a full queue does (spec 01).
+The UI asks the Wi-Fi's owner, not the node, for a scan, a join and setup, as
+requests across spec 01's boundary. A scan is answered with at most 20 access
+points (Constraints) or with why there are none. ESP-IDF's error is carried
+as its text, because the core cannot name ESP-IDF's error type. A join or
+setup request is answered by the restart, or by why the value could not be
+stored.
 
-Assumes: the C6 scans and joins as ESP-Hosted forwards the calls; a person
-who opens setup can read and type the password.
+NVS writes run on the thread that owns Wi-Fi, whose stack is in internal RAM
+(Evidence), never on the node's or the UI's thread. A halted boot's thread
+waits for a setup request, not only for a reset. The Wi-Fi thread takes every
+request. It passes an address request on to the node's thread over a queue of
+its own with the same room. While the node is still answering the last
+address request, the next one therefore finds that queue full, and fails as
+a full queue does (spec 01).
+
+Assumes: the C6 scans and joins as ESP-Hosted forwards the calls, and a
+person who opens setup can read and type the password.
 
 Exposure: with flash encryption off, the NVS entry is plain text in the
-board's flash. Anyone holding the board reads it over USB with espflash,
+board's flash. Anyone holding the board can read it over USB with espflash,
 without opening the case (inferred), as they can read the seed (spec 03,
 Boundaries). Setup at boot fills in the stored password, which Show draws.
 The C6's own flash may also hold the password from boots whose Wi-Fi driver
@@ -234,34 +237,35 @@ stored its configuration (Evidence, inferred; Open Questions).
 
 ## Failure Modes
 
-- **No credentials, no screen:** the boot halts with the reason; it cannot
-  join without them, and nothing can enter them.
+- **No credentials, no screen:** the boot halts with the reason. It cannot
+  join without credentials, and nothing can enter them.
 - **The scan fails or finds nothing:** setup says so and offers Scan. A scan
   unanswered for 15 s is given up on, as an address request is (spec 01).
 - **Wrong password, first join:** the station fails to associate, and setup
-  opens again with the reason, the password kept for editing.
+  opens again with the reason. The password is kept for editing.
 - **Right password, flaky association (202):** on unproven credentials,
-  setup opens and Join restarts the board, resetting the C6; on proven
+  setup opens and Join restarts the board, which resets the C6. On proven
   ones, the board restarts under the count (spec 00).
 - **The router's password changed:** the proven credentials fail to
-  associate, the board restarts three times and halts; the halted screen's
-  Wi-Fi button restarts it into setup with the old credentials filled in.
+  associate, and the board restarts three times and halts. The halted
+  screen's Wi-Fi button restarts it into setup with the old credentials
+  filled in.
 - **The access point is off at boot:** proven credentials restart under the
-  count; unproven ones open setup.
-- **A reset during setup:** setup stores nothing before Join, so the boot
-  after it does what the stored value says. A reset between Join's two
-  writes leaves the old value with a count of zero.
+  count. Unproven ones open setup.
+- **A reset during setup:** setup stores nothing before Join, so the next
+  boot does what the stored value says. A reset between Join's two writes
+  leaves the old value with a count of zero.
 - **A stored entry that will not parse:** setup opens, as for no entry.
-- **A request the screen gave up on:** a Join or a request for setup that
-  main takes after the screen's 15 s, while a step held it, still stores
-  and restarts, as the person asked.
+- **A request the screen gave up on:** main may take a Join or a request for
+  setup after the screen's 15 s, because a step held main. The request still
+  stores and restarts, as the person asked.
 - **Marking credentials proven fails:** the console says so and they stay
-  unproven, so a later boot whose association fails opens setup instead of
-  restarting; the next boot that joins marks them again.
-- **A WPA3-only network with a password under 8 characters:** it cannot be
-  entered, and the network cannot be joined.
-- **The link reports up but carries nothing:** the node runs offline and
-  the probe logs whether the C6 still answers. Nothing recovers the link by
+  unproven. A later boot whose association fails therefore opens setup
+  instead of restarting. The next boot that joins marks them again.
+- **A WPA3-only network with a password under 8 characters:** the password
+  cannot be entered, and the network cannot be joined.
+- **The link reports up but carries nothing:** the node runs offline and the
+  probe logs whether the C6 still answers. Nothing recovers the link by
   itself.
 - **A halt whose thread is stuck in a step** (spec 00, a halt by the
   deadline): nothing answers the Wi-Fi button's request, and it fails.
@@ -275,22 +279,23 @@ must already survive (spec 00).
   64 (Evidence).
 - NVS keys and namespaces are at most 15 characters (Evidence).
 - The UI's thread has a 16 KiB stack in internal RAM (spec 01). The setup
-  model, its scan result and the keyboard's field live on the heap, in
-  PSRAM, as all Rust allocations do; drawing them must fit the stack.
+  model, its scan result and the keyboard's field live on the heap, in PSRAM,
+  as all Rust allocations do. Drawing them must fit the stack.
 - A scan result holds at most 20 access points: the first 20 records the
-  driver gives, read onto the heap rather than the main task's stack.
-  ESP-IDF states no order for them, though they came strongest first on
-  this board (Evidence), so a strong network can be among those dropped;
-  Other network still reaches it. The console logs how many there were.
+  driver gives, read onto the heap, not onto the main task's stack. ESP-IDF
+  states no order for the records, though they came strongest first on this
+  board (Evidence). A strong network can therefore be among those dropped,
+  and Other network still reaches it. The console logs how many records there
+  were.
 - The main task's stack is 16 KiB of internal RAM (Evidence). A scan runs on
-  it, and the UI's thread sorts its answer: neither uses std's stable sort,
-  which as the firmware builds std takes 4 KiB of stack, and `clippy.toml`
-  refuses it in this repo's crates. After each scan the console logs the
-  least the main task's stack has had free since boot.
+  it, and the UI's thread sorts the scan's answer. Neither uses std's stable
+  sort, which takes 4 KiB of stack as the firmware builds std, and
+  `clippy.toml` refuses it in this repo's crates. After each scan the console
+  logs the least free stack the main task has had since boot.
 - A thread whose stack is in PSRAM must not write NVS (spec 00, Constraints).
-- Each call to the C6 waits at most 5 s for its answer, so a scan fails
-  past about 5 s and holds main at most about 15 s, 20 s while the link is
-  down (Evidence, inferred).
+- Each call to the C6 waits at most 5 s for its answer. A scan therefore
+  fails past about 5 s and holds main at most about 15 s, or 20 s while the
+  link is down (Evidence, inferred).
 - The offline probe is one such call on main, so it can hold the UI's
   requests for 5 s once a minute.
 
@@ -328,13 +333,13 @@ must already survive (spec 00).
   its answer: `RPC_DEFAULT_REQ` sets every request's `rsp_timeout_sec` to
   `DEFAULT_RPC_RSP_TIMEOUT`, 5, `rpc_wifi_scan_start` keeps it, and
   `wait_for_sync_response` waits that long on the answer's semaphore.
-  Inferred from that: a blocking scan that takes the C6 more than about
-  5 s fails, where the board's took 2.5 to 2.9 s; the firmware's scan, a
-  start, a count and a read, three such calls, holds main at most about
-  15 s, 20 s with the disconnect before a scan while the link is down;
-  and at boot, where setup turns the 480 s deadline off before it scans,
-  this bound is what keeps a C6 that stops answering from holding the
-  boot there. Checked 2026-12-02: esp_hosted 1.4.7
+  Inferred from that: a blocking scan that takes the C6 more than about 5 s
+  fails, where the board's took 2.5 to 2.9 s. The firmware's scan (a start, a
+  count and a read, three such calls) holds main at most about 15 s, or 20 s
+  with the disconnect before a scan while the link is down. At boot, setup
+  turns the 480 s deadline off before it scans, so this bound is what keeps a
+  C6 that stops answering from holding the boot there. Checked 2026-12-02:
+  esp_hosted 1.4.7
   `host/drivers/rpc/slaveif/rpc_slave_if.h:48`,
   `host/drivers/rpc/wrap/rpc_wrap.c:52` and `:58` (`RPC_DEFAULT_REQ`),
   `:1411` (`rpc_wifi_scan_start`), `:1440` and `:1473`,
