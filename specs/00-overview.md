@@ -2,800 +2,853 @@
 
 ## Motivation
 
-A non-custodial Lightning node that runs on a microcontroller: the keys and
-the signing live on a device small enough to carry, and it pays an invoice
-without a phone or a server holding funds for it. The node is Tender's
-library (`tender-node`, https://github.com/sats-accepted/tender) over ldk-node
-and LDK, in Rust.
+Emlit is a non-custodial Lightning node that runs on a microcontroller. The
+keys and the signing live on a device small enough to carry. The device pays an
+invoice without a phone or a server that holds funds for it. The node is
+Tender's library (`tender-node`, https://github.com/sats-accepted/tender) over
+ldk-node and LDK, in Rust.
 
-The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: an ESP32-P4
-with 32 MB of PSRAM, 16 MB of flash, a microSD slot and an ESP32-C6 for
-Wi-Fi. The layout leaves room for other chip families, each under
+The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5. It has an
+ESP32-P4 with 32 MB of PSRAM, 16 MB of flash, a microSD slot, and an ESP32-C6
+for Wi-Fi. The layout leaves room for other chip families, each under
 `platforms/`.
 
-The node manages its channels and signs for itself, persists channel state to
-a VSS server, reaches Lightning peers over Wi-Fi, takes chain data from a
+The node manages its channels and signs for itself. It persists channel state
+to a VSS server, reaches Lightning peers over Wi-Fi, takes chain data from a
 remote source, and recovers from a crash at any point. It computes its own
 routes over the public graph, which a Rapid Gossip Sync (RGS) server delivers.
 
-**Rejected: no_std on esp-hal.** Pure Rust on a stable toolchain, and the
-simplest build. esp-hal does not support the board's chip revision (v1.3).
-On a v3 chip, Wi-Fi through the C6 would rest on embassy-net-esp-hosted over
-esp-hal's SDMMC driver, which esp-hal marks unstable and which has no public
-example on a P4. ESP-IDF's ESP-Hosted is what the board's factory firmware
-uses, and it joins a network from Rust.
+**Rejected: no_std on esp-hal.** This is pure Rust on a stable toolchain, and
+the simplest build. But esp-hal does not support the board's chip revision
+(v1.3). On a v3 chip, Wi-Fi through the C6 would rest on embassy-net-esp-hosted
+over esp-hal's SDMMC driver. esp-hal marks that driver unstable, and it has no
+public example on a P4. The board's factory firmware uses ESP-IDF's ESP-Hosted,
+and ESP-Hosted joins a network from Rust.
 
 **Rejected: upstream LDK's network graph.** Upstream LDK sizes its graph for
-63,000 channels and 20,000 nodes on mainnet (60,000 channels in 0.2.8), and
-every channel entry holds its announcement and both updates inline, which RGS
-never fills: with 0.2.8 an empty graph took 162 MB on the desktop, and the
-board aborted allocating 151 MB of it. Emlit builds LDK from a fork
+63,000 channels and 20,000 nodes on mainnet (60,000 channels in 0.2.8). Every
+channel entry holds its announcement and both updates inline, and RGS never
+fills them. With 0.2.8, an empty graph took 162 MB on the desktop, and the
+board aborted while it allocated 151 MB of it. Emlit builds LDK from a fork
 (branch `wallet-0.3` of https://github.com/amackillop/rust-lightning, on
-v0.3-rc5 with LSPS2 and splicing patches not yet upstream (Evidence)) that lets
-the caller size the graph, boxes those messages and the node announcement, and
-drops the x86-64 cache-line alignment of the graph's entries under a
-`compact-graph` feature, which the firmware turns on through `tender-node`'s
-feature of that name.
-The graph is then 8 MB empty on the board. The fork also counts
-lightning-net-tokio's connections with a mutex on targets without 64-bit
-atomics, such as the board's.
+v0.3-rc5 with LSPS2 and splicing patches not yet upstream (Evidence)). The fork
+lets the caller size the graph, and it boxes those messages and the node
+announcement. Under a `compact-graph` feature, it also drops the x86-64
+cache-line alignment of the graph's entries. The firmware turns the feature on
+through `tender-node`'s feature of that name. The graph is then 8 MB empty on
+the board. On targets without 64-bit atomics, such as the board's, the fork
+also counts lightning-net-tokio's connections with a mutex.
 
-**Rejected: plain LDK as the node's base.** Plain LDK leaves the integration
-to the caller: persistence order, event handling, sweeping, the on-chain
-wallet and the LSP client, where an integrator's mistake loses funds. ldk-node
-is that integration, with a BDK wallet and an LSPS client. Copying its
-patterns into plain LDK would freeze them, and every later fix to them would
-have to be found and ported by hand; a fork with a few patches takes them by
-rebase, as the rust-lightning fork does. Plain LDK would need no tokio and
-would make a smaller image. How much smaller is not
-measured: LDK's `lightning` crate is 4.8 MB of ldk-node's image, and a
-plain-LDK node would link most of it too, as the routing-only firmware on
-LDK 0.3-rc3, before 67fc4ca, linked little of it (inferred). Emlit builds
-ldk-node from a fork (branch
-`wallet-0.3` of https://github.com/amackillop/ldk-node, on that LDK)
-that lets the caller size the graph, set the RGS download timeout and bound
-what its Esplora clients read, and numbers VssStore's writes and counts RGS
-syncs without 64-bit atomics.
-ldk-node's TLS is rustls over aws-lc-rs, whose C comes from forks too
-(aws-lc-sys from branch `espidf` of https://github.com/amackillop/aws-lc-rs,
-on 0.48.0, with AWS-LC from branch `espidf` of
-https://github.com/amackillop/aws-lc, on v5.16.0): upstream passes
-`-pthread`, which ESP-IDF's GCC rejects, falls back to `/dev/urandom` for
-entropy, which ESP-IDF does not have, and includes socket and terminal headers
-that ESP-IDF's toolchain does not ship. The forks take entropy from ESP-IDF's
-`getentropy` and build without sockets or terminals (Evidence).
+**Rejected: plain LDK as the node's base.** Plain LDK leaves the integration to
+the caller: persistence order, event handling, sweeping, the on-chain wallet,
+and the LSP client. An integrator's mistake there loses funds. ldk-node is that
+integration, with a BDK wallet and an LSPS client. A copy of its patterns in
+plain LDK would freeze them, and someone would have to find and port every
+later fix by hand. A fork with a few patches takes those fixes by rebase, as
+the rust-lightning fork does. Plain LDK would need no tokio and would make a smaller image. How much smaller
+is not measured. LDK's `lightning` crate is 4.8 MB of ldk-node's image, and a
+full plain-LDK node would link most of it too, whereas the routing-only
+firmware on LDK 0.3-rc3 (before 67fc4ca) linked little of it (inferred). Emlit builds ldk-node from a fork (branch `wallet-0.3` of
+https://github.com/amackillop/ldk-node, on that LDK). The fork lets the caller
+size the graph, set the RGS download timeout, and bound what its Esplora
+clients read. It also numbers VssStore's writes and counts RGS syncs without
+64-bit atomics. ldk-node's TLS is rustls over aws-lc-rs, whose C also comes
+from forks: aws-lc-sys from branch `espidf` of
+https://github.com/amackillop/aws-lc-rs, on 0.48.0, with AWS-LC from branch
+`espidf` of https://github.com/amackillop/aws-lc, on v5.16.0. Upstream passes
+`-pthread`, which ESP-IDF's GCC rejects. It falls back to `/dev/urandom` for
+entropy, which ESP-IDF does not have. It also includes socket and terminal
+headers that ESP-IDF's toolchain does not ship. The forks take entropy from
+ESP-IDF's `getentropy` and build without sockets or terminals (Evidence).
 
 **Rejected: emlit's own integration over ldk-node.** Tender drains and records
-ldk-node's events and carries the one-LSP policy emlit shares: zero-conf opens
-and splices, zero-fee commitments, no anchor fee reserve, one balance, and
-spending fee limits. Keeping that policy in Tender avoids maintaining a second
-copy of the same persistence and event-handling rules inside emlit.
+ldk-node's events. It carries the one-LSP policy that emlit shares: zero-conf
+opens and splices, zero-fee commitments, no anchor fee reserve, one balance,
+and spending fee limits. Because that policy stays in Tender, emlit does not
+maintain a second copy of the same persistence and event-handling rules.
 
 **Rejected: seeding a software DRBG once and turning the ADC source off.**
-ESP-IDF suggests it for an application that cannot keep the source on. LDK
-already works that way, from the seed and its start time, but TLS (rustls with
-aws-lc-rs), BDK and ldk-node's own key generation read the system
-RNG, so a DRBG would have to replace that RNG for all of them (inferred from
-how they are built, not traced call by call). Keeping the ADC source on costs
-the ADC and an ADC running for as long as the node does; its power draw is not
-measured.
+ESP-IDF suggests this for an application that cannot keep the source on. LDK
+already works that way, from the seed and its start time. But TLS (rustls with
+aws-lc-rs), BDK, and ldk-node's own key generation read the system RNG, so a
+DRBG would have to replace that RNG for all of them (inferred from how they are
+built, not traced call by call). Keeping the ADC source on reserves the ADC
+for the RNG and keeps it running for as long as the node runs. Its power draw
+is not measured.
 
-**Rejected: state on the device.** The node keeps its state in VSS
-(lightningdevkit/vss-server) alone, on every network, so that it can also run
-where there is no local storage at all, such as a serverless host. VSS is a
-store ldk-node already speaks. Off the device, the node's state survives a
-reset and a lost board alike, as long as the seed does and no second board
-runs on it. The cost is trusting the server for availability and freshness
-(Boundaries), trust that can be reduced later. A store on the SD card or in
-flash would also need a filesystem mounted under ldk-node's filesystem store,
-and its wear and the stalls its writes cause measured.
+**Rejected: state on the device.** The node keeps its state only in VSS
+(lightningdevkit/vss-server), on every network, so that it can also run where
+there is no local storage at all, such as a serverless host. ldk-node already
+speaks to a VSS store. Because the state is off the device, it survives a reset
+and a lost board alike, as long as the seed survives and no second board runs
+on it. The cost is that the node trusts the server for availability and
+freshness (Boundaries). That trust can be reduced later. A store on the SD card
+or in flash would also need a filesystem mounted under ldk-node's filesystem
+store, and measurements of its wear and of the stalls its writes cause.
 
 **Rejected: forcing the core to no_std on ESP-IDF.** The device has std, and
-LDK's std build changes no graph data layout, so a no_std core would save
-nothing and would make desktop and device measurements incomparable.
+LDK's std build changes no graph data layout. A no_std core would save nothing
+and would make desktop and device measurements incomparable.
 
 ## Behavior
 
-- No log, panic message, `Debug` impl or console output carries the node's
+- No log, panic message, `Debug` impl, or console output carries the node's
   keys.
-- The node's keys come from a BIP 39 seed set up on the device's screen,
-  generated there or typed in, and kept in NVS (spec 03), so every boot of a
-  board is the same node. An image built without a VSS URL, an Esplora URL, an
-  RGS URL, an LSP node id or an LSP address, or with an unparseable Esplora
-  URL, RGS URL, LSP node id or LSP address, does not start the node.
-- The device scans BOLT 11 and BIP 321 payment QR codes with its camera to send
-  Lightning payments (specs 01 and 06).
+- The node's keys come from a BIP 39 seed. It is set up on the device's screen,
+  either generated there or typed in, and kept in NVS (spec 03), so every boot
+  of a board is the same node. An image does not start the node if it was built
+  without a VSS URL, an Esplora URL, an RGS URL, an LSP node id, or an LSP
+  address, or with an unparseable Esplora URL, RGS URL, LSP node id, or LSP
+  address.
+- To send Lightning payments, the device scans BOLT 11 and BIP 321 payment QR
+  codes with its camera (specs 01 and 06).
 - The node sets Tender's default fee limits: `max_liquidity_fee` at 2%
   proportional (no total cap), `max_onchain_fee_rate` at 25 sat/vB,
-  `max_splice_in_fee_share` at 30%, and `max_routing_fee` unset (defaulting to
-  1% + 50 sat). Once a channel exists, Tender automatically splices confirmed
-  on-chain deposits into it, so `max_onchain_fee_rate` and
+  `max_splice_in_fee_share` at 30%, and `max_routing_fee` unset (which defaults
+  to 1% + 50 sat). Once a channel exists, Tender automatically splices
+  confirmed on-chain deposits into it, so `max_onchain_fee_rate` and
   `max_splice_in_fee_share` spend funds without a tap. While an invoice
   recorded as needing bought capacity is unpaid and unexpired, a deposit waits,
   at most until its newest coin has about 6 confirmations. None of these limits
-  applies to the fee of a force-close the node makes itself, or of its claims
-  on that close's payments (Failure Modes).
+  applies to the fee of a force-close that the node makes itself, or to the
+  fees of its claims on that close's payments (Failure Modes).
 - State that an outgoing message depends on is durable before the message
   leaves the device.
 - The node keeps all its state, graph and scorer included, in a VSS server, and
-  none on the device besides its seed; on mutinynet the server is on the
+  keeps none on the device besides its seed. On mutinynet, the server is on the
   developer's network. A channel monitor update goes to the server only after
-  the ChannelManager state written before it, and is durable once the server
-  acknowledges it; until then LDK keeps the channel frozen and sends nothing
-  that depends on the update.
-- The node sets every channel peer a `to_self_delay` of 1440 blocks, about
-  ten days, where LDK's default is 144, about a day: after a revoked
-  commitment confirms, the node has that long to come online and take the
-  peer's output (Boundaries). An offline board is the normal case, and
-  nothing else watches for the node. An LSPS2 LSP caps the delay a client
-  may set (`max_client_to_self_delay`), and ldk-node's client skips every
-  offer whose cap is below its own delay; the development LSP caps it at
-  1440, so a longer delay would never get the node its first channel, the
-  one the LSP opens just in time (Evidence). 2016 is the most an LDK peer
-  accepts, whatever its settings, a limit LDK says lnd shares (Evidence).
+  the ChannelManager state written before it. The update is durable once the
+  server acknowledges it. Until then, LDK keeps the channel frozen and sends
+  nothing that depends on the update.
+- The node sets every channel peer a `to_self_delay` of 1440 blocks, about ten
+  days (LDK's default is 144, about a day). After a revoked commitment
+  confirms, the node has those 1440 blocks to come online and take the peer's
+  output (Boundaries). An offline board is the normal case, and nothing else watches
+  for the node. An LSPS2 LSP caps the delay a client may set
+  (`max_client_to_self_delay`), and ldk-node's client skips every offer whose
+  cap is below its own delay. The development LSP caps it at 1440, so with a
+  longer delay the node would never get its first channel, the one the LSP
+  opens just in time (Evidence). The most an LDK peer accepts is 2016, whatever
+  its settings. LDK says lnd shares this limit (Evidence).
 - The device reaches the network through the C6, on 2.4 GHz Wi-Fi only, with
   credentials entered on its screen and kept in NVS (spec 02).
-- The firmware runs on chip revision v1.x; an image for v3.x is a separate
+- The firmware runs on chip revision v1.x. An image for v3.x is a separate
   build.
 - The graph syncs only once the wall clock is set. LDK with std checks each
-  channel update's age against the system clock, subtracting two weeks from
-  it; with the clock near 1970 that subtraction wraps in a build without
-  overflow checks, rejecting every update as stale, and panics in one with
-  them.
-- A snapshot applies no channel updates once it is more than about a week old:
-  RGS backdates each update a week before LDK checks its age. Told the time,
-  as ldk-node's sync tells it, RGS refuses a snapshot more than two weeks old
-  outright.
-- The firmware switches the RNG's SAR ADC noise source back on as it starts,
-  before anything random is drawn (TLS, the wallet), and keeps it on
-  while the node runs. Nothing else uses the ADC.
+  channel update's age against the system clock and subtracts two weeks from
+  it. With the clock near 1970, that subtraction wraps in a build without
+  overflow checks, so LDK rejects every update as stale. In a build with
+  overflow checks, it panics.
+- A snapshot that is more than about a week old applies no channel updates,
+  because RGS backdates each update a week before LDK checks its age. When told
+  the time, as ldk-node's sync tells it, RGS refuses a snapshot more than two
+  weeks old outright.
+- As the firmware starts, before anything random is drawn (TLS, the wallet), it
+  switches the RNG's SAR ADC noise source back on. It keeps the source on while
+  the node runs. Nothing else uses the ADC.
 - The node starts only once the wall clock is set. LDK keys the random stream
   behind every handshake key and signing nonce with the seed and the node's
-  start time, which must differ on every start.
-- Flash holds emlit's partition table: NVS, the node's slot, and an updater
-  app that rewrites it from the microSD card (spec 04).
-- The images built from the node's package run their code from PSRAM, where
-  ESP-IDF copies it and their constants from flash at boot. The updater runs
+  start time, so the start time must differ on every start.
+- Flash holds emlit's partition table: NVS, the node's slot, and an updater app
+  that rewrites the slot from the microSD card (spec 04).
+- The images built from the node's package run their code from PSRAM. At boot,
+  ESP-IDF copies the code and its constants there from flash. The updater runs
   from flash (spec 04).
-- Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their
-  own placement, which prefers internal RAM for small allocations.
-- With each status line, every 2 minutes while the node runs, it logs the
-  heap counters and, on one line, the least free stack and the stack's size
+- Every Rust allocation comes from PSRAM. ESP-IDF's C components keep their own
+  placement, which prefers internal RAM for small allocations.
+- With each status line, every 2 minutes while the node runs, it logs the heap
+  counters. On one line, it also logs the least free stack and the stack's size
   of the main task, the node's thread, tokio's threads (one figure, the least
-  among them) and the UI's thread.
+  among them), and the UI's thread.
 
 ## Boundaries
 
 Owns: keys and signing, channel state, peer connections, route computation.
 
-Does not own: the Bitcoin chain. During development chain data comes from an
-Esplora server the developer runs on mutinynet (Blockstream's electrs), over
-plain HTTP, as VSS is. It does not own durable storage either: a VSS server
-holds the node's state, which the node encrypts with keys derived from its
-seed.
+Does not own: the Bitcoin chain. During development, chain data comes from an
+Esplora server that the developer runs on mutinynet (Blockstream's electrs),
+over plain HTTP, as VSS is. The node does not own durable storage either. A VSS
+server holds the node's state, which the node encrypts with keys derived from
+its seed.
 
 Assumes: ESP-IDF and FreeRTOS underneath, the C6 running ESP-Hosted slave
-firmware, a 2.4 GHz network in reach. An RGS server supplies the graph and is
-semi-trusted: it can omit channels, so routes fail, or bloat the graph until
-the device runs out of memory. On mutinynet, the development network, it is one
-the developer runs, as mutinynet's public one has stopped updating. The node
-reaches it over plain HTTP, so anyone on the network between the two can do
-the same.
+firmware, and a 2.4 GHz network in reach. An RGS server supplies the graph and
+is semi-trusted. It can omit channels, so that routes fail, or bloat the graph
+until the device runs out of memory. On mutinynet, the development network, the
+developer runs this server, because mutinynet's public one has stopped
+updating. The node reaches it over plain HTTP, so anyone on the network between
+the two can do the same things.
 
 Tender trusts the configured LSP for zero-confirmation opens and inbound
-splices (`trusted_peers_0conf`, `inbound_splice_min_depth = 0`) and keeps no
-on-chain anchor fee reserve (`per_channel_reserve_sats = 0`) with zero-fee
-commitments (requiring `submitpackage`), risking a double-spent unconfirmed
-funding transaction. Without a reserve the node can have too few coins to
-send a force-close of its own, and then relies on the LSP to publish its
-commitment (Failure Modes; Evidence). Outbound splices wait for one
-confirmation (`outbound_splice_min_depth = 1`) and the wallet contributes only
-to its own splices (`contribute_only_to_own_splices = true`). Separately,
-emlit assumes the LSP imposes no channel reserve on the node
+splices (`trusted_peers_0conf`, `inbound_splice_min_depth = 0`), risking a
+double-spent unconfirmed funding transaction. With zero-fee commitments (which
+require `submitpackage`), it keeps no on-chain anchor fee reserve
+(`per_channel_reserve_sats = 0`). Without a reserve, the node can have too few
+coins to send a force-close of its own. It then relies on the LSP to publish
+its commitment (Failure Modes; Evidence). Outbound splices wait for one
+confirmation (`outbound_splice_min_depth = 1`), and the wallet contributes only
+to its own splices (`contribute_only_to_own_splices = true`). Separately, emlit
+assumes that the LSP imposes no channel reserve on the node
 (`disable_client_reserve`).
 
-On every network the node trusts the VSS server with its state, for
-availability and for freshness. Without the server the node cannot start, and
-while it runs, a write the server does not acknowledge freezes a channel or
-reboots the board (Failure Modes). The server sees no contents, but it does see
-ciphertext and its sizes, the timing, the store id, a public key derived from
-the seed, and obfuscated keys that are the same on every write, so which keys
-are rewritten and how often. Nothing VssStore stores dates a value, so the
-server, or anyone who restores an old backup of it, can serve back a consistent
-older set of the node's state, and a node that keeps no state of its own cannot
-tell it from the current one (Evidence). The oldest such set is an empty store,
-from which the node starts as a new one with no channels (inferred). A channel
-monitor served back older is a revoked state, and the peer can take the whole
-channel for it being broadcast. An honest peer proves the node stale as they
-reconnect, and LDK then panics rather than broadcast, unless the node closes
-the channel first (Failure Modes); a server
-colluding with the peer can withhold that proof, and the peer can then take the
-channel once the node broadcasts the revoked commitment (inferred). During
-development the network between the node and the server is trusted as much as
-the server: requests go over plain HTTP, and VSS's signature-auth token covers
-neither the request nor a nonce, so anyone on the network who sees one request
-can replay its token for a day, deleting keys or putting back a value seen
-earlier. One board runs on a seed at a time: VssStore writes every key
-unconditionally, the last write winning, so two boards on one seed overwrite
-each other's channel monitors (inferred to end the same way). The VSS store id
-is derived from the seed by `Mnemonic::vss_store_id` (HMAC-SHA256 keyed by the
-`m/877'` private key, 64 lowercase hex characters), and after `VssStore`
-checks `vss_schema_version`, Tender checks `tender / "" / schema_version` and
-refuses a store that holds LDK keys without a `tender` namespace.
+On every network, the node trusts the VSS server with its state, for
+availability and for freshness. Without the server, the node cannot start.
+While the node runs, a write that the server does not acknowledge freezes a
+channel or reboots the board (Failure Modes). The server sees no contents. It
+does see the ciphertext and its sizes, the timing, the store id, a public key
+derived from the seed, and obfuscated keys that are the same on every write. So
+it sees which keys are rewritten and how often. Nothing that VssStore stores
+dates a value. So the server, or anyone who restores an old backup of it, can
+serve back a consistent older set of the node's state, and a node that keeps no
+state of its own cannot tell it from the current one (Evidence). The oldest
+such set is an empty store, from which the node starts as a new one with no
+channels (inferred). A channel monitor served back older is a revoked state. If
+it is broadcast, the peer can take the whole channel. An honest peer proves
+that the node is stale when they reconnect, and LDK then panics instead of
+broadcasting, unless the node closes the channel first (Failure Modes). A
+server that colludes with the peer can withhold that proof. The peer can then
+take the channel once the node broadcasts the revoked commitment (inferred).
+During development, the network between the node and the server is trusted as
+much as the server. Requests go over plain HTTP, and VSS's signature-auth token
+covers neither the request nor a nonce. Anyone on the network who sees one
+request can therefore replay its token for a day, to delete keys or put back a
+value seen earlier. One board runs on a seed at a time. VssStore writes every
+key unconditionally, and the last write wins, so two boards on one seed
+overwrite each other's channel monitors (inferred to end the same way). The VSS
+store id is derived from the seed by `Mnemonic::vss_store_id` (HMAC-SHA256
+keyed by the `m/877'` private key, 64 lowercase hex characters). After
+`VssStore` checks `vss_schema_version`, Tender checks
+`tender / "" / schema_version` and refuses a store that holds LDK keys without
+a `tender` namespace.
 
-During development the Esplora server and the network between them are trusted
-with chain data. Requests and answers go unencrypted. LDK's sync checks that a
-transaction the server reports confirmed sits in a block header the server
-supplied, by its Merkle proof, but not those headers themselves; the on-chain
-wallet's sync takes the server's word for a confirmation (Evidence). Nothing
-makes the server report everything, so the server, or anyone on that network,
-can hide or delay a transaction, its confirmation or a block, and can drop
-what the node broadcasts. A revoked commitment the peer broadcasts is such a
-transaction: the node can take the peer's output of it at once, but once that
-output's delay runs out, the `to_self_delay` the node set for its peer
-(Behavior) counted from the commitment's confirmation, the peer can spend it
-first. A hidden block or confirmation also costs HTLCs: one the node was
-offered and holds the preimage for must be claimed on-chain before the peer
-can time it out at its `cltv_expiry`, and one the node offered must be timed
-out on-chain before it can fail back the incoming HTLC it forwarded, which
-must happen before that one expires (Evidence; the last deadline inferred).
-The server also learns, tied to the node's network address, every script the
-on-chain wallet watches (each address it has revealed, and on a full scan the
-ones past those on each of its two keychains, until 20 unused in a row), every
-transaction and output LDK registers, each channel's among them, every
-transaction the node fetches, and every transaction it broadcasts, as the
-node's own (Evidence). The node limits each response it reads: a raw
-transaction to 4 MiB, above the 4,000,000-byte consensus maximum, and any
-other answer it reads whole, JSON, hex or text, to 1 MiB, far above the few
-kilobytes those answers take (inferred). It follows no redirect and keeps at
-most 512 B of an error's body. The on-chain wallet takes no transaction from
-Esplora's JSON, whose size has no consensus bound: one standard-relay
-transaction prints as about 6.9 MB (Evidence). It reads a script's history
-pages as they arrive, keeping of each transaction only its id, its status and
-the outputs its inputs spend, its prevouts, and fetches each transaction it
-lacks raw. One transaction's prevouts may count at most 1 MiB, 44 bytes and
-the script for each; past that the page fails, and with it every on-chain
-wallet sync from then on, as the sync stops at the first script that fails. A
-standard transaction counts at most about 230 KB, so passing the limit takes a
-non-standard transaction, which only a miner who takes them puts on chain
-(Evidence; inferred). The prevouts one page keeps may hold at most 4 MiB of
-memory; a transaction whose prevouts would pass that is kept without them, and
-the wallet cannot tell its fee: the node logs the transaction's txid as a
-warning and records its fee as 0. About 11 of the standard-relay transactions
-with the most inputs, about 1.1 million vB in one page, use up most of it
-(Evidence; inferred). The wallet makes one request at a time, as each walk in
-flight holds its own page's prevouts and the transactions it has fetched
-(inferred); LDK's sync, the fee update and broadcasts run beside it, each
-under the same response limits, and whether PSRAM holds their worst case
-together beside a graph larger than mutinynet's is not measured. The wallet
-reads a script's history page after page with no limit on pages, as a limit
-would let anyone stop its sync with enough small payments to one address,
-about a thousand for 40 pages (inferred). Channel monitoring does not depend
-on the wallet's sync, as LDK's sync fetches transactions raw (Evidence). What
-the wallet keeps has no bound: it holds every transaction its scripts'
-histories list, with the prevouts it was given, until the sync ends, and then
-keeps them in memory and in its store. About 40 or fewer of the standard-relay
-transactions with the most inputs paying the node's addresses, about 4 million
-vB, would fill PSRAM, and the wallet would then fail on every load (Evidence;
-inferred, not measured). The wallet never sees a script's unconfirmed
-transactions past the server's first 50, and one malformed header line can
-lift the limit on response headers of LDK's sync and of VSS's client
+During development, the Esplora server, and the network between it and the
+node, are trusted with chain data. Requests and answers go unencrypted. LDK's
+sync checks, by its Merkle proof, that a transaction the server reports
+confirmed sits in a block header the server supplied, but it does not check
+those headers themselves. The on-chain wallet's sync takes the server's word
+for a confirmation (Evidence). Nothing makes the server report everything. So
+the server, or anyone on that network, can hide or delay a transaction, its
+confirmation, or a block, and can drop what the node broadcasts.
+
+A revoked commitment that the peer broadcasts is such a transaction. The node
+can take the peer's output of it at once. But once that output's delay runs out
+(the `to_self_delay` the node set for its peer (Behavior), counted from the
+commitment's confirmation), the peer can spend the output first. A hidden block
+or confirmation also costs HTLCs. An HTLC that the node was offered, and holds
+the preimage for, must be claimed on-chain before the peer can time it out at
+its `cltv_expiry`. An HTLC that the node offered must be timed out on-chain
+before the node can fail back the incoming HTLC it forwarded, and that must
+happen before the incoming one expires (Evidence; the last deadline inferred).
+
+The server also learns, tied to the node's network address:
+
+- every script that the on-chain wallet watches (each address it has revealed,
+  and on a full scan the ones past those on each of its two keychains, until 20
+  unused in a row),
+- every transaction and output that LDK registers, each channel's among them,
+- every transaction that the node fetches, and
+- every transaction that it broadcasts, as the node's own (Evidence).
+
+The node limits each response it reads: a raw transaction to 4 MiB, above the
+4,000,000-byte consensus maximum, and any other answer it reads whole (JSON,
+hex, or text) to 1 MiB, far above the few kilobytes those answers take
+(inferred). It follows no redirect and keeps at most 512 B of an error's body.
+The on-chain wallet takes no transaction from Esplora's JSON, whose size has no
+consensus bound: one standard-relay transaction prints as about 6.9 MB
+(Evidence). The wallet reads a script's history pages as they arrive. Of each
+transaction, it keeps only its id, its status, and the outputs its inputs spend
+(its prevouts). It fetches each transaction it lacks raw.
+
+One transaction's prevouts may count at most 1 MiB, at 44 bytes and the script
+for each. Past that, the page fails, and with it every on-chain wallet sync
+from then on, because the sync stops at the first script that fails. A standard
+transaction counts at most about 230 KB, so only a non-standard transaction
+passes the limit, and only a miner who takes such transactions puts one on
+chain (Evidence; inferred). The prevouts that one page keeps may hold at most 4
+MiB of memory. A transaction whose prevouts would pass that is kept without
+them, and the wallet cannot tell its fee. The node logs the transaction's txid
+as a warning and records its fee as 0. About 11 of the standard-relay
+transactions with the most inputs, about 1.1 million vB in one page, use up
+most of that 4 MiB (Evidence; inferred).
+
+The wallet makes one request at a time, because each walk in flight holds its
+own page's prevouts and the transactions it has fetched (inferred). LDK's sync,
+the fee update, and broadcasts run beside it, each under the same response
+limits. Whether PSRAM holds their worst case together, beside a graph larger
+than mutinynet's, is not measured. The wallet reads a script's history page
+after page with no limit on pages. A limit would let anyone stop its sync with
+enough small payments to one address, about a thousand for 40 pages (inferred).
+Channel monitoring does not depend on the wallet's sync, because LDK's sync
+fetches transactions raw (Evidence).
+
+What the wallet keeps has no bound. It holds every transaction that its
+scripts' histories list, with the prevouts it was given, until the sync ends,
+and then keeps them in memory and in its store. About 40 or fewer of the
+standard-relay transactions with the most inputs that pay the node's addresses,
+about 4 million vB, would fill PSRAM. The wallet would then fail on every load
+(Evidence; inferred, not measured). The wallet never sees a script's
+unconfirmed transactions past the server's first 50. One malformed header line
+can lift the limit on response headers of LDK's sync and of VSS's client
 (Evidence; inferred).
 
 ## Failure Modes
 
-To be written as each mechanism gets its own spec. The rule every one of them
-inherits: a reset can come at any instruction, and the node must come back
+To be written as each mechanism gets its own spec. Every one of them inherits
+this rule: a reset can come at any instruction, and the node must come back
 without losing what it signed.
 
-The node needs the VSS server to run and to start, and a wall clock within a
-day of the server's, as every request signs the time. A write that still fails
-after the client's retries, up to about five minutes of them, does one of three
-things. A monitor write is not tried again, and its channel stays frozen until
-the node restarts. A ChannelManager write, or a graph or scorer write as the
-node stops, panics ldk-node's background processor, which aborts the firmware
-and reboots the board. Any other graph or scorer write is only logged.
-`VssStore` reads `vss_schema_version` from VSS first, then Tender reads its
-`tender` schema key and builds ldk-node; while the server is down, `VssStore`
-setup (or a later read) fails once the client's retries run out, and the
-firmware logs the error, shows it as the halt (spec 01), drops Wi-Fi, which
-the node no longer needs, and waits for a reset or for a person to ask for
-setup (spec 02). Work the halt left running (below) then fails on its sockets
-(inferred).
+The node needs the VSS server to run and to start. It also needs a wall clock
+within a day of the server's, because every request signs the time. A write
+that still fails after the client's retries, up to about five minutes of them,
+does one of three things:
 
-If Tender's event loop ends (`Wallet::events_ended()`), the firmware halts
-with that cause, then stops the wallet cleanly (`Wallet::stop()`).
+- A monitor write is not tried again, and its channel stays frozen until the
+  node restarts.
+- A ChannelManager write, or a graph or scorer write as the node stops, panics
+  ldk-node's background processor, which aborts the firmware and reboots the
+  board.
+- Any other graph or scorer write is only logged.
+
+`VssStore` reads `vss_schema_version` from VSS first. Then Tender reads its
+`tender` schema key and builds ldk-node. While the server is down, `VssStore`
+setup (or a later read) fails once the client's retries run out. The firmware
+logs the error, shows it as the halt (spec 01), drops Wi-Fi, which the node no
+longer needs, and waits for a reset or for a person to ask for setup (spec 02).
+Work that the halt left running (below) then fails on its sockets (inferred).
+
+If Tender's event loop ends (`Wallet::events_ended()`), the firmware halts with
+that cause, then stops the wallet cleanly (`Wallet::stop()`).
 
 If the first balance read fails (once `VssStore`'s retries run out) or a local
 `status()` read fails (runtime shut down), the firmware halts with that cause,
-then stops the wallet cleanly (`Wallet::stop()`). A balance read that fails
-and that the firmware has not taken when the node stops is logged once the
-reader has stopped.
+then stops the wallet cleanly (`Wallet::stop()`). A balance read may fail
+without the firmware having taken its result when the node stops. That failure
+is logged once the reader has stopped.
 
-If a write to the node's payment store, or one that records which of the
-on-chain wallet's coins are locked and for what, fails or is abandoned, its
-outcome is unknown, and ldk-node fail-stops: it refuses every later send,
-splice and change to those locks, stops itself, and calls the firmware's
-handler once, in the thread whose write failed, which may hold a payment
-lock or the one on the lock records, or be in a `Drop` (Evidence). Lock
-records change as a deposit is spliced in, and can as the node starts and
-after an on-chain sync, so a node that never sends can fail-stop too. The
-handler only keeps the cause and wakes the boot deadline's thread, the node's
-thread and its in-flight wallet calls, without taking the boot phase's lock: it
-neither logs, blocks nor calls the wallet, as a log line there would hold
-ldk-node's lock through the console's. The node's thread checks for it before
-its other checks, about once a second, and before and after it asks the wallet
-for an address, so it answers no request after it has seen one. In-flight wallet start, lock report, status read, follower join and address
-calls are cancelled on that wake, detaching their blocking tasks on the runtime
-that the fail-stop leaves running, so a slow status read or address VSS write
-does not delay the halt or answer a request after it (Evidence). While waiting
-for the first balance, the boot deadline's thread wakes at once to show the halt
-screen and the node's thread checks the cell within 1 s to stop the wallet. It
-halts with the fail-stop, logging its cause, whatever else it sees stop, and
-logs any replaced reason that finished on the same poll; a call cancelled
-mid-flight loses its own error, and an abandoned start is logged as such. A
-start that fails after a fail-stop halts with the fail-stop too. `Wallet::stop`
-then lets Tender's event loop finish the event it is on, as for any stop, and
-answers that the node is not
-running, while ldk-node's own stop runs on a thread of its own, detached,
-and nothing reports its end (Evidence). That stop still needs the runtime:
-shutting it down would cancel LDK's background processor, and the stop
-panics on the cancelled task, which resets the board, so after a fail-stop
-the firmware leaves the runtime running instead of dropping it (Evidence). A
-fail-stop that the runtime's own shutdown raises comes too late for that,
-and finds ldk-node's stop sequence already run, so it waits on nothing
-(inferred). ldk-node's stop also abandons a lock write still retrying: one
-from a background task once 5 s pass in which none of those tasks ends, and
-one from handling an LDK event 30 s after that. So stopping a node whose VSS
-is down can raise a fail-stop: the halt already shown stands, only ldk-node
-logs the cause, and the runtime is left running if the cause is set by the
-time the wallet has stopped; set later, it comes too late, as above
-(inferred). The firmware builds the node once a boot, so nothing builds
-again on that store before a reset. A reset builds afresh from the store,
-which recovers only if no write the stopped session sent commits after the
-new one starts: ldk-node requires the server to fence an old session's
-writes, and VSS writes are unconditional (Evidence), so this rests on the
-same unguarded rule as one board per seed (inferred). The halt does not
-restart the board, so a store that fail-stops at every start halts every
-boot and never loops. The boot deadline shares the fail-stop cell and checks
-it before failing a boot as late: a fail-stop recorded before the deadline
-commits halts the boot on the fail-stop with no restart and no duplicate halt
-log, and a fail-stop recorded before the boot accepts the node as running
-refuses to transition to running or clear the restart count (once running is
-committed, the deadline still clears the count). Only a fail-stop recorded
-after the deadline has already committed loses to it, restarting if restarts
-remain or logging after the deadline's halt if they are spent.
+A write to the node's payment store, or a write that records which of the
+on-chain wallet's coins are locked and for what, may fail or be abandoned. Its
+outcome is then unknown, and ldk-node fail-stops. It refuses every later send,
+splice, and change to those locks, stops itself, and calls the firmware's
+handler once, in the thread whose write failed. That thread may hold a payment
+lock or the lock on the lock records, or be in a `Drop` (Evidence). Lock
+records change as a deposit is spliced in, and can change as the node starts
+and after an on-chain sync, so a node that never sends can fail-stop too.
 
-If a read of the record of who holds each locked coin, or of the mark that it
-was ever written, still fails after `VssStore`'s retries as the node starts,
-the start fails and the firmware halts, as for the reads above. The halt says
-that the store could not be read; only ldk-node's log line names the record. A
-reset tries again.
+The handler only keeps the cause and wakes the boot deadline's thread, the
+node's thread, and its in-flight wallet calls, without taking the boot phase's
+lock. It does not log, block, or call the wallet, because a log line there
+would hold ldk-node's lock through the console's. The node's thread checks for
+the fail-stop before its other checks, about once a second, and before and
+after it asks the wallet for an address, so it answers no request after it has
+seen one. That wake cancels in-flight wallet start, lock report, status read,
+follower join, and address calls. Their blocking tasks are detached on the
+runtime, which the fail-stop leaves running, so a slow status read or address
+VSS write does not delay the halt or answer a request after it (Evidence).
+While the firmware waits for the first balance, the boot deadline's thread
+wakes at once to show the halt screen, and the node's thread checks the cell
+within 1 s to stop the wallet. It halts with the fail-stop and logs its cause,
+whatever else it sees stop. It also logs any replaced reason that finished on
+the same poll. A call cancelled mid-flight loses its own error, and an
+abandoned start is logged as such. A start that fails after a fail-stop halts
+with the fail-stop too.
+
+`Wallet::stop` then lets Tender's event loop finish the event it is on, as for
+any stop, and answers that the node is not running. ldk-node's own stop runs on
+a thread of its own, detached, and nothing reports its end (Evidence). That
+stop still needs the runtime. Shutting the runtime down would cancel LDK's
+background processor, and the stop panics on the cancelled task, which resets
+the board. So after a fail-stop, the firmware leaves the runtime running
+instead of dropping it (Evidence). A fail-stop that the runtime's own shutdown
+raises comes too late for that, and it finds ldk-node's stop sequence already
+run, so it waits on nothing (inferred). ldk-node's stop also abandons a lock
+write that is still retrying: one from a background task once 5 s pass in which
+none of those tasks ends, and one from handling an LDK event 30 s after that.
+So stopping a node whose VSS is down can raise a fail-stop. The halt already
+shown stands, only ldk-node logs the cause, and the runtime is left running if
+the cause is set by the time the wallet has stopped. If the cause is set later,
+it comes too late, as above (inferred).
+
+The firmware builds the node once a boot, so nothing builds again on that store
+before a reset. A reset builds afresh from the store. That recovers only if no
+write that the stopped session sent commits after the new one starts. ldk-node
+requires the server to fence an old session's writes, and VSS writes are
+unconditional (Evidence), so this rests on the same unguarded rule as one board
+per seed (inferred). The halt does not restart the board, so a store that
+fail-stops at every start halts every boot and never loops.
+
+The boot deadline shares the fail-stop cell and checks it before it fails a
+boot as late. A fail-stop recorded before the deadline commits halts the boot
+on the fail-stop, with no restart and no duplicate halt log. A fail-stop
+recorded before the boot accepts the node as running refuses to transition to
+running or clear the restart count (once running is committed, the deadline
+still clears the count). Only a fail-stop recorded after the deadline has
+already committed loses to it: the board restarts if restarts remain, or logs
+after the deadline's halt if they are spent.
+
+The node reads the record of who holds each locked coin, and the mark that the
+record was ever written, as it starts. If either read still fails after
+`VssStore`'s retries, the start fails and the firmware halts, as for the reads
+above. The halt says that the store could not be read. Only ldk-node's log line
+names the record. A reset tries again.
 
 A record that was deleted, or that does not decode, does not stop the start.
-ldk-node rebuilds it from the wallet's locks: every locked coin stays locked,
+ldk-node rebuilds it from the wallet's locks. Every locked coin stays locked,
 and deposits are spliced in again from that start. A coin that no splice LDK
-lists accounts for is then held, as why it was locked is lost: no deposit uses
-it, though a force-close can still spend it for its fees. It is freed only
-once a transaction spending it is 6 blocks deep, which for some never comes. A
-coin that a listed splice does account for becomes held too if that splice
-ends without spending it. After a start that rebuilt the record, and after
-every start while a coin is held, the firmware logs one warning, with why the
-record was rebuilt and the number and the worth of the coins held. A coin that
-becomes held while the node runs is first in the next start's warning, and shows
-on the status screen from the next balance read: the screen names the held
-satoshis as set aside and still yours but unusable for now, without suppressing
-the `uncounted` warning (spec 01, Screens; Evidence; inferred).
+lists accounts for is then held, because the reason it was locked is lost. No
+deposit uses it, though a force-close can still spend it for its fees. It is
+freed only once a transaction that spends it is 6 blocks deep, which for some
+coins never happens. A coin that a listed splice does account for becomes held
+too if that splice ends without spending it. After a start that rebuilt the
+record, and after every start while a coin is held, the firmware logs one
+warning, with why the record was rebuilt and the number and the worth of the
+coins held. A coin that becomes held while the node runs is first in the next
+start's warning. It shows on the status screen from the next balance read. The
+screen names the held satoshis as set aside and still yours but unusable for
+now, without suppressing the `uncounted` warning (spec 01, Screens; Evidence;
+inferred).
 
 A store that a firmware recording who holds each locked coin has written must
 not go back to a firmware that does not record it. Nothing on the board
-prevents it: spec 04's floor compares versions, and the last firmware without
+prevents this. Spec 04's floor compares versions, and the last firmware without
 the record has the same version as the first with it, so flashing an earlier
 build over USB is enough. The older ldk-node never reads the record. As it
-starts it unlocks each locked coin that no splice LDK still lists refers to,
-and as it runs, the coins of a splice LDK discards and those with a confirmed
-spend. So it can unlock a coin that a splice this node signed still spends,
-count it as spendable and spend it again (Evidence; inferred).
+starts, it unlocks each locked coin that no splice LDK still lists refers to.
+As it runs, it unlocks the coins of a splice that LDK discards and those with a
+confirmed spend. So it can unlock a coin that a splice this node signed still
+spends, count it as spendable, and spend it again (Evidence; inferred).
 
 A store that a firmware with Tender d859ff4 has started on must not go back to
-an earlier Tender either, and here the older build refuses: the start moves
-the store from schema 1 to schema 5 by writing its `schema_version`, changing
-no record, and a build on schema 1 halts on it, naming both versions
-(Evidence). As above, flashing an earlier build over USB is enough to meet it.
+an earlier Tender either. Here the older build refuses. The start moves the
+store from schema 1 to schema 5 by writing its `schema_version`, and changes no
+record. A build on schema 1 halts on it and names both versions (Evidence). As
+above, flashing an earlier build over USB is enough to meet this.
 
 A firmware that records owners again reads the record as it was left. It drops
 the owners whose coins are spent for good or whose transaction can no longer
 confirm, adds each splice LDK lists with its transaction, locks every coin an
-owner still lists and unlocks the rest. An out-of-date record of a splice can
+owner still lists, and unlocks the rest. An out-of-date record of a splice can
 therefore keep a coin locked too long but frees none. If a channel closed and
 LDK archived its monitor in between, nothing shows that a splice of it can no
 longer confirm, and a coin of that splice that nothing spends stays locked for
-good. A splice the older firmware signed that LDK no longer lists gets no
-owner, and its coins are unlocked (Evidence; inferred). This and the paragraph
-above are for a wallet that opens no channel itself, as Tender's does not.
+good. A splice that the older firmware signed and LDK no longer lists gets no
+owner, and its coins are unlocked (Evidence; inferred). This paragraph and the
+one above are for a wallet that opens no channel itself, as Tender's does not.
+
 emlit must never delete the record or its mark. Without the record alone, a
-start holds coins it could have used, some for good. Without both, it takes
-the store for one that never had a record, and has only the splices LDK lists
-to tell it which coins to keep locked.
+start holds coins it could have used, some for good. Without both, it takes the
+store for one that never had a record, and has only the splices LDK lists to
+tell it which coins to keep locked.
 
-A firmware that records owners but on an ldk-node before 0624eff cannot decode
-a record with a held coin. It keeps every lock and splices no deposit in, and
-leaves the record for a newer firmware to read (Evidence; inferred).
+A firmware that records owners, but on an ldk-node before 0624eff, cannot
+decode a record with a held coin. It keeps every lock and splices no deposit
+in, and leaves the record for a newer firmware to read (Evidence; inferred).
 
-The open record of an invoice says whether it needed bought capacity. A
-firmware that does not know that mark skips a record that has it, so Tender
-raises no expiry for the invoice there, and the record stays until the
-invoice is paid or a newer firmware ends it. An invoice made by such a
-firmware has no mark, so after an update no deposit waits for it, and a
-payment to it can fail while a splice is on its way. Neither changes whether
-the node can claim a payment that arrives (Evidence).
+The open record of an invoice says whether the invoice needed bought capacity.
+A firmware that does not know that mark skips a record that has it. So Tender
+raises no expiry for the invoice there, and the record stays until the invoice
+is paid or a newer firmware ends it. An invoice made by such a firmware has no
+mark, so after an update no deposit waits for it, and a payment to it can fail
+while a splice is on its way. Neither changes whether the node can claim a
+payment that arrives (Evidence).
 
-A running node halts in one order. The halt shows at once, reported once,
-and from then on main answers every request from the screen as halted, but
-those for setup (spec 02) and for an update (spec 04), routing send refusals
-through the retained send answer slot (spec 01) so a waiting send screen is
-never left spinning; none reaches the node. The node then
-drains any in-flight receive, send, and QR parse within one shared 60 s
-deadline (`HALT_DRAIN`), logging each that finishes
-in time and abandoning any that outlast the deadline. A fee estimate and an
-activity page read record nothing, so both are aborted instead, with the followers below. An in-flight send is
-never aborted on Back or a new scan because Tender runs hand-over on a
-blocking thread, and aborting it would detach an unfollowed payment. A send
-abandoned at halt may still be handed over by Tender's detached blocking task
-with no firmware task following or logging it. LDK and VSS hold the payment
-record and channel state: if handed over, the payment settles to the payee or
-fails back (off-chain or on-chain), the next boot's balance reflects the
-settled outcome (or shows an unresolved send as `outgoing` in pending until
-resolved), and duplicate protection refuses a second payment only while the
-first is pending or succeeded; a failed or never-recorded payment can be paid
-again if the invoice is scanned again. If hand-over did not occur, the wallet
-keeps the funds. The half of an abandoned receive that Tender detached may
-still record an invoice after that, which the firmware does not log. A receive
-can take about 70 s with no write failing, so a halt soon after the request
-can abandon one. If it was still waiting for a splice-in to start, nothing is
-bought. An abandoned invoice that is still recorded, and that needed bought
-capacity, makes a deposit wait like any other. An invoice
-recorded just as it gives up is logged as recorded. If only the first of
-Tender's two writes lands, the open record is left without its invoice and Tender
-removes it at its next start. No invoice is shown on the screen once the
-node halts, though ldk-node logs each it makes on the board's console
-(spec 01). The node then stops every task holding
-the wallet, the invoice follower and the send follower (`follow_send`)
-included, and waits for each to end, as `Wallet::stop` needs the wallet to
-itself. At shutdown, `follow_send` is stopped with unconditional
-abort-and-join (`unfollow`, not a fail-stop-skipping wait, so `Arc<Wallet>`
-is always released even when fail-stop is already set). While the node is
-running, a newer QR parse or send cancels any running send follower to free
-the single follower slot (stopping on fail-stop instead), so an earlier send
-superseded before it settles may go unlogged on the console while LDK still
-settles or fails it and balance reads update the balance. A lookup Tender
-detached from one may still run, but it polls no timer of the node's runtime
-(Evidence). The node then stops the wallet (`Wallet::stop`), and drops its
-runtime, unless the node fail-stopped (above) or abandoned a receive, send, or
-parse. The half of an abandoned invoice, send, or parse that Tender detached
-keeps running on the runtime, so the runtime stays in memory
-(`core::mem::forget`) with its threads until the next reset: dropping it would
-shut its time driver down, and ldk-node's half,
-polling a tokio timer after that, would panic and reset the board
-(Evidence; inferred). tokio drops a task still spawned on a dropped
-runtime at the task's next yield, and gives what runs on its blocking
-threads at most 10 s (Evidence). A host name's lookup that outlives
-that is left running and logged. Stopping the tasks and the wallet can wait
-for a blocking thread: Tender acknowledges each event with ldk-node's
-synchronous `event_handled`, whose `block_on` hands the node's one worker
-to a blocking thread, and `Wallet::stop` runs ldk-node's stop on one
-(Evidence). While lookups hold all 23, the hand-off and the stop queue
-behind them in order, behind lookups queued earlier too, which a dropped
-request does not take off the queue. The wait then lasts until
-`event_handled` returns or enough threads free, each host name's lookup within
-lwIP's give-up (below; inferred). From the halt to the node stopped takes
-at most 70 s beyond `Wallet::stop` and that wait. `Wallet::stop` is not
-bounded: Tender first lets its event loop finish the event it is on, VSS
-writes included, and ldk-node then waits without a limit for its
-cancellable tasks to wind down, then up to 5 s for each other background
-task in turn and up to 30 s for LDK's background processor, its final
-writes included. Tender's loop runs until `Wallet::stop` tells it to
-stop, so a Tender write can still fail after the firmware's last read of
-`events_ended()`, on an event or on an invoice's expiry. `Wallet::stop`
-returns the error the loop ended on, alone if the node itself stopped,
-else with the node's own failure. The firmware logs it, saying in the
-first case that the wallet stopped, and does not show it; a loop whose
-end halted the node is logged that way too, after the halt. An event not
-marked handled replays at the next start (Evidence). The 10 s is timed
-with std's `Condvar` timed waits, which ESP-IDF measures on the board's
-wall clock, so a backward SNTP correction made as one of them begins
-lengthens it by the correction (Evidence; inferred).
+A running node halts in one order. The halt shows at once and is reported once.
+From then on, main answers every request from the screen as halted, except
+those for setup (spec 02) and for an update (spec 04). It routes send refusals
+through the retained send answer slot (spec 01), so that a waiting send screen
+is never left spinning. None of these requests reaches the node.
 
-A node started on state older than a channel's latest learns it from an honest
-peer as they reconnect: the peer's `channel_reestablish` carries a revocation
-secret that proves the node's state old, and LDK logs that it has fallen behind
-and panics rather than broadcast its commitment, as BOLT 2 requires (Evidence).
-The panic aborts the firmware and reboots the board, which loads the same state
-again, so the board reboots each time it reconnects to that peer; the restart
-count, which a panic starts over, never halts it, and the whole node is down
-from shortly after every boot. LDK sends the peer no `error`, which BOLT 2 says
-it SHOULD, so an honest peer does not fail the channel, and the channel's funds
-stay locked until the peer force-closes; LDK's panic message says how to
-recover (Evidence; inferred).
+The node then drains any in-flight receive, send, and QR parse within one
+shared 60 s deadline (`HALT_DRAIN`). It logs each one that finishes in time and
+abandons any that outlast the deadline. A fee estimate and an activity page
+read record nothing, so both are aborted instead, with the followers below. An
+in-flight send is never aborted on Back or on a new scan, because Tender runs
+hand-over on a blocking thread, and aborting it would detach an unfollowed
+payment. Tender's detached blocking task may still hand over a send that was
+abandoned at halt, with no firmware task following or logging it. LDK and VSS
+hold the payment record and channel state. If the send was handed over, the
+payment settles to the payee or fails back (off-chain or on-chain). The next
+boot's balance reflects the settled outcome (or shows an unresolved send as
+`outgoing` in pending until it is resolved). Duplicate protection refuses a
+second payment only while the first is pending or succeeded. A failed or
+never-recorded payment can be paid again if the invoice is scanned again. If
+hand-over did not occur, the wallet keeps the funds.
+
+The half of an abandoned receive that Tender detached may still record an
+invoice after that, which the firmware does not log. A receive can take about
+70 s with no write failing, so a halt soon after the request can abandon one.
+If the receive was still waiting for a splice-in to start, nothing is bought.
+An abandoned invoice that is still recorded, and that needed bought capacity,
+makes a deposit wait like any other. An invoice recorded just as the receive is
+given up is logged as recorded. If only the first of Tender's two writes lands,
+the open record is left without its invoice, and Tender removes it at its next
+start. No invoice is shown on the screen once the node halts, though ldk-node
+logs each invoice it makes on the board's console (spec 01).
+
+The node then stops every task that holds the wallet, including the invoice
+follower and the send follower (`follow_send`), and waits for each to end,
+because `Wallet::stop` needs the wallet to itself. At shutdown, `follow_send`
+is stopped with unconditional abort-and-join (`unfollow`, not a
+fail-stop-skipping wait), so `Arc<Wallet>` is always released, even when
+fail-stop is already set. While the node is running, a newer QR parse or send
+cancels any running send follower to free the single follower slot (the
+cancellation wait stops on fail-stop instead). So an earlier send that is superseded before it settles may
+go unlogged on the console, while LDK still settles or fails it and balance
+reads update the balance. A lookup that Tender detached from one of these tasks
+may still run, but it polls no timer of the node's runtime (Evidence).
+
+The node then stops the wallet (`Wallet::stop`), and drops its runtime, unless
+the node fail-stopped (above) or abandoned a receive, send, or parse. The half
+of an abandoned invoice, send, or parse that Tender detached keeps running on
+the runtime, so the runtime and its threads stay in memory
+(`core::mem::forget`) until the next reset. Dropping the runtime would shut its
+time driver down, and ldk-node's half, which polls a tokio timer after that,
+would panic and reset the board (Evidence; inferred). tokio drops a task still
+spawned on a dropped runtime at the task's next yield, and gives what runs on
+its blocking threads at most 10 s (Evidence). A host name's lookup that
+outlives that is left running and logged.
+
+Stopping the tasks and the wallet can wait for a blocking thread. Tender
+acknowledges each event with ldk-node's synchronous `event_handled`, whose
+`block_on` hands the node's one worker to a blocking thread. `Wallet::stop`
+also runs ldk-node's stop on one (Evidence). While lookups hold all 23, the
+hand-off and the stop queue behind them in order. They also queue behind
+lookups queued earlier, which a dropped request does not take off the queue.
+The wait then lasts until `event_handled` returns or enough threads are free,
+with each host name's lookup ending within lwIP's give-up time (below;
+inferred). From the halt to the node being stopped takes at most 70 s, beyond
+`Wallet::stop` and that wait.
+
+`Wallet::stop` is not bounded. Tender first lets its event loop finish the
+event it is on, VSS writes included. ldk-node then waits without a limit for
+its cancellable tasks to wind down, then up to 5 s for each other background
+task in turn, and up to 30 s for LDK's background processor, its final writes
+included. Tender's loop runs until `Wallet::stop` tells it to stop, so a Tender
+write can still fail after the firmware's last read of `events_ended()`, on an
+event or on an invoice's expiry. `Wallet::stop` returns the error the loop
+ended on: alone if the node itself stopped, or else with the node's own
+failure. The firmware logs it, saying in the first case that the wallet
+stopped, and does not show it. A loop whose end halted the node is logged that
+way too, after the halt. An event not marked handled replays at the next start
+(Evidence). Tokio's 10 s blocking-thread shutdown timeout is timed with std's
+`Condvar` timed waits, which ESP-IDF measures on the board's wall clock, so a
+backward SNTP correction made as one of them begins lengthens it by the
+correction (Evidence; inferred).
+
+A node that started on state older than a channel's latest learns this from an
+honest peer when they reconnect. The peer's `channel_reestablish` carries a
+revocation secret that proves the node's state is old. LDK then logs that it
+has fallen behind and panics instead of broadcasting its commitment, as BOLT 2
+requires (Evidence). The panic aborts the firmware and reboots the board, which
+loads the same state again. So the board reboots each time it reconnects to
+that peer. The restart count, which a panic starts over, never halts it, and
+the whole node is down from shortly after every boot. LDK sends the peer no
+`error`, which BOLT 2 says it SHOULD, so an honest peer does not fail the
+channel. The channel's funds stay locked until the peer force-closes. LDK's
+panic message says how to recover (Evidence; inferred).
 
 That proof can come too late, or not at all. If the old state holds a payment
-close enough to its expiry, or past it, LDK can close the channel over it
-(below) before the peer proves the state old. A peer that has already closed
-the channel does not send the proof: an LDK one answers with an invalid
+close enough to its expiry, or past it, LDK can close the channel over that
+payment (below) before the peer proves the state old. A peer that has already
+closed the channel does not send the proof. An LDK peer answers with an invalid
 `channel_reestablish` and an `error`, and the node then closes too, unless it
-has seen the peer's close confirm. If the commitment it closes on was revoked
-and confirms, the peer can take the whole channel balance. With too few coins
-to send it, the close waits, and a later deposit can still send it. An honest
-peer that learns of the close publishes its own latest commitment, and once
-that confirms the old one cannot (Evidence; inferred).
+has seen the peer's close confirm. If the commitment that the node closes on
+was revoked and confirms, the peer can take the whole channel balance. With too
+few coins to send it, the close waits, and a later deposit can still send it.
+An honest peer that learns of the close publishes its own latest commitment,
+and once that confirms, the old one cannot (Evidence; inferred).
 
-LDK force-closes the channel by itself when a received payment the node has
-claimed is still open in it 36 blocks before it expires, as after a long
-silence from the LSP. It also does when a payment the node sent is still open
-3 blocks past its expiry, when a start finds the stored ChannelManager behind
-the channel's monitor, and when the LSP breaks the protocol or sends an
-`error`. The commitment pays no fee, so LDK hands it to ldk-node in an
-event asking for a child transaction that does, and broadcasts it no other
-way. ldk-node pays for the child from the on-chain wallet's confirmed,
-unspent coins, ones locked for a splice included, and sends both to the
-Esplora server together. If those coins cannot pay LDK's target fee rate
-within the child's 1,000 vB, it sends neither. LDK asks again about every
-30 s and after a restart, so a later deposit can get the close out
-(Evidence). Sending it does not mean that it is relayed or confirms.
+LDK force-closes a channel by itself in these cases:
 
-None of Tender's fee limits applies to that fee. LDK's target starts at the
-fee estimate. While the close is unconfirmed LDK can raise the target, each
-time to no more than 5 times the estimate of that moment, and it does not
-lower it when the estimate falls. The fee can take every coin the on-chain
-wallet has. Once the wallet sees the child spend its only coin, it cannot
-raise the fee (Evidence; inferred).
+- A received payment that the node has claimed is still open in the channel 36
+  blocks before it expires, as after a long silence from the LSP.
+- A payment that the node sent is still open 3 blocks past its expiry.
+- A start finds the stored ChannelManager behind the channel's monitor.
+- The LSP breaks the protocol or sends an `error`.
+
+The commitment pays no fee, so LDK hands it to ldk-node in an event that asks
+for a child transaction that does pay a fee, and LDK broadcasts it no other
+way. ldk-node pays for the child from the on-chain wallet's confirmed, unspent
+coins, including coins locked for a splice, and sends both transactions to the
+Esplora server together. If those coins cannot pay LDK's target fee rate within
+the child's 1,000 vB, it sends neither. LDK asks again about every 30 s and
+after a restart, so a later deposit can get the close out (Evidence). Sending
+it does not mean that it is relayed or confirms.
+
+None of Tender's fee limits applies to that fee. LDK's target starts at the fee
+estimate. While the close is unconfirmed, LDK can raise the target, each time
+to no more than 5 times the estimate of that moment. It does not lower the
+target when the estimate falls. The fee can take every coin the on-chain wallet
+has. Once the wallet sees the child spend its only coin, it cannot raise the
+fee (Evidence; inferred).
 
 While no commitment confirms, the channel's balance stays locked. If the node
-cannot send its own, that lasts until the LSP publishes one. An LSP that
-follows BOLT 1 does so on the `error` LDK sends it as the channel closes, or
-when they next reconnect. A received payment the node claimed but the LSP did
-not settle is at risk as well: once it expires, the LSP can publish its
-commitment and try to take the payment back, which the node can only race
-with its own claim. An Esplora server that does not relay the node's close
-leaves it in the same place. The status screen says only that some funds may
-be left out (spec 01). Once the node's own commitment confirms, LDK releases
-its output after 6 blocks or the delay the LSP set, whichever is longer, and
-then sweeps it to the on-chain wallet, or waits to while fees are too high
-(below) (Evidence; inferred).
+cannot send its own commitment, that lasts until the LSP publishes one. An LSP
+that follows BOLT 1 does so on the `error` that LDK sends it as the channel
+closes, or when they next reconnect. A received payment that the node claimed
+but the LSP did not settle is also at risk. Once it expires, the LSP can
+publish its commitment and try to take the payment back, which the node can
+only race with its own claim. An Esplora server that does not relay the node's
+close leaves the node in the same place. The status screen says only that some
+funds may be left out (spec 01). Once the node's own commitment confirms, LDK
+releases its output after 6 blocks or the delay the LSP set, whichever is
+longer, and then sweeps it to the on-chain wallet, or waits to while fees are
+too high (below) (Evidence; inferred).
 
-A confirmed commitment does not yet secure a received payment the node claimed.
-Claiming it takes another transaction, whose fee also comes from confirmed
-on-chain coins at LDK's target rate. If the close's child took those coins, or
-there are too few, LDK does not send that claim, and once the payment expires
-the LSP can take it back (Evidence).
+A confirmed commitment does not yet secure a received payment that the node
+claimed. Claiming it takes another transaction, whose fee also comes from
+confirmed on-chain coins at LDK's target rate. If the close's child took those
+coins, or there are too few, LDK does not send that claim, and once the payment
+expires, the LSP can take it back (Evidence).
 
 While fees are too high to claim a closed channel's outputs (spec 01), LDK can
-write its whole sweeper state to VSS about every 30 s, for as long as they
-stay so. It does when a new batch of outputs cannot pay its fee, or when an
-output left from a partly confirmed sweep is not worth its own, but not when
-every waiting output is new and worth no more than the fee of its own input. A
-write that fails is logged, and a later run writes the state again (Evidence).
+write its whole sweeper state to VSS about every 30 s, for as long as they stay
+so. It does this when a new batch of outputs cannot pay its fee, or when an
+output left from a partly confirmed sweep is not worth its own fee. It does not
+do this when every waiting output is new and worth no more than the fee of its
+own input. A write that fails is logged, and a later run writes the state again
+(Evidence).
 
 Building the node does not contact the Esplora server. Starting it updates the
-fee estimates, then syncs the Lightning wallet, and fails if either fails or
-outlasts its timeout, 10 s and 30 s; the firmware then halts as above
-(Evidence). Tender enables zero-fee commitments from the first start, so
-starting always checks that the server takes `submitpackage`, and fails if
-that check does. Each request has one
-deadline 10 s after it starts (`per_request_timeout_secs`), covering the host
-name's lookup, the connect, the request and the whole response. A failed
-connect, a reset and the deadline fail the request without a retry; only a
-429, 500 or 503 status is retried, up to six times, after 256 ms and then
-doubling (Evidence). A server that accepts and then stalls fails the start
-about 10 s after its fee request, and a closed port at once (computed from the
-code, not yet run on the board). A response that takes longer than 10 s to
-arrive, a long script history on a slow link among them, fails however honest
-the server. Both clients run as tasks on the node's tokio runtime, so a
-timeout drops its request, connection and all, with one exception: a host
-name's lookup runs on one of tokio's 23 blocking threads, and a dropped
-request leaves it running until it returns, bounded by no timeout of the
-client's: lwIP's resolver gives a lookup up after four tries a server,
-about 7 s a server, over at most three servers, and twice that for a
-server that answers the IPv4 query with an error and the IPv6 one not at
-all (Evidence; computed from the code, not yet run on the board).
+fee estimates, then syncs the Lightning wallet. The start fails if either step
+fails or outlasts its timeout, 10 s and 30 s, and the firmware then halts as
+above (Evidence). Tender enables zero-fee commitments from the first start, so
+starting always checks that the server takes `submitpackage`, and fails if that
+check fails.
+
+Each request has one deadline 10 s after it starts
+(`per_request_timeout_secs`). It covers the host name's lookup, the connect,
+the request, and the whole response. A failed connect, a reset, and the
+deadline fail the request without a retry. Only a 429, 500, or 503 status is
+retried, up to six times, after 256 ms and then doubling (Evidence). A server
+that accepts and then stalls fails the start about 10 s after its fee request,
+and a closed port fails it at once (computed from the code, not yet run on the
+board). A response that takes longer than 10 s to arrive fails, however honest
+the server. A long script history on a slow link is one example.
+
+Both clients run as tasks on the node's tokio runtime, so a timeout drops its
+request, connection and all, with one exception. A host name's lookup runs on
+one of tokio's 23 blocking threads, and a dropped request leaves it running
+until it returns. No timeout of the client's bounds it. lwIP's resolver gives a
+lookup up after four tries a server, about 7 s a server, over at most three
+servers. That time doubles for a server that answers the IPv4 query with an
+error and does not answer the IPv6 one at all (Evidence; computed from the
+code, not yet run on the board).
+
 A `block_on` on the node's worker hands the worker's other tasks to a blocking
 thread, so a full pool stalls the node. lwIP runs at most four host names'
 lookups at once and fails a fifth. Lookups of an invoice's payment hold threads
-too: a follower the node stops for a newer invoice can leave one behind,
+too. A follower that the node stops for a newer invoice can leave one behind,
 waiting for a lock that ldk-node's handler of a claimed payment holds while a
 store write is retried. In a pool of four, four of them would leave no thread
 for the handler to go on in once VSS answers, with the worker held by Tender's
 `event_handled`, which waits for another of the handler's locks. That stall
-would last until a reset, and one that outlasts the payment's HTLC can lose the
+would last until a reset. A stall that outlasts the payment's HTLC can lose the
 payment: LDK has stored its preimage by then, but the LSP may not have been
-given it. So the pool has `7 + 16` (23) threads: one for each of the 16 invoices a boot
-can make, as an invoice follower leaves at most one lookup behind; four for
-the rest of the node's baseline blocking work; and three for the send path
-(one for single-slot QR parse, one for an in-flight send, and one for an
-aborted send follower whose `payment_record` read can wait on `mutation_lock`
-during a VSS stall). QR parse is single-slot and refuses a concurrent scan as
-busy instead of aborting, so expired-QR parses during a VSS stall cannot
-strand unbounded blocking threads. Invoice and send lookups alone cannot fill
-the pool. A fee estimate's dry run (spec 01) is not counted in the 23: it
-waits on no store write (inferred from ldk-node's
-`estimate_routing_fee_internal`), but aborting its task leaves the blocking
-call to finish, and tokio queues a blocking call past the limit until a thread
-is free. Together with
-four host names' lookups stuck as above they can, and the node then stalls
-until one of those four ends. An activity page's live join (spec 01) is not
-counted either: `Wallet::activity` runs it on a blocking thread, where reading a
-payment's record can wait on `mutation_lock` during a VSS stall, and aborting the
-read for a newer page leaves that thread waiting. Nothing bounds how many of
-these a user who keeps reopening the screen leaves, so reopening can fill the
-pool (inferred from the code; Evidence: the host run tested pools of 4 and
-20; the 23-thread bound adding three send-path threads is inferred from the
-code, see spec 01, Evidence for `mutation_lock` and blocking hand-over). If
-ESP-IDF cannot start a thread, for want
-of memory, tokio panics and the board resets. A failed
-request's error keeps at most 512 B of the response's
-body, which ldk-node logs for the on-chain wallet's client. Once the node
-runs, a sync or fee update that fails is logged and runs again at its next
-interval: 30 s for the Lightning wallet, 80 s on-chain, 10 minutes for fees.
+given it.
 
-A boot whose station fails to start or has not reported started 15 s after the
-start call returns, fails to connect or has not associated 15 s after the
-connect call returns, or has no address 20 s after it associates, restarts the
-board, which resets the C6 with it (Evidence). 20 s is twice the longest wait
-for DHCP measured on a boot that joined. A boot with no stored credentials,
-with a stored request for setup, or whose credentials have never joined and
-fail to associate opens the setup screen instead (spec 02).
+So the pool has `7 + 16` (23) threads:
 
-A boot never hangs, except while it waits for a person on a setup screen,
-where the deadline does not run and which ends in a restart, or in a halt if
-the screen stops (specs 02 and 03).
-One whose node is not running with its first balance reading 480 s after the
-firmware started, before the screen comes up, restarts the board the same way,
-whatever step it is stuck in, or halts if it is stuck before it has read its
-count.
-480 s is longer than a boot takes that halts on a VSS it cannot reach: about
-60 s for the Wi-Fi bounds above with ESP-Hosted's 5 s on each of their calls to
+- one for each of the 16 invoices a boot can make, because an invoice follower
+  leaves at most one lookup behind,
+- four for the rest of the node's baseline blocking work, and
+- three for the send path (one for single-slot QR parse, one for an in-flight
+  send, and one for an aborted send follower, whose `payment_record` read can
+  wait on `mutation_lock` during a VSS stall).
+
+QR parse is single-slot and refuses a concurrent scan as busy instead of
+aborting, so parses of expired QR codes during a VSS stall cannot strand
+unbounded blocking threads. Invoice and send lookups alone cannot fill the
+pool.
+
+A fee estimate's dry run (spec 01) is not counted in the 23, because it waits
+on no store write (inferred from ldk-node's `estimate_routing_fee_internal`).
+But aborting its task leaves the blocking call to finish, and tokio queues a
+blocking call past the limit until a thread is free. Together with four host
+names' lookups stuck as above, these calls can fill the pool, and the node then
+stalls until one of those four ends. An activity page's live join (spec 01) is
+not counted either. `Wallet::activity` runs it on a blocking thread, where
+reading a payment's record can wait on `mutation_lock` during a VSS stall, and
+aborting the read for a newer page leaves that thread waiting. Nothing bounds
+how many of these a user who keeps reopening the screen leaves, so reopening
+can fill the pool (inferred from the code; Evidence: the host run tested pools
+of 4 and 20; the 23-thread bound that adds three send-path threads is inferred
+from the code, see spec 01, Evidence for `mutation_lock` and blocking
+hand-over).
+
+If ESP-IDF cannot start a thread, for want of memory, tokio panics and the
+board resets. A failed request's error keeps at most 512 B of the response's
+body, which ldk-node logs for the on-chain wallet's client. Once the node runs,
+a sync or fee update that fails is logged and runs again at its next interval:
+30 s for the Lightning wallet, 80 s on-chain, and 10 minutes for fees.
+
+A boot restarts the board, which resets the C6 with it (Evidence), in any of
+these cases:
+
+- the station fails to start, or has not reported started 15 s after the start
+  call returns,
+- the station fails to connect, or has not associated 15 s after the connect
+  call returns, or
+- the station has no address 20 s after it associates.
+
+20 s is twice the longest wait for DHCP measured on a boot that joined.
+Instead, a boot opens the setup screen (spec 02) if it has no stored
+credentials, has a stored request for setup, or has credentials that have never
+joined and fail to associate.
+
+A boot never hangs, except while it waits for a person on a setup screen. There
+the deadline does not run, and the screen ends in a restart, or in a halt if
+the screen stops (specs 02 and 03). If a boot's node is not running with its
+first balance reading 480 s after the firmware started, before the screen comes
+up, the board restarts the same way, whatever step the boot is stuck in. It
+halts instead if it is stuck before it has read its count.
+
+480 s is longer than a boot takes that halts on a VSS it cannot reach: about 60
+s for the Wi-Fi bounds above with ESP-Hosted's 5 s on each of their calls to
 the C6, at most 30 s for the clock, and `VssStore`'s first request to VSS
 (`vss_schema_version`), whose retries run out after up to about five minutes
-(Evidence). One that halts on an
-Esplora server that accepts and then stalls takes about 10 s after the build,
-and one that answers each request just inside its deadline at most about 40 s,
-the fee update's timeout and the Lightning wallet sync's (inferred from the
-timeouts above). A host name's lookup still running at its request's
-deadline does not hold the halt, which shows at once: the deadline drops
-the request and leaves its lookup on a blocking thread, which the halt
-leaves running after 10 s, though while such lookups hold every blocking
-thread the node's stop waits for threads to free (above; inferred).
-The node's
-build makes several requests in turn, so a VSS that stops answering partway
-through can outlast the deadline, and so can a slow build followed by a
-slow Esplora server; the boot then restarts as a late one. Once a boot has
-halted, by the deadline or otherwise, it takes no further step but a person's
-request for setup (spec 02) or for an update (spec 04), and shows no second
-halt, only logging it: a stuck step that returns after the halt goes no
-further, and a node that starts as the halt comes is stopped again. A halt by
-the deadline leaves Wi-Fi up until the stuck step returns, as that step holds
-it.
+(Evidence). A boot that halts on an Esplora server that accepts and then stalls
+takes about 10 s after the build. One whose server answers each request just
+inside its deadline takes at most about 40 s, the fee update's timeout and the
+Lightning wallet sync's (inferred from the timeouts above).
 
-Both restart at most three times in a row, counted together in NVS, then halt
-as above, saying so, and leave the count as stored. The count carries only
-across software restarts, the board's own and those ESP-Hosted's host takes
-when the C6 stops answering over SDIO (Evidence): any other reset, by hand, by
-power or by a panic, starts it over, and a boot whose node runs clears it, as
-do Join on the setup screen (spec 02), Acknowledge and Import (spec 03), and
-Update (spec 04). If
-the count's NVS namespace cannot be opened, the boot halts with why, as its
-Wi-Fi credentials are kept there too (spec 02). If the count cannot be read,
-the boot logs why and boots without restarts, halting where it would have
-restarted; if a restart cannot be recorded, the boot halts, with that error
-and the failure's. A restart comes before the node runs, so a passing Wi-Fi
-fault never restarts a running node. Once the node runs, a dropped link is
-rejoined without a restart.
+A host name's lookup still running at its request's deadline does not hold the
+halt, which shows at once. The deadline drops the request and leaves its lookup
+on a blocking thread, which the halt leaves running after 10 s. While such
+lookups hold every blocking thread, though, the node's stop waits for threads
+to free (above; inferred). The node's build makes several requests in turn. So
+a VSS that stops answering partway through can outlast the deadline, and so can
+a slow build followed by a slow Esplora server. The boot then restarts as a
+late one.
+
+Once a boot has halted, by the deadline or otherwise, it takes no further step
+except a person's request for setup (spec 02) or for an update (spec 04). It
+shows no second halt and only logs it. A stuck step that returns after the halt
+goes no further, and a node that starts as the halt comes is stopped again. A
+halt by the deadline leaves Wi-Fi up until the stuck step returns, because that
+step holds it.
+
+The Wi-Fi failures and timeouts above and the 480 s boot deadline restart at
+most three times in a row, counted together in NVS, then halt as above, say so,
+and leave the count as stored. The count carries only across software restarts:
+the board's own, and those that ESP-Hosted's host takes when
+the C6 stops answering over SDIO (Evidence). Any other reset, by hand, by
+power, or by a panic, starts the count over. A boot whose node runs clears it,
+as do Join on the setup screen (spec 02), Acknowledge and Import (spec 03), and
+Update (spec 04).
+
+If the count's NVS namespace cannot be opened, the boot halts and says why,
+because its Wi-Fi credentials are kept there too (spec 02). If the count cannot
+be read, the boot logs why and boots without restarts, and halts where it would
+have restarted. If a restart cannot be recorded, the boot halts, with that
+error and the failure's error. A restart comes before the node runs, so a
+passing Wi-Fi fault never restarts a running node. Once the node runs, a
+dropped link is rejoined without a restart.
 
 ## Constraints
 
-- Chip revision v1.3. ESP-IDF v5.5.6, like v6.0, builds v3.x images by
-  default: a v1.x image needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`, and a
-  minimum revision of v0.1 or v1.0 keeps the flash at 80 MHz, which v0.0 caps
-  at 40 MHz.
-- 768 KB of HP L2 memory and 32 MB of PSRAM; with the 256 KB L2 cache
-  (`CONFIG_CACHE_L2_CACHE_256KB=y`, taking 128 KB more L2 memory than
+- Chip revision v1.3. ESP-IDF v5.5.6, like v6.0, builds v3.x images by default.
+  A v1.x image needs `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y`, and a minimum
+  revision of v0.1 or v1.0 keeps the flash at 80 MHz, which v0.0 caps at 40
+  MHz.
+- 768 KB of HP L2 memory and 32 MB of PSRAM. With the 256 KB L2 cache
+  (`CONFIG_CACHE_L2_CACHE_256KB=y`, which takes 128 KB more L2 memory than
   ESP-IDF's 128 KB default), a firmware with Wi-Fi has about 470 KiB of
   internal heap (about 600 KiB at 128 KB L2 cache).
-- The node's image runs from PSRAM (`CONFIG_SPIRAM_XIP_FROM_PSRAM=y`): the board
-  then spends about 1.2 s running code for a payment it receives, where from
-  flash it spends about 1.5 s, and a route takes as long either way. The copy
-  adds about 0.8 s to the boot and takes the image's size, about 9 MB, from the
-  PSRAM heap, so every byte added to the image is one the heap loses. The heap
-  is 24.4 MB, of which the lowest seen free was 16.2 MB, on mutinynet's graph.
-  The node must not run from PSRAM on mainnet until the graph's bound (Graph
+- The node's image runs from PSRAM (`CONFIG_SPIRAM_XIP_FROM_PSRAM=y`). The
+  board then spends about 1.2 s running code for a payment it receives, against
+  about 1.5 s from flash. A route takes as long either way. The copy adds about
+  0.8 s to the boot and takes the image's size, about 9 MB, from the PSRAM
+  heap, so every byte added to the image is one the heap loses. The heap is
+  24.4 MB, of which the lowest seen free was 16.2 MB, on mutinynet's graph. The
+  node must not run from PSRAM on mainnet until the graph's bound (Graph
   growth, below) is shown to fit the heap that leaves.
-- 16 MiB of flash. With ldk-node the image is about 9.1 MB, more than two app
-  slots in 16 MiB can hold. secp256k1's precomputed tables are built small,
-  1 MB less flash for signing about 1.6 to 1.7 times and verifying about 1.25
-  to 1.3 times slower when they are in cache; when they are not, and come from
-  flash, signing is about 12% faster and verifying 1.15 times slower. With the
-  code in PSRAM the full tables take about 64 ms off a payment the node
-  receives, which is not worth the 1 MB of flash and the 1 MB of PSRAM they
-  take.
+- 16 MiB of flash. With ldk-node, the image is about 9.1 MB, more than two app
+  slots in 16 MiB can hold. secp256k1's precomputed tables are built small.
+  That saves 1 MB of flash. When the tables are in cache, it makes signing
+  about 1.6 to 1.7 times and verifying about 1.25 to 1.3 times slower. When
+  they are not in cache and come from flash, signing is about 12% faster and
+  verifying 1.15 times slower. With the code in PSRAM, the full tables take
+  about 64 ms off a payment the node receives, which is not worth the 1 MB of
+  flash and the 1 MB of PSRAM they take.
 - The image is built for size, except the crates that encrypt and hash what the
-  node stores: `chacha20-poly1305`, `bitcoin_hashes` and `bitcoin-io` are built
-  for speed. That takes about 50 ms off a payment the node receives, for 8 KB
-  of image. Built for speed whole, the image does not fit its flash slot.
+  node stores: `chacha20-poly1305`, `bitcoin_hashes`, and `bitcoin-io` are
+  built for speed. That takes about 50 ms off a payment the node receives, for
+  8 KB of image. Built whole for speed, the image does not fit its flash slot.
 - The sync needs about 10.2 MB of PSRAM, the 1.5 MB snapshot included, for a
   graph sized for 5,000 nodes and 25,000 channels. Once the snapshot is freed,
   the graph and routing over it take under 9.5 MB.
-- On mainnet's graph a found route takes about 0.7 s at the median from random
-  payers and 0.05 s from the best-connected node; the slowest seen, a failed
-  one, took 2.8 s. Routing back to back starves
-  an idle task, which the task watchdog expects to run within 5 s.
-- Once the node has started, the thread calling into it runs at FreeRTOS's
-  idle priority, 0, as do tokio's workers from their next unpark and the
-  blocking threads tokio starts from then on. A busy one
-  shares its core with the idle task the task watchdog watches, and every
-  task above 0 outranks it. Until then they run at ESP-IDF's pthread
-  default, 5, as at 0 the node takes 3 to 7 s longer to build and start.
-  ldk-node's own threads, VssStore's runtime among them, stay at 5, as does
-  a blocking thread tokio started before, until its next unpark as a
-  worker or its exit. Each thread lowers itself: ESP-IDF's pthread spawn
-  configuration cannot carry priority 0. A thread at 5 waiting on one at 0,
-  on a std `RwLock` it holds or for a tokio task's result, waits as long as
-  tasks above 0 keep both cores busy.
+- On mainnet's graph, a found route takes about 0.7 s at the median from random
+  payers and 0.05 s from the best-connected node. The slowest seen, a failed
+  one, took 2.8 s. Routing back to back starves an idle task, which the task
+  watchdog expects to run within 5 s.
+- Once the node has started, the thread that calls into it runs at FreeRTOS's
+  idle priority, 0. So do tokio's workers from their next unpark and the
+  blocking threads that tokio starts from then on. A busy one shares its core
+  with the idle task that the task watchdog watches, and every task above 0
+  outranks it. Until then they run at ESP-IDF's pthread default, 5, because at
+  0 the node takes 3 to 7 s longer to build and start. ldk-node's own threads,
+  VssStore's runtime among them, stay at 5. So does a blocking thread that
+  tokio started before, until its next unpark as a worker or its exit. Each
+  thread lowers itself, because ESP-IDF's pthread spawn configuration cannot
+  carry priority 0. A thread at 5 that waits on one at 0, on a std `RwLock` the
+  other holds or for a tokio task's result, waits as long as tasks above 0 keep
+  both cores busy.
 - Wi-Fi is 2.4 GHz only, through ESP-Hosted over SDIO.
 - Rust nightly, pinned, only to build std for `riscv32imafc-esp-espidf` and to
   record stack frames (`-Zemit-stack-sizes`).
-- Threads that run ldk-node keep their stacks in PSRAM: 160 KiB for the
-  thread calling into it, and 384 KiB for each tokio worker and blocking
-  thread, as one frame of LDK's peer handler takes 166,176 B (Evidence). A
-  thread a dependency spawns without a size gets 256 KiB, from
-  `RUST_MIN_STACK`, which the firmware sets as it starts; ESP-IDF would give
-  it 3 KiB. That stack is in PSRAM only when the spawning thread carries the
-  inherited PSRAM configuration, as ldk-node's threads do; spawned from an
-  ESP-IDF task, or from main before main takes that configuration, it would
-  take 256 KiB of internal RAM. The UI's thread is the one main spawns
-  before that on purpose, with a 16 KiB stack in internal RAM (spec 01). A
-  thread with its stack in PSRAM must not call ESP-IDF's SPI flash API, to
-  read, write or erase: ESP-IDF asserts that a task disabling the cache for a
+- Threads that run ldk-node keep their stacks in PSRAM: 160 KiB for the thread
+  that calls into it, and 384 KiB for each tokio worker and blocking thread,
+  because one frame of LDK's peer handler takes 166,176 B (Evidence). A thread
+  that a dependency spawns without a size gets 256 KiB, from `RUST_MIN_STACK`,
+  which the firmware sets as it starts. ESP-IDF would give it 3 KiB. That stack
+  is in PSRAM only when the spawning thread carries the inherited PSRAM
+  configuration, as ldk-node's threads do. A thread spawned from an ESP-IDF
+  task, or from main before main takes that configuration, would take 256 KiB
+  of internal RAM. The UI's thread is the one that main spawns before that on
+  purpose, with a 16 KiB stack in internal RAM (spec 01). A thread with its
+  stack in PSRAM must not call ESP-IDF's SPI flash API to read, write, or
+  erase, because ESP-IDF asserts that a task that disables the cache for a
   flash operation has its stack in internal RAM. An image that runs from PSRAM
-  still disables it to map or unmap a page of flash, but not to read, and to
-  write or erase only while some page is mapped, so such a write can pass every
-  test and still panic later (Evidence).
+  still disables the cache to map or unmap a page of flash, but not to read,
+  and it disables the cache to write or erase only while some page is mapped.
+  So such a write can pass every test and still panic later (Evidence).
 - ldk-node needs ESP-IDF's eventfd VFS registered, for tokio's I/O driver, and
   ring's C code needs `-D__ILP32__` for the device.
-- The main task, the node's thread, tokio's threads and the UI's thread each
-  measure their own stack, with no lock held: the measure reads the whole
-  unused part a byte at a time, milliseconds for an unused 384 KiB
-  (Evidence). tokio's threads have one figure between them, as
+- The main task, the node's thread, tokio's threads, and the UI's thread each
+  measure their own stack, with no lock held, because the measure reads the
+  whole unused part a byte at a time, which takes milliseconds for an unused
+  384 KiB (Evidence). tokio's threads have one figure between them, because
   `block_in_place` hands the worker's role from one thread of the pool to
-  another. One is measured as it unparks as the worker, at most once a minute
-  across them all, and as it exits. The figure can therefore miss depth
-  reached since a thread's last measure: a blocking thread is not counted
-  until it exits, which one that is reused within 10 s each time does not,
-  and a thread that was the worker for less than that minute may not have
-  been measured as one. ESP-IDF's tasks, the deadline's thread, the runtime
-  ldk-node starts for VSS and the threads dependencies start themselves are
-  not covered, VssStore's schema setup thread among them, which has
+  another. A thread is measured as it unparks as the worker, at most once a
+  minute across them all, and as it exits. The figure can therefore miss depth
+  reached since a thread's last measure. A blocking thread is not counted until
+  it exits, which one that is reused within 10 s each time does not. A thread
+  that was the worker for less than that minute may not have been measured as
+  one. The measure does not cover ESP-IDF's tasks, the deadline's thread, the
+  runtime that ldk-node starts for VSS, or the threads that dependencies start
+  themselves. VssStore's schema setup thread is one of these, and it has
   overflowed once (Evidence).
 - rustc records each Rust function's stack frame in the image
-  (`-Zemit-stack-sizes`), std's and every dependency's built from source
-  among them, in a section that is not loaded. `just build`, `just
-  build-remote` and `just build-regtest` (spec 05) end by reading them and fail
-  when one of emlit's own takes more than 2 KiB, an eighth of
-  the main task's stack, unless `crates/frames` allows it a larger one and
-  says why, or when one of emlit's own has none recorded. Emlit's own are the
-  functions on an emlit path, the methods of a trait impl whose type or trait
-  names anything of emlit's, and std's and tokio's runners of an emlit
-  closure or future. Libraries' frames are listed, not failed, and the
-  largest is named; every one past the limit that is instantiated over an
-  emlit type is listed.
-- What that check misses: emlit's code inlined into any other library
+  (`-Zemit-stack-sizes`), including std's and those of every dependency built
+  from source, in a section that is not loaded. `just build`,
+  `just build-remote`, and `just build-regtest` (spec 05) end by reading these
+  records. They fail when one of emlit's own functions takes more than 2 KiB,
+  an eighth of the main task's stack, unless `crates/frames` allows it a larger
+  one and says why. They also fail when one of emlit's own has no frame
+  recorded. Emlit's own are the functions on an emlit path, the methods of a
+  trait impl whose type or trait names anything of emlit's, and std's and
+  tokio's runners of an emlit closure or future. Libraries' frames are listed,
+  not failed, and the largest is named. Every frame past the limit that is
+  instantiated over an emlit type is listed.
+- That check misses some cases. Emlit's code inlined into any other library
   generic counts as the library's, such as a closure in ESP-IDF's event
-  subscription or a drop in `drop_glue`, and only a runner's first argument
-  is read. So does a library function over an emlit type that is not inlined
-  into emlit's, a sort among them: it is listed past the limit, not failed.
-  C, C++ and assembly have no recorded frame, ESP-IDF's and aws-lc's among
-  them. A recorded frame leaves out what realigning the stack skips. It reads
-  frames, not how deep calls go, and not the updater's image or the UI-only
-  one.
+  subscription or a drop in `drop_glue`, and only a runner's first argument is
+  read. A library function over an emlit type that is not inlined into emlit's
+  also counts as the library's, a sort among them: it is listed past the limit,
+  not failed. C, C++, and assembly have no recorded frame, including ESP-IDF's
+  and aws-lc's. A recorded frame leaves out what realigning the stack skips.
+  The check reads frames, not how deep calls go. It does not read the updater's
+  image or the UI-only one.
 
 ## Evidence
 
@@ -875,71 +928,71 @@ rejoined without a restart.
   2026-11-27: ESP-IDF v5.5.2 `components/lwip/port/include/lwipopts.h:395`;
   esp-idf-svc 0.53.0 `src/wifi.rs:2698`, `:2769` and `:2848`.
 - Boots that associate but get no address from DHCP get none for the rest of
-  the boot: waiting 60 s, and a disconnect and rejoin 20 s in, did not recover
-  one (spec 01, Evidence, for what set them off). Boots that joined had an
-  address within 10 s of associating; in 12 boots of a draft of the restarting
-  image that waited 15 s, 1.7 to 2.3 s, and none needed a restart. Separately,
-  about one boot in ten fails to associate, with `wifi_err_reason_t` 202
-  (AUTH_FAIL), with and without the UI. At each boot ESP-Hosted's host pulses
-  the C6's reset line before bringing up the transport, so a restart of the P4
-  restarts the C6: after each software reset the console shows "Reset slave
-  using GPIO[54]" and the station associates again. With every join made to
-  fail, the board restarted three times, logging "1 of 3" to "3 of 3", and
-  halted on the fourth boot; a reset by `just monitor` after the halt, with
-  the count left at 3 in NVS, counted from "1 of 3" again, and so did one
-  after the second restart in a draft, the console reading `POWERON` for those
-  resets and `SW_CPU_RESET` for the board's own. In one of those runs a boot
-  failed to associate on its own, and the boot after its restart associated.
-  ESP-Hosted's host also calls `esp_restart` itself when the C6 stops
-  answering over SDIO. Checked 2026-11-27: `just flash`, `just monitor`, the
-  forced failure in a build not committed; esp_hosted 1.4.7
-  `host/drivers/transport/transport_drv.c` (`transport_drv_reconfigure`,
-  `reset_slave`), `host/port/src/os_wrapper.c` (`hosted_restart_host`) and
-  `host/drivers/transport/sdio/sdio_drv.c` (its three callers).
-- In 2 of about 48 boots the console stopped after "system_api: 1 mac type is
+  the boot. Waiting 60 s did not recover one, and neither did a disconnect and
+  rejoin 20 s in (spec 01, Evidence, for what set them off). Boots that joined
+  had an address within 10 s of associating. In 12 boots of a draft of the
+  restarting image that waited 15 s, it took 1.7 to 2.3 s, and none needed a
+  restart. Separately, about one boot in ten fails to associate, with
+  `wifi_err_reason_t` 202 (AUTH_FAIL), with and without the UI. At each boot,
+  ESP-Hosted's host pulses the C6's reset line before it brings up the
+  transport, so a restart of the P4 restarts the C6. After each software reset,
+  the console shows "Reset slave using GPIO[54]" and the station associates
+  again. With every join made to fail, the board restarted three times, logging
+  "1 of 3" to "3 of 3", and halted on the fourth boot. A reset by
+  `just monitor` after the halt, with the count left at 3 in NVS, counted from
+  "1 of 3" again. So did a reset after the second restart in a draft. The
+  console read `POWERON` for those resets and `SW_CPU_RESET` for the board's
+  own. In one of those runs, a boot failed to associate on its own, and the
+  boot after its restart associated. ESP-Hosted's host also calls `esp_restart`
+  itself when the C6 stops answering over SDIO. Checked 2026-11-27:
+  `just flash`, `just monitor`, the forced failure in a build not committed;
+  esp_hosted 1.4.7 `host/drivers/transport/transport_drv.c`
+  (`transport_drv_reconfigure`, `reset_slave`), `host/port/src/os_wrapper.c`
+  (`hosted_restart_host`) and `host/drivers/transport/sdio/sdio_drv.c` (its
+  three callers).
+- In 2 of about 48 boots, the console stopped after "system_api: 1 mac type is
   incorrect (not found)" and printed nothing more, where boots that join log
-  `esp_wifi_remote_connect` 0.2 s later; a reset brought the next boot up.
-  Between the two the firmware sets the station's configuration and starts it.
-  esp-idf-svc's `BlockingWifi::start` waits for the station to report started
-  with no bound, and ESP-Hosted's host gives each synchronous RPC, the start
-  among them, 5 s to answer, so the hang is that wait (inferred). Either the
-  started event never came from the C6, or it came and the wait missed it: the
-  event loop's handler wakes the wait without holding the lock the wait checks
-  under, so a wakeup between the check and the wait is lost (inferred; not told
-  apart). esp-idf-svc's timed waits restart their timeout on every Wi-Fi event,
-  so they bound nothing while events keep coming. On boots that join, the
-  station already reports started when the start returns: a build that gave it
-  no time at all still joined. With the firmware's own check of the station's
-  started flag made always false, the board restarted three times, logging "the
-  station did not report started within 15s", and halted on the fourth boot; so
-  did a build whose check for an address was made always false, logging "no
-  address from DHCP within 20s", each of its boots having associated. Checked
-  2026-11-28 and 2026-11-29: `just run`, `just monitor`, those builds, not
-  committed; esp-idf-svc 0.53.0 `src/wifi.rs:2757`, `src/eventloop.rs:861` and
+  `esp_wifi_remote_connect` 0.2 s later. A reset brought the next boot up.
+  Between the two messages, the firmware sets the station's configuration and
+  starts it. esp-idf-svc's `BlockingWifi::start` waits with no bound for the
+  station to report started, and ESP-Hosted's host gives each synchronous RPC,
+  the start among them, 5 s to answer. So the hang is that wait (inferred).
+  Either the started event never came from the C6, or it came and the wait
+  missed it. The event loop's handler wakes the wait without holding the lock
+  that the wait checks under, so a wakeup between the check and the wait is
+  lost (inferred; the two causes were not told apart). esp-idf-svc's timed
+  waits restart their timeout on every Wi-Fi event, so they bound nothing while
+  events keep coming. On boots that join, the station already reports started
+  when the start returns: a build that gave it no time at all still joined.
+  With the firmware's own check of the station's started flag made always
+  false, the board restarted three times, logging "the station did not report
+  started within 15s", and halted on the fourth boot. A build whose check for
+  an address was made always false did the same, logging "no address from DHCP
+  within 20s", and each of its boots had associated. Checked 2026-11-28 and
+  2026-11-29: `just run`, `just monitor`, those builds, not committed;
+  esp-idf-svc 0.53.0 `src/wifi.rs:2757`, `src/eventloop.rs:861` and
   `src/private/waitable.rs:87`; esp_hosted 1.4.7
   `host/drivers/rpc/wrap/rpc_wrap.c:58` and
   `host/drivers/rpc/core/rpc_core.c:782`.
-- ldk-node's `stop` waits with no timeout for its cancellable background
-  tasks once it has cancelled them, waits up to
-  `BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS` = 5 for each next background task
-  to finish, and up to `LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS` = 30 for
-  LDK's background processor, its final persists inside that wait. Tender's
-  `Wallet::stop` ends its event loop, awaiting the loop's current event,
-  before it stops the node, and does not wait for the detached task behind
-  a `receive`. tokio's runtime, dropped,
-  "blocks until all spawned work has been stopped. This can take an
-  indefinite amount of time"; `shutdown_timeout` leaks the work still
-  running when it expires. An LSPS2 receive first waits on its connections
-  to the LSP, whose host name's lookup has no timeout. Tender's start-up
-  repair removes an open-invoice record with no invoice record beside it,
-  logging nothing. Checked 2026-12-22: ldk-node 1567da0 `src/runtime.rs`
+- ldk-node's `stop` cancels its cancellable background tasks and then waits for
+  them with no timeout. It waits up to `BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS`
+  = 5 for each next background task to finish, and up to
+  `LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS` = 30 for LDK's background
+  processor, its final persists inside that wait. Tender's `Wallet::stop` ends
+  its event loop, awaiting the loop's current event, before it stops the node.
+  It does not wait for the detached task behind a `receive`. tokio's runtime,
+  when dropped, "blocks until all spawned work has been stopped. This can take
+  an indefinite amount of time". `shutdown_timeout` leaks the work still
+  running when it expires. An LSPS2 receive first waits on its connections to
+  the LSP, whose host name's lookup has no timeout. Tender's start-up repair
+  removes an open-invoice record with no invoice record beside it, and logs
+  nothing. Checked 2026-12-22: ldk-node 1567da0 `src/runtime.rs`
   (`abort_cancellable_background_tasks`, `wait_on_background_tasks`,
   `wait_on_background_processor_task`), `src/config.rs`,
   `src/liquidity/client/lsps2/mod.rs`, `src/connection.rs`; Tender 7fdd484
-  `crates/node/src/lib.rs` (`Wallet::stop`), `crates/node/src/wait.rs`
-  (`end`), `crates/node/src/receive.rs`,
-  `crates/node/src/invoices.rs` (`repair_open_invoices_with`); tokio
-  1.54.1 `src/runtime/runtime.rs`.
+  `crates/node/src/lib.rs` (`Wallet::stop`), `crates/node/src/wait.rs` (`end`),
+  `crates/node/src/receive.rs`, `crates/node/src/invoices.rs`
+  (`repair_open_invoices_with`); tokio 1.54.1 `src/runtime/runtime.rs`.
 - In an image that runs from flash, a flash write, an NVS one among them, turns
   the caches off, and ESP-IDF first asserts that the calling task's stack is in
   internal DRAM, so a thread with its stack in PSRAM, as the node's, cannot
@@ -1018,53 +1071,53 @@ rejoined without a restart.
   included, peaks at 10.2 MB above its start, and a route at 0.97 MB above its
   own. Checked 2026-12-24: one run each of a throwaway image, not committed, of
   the workload 1b334dd removed, with no node or Wi-Fi.
-- Running the node's code from PSRAM in place of flash, for payments 2 to 4 of
-  1,000 sat received over an open channel after a start, the board runs code
-  for 1,244, 1,192 and 1,178 ms from reading `update_add_htlc` to `paid`,
-  against 1,818, 1,526 and 1,528 ms, 46 to 78 ms of each writing the console.
-  The totals do not compare, as the servers
-  were slower in the second run. ESP-IDF calls `app_main` 0.76 s later, at 2.79
-  s; the PSRAM heap is 24,415,616 B, not 33,554,432, and the internal one
+- The board received payments 2 to 4 of 1,000 sat over an open channel after a
+  start. With the node's code running from PSRAM in place of flash, it runs
+  code for 1,244, 1,192, and 1,178 ms from reading `update_add_htlc` to `paid`,
+  against 1,818, 1,526, and 1,528 ms from flash, with 46 to 78 ms of each spent
+  writing the console. The totals do not compare, because the servers were
+  slower in the second run. ESP-IDF calls `app_main` 0.76 s later, at 2.79 s.
+  The PSRAM heap is 24,415,616 B, not 33,554,432, and the internal heap is
   471,311 B, not 481,359. PSRAM free just after the node starts is 19,440,444
-  B, not 28,621,508, and the lowest seen, 16,177,484 B, came within 8.4 minutes
-  of a start, on an image 0.1 MB larger. Checked 2026-12-24: the board's
-  console, on mutinynet, one run each of throwaway builds, not committed, that
-  hold 0.5 MB more for their timings.
+  B, not 28,621,508. The lowest seen, 16,177,484 B, came within 8.4 minutes of
+  a start, on an image 0.1 MB larger. Checked 2026-12-24: the board's console,
+  on mutinynet, one run each of throwaway builds, not committed, that hold 0.5
+  MB more for their timings.
 - A received payment makes 12 encryptions for the store before `paid`, 35,836 B
-  in all, which take 59 ms at `opt-level = "z"` with the code in flash, and 9.0
-  to 9.3 ms with it in PSRAM and `chacha20-poly1305`, `bitcoin_hashes` and
-  `bitcoin-io` at 3, in an image that also had `secp256k1` and `secp256k1-sys`
-  at 3. In PSRAM at "z", 13 to 14 encryptions of 42.0 KB take 64 to 66 ms.
-  Payments 2 to 4 after a start, as above, then take 2,132, 2,254 and 2,162 ms
-  from `update_add_htlc` to `paid`, of which the board runs code for 1,067,
-  1,171 and 1,146 ms, the console's 46 to 62 included. Payments 5 to 7 of the
-  same start take 2,663, 2,603 and 2,236 ms, running for 1,137, 1,140 and
-  1,144. Payment 8 takes 8,675 ms, running for 6,643, and waits 6.8 s of it for
-  the LSP's `revoke_and_ack`: the board has sent its own messages by 0.6 s, and
-  the LSP's comes at 7.4 s. The payment brings the channel to update 200. At
-  every 100th update LDK writes the full monitor and then removes the last 101
-  updates, and the write counts as done only once each removal has returned.
-  The LSP's SQLite store does not return from a removal until it is made, which
-  took 7.6 s by the LSP's log. The board removes its own 101 in the same
-  payment, most of the code it runs, but its VssStore returns from them at
-  once: its monitor counts as stored at 0.5 s, and the removals end at 6.4 s
-  without holding the payment up. The 50 ms is the encryptions' alone: the
-  running time varies by more than that between payments. secp256k1 at 3 did
-  not change signing. With its full tables, secp256k1 itself at "z" and the
-  three crates at 3, signing and checking take 112, 152 and 136 ms of payments
-  2 to 4, against 200, 190 and 242 in the image above, with the small tables
-  and secp256k1 at 3. So the 64 ms the full tables take off is the difference
-  of the medians, 200 and 136, over a change of tables and level both; the
-  means differ by 77 ms. The PSRAM heap is 1,011,072 B smaller. The three
-  crates at 3 add 7,584 B to the loaded sections, 9,141,522 to 9,149,106 B.
-  Every crate at 3 makes an image of 18.8 MB, for a slot of 14.7 MB. Every
-  crate at "s", with secp256k1's full tables, makes one of 13.9 MB, and two
-  functions pass their stack frame limits. Checked 2026-12-24: the board's
-  console, on mutinynet, with throwaway builds, not committed; `just size` for
-  the three crates' cost; for payment 8, the LSP's log, rust-lightning
-  b050555cf `lightning/src/util/persist.rs:1795-1843` and `:1917-1932`, and
-  ldk-node 5bad9b7 `src/io/sqlite_store/mod.rs:280` and
-  `src/io/vss_store.rs:284`.
+  in all. They take 59 ms at `opt-level = "z"` with the code in flash. With the
+  code in PSRAM and `chacha20-poly1305`, `bitcoin_hashes`, and `bitcoin-io` at
+  3, they take 9.0 to 9.3 ms, in an image that also had `secp256k1` and
+  `secp256k1-sys` at 3. In PSRAM at "z", 13 to 14 encryptions of 42.0 KB take
+  64 to 66 ms. Payments 2 to 4 after a start, as above, then take 2,132, 2,254,
+  and 2,162 ms from `update_add_htlc` to `paid`. The board runs code for 1,067,
+  1,171, and 1,146 ms of those, the console's 46 to 62 included. Payments 5 to
+  7 of the same start take 2,663, 2,603, and 2,236 ms, running for 1,137,
+  1,140, and 1,144. Payment 8 takes 8,675 ms, running for 6,643, and waits 6.8
+  s of it for the LSP's `revoke_and_ack`. The board has sent its own messages
+  by 0.6 s, and the LSP's message comes at 7.4 s. The payment brings the
+  channel to update 200. At every 100th update, LDK writes the full monitor and
+  then removes the last 101 updates, and the write counts as done only once
+  each removal has returned. The LSP's SQLite store does not return from a
+  removal until it is made, which took 7.6 s by the LSP's log. The board
+  removes its own 101 in the same payment, which is most of the code it runs,
+  but its VssStore returns from them at once. Its monitor counts as stored at
+  0.5 s, and the removals end at 6.4 s without holding the payment up. The 50
+  ms is the encryptions' alone: the running time varies by more than that
+  between payments. secp256k1 at 3 did not change signing. With its full
+  tables, secp256k1 itself at "z", and the three crates at 3, signing and
+  checking take 112, 152, and 136 ms of payments 2 to 4. In the image above,
+  with the small tables and secp256k1 at 3, they take 200, 190, and 242. So the
+  64 ms that the full tables take off is the difference of the medians, 200 and
+  136, over a change of both tables and level. The means differ by 77 ms. The
+  PSRAM heap is 1,011,072 B smaller. The three crates at 3 add 7,584 B to the
+  loaded sections, 9,141,522 to 9,149,106 B. Every crate at 3 makes an image of
+  18.8 MB, for a slot of 14.7 MB. Every crate at "s", with secp256k1's full
+  tables, makes an image of 13.9 MB, and two functions pass their stack frame
+  limits. Checked 2026-12-24: the board's console, on mutinynet, with throwaway
+  builds, not committed; `just size` for the three crates' cost; for payment 8,
+  the LSP's log, rust-lightning b050555cf
+  `lightning/src/util/persist.rs:1795-1843` and `:1917-1932`, and ldk-node
+  5bad9b7 `src/io/sqlite_store/mod.rs:280` and `src/io/vss_store.rs:284`.
 - During the sync the workload holds about 10.2 MB of PSRAM above what was in
   use before the download: the snapshot as downloaded (free PSRAM fell
   1,540,396 B across the download), the empty graph, and the sync's peak above
@@ -1207,18 +1260,18 @@ rejoined without a restart.
   be read at most at 1 MHz. Checked 2026-11-19: ESP32-P4 TRM v1.0, §36.3 and
   §36.4.
 - ESP-IDF v5.5.2's bootloader enables the SAR ADC source at start and disables
-  it before running the application, on every target, logging "Enabling RNG
+  it before it runs the application, on every target, logging "Enabling RNG
   early entropy source..." and "Disabling RNG early entropy source...". On the
-  P4 its `bootloader_random_disable` also turns off what its
-  `bootloader_random_enable` turned on with `trng_ll_enable`, which it calls
-  only when the image's minimum supported revision is v3.0 or later; that this
-  is BUF_CHAIN (the TRM's RNG_SAMPLE_ENABLE) is inferred from the register
-  names. ESP-IDF's documentation says a P4, having no RF, keeps the ADC source
-  on at application start, which the code does not do. The secondary source,
-  RC_FAST_CLK, "is always enabled in ESP-IDF", but "it is currently only
-  guaranteed that true random numbers are produced when the main entropy
-  source is also enabled"; and the bootloader's entropy does not carry over,
-  as "the internal hardware RNG state is not large enough to provide a
+  P4, its `bootloader_random_disable` also turns off what its
+  `bootloader_random_enable` turned on with `trng_ll_enable`. It calls
+  `trng_ll_enable` only when the image's minimum supported revision is v3.0 or
+  later. That this is BUF_CHAIN (the TRM's RNG_SAMPLE_ENABLE) is inferred from
+  the register names. ESP-IDF's documentation says that a P4, having no RF,
+  keeps the ADC source on at application start, which the code does not do. The
+  secondary source, RC_FAST_CLK, "is always enabled in ESP-IDF", but "it is
+  currently only guaranteed that true random numbers are produced when the main
+  entropy source is also enabled". The bootloader's entropy does not carry
+  over, as "the internal hardware RNG state is not large enough to provide a
   continuous stream of true random numbers". `esp_random` paces its reads,
   tested on the P4 at about 75 kHz of bytes. Checked 2026-11-19:
   `components/bootloader_support/src/esp32p4/bootloader_esp32p4.c`,
@@ -1227,28 +1280,28 @@ rejoined without a restart.
   `components/esp_hw_support/hw_random.c`,
   `docs/en/api-reference/system/random.rst`; 2026-11-17: both log lines on the
   board's console.
-- In the application `bootloader_random_enable` writes `HP_SYS_CLKRST` without
-  ESP-IDF's RCC lock: the ADC's reset bit in `HP_RST_EN2` and its APB clock gate
-  in `SOC_CLK_CTRL2`, registers whose other bits belong to other peripherals and
-  which ESP-IDF's LL header says are "shared registers, so this function must be
-  used in an atomic way", and the ADC's clock source in `PERI_CLK_CTRL22`, which
-  it shares with LEDC and RMT, whose LL writers of it also require the lock.
-  When main runs, ESP-IDF's own tasks already run on both cores: the IPC tasks,
-  `esp_timer`, the FreeRTOS timer task and the idle tasks. Between
-  `periph_rcc_enter` and `periph_rcc_exit` the call holds the RCC lock, a
-  FreeRTOS critical section that masks interrupts on its core for the whole
-  call, analog I2C writes included, though ESP-IDF asks that what runs under it
-  be "as short as possible". The two functions sit in a private header, "not
-  intended to be used directly by the developers", and the one lock they take
-  serves both bus clocks and resets, which ESP-IDF "may want to split ... into
-  two spin locks in the future". The locks the call takes itself, the RCC lock
-  again for the analog I2C master's clock and the regi2c lock, nest on one core.
-  It takes the RCC lock before the regi2c lock. A search of ESP-IDF's sources
-  found the regi2c lock held on the P4 only in `regi2c_ctrl.c`,
-  `rtc_clk_mpll_configure` and `clk_ll_cpll_set_config`, none of which takes the
-  RCC lock under it; the PHY component's `phy_i2c_enter_critical`, which also
-  takes the regi2c lock, is not built for the P4. Checked 2026-12-12:
-  ESP-IDF v5.5.2
+- In the application, `bootloader_random_enable` writes `HP_SYS_CLKRST` without
+  ESP-IDF's RCC lock. It writes the ADC's reset bit in `HP_RST_EN2` and its APB
+  clock gate in `SOC_CLK_CTRL2`. The other bits of these registers belong to
+  other peripherals, and ESP-IDF's LL header says they are "shared registers,
+  so this function must be used in an atomic way". It also writes the ADC's
+  clock source in `PERI_CLK_CTRL22`, a register it shares with LEDC and RMT,
+  whose LL writers of it also require the lock. When main runs, ESP-IDF's own
+  tasks already run on both cores: the IPC tasks, `esp_timer`, the FreeRTOS
+  timer task, and the idle tasks. Between `periph_rcc_enter` and
+  `periph_rcc_exit`, the call holds the RCC lock. That lock is a FreeRTOS
+  critical section that masks interrupts on its core for the whole call, analog
+  I2C writes included, though ESP-IDF asks that what runs under it be "as short
+  as possible". The two functions sit in a private header, "not intended to be
+  used directly by the developers". The one lock they take serves both bus
+  clocks and resets, which ESP-IDF "may want to split ... into two spin locks
+  in the future". The locks that the call takes itself, the RCC lock again for
+  the analog I2C master's clock and the regi2c lock, nest on one core. It takes
+  the RCC lock before the regi2c lock. A search of ESP-IDF's sources found the
+  regi2c lock held on the P4 only in `regi2c_ctrl.c`, `rtc_clk_mpll_configure`,
+  and `clk_ll_cpll_set_config`, and none of them takes the RCC lock under it.
+  The PHY component's `phy_i2c_enter_critical`, which also takes the regi2c
+  lock, is not built for the P4. Checked 2026-12-12: ESP-IDF v5.5.2
   `components/bootloader_support/src/bootloader_random_esp32p4.c:27` to `:41`;
   `components/hal/esp32p4/include/hal/adc_ll.h:225` to `:229`, `:544` to
   `:561`; `components/soc/esp32p4/register/hw_ver1/soc/hp_sys_clkrst_struct.h`
@@ -1339,21 +1392,21 @@ rejoined without a restart.
   frame of over 40 KB. Checked 2026-11-19: the board's console.
 - On a fresh VSS store, with the node's threads at priority 5, the gossip
   catch-up trips the task watchdog six times in each of two runs, every 5 s
-  from 29.6 to 54.6 s after boot, each naming CPU 0's idle task with tokio's
-  worker running on CPU 0, and the graph holds its final 260 nodes and 669
-  channels 31 to 41 s after the node starts; ldk-node builds in 3.1 and 3.05 s
-  and starts in 3.2 and 3.7 s. With them at 0 from their start, it trips none
-  in two runs of 330 and 365 s, the graph takes 52 to 73 s, and ldk-node
+  from 29.6 to 54.6 s after boot. Each trip names CPU 0's idle task, with
+  tokio's worker running on CPU 0. The graph holds its final 260 nodes and 669
+  channels 31 to 41 s after the node starts. ldk-node builds in 3.1 and 3.05 s
+  and starts in 3.2 and 3.7 s. With the threads at 0 from their start, it trips
+  none in two runs of 330 and 365 s, the graph takes 52 to 73 s, and ldk-node
   builds in 5.4 and 6.9 s and starts in 4.8 and 6.5 s. With the calling thread
   lowered only after the start and tokio's still at 0 from theirs, in one run,
-  it trips none in 490 s, builds in 3.4 s and starts in 6.75 s. With tokio's
-  threads lowered only after it too, it trips none in two runs of 628 and
-  515 s, builds in 2.98 and 3.11 s and starts in 2.92 and 4.71 s, 20.5 and
-  25.0 s after boot, holds 260 nodes and 672 channels 62 to 72 s after the
-  start in the run that logged its graph every 10 s, and internal RAM falls at
-  worst to 341,243 B free. The screen's spinner and UI looked smooth at 5 and
-  at 0 from the start. ESP-IDF's idle task, given its turn, halts its core
-  until the next interrupt, and does not yield within its tick; that a busy
+  it trips none in 490 s, builds in 3.4 s, and starts in 6.75 s. With tokio's
+  threads lowered only after the start too, it trips none in two runs of 628
+  and 515 s. It builds in 2.98 and 3.11 s and starts in 2.92 and 4.71 s, 20.5
+  and 25.0 s after boot. It holds 260 nodes and 672 channels 62 to 72 s after
+  the start in the run that logged its graph every 10 s, and internal RAM falls
+  at worst to 341,243 B free. The screen's spinner and UI looked smooth at 5
+  and at 0 from the start. ESP-IDF's idle task, given its turn, halts its core
+  until the next interrupt, and does not yield within its tick. That a busy
   thread at 0 therefore gets about half its core, as the catch-up's doubling
   fits, is inferred. Routing at 0 is unmeasured. Checked 2026-11-30:
   `just run`, the board's console, with the store id changed in local builds.
@@ -1592,34 +1645,35 @@ rejoined without a restart.
   `src/config.rs:177`, `src/chain/esplora.rs:245-271`; rust-lightning 8653ce2e1
   `lightning-transaction-sync/src/esplora.rs:301-395`.
 - Branch `wallet-0.3` of the rust-lightning fork at 8653ce2e1 is 53 commits
-  past v0.3-rc5, a merge of v0.3-rc5 among them, none on LDK's 0.3 branch (at
-  668398e33). Six of its last seven carry emlit's patches: a4e68e1d4 sizes a
-  new graph, 9c1d0541d and eb6c8d053 box the gossip messages and the node
-  announcement, f26b909f0 and ce9b13ac6 count lightning-net-tokio's
-  connections and FilesystemStore's writes without 64-bit atomics, and
-  c541875f2 adds `compact-graph`; 8653ce2e1 broadcasts a splice released by a
-  monitor update, and the rest are LSPS2, splicing and in-flight limit changes
-  by their subjects. The ldk-node fork at c3eb0b6 is 39 commits past its merge
-  base with ldk-node's main, 09dc29489, carries emlit's 514904c (the graph's
-  sizing), f8449d5 (VssStore without `AtomicU64`), 12dc983 (RGS syncs counted
-  in 32 bits) and 87ef9ed (`our_to_self_delay`), and 534a695, which bounded
-  Electrum calls and went with Electrum's code, and pins rust-lightning
-  8653ce2e1. Its last two are 8902f23, which changes how an LSPS2 service
-  serves a buy and the splice depth it sets on its clients' channels at start,
-  in code that runs only on a node set up as an LSPS2 service, which emlit's is
-  not; and c3eb0b6, which adds `EsploraSyncConfig`'s response limits, raw walk
-  and concurrency, each defaulting to what the node did before, and patches
-  crates.io's bdk_chain, bdk_core and bdk_esplora to branch `esplora-raw-walk`
-  of https://github.com/amackillop/bdk at 1028b3f, and its esplora-client
-  0.12.3 and 0.13.0 to branches `bounds-0.12` (1dcd91d) and `bounds-0.13`
-  (6ad2278) of https://github.com/amackillop/rust-esplora-client. Cargo applies
-  only the patches of the workspace it builds, so emlit's root `Cargo.toml`
-  carries the same five. Checked 2026-12-15 and 2026-12-17: `git describe`,
-  `git rev-list` and `git log` of both forks against LDK's 0.3 branch and
-  ldk-node's main, and GitHub's compare of each patch against the pinned head;
-  `git ls-remote` of the bdk and rust-esplora-client forks, whose three
-  branches were at those revs; emlit's `Cargo.lock` (the versions); ldk-node
-  c3eb0b6 `Cargo.toml:247-254`, `src/builder.rs:604-606`,
+  past v0.3-rc5, a merge of v0.3-rc5 among them, and none of them is on LDK's
+  0.3 branch (at 668398e33). Six of its last seven commits carry emlit's
+  patches. a4e68e1d4 sizes a new graph. 9c1d0541d and eb6c8d053 box the gossip
+  messages and the node announcement. f26b909f0 and ce9b13ac6 count
+  lightning-net-tokio's connections and FilesystemStore's writes without 64-bit
+  atomics. c541875f2 adds `compact-graph`. 8653ce2e1 broadcasts a splice
+  released by a monitor update. The rest are LSPS2, splicing, and in-flight
+  limit changes by their subjects. The ldk-node fork at c3eb0b6 is 39 commits
+  past its merge base with ldk-node's main, 09dc29489. It carries emlit's
+  514904c (the graph's sizing), f8449d5 (VssStore without `AtomicU64`), 12dc983
+  (RGS syncs counted in 32 bits), and 87ef9ed (`our_to_self_delay`), and
+  534a695, which bounded Electrum calls and went with Electrum's code. It pins
+  rust-lightning 8653ce2e1. Its last two commits are 8902f23 and c3eb0b6.
+  8902f23 changes how an LSPS2 service serves a buy and the splice depth it
+  sets on its clients' channels at start, in code that runs only on a node set
+  up as an LSPS2 service, which emlit's is not. c3eb0b6 adds
+  `EsploraSyncConfig`'s response limits, raw walk, and concurrency, each
+  defaulting to what the node did before. It also patches crates.io's
+  bdk_chain, bdk_core, and bdk_esplora to branch `esplora-raw-walk` of
+  https://github.com/amackillop/bdk at 1028b3f, and its esplora-client 0.12.3
+  and 0.13.0 to branches `bounds-0.12` (1dcd91d) and `bounds-0.13` (6ad2278) of
+  https://github.com/amackillop/rust-esplora-client. Cargo applies only the
+  patches of the workspace it builds, so emlit's root `Cargo.toml` carries the
+  same five. Checked 2026-12-15 and 2026-12-17: `git describe`, `git rev-list`
+  and `git log` of both forks against LDK's 0.3 branch and ldk-node's main, and
+  GitHub's compare of each patch against the pinned head; `git ls-remote` of
+  the bdk and rust-esplora-client forks, whose three branches were at those
+  revs; emlit's `Cargo.lock` (the versions); ldk-node c3eb0b6
+  `Cargo.toml:247-254`, `src/builder.rs:604-606`,
   `src/liquidity/service/lsps2.rs:228-229` (8902f23's diff); the Cargo Book,
   Overriding Dependencies (`[patch]`).
 - On the rc4 forks, with the seed set up on the screen (spec 03), the image is
@@ -1907,43 +1961,42 @@ rejoined without a restart.
   session-wide cause, every later payment-path call and wallet lock change is
   refused, and the node stops itself. Only a new build, which reads the store
   afresh, recovers." `FailStop` carries the operation, the record it acted on
-  (a payment by its ID, the wallet's input owners or the on-chain wallet) and
-  the cause, and its `Display` names the first two and its `source` the third.
-  The wallet's writes that raise it are the owners', the locks' that a change
-  of owner or a signed splice round moves, and the pending changes' before
-  owners retire, each only when there is something to write. For a node that
-  opens no channel they run as a splice reserves, signs, locks, fails or is
-  refused, as LDK discards a funding, as a channel closes, in the start's
-  sweep, and in a background task woken after each persisted on-chain sync.
-  A stop aborts that task once 5 s pass in which no background task ends.
-  LDK's background processor awaits ldk-node's event handler, and so its lock
-  writes, inside one task, which the stop aborts 30 s after telling it to
-  end. The VSS store retries a write for up to 180 s of delay. Of the payment
-  writes Tender's calls reach, every one that raises it is an outbound
-  payment's (inferred from its callers); `Node::remove_payment`, which arms
-  it for an inbound one too, has no caller in Tender. Tender's
-  `start_with_store`: the handler "runs in the thread whose write failed,
-  before that thread logs, possibly holding a payment lock or the lock on the
-  wallet's lock records, or in a `Drop` impl, so it must return or exit the
-  process without blocking and must not call into the wallet". Tender's
-  `stop`: "Once the node has fail-stopped it
-  answers [`StopError::Node`] with `NotRunning` without waiting: the
-  node's own stop runs on, detached, and nothing reports when it ends"; its
-  code first awaits the event loop's end, which finishes the event it is on,
-  then calls ldk-node's `stop`, which answers `NotRunning` once the cause is
-  set. ldk-node runs that stop on a thread of its own, which waits on LDK's
-  background processor task under `block_on` and panics if the task's join
-  fails, as a cancelled task's does at a runtime shutdown. ldk-node's
-  builder: "a write a remote store accepted before the process exited can
-  still commit, so the server must fence the old session"; its VSS store
-  writes with `version` -1 and no global version, which asks VSS for no
-  version check (inferred: the server was not read). Checked 2026-12-23:
-  ldk-node 45974b5 `src/fail_stop.rs:8-13`, `:26-92`, `:115-150`,
-  `src/lib.rs:438-439`, `:812-816`, `:911-939`, `:1069-1083`,
-  `:2742-2756`, `:3272-3298`, `:3656-3700`, `src/runtime.rs:163-173`,
-  `:207-279`, `src/config.rs:205-209`, `src/builder.rs:377-389`,
-  `src/event.rs:3351`, `:3496`, `:3675`, `:3950`, `:4196`,
-  `src/io/vss_store.rs:584-605`, `:809-813`,
+  (a payment by its ID, the wallet's input owners, or the on-chain wallet), and
+  the cause. Its `Display` names the first two, and its `source` names the
+  third. The wallet's writes that raise it are the owners' writes, the writes
+  of locks that a change of owner or a signed splice round moves, and the
+  writes of pending changes before owners retire, each only when there is
+  something to write. For a node that opens no channel, they run as a splice
+  reserves, signs, locks, fails, or is refused, as LDK discards a funding, as a
+  channel closes, in the start's sweep, and in a background task woken after
+  each persisted on-chain sync. A stop aborts that task once 5 s pass in which
+  no background task ends. LDK's background processor awaits ldk-node's event
+  handler, and so its lock writes, inside one task, which the stop aborts 30 s
+  after telling it to end. The VSS store retries a write for up to 180 s of
+  delay. Of the payment writes that Tender's calls reach, every one that raises
+  it is an outbound payment's (inferred from its callers).
+  `Node::remove_payment`, which arms it for an inbound payment too, has no
+  caller in Tender. Tender's `start_with_store`: the handler "runs in the
+  thread whose write failed, before that thread logs, possibly holding a
+  payment lock or the lock on the wallet's lock records, or in a `Drop` impl,
+  so it must return or exit the process without blocking and must not call into
+  the wallet". Tender's `stop`: "Once the node has fail-stopped it answers
+  [`StopError::Node`] with `NotRunning` without waiting: the node's own stop
+  runs on, detached, and nothing reports when it ends". Its code first awaits
+  the event loop's end, which finishes the event it is on, then calls
+  ldk-node's `stop`, which answers `NotRunning` once the cause is set. ldk-node
+  runs that stop on a thread of its own, which waits on LDK's background
+  processor task under `block_on` and panics if the task's join fails, as a
+  cancelled task's join does at a runtime shutdown. ldk-node's builder: "a
+  write a remote store accepted before the process exited can still commit, so
+  the server must fence the old session". Its VSS store writes with `version`
+  -1 and no global version, which asks VSS for no version check (inferred: the
+  server was not read). Checked 2026-12-23: ldk-node 45974b5
+  `src/fail_stop.rs:8-13`, `:26-92`, `:115-150`, `src/lib.rs:438-439`,
+  `:812-816`, `:911-939`, `:1069-1083`, `:2742-2756`, `:3272-3298`,
+  `:3656-3700`, `src/runtime.rs:163-173`, `:207-279`, `src/config.rs:205-209`,
+  `src/builder.rs:377-389`, `src/event.rs:3351`, `:3496`, `:3675`, `:3950`,
+  `:4196`, `src/io/vss_store.rs:584-605`, `:809-813`,
   `src/wallet/owned_locks.rs:233-327`, `:430-456`, `:653-710`,
   `src/wallet/persist.rs:79-85`; rust-lightning 9eddac4
   `lightning-background-processor/src/lib.rs:975-1011`, `:1033-1038`,
@@ -1953,49 +2006,51 @@ rejoined without a restart.
   `src/runtime/runtime.rs:457-460`, `src/runtime/task/harness.rs:240-250`,
   `:502-517`.
 - Cancelling in-flight wallet calls on fail-stop: `Wallet::status`,
-  `Wallet::new_address` and `Wallet::lock_report` delegate to
+  `Wallet::new_address`, and `Wallet::lock_report` delegate to
   `Wallet::blocking`, which clones `Arc<Node>`, not `Arc<Wallet>`, and awaits
-  `spawn_blocking`, so dropping the outer future detaches the blocking task
-  without blocking `Arc::try_unwrap(wallet)`. Dropping `Wallet::start_with_store`
-  detaches `build_and_start`; `Node::drop` returns at once when
-  `fail_stop.is_set()`, and `Wallet::drop` runs `shut_down()` on the forgotten
-  runtime. `Node::stop` returns `NotRunning` immediately once fail-stopped.
-  `tokio::sync::Notify::notified` snapshots `notify_waiters_calls` with
-  `Acquire`, `notify_waiters` increments it with `AcqRel`/`Release` under the
-  waiter lock and unparks via `SeqCst`, and `Notified` is fused, so building
-  `notified()` before checking `OnceLock::get` loses no wakeup. In release
-  builds `Runtime::block_on` auto-boxes futures only above
+  `spawn_blocking`. So dropping the outer future detaches the blocking task
+  without blocking `Arc::try_unwrap(wallet)`. Dropping
+  `Wallet::start_with_store` detaches `build_and_start`. `Node::drop` returns
+  at once when `fail_stop.is_set()`, and `Wallet::drop` runs `shut_down()` on
+  the forgotten runtime. `Node::stop` returns `NotRunning` immediately once
+  fail-stopped. `tokio::sync::Notify::notified` snapshots
+  `notify_waiters_calls` with `Acquire`. `notify_waiters` increments it with
+  `AcqRel`/`Release` under the waiter lock and unparks via `SeqCst`. `Notified`
+  is fused, so building `notified()` before checking `OnceLock::get` loses no
+  wakeup. In release builds, `Runtime::block_on` auto-boxes futures only above
   `BOX_FUTURE_THRESHOLD` = 16,384 B, eight times the firmware's 2,048 B frame
   limit, so `start_with_store` is boxed explicitly. Checked 2026-12-25: Tender
   f8eb4b5 `crates/node/src/lib.rs:754-849`, `:929-934`, `status.rs:84-98`,
-  `address.rs:35-46`, `locks.rs:106-115`; ldk-node 0624eff `src/lib.rs:1071-1076`,
-  `:3639-3658`; tokio 1.54.1 `src/sync/notify.rs:377-378`, `:466-468`,
-  `:562-572`, `:740-830`, `:1116-1156`, `:1319-1325`, `src/runtime/park.rs:252-283`,
+  `address.rs:35-46`, `locks.rs:106-115`; ldk-node 0624eff
+  `src/lib.rs:1071-1076`, `:3639-3658`; tokio 1.54.1
+  `src/sync/notify.rs:377-378`, `:466-468`, `:562-572`, `:740-830`,
+  `:1116-1156`, `:1319-1325`, `src/runtime/park.rs:252-283`,
   `src/runtime/mod.rs:635-657`.
 - ldk-node reads the record of who holds each locked coin, and then the mark
-  that it was written, as it builds. A key that is missing and a value the
-  store cannot decrypt or decode, which `VssStore` answers with `InvalidData`,
-  are answers; any other error fails the build with `BuildError::ReadFailed`,
+  that it was written, as it builds. A key that is missing is an answer, and so
+  is a value the store cannot decrypt or decode, which `VssStore` answers with
+  `InvalidData`. Any other error fails the build with `BuildError::ReadFailed`,
   "Failed to read from store.", which has no source, after a log line with the
   key and the store's error. A record that is missing beside its mark, or that
   the store or ldk-node cannot decode, is rebuilt with an owner of its own,
   `Unattributed`, for each coin the wallet has locked. Such an owner retires
   only once a transaction spending its coin is 6 blocks deep. A record that is
   missing without its mark reads as one with no owners. The start's sweep then
-  writes the record if it changed, and record and mark if the store did not
-  hold both, so once on any store the first time. The write of the mark raises
-  the fail-stop as the owners' does. `Node::input_owners_report` gives why
-  this build rebuilt the record, if it did, and the coins whose only owner is
-  `Unattributed`, in every session. Tender's `Wallet::lock_report` keeps those
-  of them still unspent, with their values, and its `uncounted` is true while
-  there is one. "A force-close can still spend one for its fees." An owner of
-  an unknown kind still fails the whole record, and `Unattributed` is unknown
-  to ldk-node 5bad9b7, which on a record that does not decode logs so, keeps
-  every lock, and refuses each change of owner without writing. No test here
-  damages a record; ldk-node's own tests do. Checked 2026-12-24: ldk-node
-  0624eff `src/builder.rs:2262-2268`, `:300`,
-  `src/wallet/input_owners.rs:91-97`, `:181-191`, `:489-500`, `:816-830`,
-  `:885-946`, `src/wallet/owned_locks.rs:246-257`, `:637-683`,
+  writes the record if it changed, and writes record and mark if the store did
+  not hold both, so on any store it does so once, the first time. The write of
+  the mark raises the fail-stop as the owners' writes do.
+  `Node::input_owners_report` gives why this build rebuilt the record, if it
+  did, and the coins whose only owner is `Unattributed`, in every session.
+  Tender's `Wallet::lock_report` keeps those of them still unspent, with their
+  values, and its `uncounted` is true while there is one. "A force-close can
+  still spend one for its fees." An owner of an unknown kind still fails the
+  whole record. `Unattributed` is unknown to ldk-node 5bad9b7, which on a
+  record that does not decode logs so, keeps every lock, and refuses each
+  change of owner without writing. No test here damages a record. ldk-node's
+  own tests do. Checked 2026-12-24: ldk-node 0624eff
+  `src/builder.rs:2262-2268`, `:300`, `src/wallet/input_owners.rs:91-97`,
+  `:181-191`, `:489-500`, `:816-830`, `:885-946`,
+  `src/wallet/owned_locks.rs:246-257`, `:637-683`,
   `src/io/vss_store.rs:575-583`, `src/lib.rs:1115-1120`; ldk-node 5bad9b7
   `src/builder.rs:2259-2262`, `src/wallet/owned_locks.rs:270-282`, `:653-668`;
   Tender f8eb4b5 `crates/node/src/locks.rs`,
@@ -2004,41 +2059,40 @@ rejoined without a restart.
   expires within `CLTV_CLAIM_BUFFER` = 36 blocks, or a sent one is
   `LATENCY_GRACE_PERIOD_BLOCKS` = 3 blocks past its expiry. For a zero-fee
   commitment, which LDK builds with a shared anchor output, it does not
-  broadcast the commitment: it yields `BumpTransactionEvent::ChannelClose`,
+  broadcast the commitment. It yields `BumpTransactionEvent::ChannelClose`,
   again about every 30 s, and `BumpTransactionEventHandler` broadcasts the
   commitment with the child that pays for it. ldk-node returns before that
   handler only for a peer in `trusted_peers_no_reserve`, which Tender leaves
   empty. The handler selects from confirmed, unspent coins, locked ones
   included, at the package's target rate, for a child of at most
-  `TRUC_CHILD_MAX_WEIGHT`, 1,000 vB. If it finds too few it broadcasts nothing
+  `TRUC_CHILD_MAX_WEIGHT`, 1,000 vB. If it finds too few, it broadcasts nothing
   for a zero-fee commitment. A forced bump takes the estimate if it is higher
-  than the last target, else adds 25%, held to 5 times the estimate but never
-  below the last target. The fee can exceed the target when the child has no
-  change. ldk-node holds each estimate to 2,000 sat/vB. The monitor compares a
-  payment's expiry with its own best block, and closes nothing once a spend of
-  the funding has confirmed. ldk-node syncs and reconnects to peers in
-  separate tasks, so either can come first (inferred). A coin the wallet sees
-  spent is no longer offered, even to replace its spender (inferred). LDK
-  releases the node's output of its own commitment after the longer of
-  `ANTI_REORG_DELAY`, 6 blocks, and the output's delay. LDK sends a
-  connected peer an `error` as it closes, and again when the peer
-  reestablishes a channel LDK no longer has, and BOLT 1 says of its receiver:
-  "MUST fail the channel referred to by `channel_id`". BOLT 5, Failing a
-  Channel, has a node that cannot close otherwise and whose state is current:
-  "MUST broadcast the *last commitment transaction*, for which it has a
-  signature", which this node does once it has the coins. BOLT 5, HTLC
-  Output Handling: Local
+  than the last target, and otherwise adds 25%, held to 5 times the estimate
+  but never below the last target. The fee can exceed the target when the child
+  has no change. ldk-node holds each estimate to 2,000 sat/vB. The monitor
+  compares a payment's expiry with its own best block, and closes nothing once
+  a spend of the funding has confirmed. ldk-node syncs and reconnects to peers
+  in separate tasks, so either can come first (inferred). A coin that the
+  wallet sees spent is no longer offered, even to replace its spender
+  (inferred). LDK releases the node's output of its own commitment after the
+  longer of `ANTI_REORG_DELAY`, 6 blocks, and the output's delay. LDK sends a
+  connected peer an `error` as it closes, and again when the peer reestablishes
+  a channel that LDK no longer has, and BOLT 1 says of its receiver: "MUST fail
+  the channel referred to by `channel_id`". BOLT 5, Failing a Channel, has a
+  node that cannot close otherwise and whose state is current: "MUST broadcast
+  the *last commitment transaction*, for which it has a signature", which this
+  node does once it has the coins. BOLT 5, HTLC Output Handling: Local
   Commitment, Local Offers: "Each HTLC output can only be spent by either the
   *local offerer*, by using the HTLC-timeout transaction after it's timed out,
   or the *remote recipient*, if it has the payment preimage."
   `handle_htlc_resolution` pays for a claim on the node's own zero-fee
   commitment from the same coins, and broadcasts nothing if it finds too few.
   An LDK peer without the channel answers `channel_reestablish` with one whose
-  commitment numbers are 0, and with an `error`; LDK closes on an `error` and
+  commitment numbers are 0, and with an `error`. LDK closes on an `error` and
   publishes its commitment unless it has seen a spend of the funding confirm.
   No force-close was tried on the board. Tender's end-to-end tests run the
-  wallet's own on regtest, once with coins at the close and once with none
-  until a deposit confirms. Checked 2026-12-23: rust-lightning
+  wallet's own force-close on regtest, once with coins at the close and once
+  with none until a deposit confirms. Checked 2026-12-23: rust-lightning
   b050555cf `lightning/src/chain/channelmonitor.rs:319-339`, `:4445-4460`,
   `:4849-4875`, `:6481-6535`, `lightning/src/chain/onchaintx.rs:655-735`,
   `:930-960`, `lightning/src/chain/package.rs:1626-1638`,
@@ -2056,28 +2110,29 @@ rejoined without a restart.
   1efadb0 `crates/node/src/lib.rs:257-263`,
   `crates/cli/tests/e2e.rs:1235-1302`; bkb, BOLT 1 and BOLT 5.
 - ldk-node c7cb3aa, the last rev emlit pinned without the record of who holds
-  each locked coin, has no code that names it. Its start keeps the locks of
-  the inputs of each splice candidate LDK lists and of its outbound channels'
+  each locked coin, has no code that names it. Its start keeps the locks of the
+  inputs of each splice candidate LDK lists and of its outbound channels'
   recorded fundings, and unlocks the others, unless an unconfirmed outbound
   funding has no record. A sync unlocks a coin with a confirmed spend at one
-  confirmation, and a `DiscardFunding` event the coins it names. From 45974b5
-  the start's sweep drops from each reservation the inputs LDK no longer
-  lists, adds a round for each candidate with a transaction, retires owners,
-  then locks what the owners left list and unlocks what no owner, candidate or
-  recorded funding holds. A signed round retires once it or another spend of
-  one of its inputs is 6 blocks deep, or once LDK's channel or monitor shows
-  it cannot confirm: "A missing monitor keeps the round." A record that was
-  never written reads as no owners. LDK archives a closed channel's monitor 4,032
-  blocks after its balances are resolved. emlit's version is 0.0.1 both at
-  89a64c2, which pins c7cb3aa, and at e4e99ad, which pins 45974b5. Tender's
-  wallet "opens none" (Tender spec 03, Failure Modes). What a node does that
-  goes from one to the other and back is inferred from this code, not run.
-  Checked 2026-12-23: ldk-node c7cb3aa `src/lib.rs:438-464`,
-  `src/wallet/mod.rs:850-855`, `:953-976`, `:994-1014`, `:2687-2694`,
-  `src/event.rs:3595-3626`, and `git grep input_owners` there, empty; ldk-node
-  5bad9b7 `src/wallet/input_owners.rs:9-37`, `:232-247`, `:373-424`,
-  `:441-533`, `:627-655`, `:777-780`, `src/wallet/owned_locks.rs:654-709`;
-  rust-lightning b050555cf `lightning/src/chain/channelmonitor.rs:355`,
+  confirmation, and a `DiscardFunding` event unlocks the coins it names. From
+  45974b5, the start's sweep drops from each reservation the inputs LDK no
+  longer lists, adds a round for each candidate with a transaction, retires
+  owners, then locks what the owners left list and unlocks what no owner,
+  candidate, or recorded funding holds. A signed round retires once it, or
+  another spend of one of its inputs, is 6 blocks deep, or once LDK's channel
+  or monitor shows it cannot confirm: "A missing monitor keeps the round." A
+  record that was never written reads as no owners. LDK archives a closed
+  channel's monitor 4,032 blocks after its balances are resolved. emlit's
+  version is 0.0.1 both at 89a64c2, which pins c7cb3aa, and at e4e99ad, which
+  pins 45974b5. Tender's wallet "opens none" (Tender spec 03, Failure Modes).
+  What a node does that goes from one to the other and back is inferred from
+  this code, not run. Checked 2026-12-23: ldk-node c7cb3aa
+  `src/lib.rs:438-464`, `src/wallet/mod.rs:850-855`, `:953-976`, `:994-1014`,
+  `:2687-2694`, `src/event.rs:3595-3626`, and `git grep input_owners` there,
+  empty; ldk-node 5bad9b7 `src/wallet/input_owners.rs:9-37`, `:232-247`,
+  `:373-424`, `:441-533`, `:627-655`, `:777-780`,
+  `src/wallet/owned_locks.rs:654-709`; rust-lightning b050555cf
+  `lightning/src/chain/channelmonitor.rs:355`,
   `lightning-background-processor/src/lib.rs:1191`; Tender 2ffcbb1
   `specs/03-balance.md:584`.
 - From Tender 45444c5 to 2ffcbb1, of the public API the firmware uses, only
@@ -2118,27 +2173,27 @@ rejoined without a restart.
   `crates/node/src/splice_in.rs:127-129`, `:423-446`, `:575-642`,
   `crates/node/src/receive.rs:300-331`, `:368-409`,
   `specs/03-balance.md:682`.
-- From Tender 1efadb0 to f8eb4b5, ldk-node moves from 5bad9b7 to 0624eff,
-  whose `Cargo.toml` is the same, so rust-lightning stays at b050555cf and the
-  root's `[patch.crates-io]` entries stand. Of the public API the firmware
-  uses, `Settings` gains `stuck_send_after`, which only changes what a balance
-  shows, `PendingPart` gains `Outgoing` and a type for its payment hash,
+- From Tender 1efadb0 to f8eb4b5, ldk-node moves from 5bad9b7 to 0624eff, whose
+  `Cargo.toml` is the same, so rust-lightning stays at b050555cf and the root's
+  `[patch.crates-io]` entries stand. Of the public API the firmware uses,
+  `Settings` gains `stuck_send_after`, which only changes what a balance shows.
+  `PendingPart` gains `Outgoing` and a type for its payment hash,
   `Wallet::lock_report` is new, and `follow_invoice` ends on the wallet's
   `InvoiceExpired` event (spec 01, Evidence). Tender's own records are the
   same. In ldk-node's store, the mark `input_owners/input_owners_written` and
   the owner kind `Unattributed` are new (above), and a splice-out's watch
-  record gains an odd field, which a wallet that makes none does not write.
-  `VssStore` now sends lazy removals, which LDK asks for 101 at a time as
-  every 100th update writes a full monitor, one at a time through a client,
-  and so a connection, of their own; before, all went out at once on the
-  connection the writes use. One is tried three times, about 0.5 and 1.5 s
+  record gains an odd field, which a wallet that makes no splice-out does not
+  write. LDK asks for lazy removals 101 at a time, as every 100th update writes
+  a full monitor. `VssStore` now sends them one at a time through a client, and
+  so a connection, of their own. Before, all went out at once on the connection
+  that the writes use. A removal is tried three times, about 0.5 and 1.5 s
   apart, and then given up with an error in the log. Its key then stays in the
-  store, as do those still waiting when the node stops, and LDK passes over
-  such an update when it loads the monitor, as the monitor already contains
-  it. For the first `PaymentClaimable` of a payment ldk-node looks its two
-  possible IDs up together, and an insert under LDK's ID no longer reads the
-  store first. Checked 2026-12-24: `git diff 1efadb0 f8eb4b5` in Tender; `git
-  diff 5bad9b7 0624eff` in ldk-node, and there at 0624eff
+  store, as do the keys of removals still waiting when the node stops. LDK
+  passes over such an update when it loads the monitor, because the monitor
+  already contains it. For the first `PaymentClaimable` of a payment, ldk-node
+  looks its two possible IDs up together, and an insert under LDK's ID no
+  longer reads the store first. Checked 2026-12-24: `git diff 1efadb0 f8eb4b5`
+  in Tender; `git diff 5bad9b7 0624eff` in ldk-node, and there at 0624eff
   `src/io/vss_store.rs:266-309`, `:831-838`, `src/event.rs:1137-1157`,
   `:1490-1531`, `src/splice_watch.rs:178`, and the messages of 0624eff and
   bf49087; rust-lightning b050555cf `lightning/src/util/persist.rs:1479-1493`,
@@ -2449,60 +2504,62 @@ rejoined without a restart.
   `alloc` +248 B and `tender_node` +144 B, `std` -130 B. Checked 2026-12-22:
   `just size`, alone and against the ELF of e42a8b7.
 - secp256k1-sys's `lowmemory` feature takes ECMULT_WINDOW_SIZE from 15 to 4 and
-  ECMULT_GEN_PREC_BITS from 4 to 2, and the image links one secp256k1, 0.29.100,
-  which forwards it. Its tables `pre_g`, `pre_g_128` and `ecmult_gen_prec_table`
-  go from 524,288, 524,288 and 65,536 B to 256, 256 and 32,768 B, and the ELF's
-  loaded sections fall by 1,083,486 B, from 12,756,170 to 11,672,684 B,
-  1,080,832 B of it those tables and 2,654 B of Rust code across crates, as LTO
-  inlined differently; secp256k1-sys's code is unchanged. On the board, at 360
-  MHz with the 128 KiB L2 cache, in µs per call, default then `lowmemory`, warm
-  (256 calls back to back) and cold (each call alone after reading 512 KiB of
-  PSRAM, so tables and code come from flash again): ECDSA sign 3,299 to 5,379
-  warm, 14,343 to 12,561 cold; ECDSA verify 4,839 to 6,029 and 7,337 to 8,408;
-  Schnorr sign 2,924 to 5,022 and 13,936 to 12,134; Schnorr verify 4,728 to
-  6,135 and 9,080 to 10,331; public key from secret key 2,843 to 4,943 and
-  11,296 to 9,590; BIP 32 normal child of an xpriv 6,515 to 10,232 and 22,469 to
-  22,200, of an xpub 3,756 to 4,929 and 13,402 to 14,363; ECDH 5,443 both ways
-  and 9,496 to 9,468. Cold, signing is faster, as it reads the whole generator
-  table and the table halves. Each figure is the median of 4 boots, whose spread
-  is under 0.3%; the calls ran on a thread with its stack in PSRAM before the
-  node started, on BOLT 8's test vector keys and BIP 32's test vector 1, timed
-  by std's `Instant`, each primitive after one untimed call, its inputs and
-  outputs behind `black_box`. espflash's sizes of the two images with the
-  harness were 12,773,792 and 11,690,400 B. ldk-node's "Starting up" to "Startup
-  complete" took 440 to 460 ms default and 400 to 470 ms with `lowmemory`, and
-  the first Lightning wallet sync 31 to 51 and 33 to 63 ms, 4 boots each, with
-  no peer connected. Inferred, not traced: for one HTLC sent and fulfilled, the
-  node signs 3 commitment and HTLC signatures, about 6 signing operations as LDK
-  grinds for low r (secp256k1 0.29.100 `src/ecdsa/mod.rs:352`, "In average, this
-  function will perform two signing operations"), verifies 3 (BOLT 2,
-  "Committing Updates So Far: `commitment_signed`", receiving node) and derives
-  at least 16 public keys from secret keys (`revoke_and_ack`'s points and LDK
-  4298881 `ln/channel_keys.rs:181`), which costs a payment about 50 ms more warm
-  and saves about 35 ms cold, more of either if LDK derives more keys. Checked
-  2026-12-07: `just size`, `riscv32-esp-elf-nm`, `cargo tree -e features -i
-  secp256k1-sys`; secp256k1-sys 0.10.1 `build.rs:34`; `just run` and `just
-  monitor` of a harness, not committed, built as above.
+  ECMULT_GEN_PREC_BITS from 4 to 2, and the image links one secp256k1,
+  0.29.100, which forwards it. Its tables `pre_g`, `pre_g_128`, and
+  `ecmult_gen_prec_table` go from 524,288, 524,288, and 65,536 B to 256, 256,
+  and 32,768 B. The ELF's loaded sections fall by 1,083,486 B, from 12,756,170
+  to 11,672,684 B: 1,080,832 B of it is those tables and 2,654 B is Rust code
+  across crates, as LTO inlined differently. secp256k1-sys's code is unchanged.
+  The board ran at 360 MHz with the 128 KiB L2 cache. Times are in µs per call,
+  default then `lowmemory`, warm (256 calls back to back) and cold (each call
+  alone after reading 512 KiB of PSRAM, so tables and code come from flash
+  again). ECDSA sign: 3,299 to 5,379 warm, 14,343 to 12,561 cold. ECDSA verify:
+  4,839 to 6,029 and 7,337 to 8,408. Schnorr sign: 2,924 to 5,022 and 13,936 to
+  12,134. Schnorr verify: 4,728 to 6,135 and 9,080 to 10,331. Public key from
+  secret key: 2,843 to 4,943 and 11,296 to 9,590. BIP 32 normal child of an
+  xpriv: 6,515 to 10,232 and 22,469 to 22,200. Of an xpub: 3,756 to 4,929 and
+  13,402 to 14,363. ECDH: 5,443 both ways and 9,496 to 9,468. Cold, signing is
+  faster, because it reads the whole generator table and the table halves. Each
+  figure is the median of 4 boots, whose spread is under 0.3%. The calls ran on
+  a thread with its stack in PSRAM before the node started, on BOLT 8's test
+  vector keys and BIP 32's test vector 1, timed by std's `Instant`, each
+  primitive after one untimed call, with its inputs and outputs behind
+  `black_box`. espflash's sizes of the two images with the harness were
+  12,773,792 and 11,690,400 B. ldk-node's "Starting up" to "Startup complete"
+  took 440 to 460 ms default and 400 to 470 ms with `lowmemory`, and the first
+  Lightning wallet sync 31 to 51 and 33 to 63 ms, 4 boots each, with no peer
+  connected. The following is inferred, not traced. For one HTLC sent and
+  fulfilled, the node signs 3 commitment and HTLC signatures, about 6 signing
+  operations as LDK grinds for low r (secp256k1 0.29.100
+  `src/ecdsa/mod.rs:352`, "In average, this function will perform two signing
+  operations"). It verifies 3 (BOLT 2, "Committing Updates So Far:
+  `commitment_signed`", receiving node) and derives at least 16 public keys
+  from secret keys (`revoke_and_ack`'s points and LDK 4298881
+  `ln/channel_keys.rs:181`). That costs a payment about 50 ms more warm and
+  saves about 35 ms cold, and more of either if LDK derives more keys. Checked
+  2026-12-07: `just size`, `riscv32-esp-elf-nm`,
+  `cargo tree -e features -i secp256k1-sys`; secp256k1-sys 0.10.1
+  `build.rs:34`; `just run` and `just monitor` of a harness, not committed,
+  built as above.
 
 - `uxTaskGetStackHighWaterMark` gives a task's least free stack since it
-  started, in bytes. It takes no lock and reads the stack from its low end
-  to the first byte that is not the fill value: 5 instructions a byte in
-  this build, so at the P4's 360 MHz at least 5.4 ms for 384 KiB, and more
-  with PSRAM's cache misses. Reading every task at once instead, with
+  started, in bytes. It takes no lock and reads the stack from its low end to
+  the first byte that is not the fill value: 5 instructions a byte in this
+  build, so at the P4's 360 MHz at least 5.4 ms for 384 KiB, and more with
+  PSRAM's cache misses. Reading every task at once instead, with
   `uxTaskGetSystemState`, holds the kernel lock over every such walk, with
   interrupts masked. tokio runs its workers on threads of its blocking pool,
-  `block_in_place` hands a worker's core to another of them, an idle one
-  exits after 10 s, and `on_thread_stop` runs on the thread that is exiting.
-  ldk-node builds VSS's runtime with no thread hooks. The measure's time on the board is not measured. Checked
-  2026-12-23: ESP-IDF v5.5.6
-  `components/freertos/FreeRTOS-Kernel/tasks.c`
-  (`uxTaskGetStackHighWaterMark`, `prvTaskCheckFreeStackSpace`,
-  `uxTaskGetSystemState`), `components/esp_system/include/esp_task.h`
-  (`ESP_TASK_MAIN_STACK`); `objdump -d` of the node image; tokio 1.54.1
-  `src/runtime/blocking/pool.rs` (`Inner::run`, `KEEP_ALIVE`),
-  `src/runtime/scheduler/multi_thread/worker.rs` (`Launch::launch`,
-  `block_in_place`); ldk-node 5bad9b7
-  `src/runtime.rs` (`StoreRuntime::new`).
+  `block_in_place` hands a worker's core to another of them, an idle one exits
+  after 10 s, and `on_thread_stop` runs on the thread that is exiting. ldk-node
+  builds VSS's runtime with no thread hooks. The measure's time on the board is
+  not measured. Checked 2026-12-23: ESP-IDF v5.5.6
+  `components/freertos/FreeRTOS-Kernel/tasks.c` (`uxTaskGetStackHighWaterMark`,
+  `prvTaskCheckFreeStackSpace`, `uxTaskGetSystemState`),
+  `components/esp_system/include/esp_task.h` (`ESP_TASK_MAIN_STACK`);
+  `objdump -d` of the node image; tokio 1.54.1 `src/runtime/blocking/pool.rs`
+  (`Inner::run`, `KEEP_ALIVE`), `src/runtime/scheduler/multi_thread/worker.rs`
+  (`Launch::launch`, `block_in_place`); ldk-node 5bad9b7 `src/runtime.rs`
+  (`StoreRuntime::new`).
 
 - In the node image the largest frames of emlit's are the UI thread's
   3,424 B, `node::run`'s 3,248 B and `bring_up`'s 2,912 B; Tender's
@@ -2536,23 +2593,23 @@ rejoined without a restart.
     showed no QR code, the console logged `receive for ticket 0: ... was made
     but not recorded`, and after a reboot Tender's startup repair removed the
     orphaned `tender/open_invoices/<hash>` entry (`lazy=false`).
-  - Halt during an invoice record (block writes to `tender/invoices/*`
-    forever; harness returned `StopReason::Halted` from `serve_loop` 5 s
-    after `Receiving` started): a screen shot showed no QR code, a single `halted:` line appeared in the
-    same millisecond as the trigger (`t = 20,156 ms`), the receive was
-    abandoned after `HALT_DRAIN` (`t = 80,206 ms`, +60.05 s), `Shutdown
-    complete.` followed 0.24 s later (`t = 80,446 ms`) with no panic and no
-    remaining-references warning (in code, `node::run` forgets the runtime
-    when `Drained::Abandoned`), and after a reboot startup repair removed
-    `tender/open_invoices/<hash>`.
+  - Halt during an invoice record (block writes to `tender/invoices/*` forever;
+    harness returned `StopReason::Halted` from `serve_loop` 5 s after
+    `Receiving` started): a screen shot showed no QR code, a single `halted:`
+    line appeared in the same millisecond as the trigger (`t = 20,156 ms`), the
+    receive was abandoned after `HALT_DRAIN` (`t = 80,206 ms`, +60.05 s),
+    `Shutdown complete.` followed 0.24 s later (`t = 80,446 ms`) with no panic
+    and no remaining-references warning (in code, `node::run` forgets the
+    runtime when `Drained::Abandoned`), and after a reboot startup repair
+    removed `tender/open_invoices/<hash>`.
   - Halt with a live invoice follower (no store fault; 2,000 sat JIT invoice
     recorded and QR shown; harness returned `StopReason::Halted` from
-    `serve_loop` 10 s after the follower started): a single `halted:` line appeared in the same
-    millisecond as the trigger (`t = 33,336 ms`), `Shutdown complete.`
-    followed 0.25 s later (`t = 33,586 ms`) with no remaining-references
-    warning (in code, `stop_wallet` aborts and joins the follower, reader and
-    waker before unwrapping the wallet), and a screen shot afterward showed
-    no QR code.
+    `serve_loop` 10 s after the follower started): a single `halted:` line
+    appeared in the same millisecond as the trigger (`t = 33,336 ms`),
+    `Shutdown complete.` followed 0.25 s later (`t = 33,586 ms`) with no
+    remaining-references warning (in code, `stop_wallet` aborts and joins the
+    follower, reader and waker before unwrapping the wallet), and a screen shot
+    afterward showed no QR code.
   - Event loop ending (fail removal of `tender/open_invoices/<hash>` for
     hashes written in the current boot; 2,000 sat JIT invoice paid while
     followed): payment arrival hit the injected removal failure
@@ -2584,28 +2641,28 @@ rejoined without a restart.
 
 - On the board's 16 MiB SPI NOR flash, `esp_flash_read_id` returned JEDEC ID
   `0x204018`, which ESP-IDF v5.5.6 lists as an XMC flash
-  (`components/spi_flash/spi_flash_hpm_enable.c:152`). A throwaway probe run
-  on `main` (internal DRAM stack) right after `EspDefaultNvsPartition::take_with`
-  wrote 1,000 distinct 82 B blobs (5 NVS entries per write, 25 writes per
-  4 KiB page) to key `"cell"` in the `"bench"` namespace, verified the last
-  read, and erased `"cell"` (`nvs_get_stats` unchanged before and after at
-  13 used, 743 free, 617 available of 756 entries across 2 namespaces),
-  alongside a priority-0 peer-core `esp_timer_get_time()` stall probe:
+  (`components/spi_flash/spi_flash_hpm_enable.c:152`). A throwaway probe run on
+  `main` (internal DRAM stack) right after `EspDefaultNvsPartition::take_with`
+  wrote 1,000 distinct 82 B blobs (5 NVS entries per write, 25 writes per 4 KiB
+  page) to key `"cell"` in the `"bench"` namespace, verified the last read, and
+  erased `"cell"` (`nvs_get_stats` unchanged before and after at 13 used, 743
+  free, 617 available of 756 entries across 2 namespaces), alongside a
+  priority-0 peer-core `esp_timer_get_time()` stall probe:
   - `CONFIG_SPIRAM_XIP_FROM_PSRAM=y`: total 2,799.7 ms; 920 writes under
     10 ms (0.99 ms min, 1.36 ms median, 1.52 ms max); 80 writes of at least
     10 ms (11.14 ms min, 11.40 ms median, 26.58 ms p95, 26.99 ms max,
     alternating spacings of 14 and 11 writes summing to 25); peer-core probe
     `max_gap_us` 10,007 µs (`gaps_10ms` 71; inferred to reflect FreeRTOS's
     10 ms tick).
-  - `CONFIG_SPIRAM_XIP_FROM_PSRAM=n`: total 3,593.1 ms; 881 writes under
-    10 ms (1.43 ms min, 1.85 ms median, 2.04 ms max); 79 writes between 10
-    and 20 ms (11.49 ms min, 11.78 ms median, 11.98 ms max; cause
-    unmeasured); 40 writes of at least 20 ms (the first four logged 25 writes
-    apart at indices 18, 43, 68 and 93; 24.79 ms min, 24.81 ms median,
-    28.57 ms max; inferred to be 4 KiB page erases); peer-core probe `max_gap_us` 22,651 µs (`gaps_10ms` 38). Because
-    `max_gap_us` rises from 10.01 ms to 22.65 ms (near the 24.8 ms erase),
-    `XIP_FROM_PSRAM=n` is inferred to stall the other core during a 4 KiB
-    sector erase while `XIP_FROM_PSRAM=y` does not.
+  - `CONFIG_SPIRAM_XIP_FROM_PSRAM=n`: total 3,593.1 ms; 881 writes under 10 ms
+    (1.43 ms min, 1.85 ms median, 2.04 ms max); 79 writes between 10 and 20 ms
+    (11.49 ms min, 11.78 ms median, 11.98 ms max; cause unmeasured); 40 writes
+    of at least 20 ms (the first four logged 25 writes apart at indices 18, 43,
+    68 and 93; 24.79 ms min, 24.81 ms median, 28.57 ms max; inferred to be 4
+    KiB page erases); peer-core probe `max_gap_us` 22,651 µs (`gaps_10ms` 38).
+    Because `max_gap_us` rises from 10.01 ms to 22.65 ms (near the 24.8 ms
+    erase), `XIP_FROM_PSRAM=n` is inferred to stall the other core during a 4
+    KiB sector erase while `XIP_FROM_PSRAM=y` does not.
   Checked 2026-12-25: throwaway probe flashed with `just flash`, not
   committed.
 - Linking the camera components (`espressif/esp_sccb_intf`,
@@ -2621,20 +2678,20 @@ rejoined without a restart.
 ## Open Questions
 
 - **Graph growth:** the node's mutinynet graph is sized for 1,000 nodes and
-  5,000 channels; on mainnet a graph sized for 5,000 nodes and 25,000 channels,
-  as the routing measurements used, sits 1,095 channels above today's network.
-  Past that its key vectors grow, and past about 7,200 nodes or 28,700 channels
-  its tables grow by copying, holding old and new at once. The next channel
-  table takes 14.2 MB in one block, 65,536 buckets of 217 B. With the code in
-  PSRAM, 16.2 MB is the least seen free on mutinynet's small graph, and
-  mainnet's takes 8.5 MB of it, so there is no room: growing would abort the
-  node. A graph read back from the store is sized for 115% of its channels, so
-  from about 24,900 of them, 4% above today's, a restart asks for that table at
-  once and leaves about 1 MB. With the code in flash, 9 MB more is free and
+  5,000 channels. On mainnet, a graph sized for 5,000 nodes and 25,000
+  channels, as the routing measurements used, sits 1,095 channels above today's
+  network. Past that, its key vectors grow. Past about 7,200 nodes or 28,700
+  channels, its tables grow by copying, and hold old and new at once. The next
+  channel table takes 14.2 MB in one block, 65,536 buckets of 217 B. With the
+  code in PSRAM, 16.2 MB is the least seen free on mutinynet's small graph, and
+  mainnet's graph takes 8.5 MB of it, so there is no room: growing would abort
+  the node. A graph read back from the store is sized for 115% of its channels.
+  So from about 24,900 of them, 4% above today's, a restart asks for that table
+  at once and leaves about 1 MB. With the code in flash, 9 MB more is free and
   both fit, up to about 49,900 channels, where a restart asks for a table twice
   as large. These are computed from the tables' layout, not measured. The
-  bounds RGS has are loose. ldk-node accepts a 15 MiB snapshot, about ten times
-  today's network from an honest server, and a hostile one can encode an
+  bounds that RGS has are loose. ldk-node accepts a 15 MiB snapshot, about ten
+  times today's network from an honest server. A hostile server can encode an
   announcement in a few bytes, so RGS's 630,000 channels, about 26 times
   today's, bind first (inferred from the format). That either would exhaust
   PSRAM is inferred. Settled by a bound on the graph, chosen with a measured
@@ -2652,29 +2709,29 @@ rejoined without a restart.
   lwIP's buffers in PSRAM (`CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`). Settled if
   the node fetches snapshots often enough for it to matter.
 - **Chain source on mainnet:** a public Esplora endpoint over TLS, in place of
-  the developer's server on plain HTTP; whether to trust that one server, which
-  can hide a revoked commitment or let an HTLC deadline pass (Boundaries), or
-  check what it says against others; and what Esplora's polling costs the
-  device in bandwidth, not measured. Settled once the services are public.
+  the developer's server on plain HTTP. The questions are whether to trust that
+  one server, which can hide a revoked commitment or let an HTLC deadline pass
+  (Boundaries), or to check what it says against others, and what Esplora's
+  polling costs the device in bandwidth, not measured. Settled once the
+  services are public.
 - **VSS on mainnet:** TLS in place of plain HTTP, so that the network between
   the node and the server is no longer trusted as the server is (Boundaries).
   Settled once the services are public.
-- **Wallet state on mainnet:** the on-chain wallet keeps every transaction its
-  scripts' histories list, in full and with its prevouts, so enough large
+- **Wallet state on mainnet:** the on-chain wallet keeps every transaction that
+  its scripts' histories list, in full and with its prevouts, so enough large
   payments to the node's addresses fill PSRAM (Boundaries). Refusing large
   transactions would refuse payments. Settled by a wallet that keeps of a
-  transaction only what it needs: its txid, its fee and its own outputs.
+  transaction only what it needs: its txid, its fee, and its own outputs.
 - **Time:** where the node gets wall-clock time for invoice expiry (SNTP or
   block headers).
 - **Backups and recovery:** whether a watchtower watches the node's channels
-  while the board is offline, as the VSS server holds the only copy of its
+  while the board is offline, because the VSS server holds the only copy of its
   state (Boundaries).
 - **Provisioning:** how the VSS URL, the Esplora URL, the RGS URL, and the LSP
-  node id and address reach the device; the seed is set up and the Wi-Fi
-  credentials entered on its
-  screen (specs 02 and 03). In NVS the seed sits in plain text while flash
-  encryption is off, as the Wi-Fi password does, and anyone who reads the
-  flash holds the node's keys and its VSS store.
+  node id and address reach the device. The seed is set up and the Wi-Fi
+  credentials are entered on its screen (specs 02 and 03). In NVS, the seed
+  sits in plain text while flash encryption is off, as the Wi-Fi password does,
+  and anyone who reads the flash holds the node's keys and its VSS store.
 - **Partition table and updates:** spec 04.
 - **Remote control:** spec 05.
 - **Camera and QR scanning:** spec 06.
