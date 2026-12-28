@@ -92,12 +92,26 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
   `//! Specs NN, NN and NN` followed by a comma or a colon, which
   `just guard` checks; whether a rule holds is answered by a test named
   after it.
-- **Spec Evidence is dated.** Record peripheral limits, esp-hal API stability,
-  and crate `no_std` support in the owning spec's Evidence with the date
-  checked and source (datasheet, TRM, or crate source).
+- **Spec structure and evidence placement.** Specs follow `specs/template.md`
+  with UK spelling and sentence-case headings: `Motivation` (including
+  `Rejected:`), `Behaviour` (observable rules, transitions, and invariants,
+  without field-by-field copies of typed code), `Failure modes`, `Boundaries &
+  constraints`, `External evidence`, and optional `Open questions` (omitted
+  when empty). Split evidence by owner:
+  - *Spec `External evidence`:* external and third-party pinned facts code
+    cannot show (hardware schematics and datasheets, pinned upstream or fork
+    internals, protocol quotes, crate licence audits), grouped under
+    `### <dependency>` headings with date checked and primary source, and
+    overwritten in place when pins bump (no date-grouped diaries).
+  - *1-line code comments:* line-specific hazards right beside the constant or
+    call.
+  - *Commit messages:* dated verification runs, live hardware measurements,
+    stack-frame or security numbers, and Chesterton's Fence rationale.
+  - *Delete:* prose summaries of our own tests, scripts, and internal modules;
+    move genuine untested gaps to `Open questions` or `Failure modes`.
 - **Verify protocol facts with the `bkb` MCP tool.** BIPs, BOLTs and bLIPs in
   full text. Look up any Lightning or Bitcoin claim there before relying on it,
-  and quote the spec text with its section in Evidence.
+  and quote the spec text with its section in `External evidence`.
 - **Money is integers.** Millisatoshis or satoshis, the unit in the type. No
   floats anywhere in the money path.
 - **Rust error conventions.** Keep rich causes as `#[source]`, use
