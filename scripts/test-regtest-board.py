@@ -7,6 +7,7 @@ import io
 import pathlib
 import tempfile
 import unittest
+from decimal import Decimal
 from unittest import mock
 
 SCRIPT = pathlib.Path(__file__).with_name("regtest-board.py")
@@ -591,7 +592,7 @@ class FakeSendBoard:
             if self.amount is not None:
                 self.estimated()
         else:
-            variant = "UnsupportedOnChain" if text.startswith("bitcoin:") else "Malformed"
+            variant = "ZeroAmount" if text.endswith("?amount=0") else "Malformed"
             self.lines.append(f"send parse refused: {variant}")
 
     def tap(self, point):
@@ -689,7 +690,7 @@ class TestRunSend(unittest.TestCase):
             scans,
             [
                 f"scan {MOD.GARBAGE_QR}",
-                "scan bitcoin:bcrt1qexample",
+                "scan bitcoin:bcrt1qexample?amount=0",
                 "scan lnbcrt0x",
                 "scan lnbcrt0x",
                 "scan lnbcrt1x",
@@ -802,6 +803,257 @@ class TestRunSend(unittest.TestCase):
             MOD._paid(
                 MOD.BoardSession(board), clients, 0, 51_000_000, inv, 500_000, MOD.Succeeded(500_000, 0)
             )
+
+
+TXID = "cd" * 32
+
+
+class FakeOnchainBoard:
+    """Logs what a board does for each step of `run_onchain_send`."""
+
+    def __init__(
+        self,
+        spendable_msat=200_000_000,
+        fee_sats=300,
+        spent_msat=None,
+        outcome=None,
+        cancel_pays=False,
+    ):
+        self.spendable_msat = spendable_msat
+        self.fee_sats = fee_sats
+        # The reserve released by the smaller channel.
+        self.spent_msat = (50_000 + fee_sats) * 1000 - 500_000 if spent_msat is None else spent_msat
+        self.outcome = outcome
+        self.cancel_pays = cancel_pays
+        self.lines = []
+        self.steps = []
+        self.sent = 0
+        self.screen = "status"
+
+    def status(self):
+        self.lines.append(
+            f"node {'03' + 'ab' * 32}: running true, lsp_connected true, graph, "
+            f"spendable {self.spendable_msat} msat pending 0 msat held 0 sat uncounted false, "
+            "balance synced at Some(1)"
+        )
+
+    def done(self, line):
+        self.steps.append(line)
+        at = self.sent = len(self.lines)
+        if line == "reset":
+            self.lines.append("rst:0x1 (POWERON)")
+            self.status()
+        elif line.startswith("scan ") and self.screen == "camera":
+            asked = "50000" if "?amount=" in line else "none"
+            self.screen = "amount" if asked == "none" else "confirm"
+            self.lines.append(f"onchain parse ok: asked={asked} sat")
+        return MOD.Report(True, at, "")
+
+    def tap(self, point):
+        self.steps.append(f"tap {point[0]} {point[1]}")
+        at = self.sent = len(self.lines)
+        if self.screen == "status" and point == MOD.SEND:
+            self.screen = "camera"
+        elif self.screen == "amount" and point == MOD.ONCHAIN_NEXT:
+            self.screen = "cancel"
+        elif self.screen == "cancel" and point == MOD.LEFT:
+            self.screen = "status"
+            if self.cancel_pays:
+                self.lines.append("onchain send attempt: amount=1000 sat rate=default dup=refuse")
+        elif self.screen == "confirm" and point == MOD.RIGHT:
+            self.pay()
+        elif self.screen == "sent" and point == MOD.BACK:
+            self.screen = "status"
+        return at
+
+    def pay(self):
+        self.screen = "sent"
+        self.lines.append("onchain send attempt: amount=50000 sat rate=default dup=refuse")
+        self.lines.append("onchain send negotiating")
+        self.lines.append(
+            self.outcome
+            or f"onchain send confirming: amount=50000 sat fee={self.fee_sats} sat txid={TXID}"
+        )
+        self.spendable_msat -= self.spent_msat
+        self.status()
+
+    def shot(self, name):
+        self.steps.append(f"shot {name}")
+        return MOD.Codes((), "")
+
+    def find(self, _seconds, since, needle):
+        for index in range(self.sent if since == "-" else since, len(self.lines)):
+            if needle in self.lines[index]:
+                return self.lines[index], index + 1
+        return None
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise MOD.CaseFailed(f"no line holding {needle!r}")
+        return found[0]
+
+
+class FakeOnchainClients:
+    def __init__(self, received=50_000):
+        self.received = received
+        self.addresses = 0
+        self.mined = []
+
+    def new_address(self):
+        self.addresses += 1
+        return f"bcrt1qexample{self.addresses}"
+
+    def get_raw_mempool(self):
+        return [TXID]
+
+    def mine(self, blocks):
+        self.mined.append(blocks)
+        return ["bb" * 32] * blocks
+
+    def lsp_list_channels(self):
+        funding = TXID if self.mined else "00" * 32
+        return [sample_channel(counterparty_node_id="03" + "ab" * 32, funding_txid=funding)]
+
+    def received_sats(self, _txid, _block_hash, _address):
+        return self.received
+
+
+class TestRunOnchainSend(unittest.TestCase):
+    def run_onchain(self, board, clients=None):
+        clients = clients or FakeOnchainClients()
+        sleeps = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            MOD.run_onchain_send(MOD.BoardSession(board), clients, sleep=sleeps.append)
+        return clients, sleeps, out.getvalue()
+
+    def test_a_cancel_and_a_paid_send_pass(self):
+        board = FakeOnchainBoard()
+        clients, sleeps, out = self.run_onchain(board)
+        self.assertEqual(
+            board.steps,
+            [
+                "reset",
+                "tap 160 20",
+                "tap 237 444",
+                "scan bcrt1qexample1",
+                "shot onchain-amount",
+                "tap 59 216",
+                "tap 160 384",
+                "tap 160 384",
+                "tap 160 384",
+                "tap 263 444",
+                "shot onchain-confirm-cancel",
+                "tap 83 444",
+                "tap 237 444",
+                "scan bitcoin:bcrt1qexample2?amount=0.0005",
+                "shot onchain-confirm",
+                "tap 237 444",
+                "shot onchain-sent",
+                "tap 160 444",
+            ],
+        )
+        self.assertEqual(clients.mined, [1])
+        self.assertEqual(sleeps, [MOD.SETTLE_S, MOD.GUARD_S, MOD.GUARD_S, MOD.SETTLE_S])
+        self.assertEqual(
+            out,
+            f"PASS onchain-send: amount=50000 sat fee=300 sat txid={TXID} "
+            "spendable=150200000 msat\n",
+        )
+
+    def test_an_unfunded_board_is_refused_before_any_tap(self):
+        board = FakeOnchainBoard(spendable_msat=64_999_999)
+        with self.assertRaisesRegex(MOD.CaseFailed, "fund the board first"):
+            self.run_onchain(board)
+        self.assertEqual(board.steps, ["reset"])
+
+    def test_each_broken_end_fails(self):
+        for board, clients, pattern in (
+            (FakeOnchainBoard(cancel_pays=True), None, "`Cancel` started a send"),
+            (
+                FakeOnchainBoard(outcome="onchain send refused: Busy retryable=true"),
+                None,
+                "Refused\\(variant='Busy'",
+            ),
+            (
+                FakeOnchainBoard(outcome="onchain send failed: reason=PeerDisconnected"),
+                None,
+                "Failed\\(reason='PeerDisconnected'",
+            ),
+            (FakeOnchainBoard(fee_sats=10_001), None, "fee of at most 10000 sat"),
+            (FakeOnchainBoard(), FakeOnchainClients(received=49_999), "received 49999 sat"),
+        ):
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(MOD.CaseFailed, pattern):
+                    self.run_onchain(board, clients)
+
+    def test_a_balance_that_did_not_fall_fails(self):
+        with self.assertRaisesRegex(MOD.CaseFailed, "spendable down by 50000 sat"):
+            self.run_onchain(FakeOnchainBoard(spent_msat=0))
+
+    def test_splice_out_balance_bounds(self):
+        for spent in (49_000_000, 50_301_000):
+            self.assertEqual(
+                MOD.check_splice_out_balance(100_000_000, 100_000_000 - spent, 50_000, 300), spent
+            )
+        for spent in (48_999_999, 50_301_001):
+            with self.subTest(spent=spent):
+                with self.assertRaisesRegex(MOD.BalanceError, f"fell by {spent} msat"):
+                    MOD.check_splice_out_balance(100_000_000, 100_000_000 - spent, 50_000, 300)
+
+    def test_onchain_lines_are_parsed(self):
+        prefix = "I (1) emlit_esp32p4::node: "
+        self.assertIsNone(
+            MOD.parse_onchain_parse_ok_line(prefix + "onchain parse ok: asked=none sat\r")
+        )
+        self.assertEqual(
+            MOD.parse_onchain_outcome_line(
+                prefix + f"onchain send confirming: amount=unknown sat fee=unknown sat txid={TXID}"
+            ),
+            MOD.Confirming(None, None, TXID),
+        )
+        self.assertIsNone(MOD.parse_onchain_outcome_line(prefix + "onchain send negotiating"))
+        with self.assertRaisesRegex(MOD.ProtocolError, "no parsed address"):
+            MOD.parse_onchain_parse_ok_line(prefix + "send parse refused: Malformed")
+        with self.assertRaisesRegex(MOD.ProtocolError, "no first on-chain attempt"):
+            MOD.parse_onchain_attempt_line(
+                prefix + "onchain send attempt: amount=all rate=default dup=refuse"
+            )
+
+    def test_the_channels_funding_txid_is_read(self):
+        raw = {"user_channel_id": "01", "counterparty_node_id": "02", "channel_id": "03"}
+        self.assertEqual(
+            MOD.parse_channel({**raw, "funding_txo": {"txid": TXID, "vout": 0}}).funding_txid, TXID
+        )
+        self.assertIsNone(MOD.parse_channel(raw).funding_txid)
+        with self.assertRaisesRegex(MOD.ChannelError, "funding_txo has no txid"):
+            MOD.parse_channel({**raw, "funding_txo": {"vout": 0}})
+
+    def test_received_sats_reads_btc_without_floats(self):
+        clients = MOD.RegtestClients.__new__(MOD.RegtestClients)
+        clients._btc = lambda *_args, **_kw: (
+            '{"confirmations": 1, "vout": [{"value": 0.00050000, "scriptPubKey": {"address": "a"}},'
+            ' {"value": 0.00000029, "scriptPubKey": {"address": "a"}}]}'
+        )
+        self.assertEqual(clients.received_sats(TXID, "bb" * 32, "a"), 50_029)
+        clients._btc = lambda *_args, **_kw: '{"confirmations": 0, "vout": [{"value": 0.00050000, "scriptPubKey": {"address": "a"}}]}'
+        self.assertEqual(clients.received_sats(TXID, "bb" * 32, "a"), 0)
+        clients._btc = lambda *_args, **_kw: "[]"
+        with self.assertRaisesRegex(MOD.Stop, "no transaction"):
+            clients.received_sats(TXID, "bb" * 32, "a")
+
+    def test_the_amounts_agree_and_parse_args_takes_onchain_send(self):
+        self.assertEqual(
+            MOD.ONCHAIN_SEND_BTC,
+            f"{Decimal(MOD.ONCHAIN_SEND_SATS) / Decimal(100_000_000):.4f}",
+        )
+        self.assertEqual(
+            MOD.SPLICE_DEPOSIT_BTC,
+            f"{Decimal(MOD.SPLICE_DEPOSIT_SATS) / Decimal(100_000_000):.3f}",
+        )
+        args = MOD.parse_args(["onchain-send", "--env-file", "e"])
+        self.assertEqual(args.command, "onchain-send")
 
 
 class FakeActivityBoard:
@@ -1017,7 +1269,7 @@ class TestRunSleep(unittest.TestCase):
 
 
 class TestRunSuite(unittest.TestCase):
-    STAGES = ("run_smoke", "run_send", "run_activity", "run_force_close")
+    STAGES = ("run_smoke", "run_send", "run_onchain_send", "run_activity", "run_force_close")
 
     def run_suite(self, failing=None):
         ran = []

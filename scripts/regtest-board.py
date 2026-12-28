@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 
 CONNECTED_S = 300
 ADDRESS_S = 60
@@ -37,14 +38,20 @@ SLEEP_S = 75
 EXPECTED_CLOSE_DELAY = 1440
 JIT_INVOICE_SATS = 2000
 JIT_FEE_MSAT = 20_000
-SPLICE_DEPOSIT_SATS = 50_000
-SPLICE_DEPOSIT_BTC = "0.0005"
+# Covers `send` and `onchain-send` while keeping 1% channel reserve below the LSP's 1,980 sat side.
+SPLICE_DEPOSIT_SATS = 100_000
+SPLICE_DEPOSIT_BTC = "0.001"
 MAX_SPLICE_FEE_SATS = 10_000
 MAX_SWEEP_FEE_MSAT = 10_000_000
 FIXED_SEND_SATS = 500
 AMOUNTLESS_SEND_SATS = 300
 # Both sends and their fees, with room to spare.
 MIN_SEND_SPENDABLE_MSAT = 1_000_000
+ONCHAIN_SEND_SATS = 50_000
+ONCHAIN_SEND_BTC = "0.0005"
+ONCHAIN_CANCEL_SATS = 1000
+# The on-chain send, its fee bound and the channel reserve.
+MIN_ONCHAIN_SPENDABLE_MSAT = 65_000_000
 # Past the 400 ms guard on `Pay` (spec 01) and the redraws before and after it.
 GUARD_S = 2.0
 GARBAGE_QR = "not-a-payment-request"
@@ -60,6 +67,8 @@ SEND = (237, 444)
 # The two-button bar: Back or Cancel on the left, ScanAgain, Next or Pay on the right.
 LEFT = (83, 444)
 RIGHT = (237, 444)
+# `Next`, the right of `Back`, `Send all` and `Next` on the on-chain amount screen.
+ONCHAIN_NEXT = (263, 444)
 # The status screen's menu icon, the menu's Activity button, and the activity list's controls.
 MENU = (284, 72)
 ACTIVITY = (160, 104)
@@ -122,6 +131,14 @@ ATTEMPT_RE = re.compile(r"send attempt: amount=([0-9]+) msat max_fee=([0-9]+) ms
 SUCCEEDED_RE = re.compile(r"send succeeded: amount=([0-9]+) msat fee=([0-9]+|unknown) msat$")
 REFUSED_RE = re.compile(r"send refused: ([A-Za-z0-9]+) retryable=(true|false)$")
 FAILED_RE = re.compile(r"send failed: reason=([A-Za-z0-9]+)$")
+ONCHAIN_PARSE_OK_RE = re.compile(r"onchain parse ok: asked=([0-9]+|none) sat$")
+ONCHAIN_ATTEMPT_RE = re.compile(
+    r"onchain send attempt: amount=([0-9]+) sat rate=default dup=refuse$"
+)
+ONCHAIN_CONFIRMING_RE = re.compile(
+    r"onchain send confirming: amount=([0-9]+|unknown) sat fee=([0-9]+|unknown) sat "
+    r"txid=([0-9a-f]{64})$"
+)
 
 ESTIMATE_RE = re.compile(r"Est\. fee (<1 sat|[0-9,]+ sat|unavailable) for ticket [0-9]+$")
 ACTIVITY_PAGE_RE = re.compile(r"activity page of ([0-9]+) entries for ticket [0-9]+$")
@@ -203,6 +220,7 @@ class ChannelInfo:
     confirmations: int
     is_usable: bool
     force_close_spend_delay: int | None
+    funding_txid: str | None = None
 
 
 @dataclass(frozen=True)
@@ -226,6 +244,13 @@ class Refused:
 @dataclass(frozen=True)
 class Failed:
     reason: str
+
+
+@dataclass(frozen=True)
+class Confirming:
+    amount_sats: int | None
+    fee_sats: int | None
+    txid: str
 
 
 @dataclass(frozen=True)
@@ -592,6 +617,26 @@ def parse_outcome_line(line):
     return None
 
 
+def parse_onchain_parse_ok_line(line):
+    """The address's asked amount in sat, `None` if it asks for none."""
+    (asked,) = _fields(ONCHAIN_PARSE_OK_RE, line, "parsed address")
+    return None if asked == "none" else int(asked)
+
+
+def parse_onchain_attempt_line(line):
+    """The exact amount of a first on-chain attempt, at the default rate."""
+    return int(_fields(ONCHAIN_ATTEMPT_RE, line, "first on-chain attempt")[0])
+
+
+def parse_onchain_outcome_line(line):
+    """How an on-chain send ended, `None` for a line that ends none."""
+    line = line.rstrip()
+    if match := ONCHAIN_CONFIRMING_RE.search(line):
+        amount, fee = (None if word == "unknown" else int(word) for word in match.group(1, 2))
+        return Confirming(amount, fee, match[3])
+    return parse_outcome_line(line)
+
+
 def parse_estimate_line(line):
     """The routing fee estimate as the screen words it."""
     return _fields(ESTIMATE_RE, line, "fee estimate")[0]
@@ -674,6 +719,10 @@ def parse_channel(raw):
     counterparty_node_id = raw.get("counterparty_node_id")
     channel_id = raw.get("channel_id")
     is_usable = raw.get("is_usable", False)
+    funding = raw.get("funding_txo")
+    funding_txid = funding.get("txid") if isinstance(funding, dict) else None
+    if funding is not None and not isinstance(funding_txid, str):
+        raise ChannelError(f"channel funding_txo has no txid: {raw!r}")
     if not all(isinstance(v, str) and v for v in (user_channel_id, counterparty_node_id, channel_id)):
         raise ChannelError(f"channel missing required string IDs: {raw!r}")
     if not isinstance(is_usable, bool):
@@ -685,6 +734,7 @@ def parse_channel(raw):
         confirmations=confirmations,
         is_usable=is_usable,
         force_close_spend_delay=delay,
+        funding_txid=funding_txid,
     )
 
 
@@ -760,6 +810,20 @@ def check_sweep_balance(pre_close_msat, recovered_msat, max_sweep_fee_msat):
     return fee_msat
 
 
+def check_splice_out_balance(before_msat, after_msat, amount_sats, fee_sats):
+    """Return the msat the board's spendable fell by, after checking it against the send."""
+    spent = before_msat - after_msat
+    # A smaller channel holds a smaller reserve, so the fall can be under amount plus fee.
+    lowest = amount_sats * 980
+    highest = (amount_sats + fee_sats) * 1000 + 1000
+    if not lowest <= spent <= highest:
+        raise BalanceError(
+            f"spendable fell by {spent} msat ({before_msat} -> {after_msat}), "
+            f"not within {lowest}..{highest} msat"
+        )
+    return spent
+
+
 def bitcoin_cli_cmd(bin_path, env, wallet, *args):
     cmd = [
         bin_path,
@@ -823,13 +887,18 @@ def parse_args(argv):
         "send", parents=[shared], help="refused QRs and BOLT 11 sends, on a funded board"
     )
     sub.add_parser(
+        "onchain-send",
+        parents=[shared],
+        help="a cancelled and a paid on-chain send, on a funded board",
+    )
+    sub.add_parser(
         "activity", parents=[shared], help="the activity screens, after smoke and send"
     )
     sub.add_parser(
         "sleep", parents=[shared], help="the screen sleeps, and a tap wakes it"
     )
     sub.add_parser(
-        "suite", parents=[shared], help="smoke, send, activity, then force-close"
+        "suite", parents=[shared], help="smoke, send, onchain-send, activity, then force-close"
     )
     args = parser.parse_args(words)
     defaults = {
@@ -1041,7 +1110,14 @@ class RegtestClients:
 
     def mine(self, blocks):
         address = self._btc("getnewaddress")
-        self._btc("generatetoaddress", str(blocks), address)
+        hashes = self._json(self._btc("generatetoaddress", str(blocks), address), "generatetoaddress")
+        if (
+            not isinstance(hashes, list)
+            or len(hashes) != blocks
+            or not all(isinstance(h, str) for h in hashes)
+        ):
+            raise Stop(f"generatetoaddress returned unexpected payload: {hashes!r}")
+        return hashes
 
     def send_to_address(self, address, btc_amount):
         return self._btc("sendtoaddress", address, btc_amount)
@@ -1137,6 +1213,30 @@ class RegtestClients:
 
     def new_address(self):
         return self._btc("getnewaddress")
+
+    def received_sats(self, txid, block_hash, address):
+        """What `address` received in confirmed transaction `txid` in `block_hash`, in satoshis."""
+        text = self._btc("getrawtransaction", txid, "true", block_hash, use_wallet=False)
+        try:
+            tx = json.loads(text, parse_float=Decimal, parse_int=Decimal)
+        except json.JSONDecodeError as error:
+            raise Stop(f"getrawtransaction returned invalid JSON: {error}") from error
+        if not isinstance(tx, dict) or not isinstance(tx.get("vout"), list):
+            raise Stop(f"getrawtransaction returned no transaction: {text!r}")
+        confs = tx.get("confirmations", 0)
+        if not isinstance(confs, (int, Decimal)) or isinstance(confs, bool):
+            raise Stop(f"getrawtransaction returned unexpected confirmations: {confs!r}")
+        if confs < 1:
+            return 0
+        total = Decimal(0)
+        for output in tx["vout"]:
+            spk = output.get("scriptPubKey") if isinstance(output, dict) else None
+            if isinstance(spk, dict) and spk.get("address") == address:
+                value = output.get("value")
+                if not isinstance(value, Decimal):
+                    raise Stop(f"getrawtransaction output has no amount: {output!r}")
+                total += value
+        return int(total * 100_000_000)
 
     def lsp_force_close(self, user_channel_id, counterparty_node_id):
         self._ldk(
@@ -1410,7 +1510,7 @@ def run_send(session, clients, sleep=time.sleep):
     board.tap(SEND)
     _expect_parse_refusal(board, GARBAGE_QR, "Malformed")
     board.tap(RIGHT)
-    _expect_parse_refusal(board, f"bitcoin:{clients.new_address()}", "UnsupportedOnChain")
+    _expect_parse_refusal(board, f"bitcoin:{clients.new_address()}?amount=0", "ZeroAmount")
     board.tap(LEFT)
 
     fixed_msat = FIXED_SEND_SATS * 1000
@@ -1457,6 +1557,115 @@ def run_send(session, clients, sleep=time.sleep):
     print(
         f"PASS send: fixed={fixed_msat} msat fee={fixed_fee} msat amountless={open_msat} msat "
         f"fee={open_fee} msat spendable={restarted.spendable_msat} msat",
+        flush=True,
+    )
+
+
+def _expect_onchain_parsed(board, text, asked_sats):
+    since = _scan(board, text)
+    found = parse_onchain_parse_ok_line(board.wait(LOGGED_S, since, "parse "))
+    if found != asked_sats:
+        raise CaseFailed(f"expected an asked amount of {asked_sats} sat, got {found}")
+
+
+def _onchain_outcome(board, since):
+    """The next line after `since` that ends an on-chain send."""
+    cursor = since
+    deadline = time.monotonic() + PAYMENT_S
+    while (left := int(deadline - time.monotonic())) > 0:
+        found = board.find(left, cursor, "onchain send ")
+        if found is None:
+            break
+        line, cursor = found
+        outcome = parse_onchain_outcome_line(line)
+        if outcome is not None:
+            return outcome
+    raise CaseFailed(f"the on-chain send did not end in {PAYMENT_S} s")
+
+
+def run_onchain_send(session, clients, sleep=time.sleep):
+    board = session.board
+    initial, cursor = session.home()
+    if initial.spendable_msat < MIN_ONCHAIN_SPENDABLE_MSAT:
+        raise CaseFailed(
+            f"spendable {initial.spendable_msat} msat is under {MIN_ONCHAIN_SPENDABLE_MSAT}: "
+            "fund the board first, as `just regtest-smoke` does"
+        )
+
+    board.tap(WAKE)
+    board.tap(SEND)
+    _expect_onchain_parsed(board, clients.new_address(), None)
+    sleep(SETTLE_S)
+    board.shot("onchain-amount")
+    for point in amount_points(ONCHAIN_CANCEL_SATS):
+        board.tap(point)
+    board.tap(ONCHAIN_NEXT)
+    sleep(GUARD_S)
+    board.shot("onchain-confirm-cancel")
+    since = board.tap(LEFT)
+    if board.find(int(SETTLE_S), since, "onchain send attempt: ") is not None:
+        raise CaseFailed("`Cancel` started a send")
+
+    address = clients.new_address()
+    board.tap(SEND)
+    _expect_onchain_parsed(
+        board, f"bitcoin:{address}?amount={ONCHAIN_SEND_BTC}", ONCHAIN_SEND_SATS
+    )
+    sleep(GUARD_S)
+    board.shot("onchain-confirm")
+    since = board.tap(RIGHT)
+    attempted = parse_onchain_attempt_line(
+        board.wait(LOGGED_S, since, "onchain send attempt: ")
+    )
+    if attempted != ONCHAIN_SEND_SATS:
+        raise CaseFailed(f"expected an attempt of {ONCHAIN_SEND_SATS} sat, got {attempted}")
+    sent = _onchain_outcome(board, since)
+    if not isinstance(sent, Confirming) or sent.amount_sats != ONCHAIN_SEND_SATS:
+        raise CaseFailed(f"expected {ONCHAIN_SEND_SATS} sat confirming, got {sent}")
+    if sent.fee_sats is None or sent.fee_sats > MAX_SPLICE_FEE_SATS:
+        raise CaseFailed(f"expected a fee of at most {MAX_SPLICE_FEE_SATS} sat, got {sent}")
+    sleep(SETTLE_S)
+    board.shot("onchain-sent")
+    board.tap(BACK)
+
+    poll_until(
+        lambda: sent.txid in clients.get_raw_mempool(),
+        MEMPOOL_S,
+        POLL_S,
+        f"splice-out {sent.txid} in mempool",
+    )
+    mined = clients.mine(1)
+    # The LSP's funding moves to the splice only once `splice_locked` is exchanged.
+    poll_until(
+        lambda: any(
+            channel.counterparty_node_id == initial.node_id
+            and channel.funding_txid == sent.txid
+            for channel in clients.lsp_list_channels()
+        ),
+        SPLICE_S,
+        POLL_S,
+        f"splice-out {sent.txid} locked at the LSP",
+    )
+    received = clients.received_sats(sent.txid, mined[-1], address)
+    if received != ONCHAIN_SEND_SATS:
+        raise CaseFailed(f"{address} received {received} sat, not {ONCHAIN_SEND_SATS}")
+
+    def spent_as_sent(snap):
+        try:
+            check_splice_out_balance(
+                initial.spendable_msat, snap.spendable_msat, ONCHAIN_SEND_SATS, sent.fee_sats
+            )
+        except BalanceError:
+            return False
+        return True
+
+    after, _ = session.wait_status(
+        cursor, spent_as_sent, f"spendable down by {ONCHAIN_SEND_SATS} sat and its fee"
+    )
+    session.unasked_reset()
+    print(
+        f"PASS onchain-send: amount={ONCHAIN_SEND_SATS} sat fee={sent.fee_sats} sat "
+        f"txid={sent.txid} spendable={after.spendable_msat} msat",
         flush=True,
     )
 
@@ -1536,6 +1745,7 @@ def run_suite(session, clients, sleep=time.sleep):
     stages = (
         ("smoke", lambda: run_smoke(session, clients)),
         ("send", lambda: run_send(session, clients, sleep=sleep)),
+        ("onchain-send", lambda: run_onchain_send(session, clients, sleep=sleep)),
         ("activity", lambda: run_activity(session, clients, sleep=sleep)),
         ("force-close", lambda: run_force_close(session, clients)),
     )
@@ -1558,6 +1768,7 @@ def main(argv):
         run = {
             "activity": run_activity,
             "force-close": run_force_close,
+            "onchain-send": run_onchain_send,
             "send": run_send,
             "sleep": lambda session, _clients: run_sleep(session),
             "smoke": run_smoke,

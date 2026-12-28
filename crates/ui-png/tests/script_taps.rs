@@ -23,7 +23,7 @@ const SHARED: [Aim; 6] = [
     ("ADDRESS", "amount-typed", Target::Button(Button::Address)),
 ];
 
-const REGTEST_ONLY: [Aim; 17] = [
+const REGTEST_ONLY: [Aim; 21] = [
     ("ACTIVITY", "settings", Target::Button(Button::Activity)),
     (
         "ACTIVITY_BACK_PAGED",
@@ -60,6 +60,18 @@ const REGTEST_ONLY: [Aim; 17] = [
         Target::Button(Button::ScanAgain),
     ),
     ("SEND", "status-running", Target::Button(Button::Send)),
+    ("BACK", "pay-onchain-sent", Target::Button(Button::Back)),
+    (
+        "LEFT",
+        "pay-onchain-confirm",
+        Target::Button(Button::Cancel),
+    ),
+    (
+        "ONCHAIN_NEXT",
+        "pay-onchain-amount",
+        Target::Button(Button::Next),
+    ),
+    ("RIGHT", "pay-onchain-confirm", Target::Button(Button::Pay)),
     (
         "RIGHT",
         "pay-camera-failed",
@@ -75,7 +87,11 @@ fn the_receive_tests_points_land_on_their_targets() -> Result<(), Box<dyn Error>
 #[test]
 fn the_regtest_scripts_points_land_on_their_targets() -> Result<(), Box<dyn Error>> {
     let aims = [SHARED.as_slice(), &REGTEST_ONLY].concat();
-    checked(REGTEST, &aims, &["amount-typed", "pay-amount-typed"])
+    checked(
+        REGTEST,
+        &aims,
+        &["amount-typed", "pay-amount-typed", "pay-onchain-amount"],
+    )
 }
 
 /// Every point `script` defines has an aim and hits it, and each digit's key is that digit on
