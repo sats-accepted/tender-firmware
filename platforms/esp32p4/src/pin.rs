@@ -1,0 +1,320 @@
+//! Spec 07: the board's side of the owner PIN, its two NVS keys and the gate's effects.
+
+use core::ffi::CStr;
+use core::time::Duration;
+use std::time::Instant;
+
+use emlit_pin::{
+    FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
+    Unreadable, VerifyStep,
+};
+use emlit_ui::{
+    Answer, FeeEstimate, NoJoin, NoParse, NoPin, NoScan, NoSend, NoUpdate, Pin, PinEpoch,
+    PinOutcome, PinStatus, Request, chain,
+};
+use esp_idf_svc::nvs::{EspNvs, NvsDefault};
+use esp_idf_svc::sys::EspError;
+
+use emlit_board::nvs::{self, NAMESPACE};
+
+use crate::{entropy, seed};
+
+const KEY: &CStr = c"pin";
+const MARKER_KEY: &CStr = c"pin_on";
+
+/// Why one of the PIN's keys could not be read; never its absence.
+#[derive(Debug, thiserror::Error)]
+enum Unread {
+    #[error("reading the marker from NVS key {NAMESPACE:?}/{MARKER_KEY:?}")]
+    Marker(#[source] EspError),
+    #[error("the marker in NVS key {NAMESPACE:?}/{MARKER_KEY:?} is not the one written")]
+    MarkerValue,
+    #[error("reading the PIN from NVS key {NAMESPACE:?}/{KEY:?}")]
+    Pin(#[source] EspError),
+    #[error("the PIN in NVS key {NAMESPACE:?}/{KEY:?} does not parse")]
+    Unreadable(#[source] Unreadable),
+}
+
+const KEY_NAME: &str = match KEY.to_str() {
+    Ok(name) => name,
+    Err(_) => panic!("pin::KEY is not UTF-8"),
+};
+const MARKER_NAME: &str = match MARKER_KEY.to_str() {
+    Ok(name) => name,
+    Err(_) => panic!("pin::MARKER_KEY is not UTF-8"),
+};
+
+fn stored(namespace: &EspNvs<NvsDefault>) -> Result<Option<StoredPin>, Unread> {
+    let mut buffer = [0; STORED_LEN];
+    nvs::blob(namespace, KEY_NAME, &mut buffer)
+        .map_err(Unread::Pin)?
+        .map(|bytes| {
+            bytes
+                .map_err(|len| Unreadable::Length { len })
+                .and_then(StoredPin::try_from)
+        })
+        .transpose()
+        .map_err(Unread::Unreadable)
+}
+
+fn marker(namespace: &EspNvs<NvsDefault>) -> Result<bool, Unread> {
+    let mut buffer = [0; MARKER.len()];
+    match nvs::blob(namespace, MARKER_NAME, &mut buffer).map_err(Unread::Marker)? {
+        None => Ok(false),
+        Some(Ok(value)) if value == MARKER => Ok(true),
+        Some(_) => Err(Unread::MarkerValue),
+    }
+}
+
+/// The gate as NVS has it at `now`, the console saying which of the three states it is in.
+#[inline(never)]
+pub fn read(namespace: &EspNvs<NvsDefault>, now: Duration) -> PinGate {
+    let pin = stored(namespace);
+    let marker = marker(namespace);
+    [pin.as_ref().err(), marker.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .for_each(|error| log::warn!("{}", chain(error)));
+    let gate = PinGate::from_nvs(&pin, &marker, now);
+    let state = match gate.status(now) {
+        PinStatus::Damaged => "damaged",
+        PinStatus::Set { .. } => "set",
+        PinStatus::Unknown => "unknown",
+        PinStatus::Unset => "unset",
+    };
+    log::info!("owner PIN: {state}");
+    gate
+}
+
+/// The unlock `request` was made under, if it carries one.
+const fn epoch(request: &Request) -> Option<PinEpoch> {
+    match request {
+        Request::Acknowledge(_)
+        | Request::Activity { .. }
+        | Request::Address
+        | Request::Create(_)
+        | Request::Import(_)
+        | Request::Invoice { .. } => None,
+        Request::EstimateFee { epoch, .. }
+        | Request::Join { epoch, .. }
+        | Request::ParseInvoice { epoch, .. }
+        | Request::RemovePin { epoch, .. }
+        | Request::Scan { epoch }
+        | Request::Send { epoch, .. }
+        | Request::SendOnchain { epoch, .. }
+        | Request::SetPin { epoch, .. }
+        | Request::Setup { epoch }
+        | Request::UnlockSetup { epoch, .. }
+        | Request::Update { epoch }
+        | Request::VerifyPin { epoch, .. } => Some(*epoch),
+    }
+}
+
+/// Tells the gate of any lock `request` shows the UI to have made.
+pub fn heard(gate: &mut PinGate, request: &Request) {
+    if let Some(epoch) = epoch(request) {
+        gate.lock(epoch);
+    }
+}
+
+const fn no_join(refusal: GateRefusal) -> NoJoin {
+    match refusal {
+        GateRefusal::Damaged => NoJoin::PinDamaged,
+        GateRefusal::Locked => NoJoin::Locked,
+    }
+}
+
+const fn no_pin(refusal: GateRefusal) -> NoPin {
+    match refusal {
+        GateRefusal::Damaged => NoPin::Damaged,
+        GateRefusal::Locked => NoPin::Locked,
+    }
+}
+
+const fn no_update(refusal: GateRefusal) -> NoUpdate {
+    match refusal {
+        GateRefusal::Damaged => NoUpdate::PinDamaged,
+        GateRefusal::Locked => NoUpdate::Locked,
+    }
+}
+
+/// The answer to `request` if the gate keeps it from a node or from boot setup; `None` if it
+/// goes through. [`set`] and [`remove`] check their own.
+#[inline(never)]
+pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
+    let refused = gate
+        .check_gated(GateCheck::RunningAction, epoch(request)?)
+        .err()?;
+    match request {
+        Request::Acknowledge(_)
+        | Request::Activity { .. }
+        | Request::Address
+        | Request::Create(_)
+        | Request::Import(_)
+        | Request::Invoice { .. }
+        | Request::RemovePin { .. }
+        | Request::SetPin { .. }
+        | Request::VerifyPin { .. } => None,
+        Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket: *ticket,
+        }),
+        Request::Join { .. } => Some(Answer::Join(no_join(refused))),
+        Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
+            parsed: Err(match refused {
+                GateRefusal::Damaged => NoParse::PinDamaged,
+                GateRefusal::Locked => NoParse::Locked,
+            }),
+            ticket: *ticket,
+        }),
+        Request::Scan { .. } => Some(Answer::Scan(Err(match refused {
+            GateRefusal::Damaged => NoScan::PinDamaged,
+            GateRefusal::Locked => NoScan::Locked,
+        }))),
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
+            outcome: Err(match refused {
+                GateRefusal::Damaged => NoSend::PinDamaged,
+                GateRefusal::Locked => NoSend::Locked,
+            }),
+            ticket: *ticket,
+        }),
+        Request::Setup { .. } => Some(Answer::Setup(no_join(refused))),
+        Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
+            outcome: Err(no_pin(refused)),
+            ticket: *ticket,
+        }),
+        Request::Update { .. } => Some(Answer::Update(no_update(refused))),
+    }
+}
+
+/// As [`refusal`], for the halted screen's Wi-Fi and Update buttons.
+pub fn halted_refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
+    match request {
+        Request::Setup { epoch } => gate
+            .check_gated(GateCheck::HaltedWifi, *epoch)
+            .err()
+            .map(|refused| Answer::Setup(no_join(refused))),
+        Request::Update { epoch } => gate
+            .check_gated(GateCheck::HaltedUpdate, *epoch)
+            .err()
+            .map(|refused| Answer::Update(no_update(refused))),
+        _ => None,
+    }
+}
+
+fn write(namespace: &EspNvs<NvsDefault>, key: &CStr, value: &[u8]) -> Result<(), NoPin> {
+    nvs::put(namespace, key, value).map_err(|error| unwritten("writing", key, error))
+}
+
+fn erase(namespace: &EspNvs<NvsDefault>, key: &str) -> Result<(), NoPin> {
+    namespace
+        .remove(key)
+        .map(|_| ())
+        .map_err(|error| unwritten("erasing", key, error))
+}
+
+fn unwritten(operation: &str, key: impl std::fmt::Debug, error: EspError) -> NoPin {
+    let reason = format!("{operation} NVS key {NAMESPACE:?}/{key:?}: {error}");
+    log::warn!("owner PIN: {reason}");
+    NoPin::Write { reason }
+}
+
+/// Checks `pin`, its attempt counted on flash before anything is compared.
+#[inline(never)]
+pub fn verify(
+    namespace: &EspNvs<NvsDefault>,
+    gate: &mut PinGate,
+    epoch: PinEpoch,
+    pin: &Pin,
+    now: Duration,
+) -> PinOutcome {
+    match gate.begin_verify(now) {
+        VerifyStep::Damaged => PinOutcome::Refused(NoPin::Damaged),
+        VerifyStep::Locked { retry_after, .. } => PinOutcome::Locked { retry_after },
+        VerifyStep::Verified => PinOutcome::Verified,
+        VerifyStep::WriteAttempt {
+            next_stored,
+            write_marker,
+        } => compare(namespace, gate, epoch, pin, now, &next_stored, write_marker)
+            .unwrap_or_else(PinOutcome::Refused),
+    }
+}
+
+fn compare(
+    namespace: &EspNvs<NvsDefault>,
+    gate: &mut PinGate,
+    epoch: PinEpoch,
+    pin: &Pin,
+    now: Duration,
+    next_stored: &StoredPin,
+    write_marker: bool,
+) -> Result<PinOutcome, NoPin> {
+    write(namespace, KEY, &<[u8; STORED_LEN]>::from(next_stored))?;
+    // Before the marker's write, so a failure there leaves the count in RAM as flash has it.
+    gate.record_attempt_written(next_stored.clone());
+    if write_marker {
+        write(namespace, MARKER_KEY, &MARKER)?;
+        gate.apply_marker_written();
+    }
+    let begun = Instant::now();
+    let matched = next_stored.matches(pin);
+    let ms = begun.elapsed().as_millis();
+    match gate.finish_verify(matched, now) {
+        None => Err(NoPin::Damaged),
+        Some(FinishStep::ResetAttempts { zeroed_stored }) => {
+            write(namespace, KEY, &<[u8; STORED_LEN]>::from(&zeroed_stored))?;
+            gate.complete_unlock(epoch);
+            log::info!("pin verified ({ms} ms)");
+            Ok(PinOutcome::Verified)
+        }
+        Some(FinishStep::Wrong {
+            attempts,
+            retry_after,
+        }) => {
+            let cooldown_s = retry_after.as_secs();
+            log::info!("pin wrong: attempts={attempts}, cooldown={cooldown_s}s ({ms} ms)");
+            Ok(PinOutcome::Wrong { retry_after })
+        }
+    }
+}
+
+/// Stores `pin` under a new salt, if the gate lets `epoch` set one.
+#[inline(never)]
+pub fn set(
+    namespace: &EspNvs<NvsDefault>,
+    gate: &mut PinGate,
+    epoch: PinEpoch,
+    pin: &Pin,
+) -> Result<(), NoPin> {
+    gate.check_gated(GateCheck::SetPin, epoch).map_err(no_pin)?;
+    entropy::check().map_err(|off| NoPin::Entropy {
+        reason: off.to_string(),
+    })?;
+    let salt = Salt::from(seed::draw::<16>());
+    let begun = Instant::now();
+    let stored = StoredPin::new(pin, salt, Iterations::default());
+    let ms = begun.elapsed().as_millis();
+    write(namespace, KEY, &<[u8; STORED_LEN]>::from(&stored))?;
+    gate.apply_pin_written(stored, epoch);
+    write(namespace, MARKER_KEY, &MARKER)?;
+    gate.apply_marker_written();
+    log::info!("pin stored ({ms} ms)");
+    Ok(())
+}
+
+/// Erases the PIN, marker first, so a reset in between leaves it set.
+#[inline(never)]
+pub fn remove(
+    namespace: &EspNvs<NvsDefault>,
+    gate: &mut PinGate,
+    epoch: PinEpoch,
+) -> Result<(), NoPin> {
+    gate.check_gated(GateCheck::RunningAction, epoch)
+        .map_err(no_pin)?;
+    erase(namespace, MARKER_NAME)?;
+    gate.apply_marker_erased();
+    erase(namespace, KEY_NAME)?;
+    gate.apply_pin_erased();
+    log::info!("pin removed");
+    Ok(())
+}

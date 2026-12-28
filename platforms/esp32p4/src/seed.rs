@@ -163,7 +163,7 @@ fn generate(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoC
 }
 
 /// `N` bytes from the RNG alone, never another source (spec 03, Generating).
-fn draw<const N: usize>() -> [u8; N] {
+pub(crate) fn draw<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     // SAFETY: `bytes` is valid for writes of `N` bytes, the length passed (ESP-IDF v5.5.2
     // `components/esp_hw_support/include/esp_random.h:43`).

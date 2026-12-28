@@ -1,12 +1,13 @@
-//! Spec 02: the boot's side of setup, the scans it answers and the credentials it stores.
+//! Specs 02 and 07: the boot's side of setup, the scans it answers and the credentials it stores.
 
 use core::ffi::CStr;
 
 use emlit_boot::stacks::Thread;
-use emlit_esp32p4::ui::{Backer, Stopped};
+use emlit_esp32p4::ui::Stopped;
+use emlit_pin::PinGate;
 use emlit_ui::{
-    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request,
+    Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
+    NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
 };
 use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
@@ -25,7 +26,7 @@ use esp_idf_svc::wifi::config::ScanConfig;
 
 use emlit_board::nvs;
 
-use crate::stacks;
+use crate::{Outboxes, Waiting, pin, stacks};
 
 /// The NVS key, in namespace `emlit`, the credentials are stored under.
 pub const KEY: &CStr = c"wifi";
@@ -115,19 +116,35 @@ const fn auth(mode: wifi_auth_mode_t) -> Auth {
 }
 
 /// Answers the UI until Join restarts the board, returning only if the UI stops (spec 02).
-pub fn wait(
+/// `filled` is what setup opens on once the PIN is entered (spec 07).
+#[inline(never)]
+pub(crate) fn wait(
     wifi: &mut EspWifi<'static>,
-    backer: &Backer,
-    nvs: &EspNvs<NvsDefault>,
+    setup: &Waiting<'_>,
     stored: Option<&Stored>,
-    zero: impl Fn() -> Result<(), EspError>,
+    filled: Option<&Filled>,
+    gate: &mut PinGate,
 ) -> Stopped {
+    let &Waiting {
+        backer,
+        boot,
+        namespace: nvs,
+        ..
+    } = setup;
+    let zero = || boot.zero();
+    let mut outboxes = Outboxes::default();
     loop {
+        outboxes.flush(backer);
         let request = match backer.request(crate::POLL) {
             Err(stopped) => return stopped,
             Ok(None) => continue,
             Ok(Some(request)) => request,
         };
+        pin::heard(gate, &request);
+        if let Some(refused) = pin::refusal(gate, &request) {
+            outboxes.answer(backer, refused);
+            continue;
+        }
         let answer = match request {
             Request::Acknowledge(_) => {
                 Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::WifiSetup))
@@ -147,7 +164,7 @@ pub fn wait(
                 ticket,
                 invoice: Err(NoInvoice::Elsewhere(Elsewhere::WifiSetup)),
             },
-            Request::Join { credentials, .. } => join(nvs, credentials, stored, &zero),
+            Request::Join { credentials, .. } => join(nvs, credentials, stored, zero),
             Request::ParseInvoice { ticket, .. } => Answer::Parsed {
                 parsed: Err(NoParse::NotServing),
                 ticket,
@@ -167,18 +184,20 @@ pub fn wait(
             },
             Request::Setup { .. } => Answer::Setup(NoJoin::Showing),
             Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
-                outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
+                outcome: Ok(Box::new(Unlocked {
+                    filled: filled.cloned(),
+                    scan: scan(wifi),
+                })),
                 ticket,
             },
             Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(Elsewhere::WifiSetup)),
-            Request::VerifyPin { ticket, .. } => Answer::PinVerified {
-                outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::WifiSetup)),
-                ticket,
-            },
+            Request::VerifyPin { epoch, pin, ticket } => {
+                let outcome = pin::verify(nvs, gate, epoch, &pin, boot.mono());
+                boot.publish_pin(gate);
+                Answer::PinVerified { outcome, ticket }
+            }
         };
-        if let Err(error) = backer.answer(answer) {
-            log::warn!("answering the UI: {error}");
-        }
+        outboxes.answer(backer, answer);
     }
 }
 

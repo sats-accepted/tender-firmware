@@ -1,9 +1,10 @@
-//! Specs 00, 01, 02, 03, 04 and 05: the node's image, which owns the board's peripherals.
+//! Specs 00, 01, 02, 03, 04, 05 and 07: the node's image, which owns the board's peripherals.
 
 mod asks;
 mod entropy;
 mod floor;
 mod node;
+mod pin;
 mod seed;
 mod setup;
 mod stacks;
@@ -19,6 +20,7 @@ use emlit_boot::node::ProbeLimit;
 use emlit_boot::outbox::{Outbox, Sent};
 use emlit_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
+use emlit_pin::PinGate;
 use emlit_seed::Entropy;
 use emlit_seed::slot::Found;
 use emlit_ui::{
@@ -315,7 +317,6 @@ fn main() -> Result<Infallible, Error> {
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let (ui, backer) = ui::boundary();
     let boot = Arc::new(Boot::new(backer.reporter()));
-    boot.reporter.pin_status(PinStatus::Unset);
     let deadline = Arc::clone(&boot);
     // Before bring_up's spawn_threads_in_psram, or this stack lands in PSRAM and its NVS writes
     // can panic (spec 00, Evidence).
@@ -335,7 +336,7 @@ fn main() -> Result<Infallible, Error> {
         first_shown,
     );
     heap::log();
-    let held = match bring_up(peripherals.modem, &boot, &backer, taps, &shown) {
+    let mut held = match bring_up(peripherals.modem, &boot, &backer, taps, &shown) {
         HaltOutcome::Held { error, held, link } => {
             boot.halt(&error);
             drop(link);
@@ -346,7 +347,7 @@ fn main() -> Result<Infallible, Error> {
             None
         }
     };
-    halted(&backer, held.as_ref(), &boot)
+    halted(&backer, held.as_deref_mut(), &boot)
 }
 
 struct Boot {
@@ -357,6 +358,8 @@ struct Boot {
     /// Unset until `bring_up` has read it, and for good if it could not.
     count: OnceLock<Count>,
     fail_stop: node::FailStopCell,
+    /// The start of the monotonic clock the PIN's lockout runs on.
+    began: Instant,
 }
 
 impl Boot {
@@ -369,7 +372,16 @@ impl Boot {
             reporter,
             count: OnceLock::new(),
             fail_stop,
+            began: Instant::now(),
         }
+    }
+
+    fn mono(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    fn publish_pin(&self, gate: &PinGate) {
+        self.reporter.pin_status(gate.status(self.mono()));
     }
 
     fn phase(&self) -> MutexGuard<'_, Phase> {
@@ -615,8 +627,9 @@ impl Waiting<'_> {
     fn open(
         &self,
         wifi: &mut EspWifi<'static>,
-        filled: Option<Filled>,
+        filled: Option<&Filled>,
         stored: Option<&Stored>,
+        gate: &mut PinGate,
     ) -> Error {
         if self.taps == Taps::Unread {
             return Error::SetupUntappable;
@@ -624,10 +637,17 @@ impl Waiting<'_> {
         if let Err(error) = self.boot.wait() {
             return error;
         }
-        let scan = setup::scan(wifi);
-        self.boot.reporter.report(Report::Setup { filled, scan });
-        let zero = || self.boot.zero();
-        Error::SetupStopped(setup::wait(wifi, self.backer, self.namespace, stored, zero))
+        match gate.status(self.boot.mono()) {
+            PinStatus::Damaged | PinStatus::Set { .. } | PinStatus::Unknown => {
+                self.boot.reporter.report(Report::SetupLocked);
+            }
+            PinStatus::Unset => {
+                let scan = setup::scan(wifi);
+                let filled = filled.cloned();
+                self.boot.reporter.report(Report::Setup { filled, scan });
+            }
+        }
+        Error::SetupStopped(setup::wait(wifi, self, stored, filled, gate))
     }
 }
 
@@ -636,6 +656,7 @@ fn join(
     wifi: &mut EspWifi<'static>,
     setup: &Waiting<'_>,
     stored: Option<&Stored>,
+    gate: &mut PinGate,
     reason: &Mutex<Option<u16>>,
 ) -> Result<(), Error> {
     let joining = match Station::from(stored) {
@@ -646,7 +667,7 @@ fn join(
                 credentials: credentials.clone(),
                 reason: None,
             });
-            return Err(setup.open(wifi, filled, stored));
+            return Err(setup.open(wifi, filled.as_ref(), stored, gate));
         }
     };
     begin(wifi, setup.boot, station(&joining.credentials)?)?;
@@ -674,7 +695,7 @@ fn join(
             credentials: joining.credentials.clone(),
             reason,
         };
-        return Err(setup.open(wifi, Some(filled), stored));
+        return Err(setup.open(wifi, Some(&filled), stored, gate));
     }
     Ok(())
 }
@@ -690,9 +711,10 @@ fn begin(
     start(wifi).map_err(|error| boot.fail(error))
 }
 
-/// The namespace and the credentials read from it, then marked proven when that was stored, kept
-/// past a halt for the halted screen's Wi-Fi button.
+/// The namespace, the PIN's gate and the credentials read from it, then marked proven when that
+/// was stored, kept past a halt for the halted screen's Wi-Fi button.
 struct Held {
+    gate: PinGate,
     namespace: EspNvs<NvsDefault>,
     stored: Option<Stored>,
 }
@@ -716,7 +738,7 @@ enum HaltOutcome {
     /// up.
     Held {
         error: Error,
-        held: Held,
+        held: Box<Held>,
         link: Option<Link>,
     },
     /// Before it had read the credentials.
@@ -759,7 +781,7 @@ fn read(
     backer: &Backer,
     taps: Taps,
     shown: &Receiver<()>,
-) -> Result<(Held, node::Provision), Error> {
+) -> Result<(Box<Held>, node::Provision), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
@@ -768,6 +790,8 @@ fn read(
     boot.step(Step::Wifi)?;
     pass_trial(shown);
     let found = found(&namespace)?;
+    let gate = pin::read(&namespace, boot.mono());
+    boot.publish_pin(&gate);
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
         Err(error) => {
@@ -785,7 +809,12 @@ fn read(
 
     boot.step(Step::Wifi)?;
     let stored = stored(&namespace)?;
-    Ok((Held { namespace, stored }, provision))
+    let held = Held {
+        gate,
+        namespace,
+        stored,
+    };
+    Ok((Box::new(held), provision))
 }
 
 fn run(
@@ -804,7 +833,7 @@ fn run(
         taps,
     };
 
-    join(wifi, &setup, held.stored.as_ref(), reason)?;
+    join(wifi, &setup, held.stored.as_ref(), &mut held.gate, reason)?;
     prove(&held.namespace, &mut held.stored);
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
@@ -867,7 +896,7 @@ fn run(
     let begun = Instant::now();
     let mut checked = begun;
     let mut probe = ProbeLimit::default();
-    let mut send_outbox = Outbox::default();
+    let mut outboxes = Outboxes::default();
     let mut update_stop = UpdateStop::Idle;
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
         check_update_stop_cap(update_stop, begun);
@@ -886,7 +915,7 @@ fn run(
             wifi,
             backer,
             &forward,
-            &mut send_outbox,
+            &mut outboxes,
             held,
             boot,
             &mut update,
@@ -927,43 +956,78 @@ fn finish_node(node: std::thread::JoinHandle<node::RunEnd>, update_stop: UpdateS
     }
 }
 
-#[inline(never)]
-fn flush_send_outbox(backer: &Backer, outbox: &mut Outbox<Answer>) {
-    if let Some(answer) = outbox.head() {
-        outbox.sent(Sent::from(backer.answer(answer.clone())));
-    }
+/// The answers to the latest send and the latest PIN request, held while the UI's one slot is
+/// full.
+#[derive(Default)]
+struct Outboxes {
+    pin: Outbox<Answer>,
+    send: Outbox<Answer>,
 }
 
-#[inline(never)]
-fn answer_or_retain(backer: &Backer, outbox: &mut Outbox<Answer>, answer: Answer) {
-    if let Answer::Sent { ticket, .. } = answer {
+impl Outboxes {
+    #[inline(never)]
+    fn flush(&mut self, backer: &Backer) {
+        for outbox in [&mut self.pin, &mut self.send] {
+            if let Some(answer) = outbox.head() {
+                outbox.sent(Sent::from(backer.answer(answer.clone())));
+            }
+        }
+    }
+
+    /// Sends `answer`, holding one to a send or a PIN request until it crosses.
+    #[inline(never)]
+    fn answer(&mut self, backer: &Backer, answer: Answer) {
+        let held = match &answer {
+            Answer::Acknowledge(_)
+            | Answer::Activity { .. }
+            | Answer::Address(_)
+            | Answer::Create(_)
+            | Answer::EstimatedFee { .. }
+            | Answer::Import(_)
+            | Answer::Invoice { .. }
+            | Answer::Invoiced { .. }
+            | Answer::Join(_)
+            | Answer::Parsed { .. }
+            | Answer::Scan(_)
+            | Answer::Setup(_)
+            | Answer::Update(_) => None,
+            Answer::PinRemoved { ticket, .. }
+            | Answer::PinSet { ticket, .. }
+            | Answer::PinVerified { ticket, .. }
+            | Answer::SetupUnlocked { ticket, .. } => Some((&mut self.pin, *ticket)),
+            Answer::Sent { ticket, .. } => Some((&mut self.send, *ticket)),
+        };
+        let Some((outbox, ticket)) = held else {
+            if let Err(error) = backer.answer(answer) {
+                log::warn!("answering the UI: {error}");
+            }
+            return;
+        };
         outbox.supersede(ticket);
         if let Err(error) = outbox.offer(ticket, answer) {
-            log::warn!("holding a send's answer: {error}");
+            log::warn!("holding an answer: {error}");
         }
-        flush_send_outbox(backer, outbox);
-    } else if let Err(error) = backer.answer(answer) {
-        log::warn!("answering the UI: {error}");
+        self.flush(backer);
     }
 }
 
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
 /// activity page, address, invoice, parse, or send from the node, the rest from main, which owns
-/// Wi-Fi, NVS and `otadata` (specs 02 and 04). While stopping for an update, refuses requests
-/// without forwarding; after a halt, answers as [`halted_answer`] does (serving Setup and Update
-/// only).
+/// Wi-Fi, NVS and `otadata` (specs 02, 04 and 07). While stopping for an update, refuses requests
+/// without forwarding; after a halt, answers as [`halted_answer`] does (serving PIN verify, Setup,
+/// and Update only).
 #[inline(never)]
 #[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
     forward: &Asker<node::NodeAsk>,
-    send_outbox: &mut Outbox<Answer>,
-    held: &Held,
+    outboxes: &mut Outboxes,
+    held: &mut Held,
     boot: &Boot,
     update: &mut UpdateControl<'_>,
 ) {
-    flush_send_outbox(backer, send_outbox);
+    outboxes.flush(backer);
     let request = match backer.request(POLL) {
         Ok(Some(request)) => request,
         Ok(None) => return,
@@ -972,24 +1036,25 @@ fn serve(
             return;
         }
     };
+    pin::heard(&mut held.gate, &request);
     match update.state.incoming(&request) {
         Incoming::Refuse(Some(answer)) => {
-            answer_or_retain(backer, send_outbox, answer);
+            outboxes.answer(backer, answer);
             return;
         }
         Incoming::Refuse(None) => return,
         Incoming::Serve => {}
     }
-    let namespace = &held.namespace;
-    let stored = held.stored.as_ref();
     if !boot.goes_on() {
-        answer_or_retain(
-            backer,
-            send_outbox,
-            halted_answer(&request, Some((namespace, stored)), boot),
-        );
+        outboxes.answer(backer, halted_answer(&request, Some(held), boot));
         return;
     }
+    if let Some(refused) = pin::refusal(&held.gate, &request) {
+        outboxes.answer(backer, refused);
+        return;
+    }
+    let namespace = &held.namespace;
+    let stored = held.stored.as_ref();
     let answer = match request {
         Request::Acknowledge(_) => {
             Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
@@ -1040,10 +1105,11 @@ fn serve(
                 parsed: Err(NoParse::Unsent(error)),
                 ticket,
             }),
-        Request::RemovePin { ticket, .. } => Some(Answer::PinRemoved {
-            outcome: Err(unstored_pin()),
-            ticket,
-        }),
+        Request::RemovePin { epoch, ticket } => {
+            let outcome = pin::remove(namespace, &mut held.gate, epoch);
+            boot.publish_pin(&held.gate);
+            Some(Answer::PinRemoved { outcome, ticket })
+        }
         Request::Scan { .. } => {
             // ESP-IDF refuses a scan while the station connects (spec 02, Evidence).
             if !wifi.driver().is_sta_connected().unwrap_or(false)
@@ -1061,7 +1127,7 @@ fn serve(
             ..
         } => forward_send(
             forward,
-            send_outbox,
+            &mut outboxes.send,
             ticket,
             node::NodeAsk::Send {
                 amount,
@@ -1079,7 +1145,7 @@ fn serve(
             ..
         } => forward_send(
             forward,
-            send_outbox,
+            &mut outboxes.send,
             ticket,
             node::NodeAsk::SendOnchain {
                 order: OnchainOrder {
@@ -1091,23 +1157,25 @@ fn serve(
                 ticket,
             },
         ),
-        Request::SetPin { ticket, .. } => Some(Answer::PinSet {
-            outcome: Err(unstored_pin()),
-            ticket,
-        }),
+        Request::SetPin { epoch, pin, ticket } => {
+            let outcome = pin::set(namespace, &mut held.gate, epoch, &pin);
+            boot.publish_pin(&held.gate);
+            Some(Answer::PinSet { outcome, ticket })
+        }
         Request::Setup { .. } => Some(setup::ask(namespace, stored, || boot.zero())),
         Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Running)),
             ticket,
         }),
         Request::Update { .. } => start_update(boot, forward, update),
-        Request::VerifyPin { ticket, .. } => Some(Answer::PinVerified {
-            outcome: PinOutcome::Refused(unstored_pin()),
-            ticket,
-        }),
+        Request::VerifyPin { epoch, pin, ticket } => {
+            let outcome = pin::verify(namespace, &mut held.gate, epoch, &pin, boot.mono());
+            boot.publish_pin(&held.gate);
+            Some(Answer::PinVerified { outcome, ticket })
+        }
     };
     if let Some(answer) = answer {
-        answer_or_retain(backer, send_outbox, answer);
+        outboxes.answer(backer, answer);
     }
 }
 
@@ -1143,13 +1211,12 @@ fn forward_send(
     })
 }
 
-/// Answers the UI after a halt: the halted screen's Wi-Fi and Update buttons, and nothing else
-/// (specs 02 and 04).
-fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
-    let held = held.map(|held| (&held.namespace, held.stored.as_ref()));
-    let mut send_outbox = Outbox::default();
+/// Answers the UI after a halt: the halted screen's Wi-Fi and Update buttons, the PIN that
+/// guards the former, and nothing else (specs 02, 04 and 07).
+fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot) -> ! {
+    let mut outboxes = Outboxes::default();
     loop {
-        flush_send_outbox(backer, &mut send_outbox);
+        outboxes.flush(backer);
         let request = match backer.request(POLL) {
             Ok(Some(request)) => request,
             Ok(None) => continue,
@@ -1157,27 +1224,23 @@ fn halted(backer: &Backer, held: Option<&Held>, boot: &Boot) -> ! {
                 std::thread::park();
             },
         };
-        answer_or_retain(
-            backer,
-            &mut send_outbox,
-            halted_answer(&request, held, boot),
-        );
-    }
-}
-
-fn unstored_pin() -> NoPin {
-    NoPin::Write {
-        reason: "this build does not store a PIN".to_owned(),
+        if let Some(held) = held.as_deref_mut() {
+            pin::heard(&mut held.gate, &request);
+        }
+        let answer = halted_answer(&request, held.as_deref_mut(), boot);
+        outboxes.answer(backer, answer);
     }
 }
 
 /// The halted screen's Wi-Fi button gets the stored credentials, if `held`, Update restarts into
-/// the updater, and every other request gets the halt (specs 02 and 04).
-fn halted_answer(
-    request: &Request,
-    held: Option<(&EspNvs<NvsDefault>, Option<&Stored>)>,
-    boot: &Boot,
-) -> Answer {
+/// the updater, a PIN is checked, and every other request gets the halt (specs 02, 04 and 07).
+fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Answer {
+    if let Some(refused) = held
+        .as_ref()
+        .and_then(|held| pin::halted_refusal(&held.gate, request))
+    {
+        return refused;
+    }
     match request {
         Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
         Request::Activity { ticket, .. } => Answer::Activity {
@@ -1219,7 +1282,7 @@ fn halted_answer(
                     reason: "the boot halted before it read the stored credentials".to_owned(),
                 })
             },
-            |(namespace, stored)| setup::ask(namespace, stored, || boot.zero()),
+            |held| setup::ask(&held.namespace, held.stored.as_ref(), || boot.zero()),
         ),
         Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
@@ -1229,10 +1292,21 @@ fn halted_answer(
             Ok(()) => restart_into_updater(),
             Err(error) => Answer::Update(error),
         },
-        Request::VerifyPin { ticket, .. } => Answer::PinVerified {
-            outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::Halted)),
-            ticket: *ticket,
-        },
+        Request::VerifyPin { epoch, pin, ticket } => {
+            let outcome = held.map_or_else(
+                || PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::Halted)),
+                |held| {
+                    let now = boot.mono();
+                    let outcome = pin::verify(&held.namespace, &mut held.gate, *epoch, pin, now);
+                    boot.publish_pin(&held.gate);
+                    outcome
+                },
+            );
+            Answer::PinVerified {
+                outcome,
+                ticket: *ticket,
+            }
+        }
     }
 }
 
