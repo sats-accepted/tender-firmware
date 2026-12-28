@@ -3108,7 +3108,7 @@ dependencies = [
 [[package]]
 name = "tender-core"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=7fc014fe101fc59edb516e0bce6450e5944c6a37#7fc014fe101fc59edb516e0bce6450e5944c6a37"
+source = "git+https://github.com/sats-accepted/tender?rev=d859ff41859524413e8ec7350dd14ba1eb155cfa#d859ff41859524413e8ec7350dd14ba1eb155cfa"
 dependencies = [
  "bitcoin",
  "bitcoin-payment-instructions",
@@ -3121,7 +3121,7 @@ dependencies = [
 [[package]]
 name = "tender-node"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=7fc014fe101fc59edb516e0bce6450e5944c6a37#7fc014fe101fc59edb516e0bce6450e5944c6a37"
+source = "git+https://github.com/sats-accepted/tender?rev=d859ff41859524413e8ec7350dd14ba1eb155cfa#d859ff41859524413e8ec7350dd14ba1eb155cfa"
 dependencies = [
  "bip39",
  "getrandom 0.3.4",
