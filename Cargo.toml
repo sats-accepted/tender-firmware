@@ -66,7 +66,6 @@ opt-level = "s"
 # Symbols stay in the ELF for backtraces; the flashed image leaves them out.
 debug = true
 
-# Every device recipe builds this profile, so ESP-IDF is built once.
 [profile.firmware]
 inherits = "release"
 opt-level = "z"
@@ -88,6 +87,11 @@ opt-level = 3
 # PBKDF2 for the owner PIN (spec 07).
 [profile.firmware.package.sha2]
 opt-level = 3
+
+[profile.firmware-dev]
+inherits = "firmware"
+lto = false
+codegen-units = 16
 
 [patch.crates-io]
 # Upstream aws-lc-sys 0.48.0 does not build for the device (spec 00).

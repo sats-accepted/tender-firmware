@@ -6,9 +6,13 @@ set dotenv-filename := ".env.local"
 
 # The P4's HP cores under ESP-IDF; tier 3, so std is built from source
 target := "riscv32imafc-esp-espidf"
-build_std := "-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size,backtrace-trace-only -Zpanic-immediate-abort --config 'profile.firmware.panic=\"immediate-abort\"'"
+build_std_base := "-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size,backtrace-trace-only -Zpanic-immediate-abort"
+build_std := build_std_base + " --config 'profile.firmware.panic=\"immediate-abort\"'"
+build_std_dev := build_std_base + " --config 'profile.firmware-dev.panic=\"immediate-abort\"'"
 firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " " + build_std
+firmware_dev := "--profile firmware-dev -p emlit-esp32p4 --target " + target + " " + build_std_dev
 out := "target/" + target + "/firmware"
+out_dev := "target/" + target + "/firmware-dev"
 host := "--workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude emlit-updater"
 # Without CARGO_WORKSPACE_DIR the build under target/updater drops sdkconfig.defaults unsaid (spec
 # 04, Evidence)
@@ -20,8 +24,8 @@ remote_env := "CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
 remote := firmware + " --features remote --target-dir target/remote"
 remote_out := "target/remote/" + target + "/firmware"
 regtest_env := "CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
-regtest := firmware + " --features regtest --target-dir target/regtest"
 regtest_out := "target/regtest/" + target + "/firmware"
+regtest_dev_out := "target/regtest/" + target + "/firmware-dev"
 # Shell text, expanded where a recipe line runs: espflash's console fails without a
 # controlling terminal
 tty := "(: </dev/tty) 2>/dev/null"
@@ -39,8 +43,10 @@ partitions := "platforms/esp32p4/partitions.csv"
 # --flash-freq 80mhz stops espflash overwriting bootloader.bin's 80 MHz header (0x4f) with 40 MHz (0x40)
 espflash_flash := "espflash flash --baud " + flash_baud + " --flash-freq 80mhz --partition-table " + partitions + " --partition-table-offset 0x8000"
 flash_node := espflash_flash + " --bootloader " + out + "/build/bootloader.bin --target-app-partition node"
+flash_node_dev := espflash_flash + " --bootloader " + out_dev + "/build/bootloader.bin --target-app-partition node"
 flash_remote := espflash_flash + " --bootloader " + remote_out + "/build/bootloader.bin --target-app-partition node"
 flash_regtest := espflash_flash + " --bootloader " + regtest_out + "/build/bootloader.bin --target-app-partition node"
+flash_regtest_dev := espflash_flash + " --bootloader " + regtest_dev_out + "/build/bootloader.bin --target-app-partition node"
 flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootloader.bin --target-app-partition updater"
 # The lock on the port's device node (spec 05). espflash takes it itself when it opens the port,
 # so its recipes only check it is free, to say who holds it.
@@ -95,6 +101,10 @@ check-nix:
 build:
     cargo build {{firmware}}
     @just frames
+
+# Build the node image with the fast dev profile (no LTO, 16 CGUs); skips stack-frame gate
+build-fast:
+    cargo build {{firmware_dev}} --bin emlit-esp32p4
 
 # A node or remote image's largest stack frames; fails when one of emlit's own passes its limit
 frames elf=(out + "/emlit-esp32p4"):
@@ -301,6 +311,12 @@ flash port="/dev/ttyACM0" *flags: build
     {{port_lock}} {{quote(port)}}
     {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4
 
+# Flash the fast dev node image; verifies remote control is absent (spec 05)
+flash-fast port="/dev/ttyACM0" *flags: build-fast
+    scripts/remote-mark.sh absent {{out_dev}}/emlit-esp32p4
+    {{port_lock}} {{quote(port)}}
+    {{flash_node_dev}} {{flags}} --port {{quote(port)}} {{out_dev}}/emlit-esp32p4
+
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
 
@@ -320,8 +336,8 @@ flash-remote port="/dev/ttyACM0" *flags: build-remote
     {{port_lock}} {{quote(port)}}
     {{flash_remote}} {{flags}} --port {{quote(port)}} {{remote_out}}/emlit-esp32p4
 
-# Build the regtest image (implies remote control), validated from .env.regtest against .env.local (spec 05)
-build-regtest:
+[private]
+_build-regtest profile:
     #!/usr/bin/env bash
     set -euo pipefail
     unset EMLIT_VSS_URL EMLIT_ESPLORA_URL EMLIT_RGS_URL EMLIT_LSP_NODE_ID EMLIT_LSP_ADDRESS
@@ -329,16 +345,29 @@ build-regtest:
     set -a
     eval "$regtest_exports"
     set +a
-    built="$({{regtest_env}} cargo build {{regtest}} --bin emlit-esp32p4 --message-format=json-render-diagnostics)"
+    profile={{quote(profile)}}
+    out="target/regtest/{{target}}/$profile"
+    built="$({{regtest_env}} cargo build --profile "$profile" -p emlit-esp32p4 --target {{target}} {{build_std_base}} --config "profile.${profile}.panic=\"immediate-abort\"" --features regtest --target-dir target/regtest --bin emlit-esp32p4 --message-format=json-render-diagnostics)"
     idf="$(jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("esp-idf-sys"))) | .out_dir' <<< "$built")"
     scripts/sdkconfig-holds.sh "$idf/sdkconfig" platforms/esp32p4/sdkconfig.defaults
-    scripts/remote-mark.sh present {{regtest_out}}/emlit-esp32p4
+    scripts/remote-mark.sh present "$out/emlit-esp32p4"
+
+# Build the regtest image (implies remote control), validated from .env.regtest against .env.local (spec 05)
+build-regtest: (_build-regtest "firmware")
     just frames {{regtest_out}}/emlit-esp32p4
 
 # Flash the regtest image into the node's slot, with its own bootloader; just flash puts the node back
 flash-regtest port="/dev/ttyACM0" *flags: build-regtest
     {{port_lock}} {{quote(port)}}
     {{flash_regtest}} {{flags}} --port {{quote(port)}} {{regtest_out}}/emlit-esp32p4
+
+# Build the regtest image with the fast dev profile (no LTO, 16 CGUs); skips stack-frame gate (spec 05)
+build-regtest-fast: (_build-regtest "firmware-dev")
+
+# Flash the fast dev regtest image into the node's slot; just flash puts the node back
+flash-regtest-fast port="/dev/ttyACM0" *flags: build-regtest-fast
+    {{port_lock}} {{quote(port)}}
+    {{flash_regtest_dev}} {{flags}} --port {{quote(port)}} {{regtest_dev_out}}/emlit-esp32p4
 
 # Build the updater (spec 04)
 build-updater:

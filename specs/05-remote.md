@@ -255,13 +255,16 @@ node, and `espflash` locks that node already (External evidence).
   run `cargo clippy` for `remote` and `regtest` in `target/` because clippy
   links no firmware image, so `target/` gets no `remote` or `regtest`
   `emlit-esp32p4` binary. Each remote and regtest build verifies that its
-  generated sdkconfig retains all defaults (chip revision, PSRAM, rollback) and
-  passes `just frames`.
-- `build-regtest` clears the five `EMLIT_*` variables from `.env.local`,
-  validates `.env.regtest` (all five non-empty, no trailing `/` on Esplora or
-  RGS URLs), and fails closed if any endpoint authority or LSP node id overlaps
-  with `.env.local` (when present) after normalising IP literals, case,
-  trailing dots, and default ports (DNS aliases are not detected).
+  generated sdkconfig retains all defaults (chip revision, PSRAM, rollback);
+  fat-LTO `build-remote` and `build-regtest` also pass `just frames`, while
+  opt-in `build-regtest-fast` skips `just frames` (spec 00, Boundaries &
+  constraints).
+- `build-regtest` and `build-regtest-fast` clear the five `EMLIT_*` variables
+  from `.env.local`, validate `.env.regtest` (all five non-empty, no trailing
+  `/` on Esplora or RGS URLs), and fail closed if any endpoint authority or LSP
+  node id overlaps with `.env.local` (when present) after normalising IP
+  literals, case, trailing dots, and default ports (DNS aliases are not
+  detected).
 - The image's description names it `emlit-remote` (mutinynet) or
   `emlit-regtest-remote` (regtest). The updater accepts only `emlit-node`
   (spec 04, Behaviour), refusing both even if signed.
@@ -269,9 +272,9 @@ node, and `espflash` locks that node already (External evidence).
   or links the remote crate, if `--features remote` omits that crate, or if
   `--features regtest` omits `regtest`, `remote`, or that crate.
 - The byte string `EMLIT-REMOTE` marks every remote and regtest image.
-  `just flash` and `just sign-update` fail if the file they are about to use
-  contains `EMLIT-REMOTE` (or cannot be read); remote and regtest builds fail
-  if their image lacks it.
+  `just flash`, `just flash-fast`, and `just sign-update` fail if the file they
+  are about to use contains `EMLIT-REMOTE` (or cannot be read); remote and
+  regtest builds fail if their image lacks it.
 
 ### Console observability and faucet safety
 

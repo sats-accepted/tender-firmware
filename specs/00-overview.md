@@ -575,7 +575,11 @@ halts with both errors.
   with `opt-level = "z"`, except `chacha20-poly1305`, `bitcoin_hashes`, and
   `bitcoin-io` at `opt-level = 3` (~50 ms faster received payment for ~8 KB;
   building the whole image at 3 overflows the flash slot), and `sha2` at
-  `opt-level = 3` for the owner PIN's key derivation (spec 07).
+  `opt-level = 3` for the owner PIN's key derivation (spec 07). An opt-in
+  `firmware-dev` profile (`lto = false`, 16 codegen units, inheriting
+  `firmware`) speeds up local builds; `build`, `build-remote`, `build-regtest`,
+  `build-updater`, and `sign-update` stay on fat LTO, and `frames` and `size`
+  default to the fat-LTO ELF.
 - **Graph & routing budgets:** syncing a 5,000-node / 25,000-channel mainnet
   graph peaks at ~10.2 MB PSRAM (including ~1.5 MB snapshot) and settles under
   9.5 MB. Mainnet routing takes ~0.7 s median from random payers (~0.05 s from
@@ -614,12 +618,15 @@ halts with both errors.
   KiB takes several milliseconds). Measurements miss peak depth since the last
   sample, reused blocking threads that never exit, ESP-IDF tasks, the boot
   deadline thread, `VssStore`'s runtime, and dependency-spawned threads.
-- **Static stack-frame check:** node builds inspect `-Zemit-stack-sizes`
-  records and fail if any emlit function (or runner of an emlit closure/future)
-  exceeds 2 KiB without an explicit exemption or lacks a record. Known blind
-  spots: emlit code inlined into foreign generics or `drop_glue`, uninlined
-  library functions over emlit types (listed only), C/C++/assembly, dynamic
-  stack realignment, call-graph depth, and the updater / UI-only images.
+- **Static stack-frame check:** fat-LTO node builds (`build`, `build-remote`,
+  and `build-regtest`) inspect `-Zemit-stack-sizes` records and fail if any
+  emlit function (or runner of an emlit closure/future) exceeds 2 KiB without an
+  explicit exemption or lacks a record. Opt-in `firmware-dev` recipes
+  (`build-fast` and `build-regtest-fast`) skip `just frames` because non-fat-LTO
+  codegen changes frame layout. Known blind spots: emlit code inlined into
+  foreign generics or `drop_glue`, uninlined library functions over emlit types
+  (listed only), C/C++/assembly, dynamic stack realignment, call-graph depth,
+  and the updater / UI-only images.
 
 ## External evidence
 
