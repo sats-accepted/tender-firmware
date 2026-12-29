@@ -1,4 +1,4 @@
-//! Spec 01, the iteration loop: every sample's screen matches its golden PNG.
+//! Spec 01, UI-only image and frame dumps: every sample's screen matches its golden PNG.
 
 use std::error::Error;
 

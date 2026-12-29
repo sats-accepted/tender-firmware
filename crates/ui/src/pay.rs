@@ -1,4 +1,4 @@
-//! Spec 01, Screens: the QR-scan Lightning send flow, its accidental-tap guards, and its
+//! Spec 01, Send flow: the QR-scan Lightning send flow, its accidental-tap guards, and its
 //! input-redacting error contract.
 
 use core::fmt;
@@ -24,7 +24,7 @@ use crate::style::{ACCENT, BAD, BODY_FONT, GOOD, MUTED, TEXT, WAIT};
 use crate::target::Target;
 use crate::text::{columns, wrap};
 
-/// Mutes confirmation actions after screen entry so stray taps cannot act (spec 01, Screens).
+/// Mutes confirmations on entry against stray taps (spec 01, On-chain send flow).
 pub const CONFIRM_GUARD: Duration = Duration::from_millis(400);
 /// Maximum displayed length of a sanitized invoice description.
 pub const DESCRIPTION_MAX: usize = 160;
@@ -154,7 +154,7 @@ impl UnsupportedMethod {
     }
 }
 
-/// Exhaustive, input-redacted parse failures and refusals (spec 01, Screens).
+/// Exhaustive, input-redacted parse failures and refusals (spec 01, Send flow).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoParse {
     #[error("This invoice was already paid")]
@@ -224,7 +224,7 @@ pub enum SendFailReason {
     UserAbandoned,
 }
 
-/// Exhaustive, input-redacted send refusals and failures (spec 01, Screens).
+/// Exhaustive, input-redacted send refusals and failures (spec 01, Send flow).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoSend {
     #[error("This invoice was already paid")]
@@ -540,7 +540,7 @@ pub(crate) enum PayTap {
     Stay(PayScreen, Option<Request>),
 }
 
-/// The screens of the send flow (spec 01, Screens).
+/// The screens of the send flow (spec 01, Send flow).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PayScreen {
     Camera {

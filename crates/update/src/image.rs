@@ -3,7 +3,7 @@
 use crate::version::{ParseVersionError, Version};
 
 /// How much of an image's start describes it: the image's header, its first segment's, and the
-/// app's description (spec 04, Evidence).
+/// app's description (spec 04, External evidence).
 pub const HEAD: usize = DESCRIPTION + DESCRIPTION_LEN as usize;
 const SEGMENT: usize = 24;
 const DESCRIPTION: usize = SEGMENT + 8;

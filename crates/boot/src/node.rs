@@ -96,7 +96,7 @@ pub enum StopReason<E, B, S, F> {
 
 impl<E, B, S, F> StopReason<E, B, S, F> {
     /// The reason to halt on, and the one it replaced: a fail-stop outranks every other reason,
-    /// which may come of the node stopping itself (spec 00, Failure Modes).
+    /// which may come of the node stopping itself (spec 00, Failure modes).
     pub fn outranked_by(self, fail_stop: Option<F>) -> (Self, Option<Self>) {
         match (fail_stop, self) {
             (None, reason) | (Some(_), reason @ Self::FailStopped(_)) => (reason, None),

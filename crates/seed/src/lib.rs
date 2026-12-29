@@ -6,9 +6,9 @@ pub mod words;
 use core::fmt;
 
 pub const VERSION: u8 = 1;
-/// In bytes, the entropy of 12 words: 128 bits (spec 03, Evidence).
+/// In bytes, the entropy of 12 words: 128 bits (spec 03, External evidence).
 pub const TWELVE: usize = 16;
-/// In bytes, the entropy of 24 words: 256 bits (spec 03, Evidence).
+/// In bytes, the entropy of 24 words: 256 bits (spec 03, External evidence).
 pub const TWENTY_FOUR: usize = 32;
 /// In bytes, the longest stored value: version, backup, the entropy of 24 words.
 pub const STORED_MAX: usize = 2 + TWENTY_FOUR;

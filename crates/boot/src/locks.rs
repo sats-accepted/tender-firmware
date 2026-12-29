@@ -1,4 +1,4 @@
-//! Spec 00, Failure Modes: what a start logs of the coins held locked for a reason that was lost.
+//! Spec 00, Failure modes: what a start logs of the coins held locked for a reason that was lost.
 
 use core::fmt;
 

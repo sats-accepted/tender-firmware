@@ -1,4 +1,4 @@
-//! Specs 01, 02, 03 and 04, Screens: what a tap lands on, a button, a key, a row, a word or a fee.
+//! Specs 01, 02, 03 and 04: what a tap lands on, a button, a key, a row, a word or a fee.
 
 use embedded_graphics::prelude::Point;
 use emlit_seed::words::Letter;

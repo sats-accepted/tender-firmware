@@ -1,4 +1,4 @@
-//! Specs 00 and 04, Failure Modes and The update: main's update-stop state, request gate, stop
+//! Specs 00 and 04, Failure modes and The update: main's update-stop state, request gate, stop
 //! cap and join outcome.
 
 use core::time::Duration;

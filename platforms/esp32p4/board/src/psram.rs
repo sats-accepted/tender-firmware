@@ -1,5 +1,5 @@
-//! Spec 00, Behavior and Constraints: Rust's allocations and the node's thread stacks in PSRAM;
-//! ESP-IDF's C components keep their own placement.
+//! Spec 00, Behaviour and Boundaries & constraints: Rust's allocations and the node's thread stacks
+//! in PSRAM; ESP-IDF's C components keep their own placement.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::CStr;
@@ -12,7 +12,7 @@ use esp_idf_svc::sys::{
 
 const CAPS: u32 = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
 
-/// 256 KiB in bytes, the stack spec 00's Constraints give a thread spawned without a size.
+/// 256 KiB, the stack of an unsized thread (spec 00, Boundaries & constraints).
 const UNSIZED_STACK: &CStr = c"262144";
 
 /// ESP-IDF's default block alignment, at or below which an aligned allocation is a plain one
@@ -57,7 +57,7 @@ unsafe impl GlobalAlloc for Psram {
 }
 
 /// Must run before the first thread spawned without a size: std reads the size once, at that
-/// spawn (spec 00, Evidence).
+/// spawn (spec 00, External evidence).
 pub fn size_unsized_threads() -> Result<(), std::io::Error> {
     // SAFETY: two NUL-terminated strings; no other task reads or writes the environment yet.
     #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
@@ -70,7 +70,7 @@ pub fn size_unsized_threads() -> Result<(), std::io::Error> {
 }
 
 /// Has the threads the calling thread starts from now on, and the threads they start, keep their
-/// stacks in PSRAM under `name`, sized by std, not by this configuration (spec 00, Evidence).
+/// stacks in PSRAM under `name`, sized by std, not this configuration (spec 00, External evidence).
 pub fn spawn_threads_in_psram(name: &'static CStr) -> Result<(), EspError> {
     ThreadSpawnConfiguration {
         name: Some(name),

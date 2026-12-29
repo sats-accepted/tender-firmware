@@ -99,7 +99,7 @@ impl<A> Outbox<A> {
     }
 }
 
-/// Invoices made this boot, in memory, so a reset starts the count over (spec 01, Failure Modes).
+/// Invoices made this boot, in memory, so a reset starts the count over (spec 01, Failure modes).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Issued(u8);
 

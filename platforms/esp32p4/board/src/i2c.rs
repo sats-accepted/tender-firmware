@@ -1,4 +1,4 @@
-//! Spec 01, Boundaries: I2C0 master bus on GPIO 7 and 8 through ESP-IDF's `driver/i2c_master.h`.
+//! Spec 01, Boundaries & constraints: I2C0 on GPIO 7 and 8, by `driver/i2c_master.h`.
 
 use core::ptr;
 use std::sync::{Arc, Mutex, PoisonError};

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # sdkconfig-holds.sh <sdkconfig> <defaults>: fails unless a build's sdkconfig holds every default,
-# as esp-idf-sys skips a defaults file it does not find without an error (spec 04, Evidence).
+# as esp-idf-sys silently skips a missing defaults file (spec 04, External evidence).
 set -euo pipefail
 
 sdkconfig=$1 defaults=$2

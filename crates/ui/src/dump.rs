@@ -1,6 +1,6 @@
-//! Spec 01, the iteration loop: a frame as console text, run-length encoded RGB565 in base64
-//! lines between markers carrying the frame's name, length and checksum, and the decoder that
-//! reads it back from a console's lines.
+//! Spec 01, UI-only image and frame dumps: a frame as console text, run-length encoded RGB565 in
+//! base64 lines between markers carrying the frame's name, length and checksum, and the decoder
+//! that reads it back from a console's lines.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;

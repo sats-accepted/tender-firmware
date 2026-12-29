@@ -4,7 +4,7 @@ use esp_idf_svc::ota::{EspOta, SlotState};
 use esp_idf_svc::sys::EspError;
 
 /// Marks the running image valid if the bootloader has it on trial, else writes nothing. Must run
-/// with its stack in internal RAM, as every flash write (spec 00, Constraints).
+/// with its stack in internal RAM, as every flash write (spec 00, Boundaries & constraints).
 pub fn pass() {
     match try_pass() {
         Ok(true) => log::info!("marked this image valid"),

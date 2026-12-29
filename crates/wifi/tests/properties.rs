@@ -1,6 +1,6 @@
-//! Spec 02, Credentials and Constraints: a network's name and password, the value NVS keeps them
-//! in and what Join, a request for setup and a join change in it, and a scan's bound, over
-//! arbitrary inputs.
+//! Spec 02, Credentials and Boundaries & constraints: a network's name and password, the value NVS
+//! keeps them in and what Join, a request for setup and a join change in it, and a scan's bound,
+//! over arbitrary inputs.
 
 use core::error::Error;
 use core::iter::successors;

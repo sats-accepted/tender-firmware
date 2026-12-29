@@ -1,4 +1,4 @@
-//! Spec 05, Regtest board tests: the board scripts' tap points land on what they are named for.
+//! Spec 05: the board scripts' tap points land on what they are named for.
 
 use std::collections::BTreeMap;
 use std::error::Error;

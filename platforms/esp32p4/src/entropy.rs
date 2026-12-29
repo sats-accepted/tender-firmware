@@ -1,5 +1,6 @@
-//! Spec 00, Behavior: the RNG's SAR ADC noise source, which ESP-IDF's bootloader turns off (spec
-//! 00, Evidence); spec 03, Constraints: the check that it is on before a seed is drawn.
+//! Spec 00, Behaviour: the RNG's SAR ADC noise source, which ESP-IDF's bootloader turns off (spec
+//! 00, External evidence); spec 03, Boundaries & constraints: the check that it is on before a seed
+//! is drawn.
 
 use core::fmt;
 
@@ -7,7 +8,7 @@ use esp_idf_svc::sys::{DR_REG_HPPERIPH1_BASE, DR_REG_LPPERIPH_BASE};
 
 pub fn enable() {
     // SAFETY: holds ESP-IDF's RCC lock, which its drivers hold to write the shared clock and reset
-    // registers `bootloader_random_enable` writes without it (spec 00, Evidence).
+    // registers `bootloader_random_enable` writes without it (spec 00, External evidence).
     #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     unsafe {
         esp_idf_svc::sys::periph_rcc_enter();
@@ -16,7 +17,7 @@ pub fn enable() {
     }
 }
 
-// Register blocks on the P4 (spec 03, Evidence).
+// Register blocks on the P4 (spec 03, External evidence).
 const HP_SYS_CLKRST: u32 = DR_REG_HPPERIPH1_BASE + 0x2_6000;
 const LPPERI: u32 = DR_REG_LPPERIPH_BASE;
 const ADC: u32 = DR_REG_HPPERIPH1_BASE + 0x1_e000;
@@ -45,7 +46,7 @@ pub enum Field {
     TimerSelect,
 }
 
-/// Where a field sits and the value that means on (spec 03, Evidence).
+/// Where a field sits and the value that means on (spec 03, External evidence).
 struct Place {
     register: u32,
     shift: u32,
@@ -65,8 +66,8 @@ impl Place {
 
     /// The field's value if it is not on. Precondition: the register's block is clocked.
     fn off(&self) -> Option<u32> {
-        // SAFETY: `register` is one of spec 03's six aligned, mapped registers (Evidence), its
-        // block clocked as the precondition says (Constraints); reading it changes nothing.
+        // SAFETY: `register` is one of spec 03's six aligned, mapped registers (External evidence),
+        // clocked as the precondition says (Boundaries & constraints); reading changes nothing.
         #[expect(unsafe_code, reason = "a register read esp-idf-svc does not wrap")]
         let word = unsafe { core::ptr::read_volatile(self.register as usize as *const u32) };
         let value = (word >> self.shift) & self.mask;
@@ -78,7 +79,7 @@ impl Clock {
     const ALL: [Self; 3] = [Self::Adc, Self::AdcApb, Self::LpAdc];
 
     /// Its value if it is not on; ESP-IDF reads and writes its register with no gate of its own
-    /// set first (spec 03, Evidence).
+    /// set first (spec 03, External evidence).
     fn off(self) -> Option<u32> {
         match self {
             Self::Adc => Place::bit(HP_SYS_CLKRST + 0xa0, 0),

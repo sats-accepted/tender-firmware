@@ -1,4 +1,4 @@
-//! Specs 01 and 06, Rendering: the UI loop and its boundary with whatever backs it.
+//! Specs 01 and 06, Rendering and backer boundary: the UI loop and its backer.
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -22,13 +22,13 @@ use crate::camera::{self, CameraHandle};
 #[cfg(feature = "remote")]
 use crate::remote::{Desk, Hands};
 
-/// In internal RAM (spec 00, Constraints).
+/// In internal RAM (spec 00, Boundaries & constraints).
 pub const STACK: usize = 16 * 1024;
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
 /// As [`POLL`], while the screen sleeps; a tap shorter than this can fall between reads (spec 01).
 const SLEEP_POLL: Duration = Duration::from_millis(50);
-/// Caps viewfinder panel blits at 4 fps to avoid interfering with C6 Wi-Fi (spec 06, Behavior).
+/// Caps viewfinder panel blits at 4 fps to avoid interfering with C6 Wi-Fi (spec 06, Behaviour).
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The latest value the UI has not read yet.
@@ -612,7 +612,7 @@ pub fn run_observed(
                 let region = update.region();
                 let send_start = Instant::now();
                 // Returning drops the panel, leaving the backlight's gate to its pull-down (spec
-                // 01, Evidence).
+                // 01, External evidence).
                 panel.show(update)?;
                 let duration = send_start.elapsed();
                 if let Some(first_shown) = first_shown.take() {

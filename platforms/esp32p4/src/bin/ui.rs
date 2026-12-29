@@ -1,4 +1,4 @@
-//! Specs 01 and 04, the iteration loop: the UI-only image, with nothing secret compiled in.
+//! Specs 01 and 04, UI-only image and frame dumps: the image with no secrets.
 
 use core::time::Duration;
 use std::io::Write;

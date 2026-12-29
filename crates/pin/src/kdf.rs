@@ -1,4 +1,4 @@
-//! Spec 07, Key derivation: PBKDF2-HMAC-SHA256 over SHA-256's compression function.
+//! Spec 07, Stored PIN: PBKDF2-HMAC-SHA256 over SHA-256's compression function.
 
 use sha2::digest::generic_array::GenericArray;
 use sha2::{Digest, Sha256, compress256};

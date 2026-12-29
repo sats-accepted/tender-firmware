@@ -1,5 +1,6 @@
-//! Spec 00, Constraints: fails a firmware image with a stack frame of emlit's past its limit, from
-//! its dumped `.stack_sizes` section, named by the argument, and `nm`'s symbols on stdin.
+//! Spec 00, Boundaries & constraints: fails a firmware image with a stack frame of emlit's past its
+//! limit, from its dumped `.stack_sizes` section, named by the argument, and `nm`'s symbols on
+//! stdin.
 
 use std::io::BufRead;
 use std::path::PathBuf;

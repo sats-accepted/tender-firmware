@@ -23,7 +23,7 @@ pub fn blob<'b>(
 }
 
 /// Writes `value` over the value under `key` in one write, so a reset during it leaves the old
-/// value or the new one (spec 02, Evidence).
+/// value or the new one (spec 02, External evidence).
 pub fn put(nvs: &EspNvs<NvsDefault>, key: &CStr, value: &[u8]) -> Result<(), EspError> {
     #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     // SAFETY: `nvs` holds its handle open while it lives, `key` ends in NUL, and `value` is valid

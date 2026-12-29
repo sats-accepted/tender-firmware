@@ -1,4 +1,4 @@
-//! Spec 01, the iteration loop: writes every sample's screen as `<dir>/<name>.png`.
+//! Spec 01, UI-only image and frame dumps: writes every sample's screen as `<dir>/<name>.png`.
 
 use std::fs::{self, File};
 use std::io::BufWriter;

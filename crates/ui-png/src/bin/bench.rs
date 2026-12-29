@@ -1,4 +1,4 @@
-//! Spec 01, Rendering: host microbenchmarks for screen drawing and frame diffing.
+//! Spec 01, Rendering and backer boundary: host benchmarks of drawing and frame diffing.
 
 use core::fmt;
 use core::hint::black_box;

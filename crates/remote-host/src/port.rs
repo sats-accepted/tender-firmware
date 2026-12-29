@@ -10,9 +10,9 @@ use rustix::io::Errno;
 use rustix::termios::{ControlModes, OptionalActions, tcgetattr, tcsetattr};
 use serial2::SerialPort;
 
-/// The firmware's console rate (spec 01, Evidence).
+/// The firmware's console rate (spec 01, External evidence).
 const BAUD: u32 = 115_200;
-/// How long espflash holds the board in reset (spec 05, Evidence).
+/// How long espflash holds the board in reset (spec 05, External evidence).
 const RESET_HELD: Duration = Duration::from_millis(100);
 
 #[derive(Debug, thiserror::Error)]

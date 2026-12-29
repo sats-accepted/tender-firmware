@@ -1,5 +1,5 @@
-//! Spec 01, Rendering: what of a frame goes to the panel, the whole frame first and then the
-//! smallest rectangle holding what changed.
+//! Spec 01, Rendering and backer boundary: what of a frame goes to the panel, the whole frame first
+//! and then the smallest rectangle holding what changed.
 
 use embedded_graphics::pixelcolor::Rgb565;
 

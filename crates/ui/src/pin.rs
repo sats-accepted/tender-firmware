@@ -30,7 +30,7 @@ use crate::text::{columns, wrap};
 /// How long without activity locks the screen again (spec 07, Unlocking and locking).
 pub const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long boot setup waits for its scan and credentials: past the 20 s a scan can take (spec
-/// 02, Boundaries).
+/// 02, Boundaries & constraints).
 pub const SETUP_UNLOCK_WITHIN: Duration = Duration::from_secs(30);
 
 /// Why the board did not do what was asked of the PIN.

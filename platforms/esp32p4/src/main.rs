@@ -62,7 +62,7 @@ emlit_board::describe!("emlit-regtest-remote");
 const NODE_STACK: usize = 160 * 1024;
 const DEADLINE_STACK: usize = 8 * 1024;
 
-/// Longer than a boot takes to halt on a VSS it cannot reach (spec 00, Failure Modes).
+/// Longer than a boot takes to halt on a VSS it cannot reach (spec 00, Failure modes).
 const BOOT_DEADLINE: Duration = Duration::from_secs(480);
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
@@ -71,7 +71,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 const LINK_CHECK: Duration = Duration::from_secs(10);
 
-/// lwIP keeps sending discovers after this wait gives up (spec 00, Evidence).
+/// lwIP keeps sending discovers after this wait gives up (spec 00, External evidence).
 const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const RESTARTS_KEY: &str = "boot_restarts";
@@ -82,7 +82,7 @@ const WIFI_KEY: &str = match setup::KEY.to_str() {
 
 const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The UI polls for a report every 20 ms and sends a frame in about 40 (spec 01, Evidence).
+/// The UI polls reports every 20 ms; a frame takes about 40 ms (spec 01, External evidence).
 const FIRST_FRAME: Duration = Duration::from_secs(5);
 
 const POLL: Duration = Duration::from_millis(100);
@@ -319,7 +319,7 @@ fn main() -> Result<Infallible, Error> {
     let boot = Arc::new(Boot::new(backer.reporter()));
     let deadline = Arc::clone(&boot);
     // Before bring_up's spawn_threads_in_psram, or this stack lands in PSRAM and its NVS writes
-    // can panic (spec 00, Evidence).
+    // can panic (spec 00, External evidence).
     std::thread::Builder::new()
         .name("deadline".to_owned())
         .stack_size(DEADLINE_STACK)
@@ -1111,7 +1111,7 @@ fn serve(
             Some(Answer::PinRemoved { outcome, ticket })
         }
         Request::Scan { .. } => {
-            // ESP-IDF refuses a scan while the station connects (spec 02, Evidence).
+            // ESP-IDF refuses a scan while the station connects (spec 02, External evidence).
             if !wifi.driver().is_sta_connected().unwrap_or(false)
                 && let Err(error) = wifi.disconnect()
             {

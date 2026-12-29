@@ -1,5 +1,6 @@
-//! Spec 05, The receive test: the script and the built host program against a fake faucet and a
-//! fake board, which runs the UI's own model behind a pty. No board and no network.
+//! Spec 05, Console observability and faucet safety: the script and the built host program against
+//! a fake faucet and a fake board, which runs the UI's own model behind a pty. No board and no
+//! network.
 
 mod common;
 

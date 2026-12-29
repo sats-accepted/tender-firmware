@@ -1,5 +1,5 @@
-//! Spec 05, Order and Constraints: the remote thread, on the console's port, and the script's side
-//! of the UI's passes.
+//! Spec 05, Order and Boundaries & constraints: the remote thread, on the console's port, and the
+//! script's side of the UI's passes.
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -11,7 +11,7 @@ use emlit_ui::{Frame, Model, Point, PowerTransition, Request, ScreenPower, Time,
 use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::EspError;
 
-/// In PSRAM, so nothing on this thread may call ESP-IDF's flash API (spec 00, Constraints).
+/// In PSRAM, so this thread may not call the flash API (spec 00, Boundaries & constraints).
 const STACK: usize = 16 * 1024;
 /// Below ESP-IDF's pthread default of 5, which the UI's thread runs at.
 const PRIORITY: u8 = 4;

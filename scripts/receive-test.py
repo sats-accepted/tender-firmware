@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Spec 05, The receive test: drives the host program's steps and pays the node from a faucet.
+# Spec 05, Console observability and faucet safety: drives the host, pays from a faucet.
 
 import argparse
 import fcntl

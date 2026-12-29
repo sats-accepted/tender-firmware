@@ -1,7 +1,7 @@
-//! Spec 01, the iteration loop: a fake node for the UI-only image. A pure function of the time
-//! since boot and the UI's requests, giving the reports and answers the node would, with the
-//! node's measured delays and that section's simplified balance model, on a shorter sync interval
-//! (spec 01, Evidence).
+//! Spec 01, UI-only image and frame dumps: a fake node for the UI-only image. A pure function of
+//! the time since boot and the UI's requests, giving the reports and answers the node would, with
+//! the node's measured delays and a simplified balance model, on a shorter sync interval (spec 01,
+//! External evidence).
 
 use core::time::Duration;
 
@@ -31,34 +31,32 @@ const CLOCK: Duration = Duration::from_millis(2_690);
 const NODE: Duration = Duration::from_millis(11_730);
 /// From the node's start to its first wallet sync, peers connected.
 const FIRST_SYNC: Duration = Duration::from_millis(6_460);
-/// Between wallet syncs: ldk-node's floor (spec 01, Evidence).
+/// Between wallet syncs: ldk-node's floor (spec 01, External evidence).
 const SYNC_INTERVAL: Duration = Duration::from_secs(10);
 /// `new_address` with VSS up.
 const NEW_ADDRESS: Duration = Duration::from_millis(270);
-/// From the image's start to the boot's first scan done, as the board measured (spec 02,
-/// Evidence).
+/// From the image's start to the boot's first scan done, as the board measured.
 const SCANNED: Duration = Duration::from_millis(9_720);
-/// A blocking scan before the station joins (spec 02, Evidence).
+/// A blocking scan before the station joins (spec 02, External evidence).
 const SCAN: Duration = Duration::from_millis(2_520);
-/// From a restart to the image's start, as the bootloader logs it on the board (spec 02,
-/// Evidence).
+/// From a restart to the image's start, as the bootloader logs it on the board.
 const RESTARTED: Duration = Duration::from_millis(2_660);
 /// Drawing and storing a seed: not measured on the board.
 const CREATED: Duration = Duration::from_millis(100);
-/// A write to an unreachable VSS, before it fails: `VssStore`'s retries (spec 01, Evidence).
+/// A write to a down VSS fails after `VssStore`'s retries (spec 00, External evidence).
 const VSS_DOWN: Duration = Duration::from_secs(165);
 const PEERS: usize = 2;
 /// What the wallet holds once synced.
 const HELD: Sats = Sats(30_000);
 /// The payment to the first address handed out, and when after the handing out it is seen and
-/// confirmed (spec 01, Evidence). Confirming a sync interval later means some sync always shows
+/// confirmed. Confirming a sync interval later means some sync always shows
 /// it unconfirmed.
 const PAYMENT: Sats = Sats(10_000);
 const PAID: Duration = Duration::from_secs(5);
 const CONFIRMED: Duration = SYNC_INTERVAL;
 const BUILD_FAILED: &str =
     "building the node with its state in VSS at http://192.0.2.1:8080: KVStoreSetupFailed";
-/// ldk-node's error when writing the address's record fails (spec 01, Evidence).
+/// ldk-node's error when writing the address's record fails.
 const PERSIST_FAILED: &str = "Failed to persist data.";
 /// Making and recording an invoice with VSS up: not measured on the board.
 const INVOICED: Duration = Duration::from_secs(4);
@@ -67,14 +65,13 @@ const PARSED: Duration = Duration::from_millis(500);
 const SENT: Duration = Duration::from_secs(2);
 const ESTIMATED: Duration = Duration::from_millis(800);
 const FAKE_SEND_FEE: Msat = Msat(1_000);
-/// From an invoice's answer to its payment, long enough to see its code (spec 01, the iteration
-/// loop).
+/// From an invoice's answer to its payment, long enough to see its code.
 const INVOICE_PAID: Duration = Duration::from_secs(10);
 /// The fake LSP's fee, in millionths of the amount: not any LSP's terms.
 const FEE_PPM: u64 = 10_000;
 /// Characters of a JIT invoice from ldk-node but its amount's: `lntbs` and the separator, the
 /// timestamp, `p`, `s`, an empty `d`, `9`, `c`, `x`, one `r` hop, `m`, the signature and the
-/// checksum (spec 01, Evidence).
+/// checksum (spec 01, External evidence).
 const JIT: usize = 6 + 7 + 55 + 55 + 3 + 13 + 5 + 6 + 85 + 42 + 104 + 6;
 /// A channel invoice's with one `r` hop, as over an unannounced channel to the LSP: no `m`, so a
 /// shorter `9`, and an `n`.
@@ -90,7 +87,7 @@ pub enum Route {
 }
 
 /// The amount in an invoice's prefix, as lightning-invoice writes it: with the largest multiplier
-/// that divides it, milli at most (spec 01, Evidence).
+/// that divides it, milli at most.
 fn prefix_amount(sats: u64) -> String {
     match sats {
         _ if sats % 100_000 == 0 => format!("{}m", sats / 100_000),
@@ -942,8 +939,8 @@ impl Fake {
         Readings {
             held: None,
             peers: PEERS,
-            // Tender counts an unconfirmed payment as pending (spec 01, Evidence); the fake skips
-            // the splice-in and counts it spendable once confirmed.
+            // Tender counts an unconfirmed payment as pending (spec 01, External evidence); the
+            // fake skips the splice-in and counts it spendable once confirmed.
             pending: Pending {
                 closing: None,
                 incoming: (seen(PAID) && !confirmed).then_some(PAYMENT),

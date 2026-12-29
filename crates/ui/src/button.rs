@@ -1,4 +1,4 @@
-//! Specs 01, 02, 03 and 04, Screens: the buttons a tap acts on, across a screen's bottom.
+//! Specs 01, 02, 03 and 04: the buttons a tap acts on, across a screen's bottom.
 
 use std::borrow::Cow;
 

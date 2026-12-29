@@ -8,9 +8,9 @@ use bitcoin_hashes::{Hash, sha256};
 
 use crate::{Entropy, TWELVE, TWENTY_FOUR};
 
-/// Words in BIP 39's list (spec 03, Evidence).
+/// Words in BIP 39's list (spec 03, External evidence).
 pub const LIST: usize = 2048;
-/// Letters in the list's longest word (spec 03, Evidence).
+/// Letters in the list's longest word (spec 03, External evidence).
 pub const LONGEST: usize = 8;
 /// The most words a word screen offers (spec 03, Importing).
 pub const OFFERED: usize = 4;

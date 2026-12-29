@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Spec 05, Unit tests for scripts/regtest-board.py pure helpers.
+# Spec 05: unit tests for scripts/regtest-board.py pure helpers.
 
 import contextlib
 import importlib.util

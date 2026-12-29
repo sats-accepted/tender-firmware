@@ -1,4 +1,4 @@
-//! Spec 01, Screens: the on-chain send flow, from a scanned address to a confirming transaction.
+//! Spec 01, On-chain send flow: from a scanned address to a confirming send.
 
 use core::num::NonZeroU64;
 
@@ -85,7 +85,7 @@ pub struct Onchain {
     pub stage: OnchainStage,
 }
 
-/// The five on-chain send screens (spec 01, Screens).
+/// The five on-chain send screens (spec 01, On-chain send flow).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum OnchainStage {
     Amount {

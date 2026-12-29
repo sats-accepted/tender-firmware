@@ -1,4 +1,4 @@
-//! Specs 01, 02, 03 and 04, Screens and Rendering: arbitrary sequences of touches, reports,
+//! Specs 01, 02, 03 and 04: arbitrary sequences of touches, reports,
 //! answers and time drive the view model on the host, as the shell's loop does, behind an
 //! arbitrary backer or the fake node, and the rules below hold after every step.
 
@@ -821,7 +821,7 @@ fn takes(answer: &Answer, model: &Model) -> bool {
     }
 }
 
-/// A scan (spec 02, Failure Modes) or a join's refusal is taken only while setup waits for it.
+/// A scan (spec 02, Failure modes) or a join's refusal is taken only while setup waits for it.
 fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
     match answer {
         Answer::Join(_) => matches!(setup.view, View::Joining(Joining::Asking { .. })),
@@ -1626,7 +1626,7 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Spec 01, Rendering: one model always gives the same frame, whatever the frame held.
+    /// Spec 01, Rendering and backer boundary: a model gives one frame, whatever it held.
     #[test]
     fn every_model_a_sequence_reaches_draws_the_same_frame_over_any_other(
         report in report(),

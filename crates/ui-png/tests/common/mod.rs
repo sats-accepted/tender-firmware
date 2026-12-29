@@ -1,4 +1,4 @@
-//! Spec 01, the iteration loop: comparing a frame with its golden PNG.
+//! Spec 01, UI-only image and frame dumps: comparing a frame with its golden PNG.
 
 use std::error::Error;
 use std::fs::{self, File};

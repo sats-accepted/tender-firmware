@@ -7,7 +7,7 @@ use crate::model::{Network, Time};
 use crate::text::cut;
 
 /// The most characters of an invoice the screen shows: [`QR_PREFIX_MAX`] bytes and it fit version
-/// 13 at level M (spec 01, Evidence).
+/// 13 at level M (spec 01, External evidence).
 pub const INVOICE_MAX: usize = 451;
 
 /// The most bytes of a QR text before its invoice.

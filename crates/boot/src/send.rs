@@ -1,4 +1,4 @@
-//! Spec 01, Screens: pure QR-parse, fee-estimate, send and follow classification and pending-invoice slot.
+//! Spec 01, Send flow: classifying parse, estimate, send and follow, and the pending invoice.
 
 use core::fmt;
 use core::num::NonZeroU64;

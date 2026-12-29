@@ -1,5 +1,5 @@
-//! Spec 00, Constraints: each function of a firmware image and the stack frame rustc recorded for
-//! it, from the image's `.stack_sizes` section and its symbols.
+//! Spec 00, Boundaries & constraints: each function of a firmware image and the stack frame rustc
+//! recorded for it, from the image's `.stack_sizes` section and its symbols.
 
 use std::collections::HashMap;
 

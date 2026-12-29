@@ -1,4 +1,4 @@
-//! Spec 00, Failure Modes: the restart count and the halt, over arbitrary counts, resets and
+//! Spec 00, Failure modes: the restart count and the halt, over arbitrary counts, resets and
 //! sequences of boots; and spec 02, When setup opens: what the boot's station does with the
 //! credentials NVS holds, over any stored value.
 

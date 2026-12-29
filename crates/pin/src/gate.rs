@@ -1,4 +1,4 @@
-//! Spec 07, The gate: what a set, unset or damaged PIN lets through, and the order in which
+//! Spec 07, What is gated: what a set, unset or damaged PIN lets through, and the order in which
 //! the shell writes, verifies and unlocks.
 
 use std::time::Duration;

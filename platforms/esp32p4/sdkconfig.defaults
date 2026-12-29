@@ -1,16 +1,16 @@
-# Rust's main task needs more than ESP-IDF's 3 KiB default (spec 02, Evidence)
+# Rust's main task needs more than ESP-IDF's 3 KiB default (spec 02, External evidence)
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # The board's P4 is v1.3; a v3 image does not boot on it
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
-# Without it Kconfig takes v0.0, which caps the flash at 40 MHz (spec 00, Evidence)
+# Without it Kconfig takes v0.0, which caps the flash at 40 MHz (spec 00, External evidence)
 CONFIG_ESP32P4_REV_MIN_1=y
 # The board's 32 MB of in-package PSRAM; P4 defaults (16-line, 200 MHz) match the factory firmware
 CONFIG_SPIRAM=y
 # Default writes/reads one word per 32 B across 32 MB PSRAM at boot (~1 s; ESP-IDF esp_psram.c:693)
 CONFIG_SPIRAM_MEMTEST=n
 # Copies code and constants to PSRAM at boot, about 9 MB of it, and runs them there (spec 00,
-# Constraints); the updater turns it off
+# Boundaries & constraints); the updater turns it off
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 # ESP-IDF defaults to 128 KB L2 cache; 256 KB takes 128 KB from internal L2MEM (memory.ld.in:31)
 CONFIG_CACHE_L2_CACHE_256KB=y
@@ -24,7 +24,7 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
 CONFIG_LWIP_SNTP_STARTUP_DELAY=n
 # An image the updater selects gets one boot to mark itself valid (spec 04, Rollback); no eFuse
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
-# OV5647 MIPI-CSI camera sensor at 800x640 RAW8 50 fps (spec 06, Constraints)
+# OV5647 MIPI-CSI camera sensor at 800x640 RAW8 50 fps (spec 06, Boundaries & constraints)
 CONFIG_CAMERA_OV5647=y
 CONFIG_CAMERA_OV5647_MIPI_RAW8_800X640_50FPS=y
 CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X640_50FPS=y

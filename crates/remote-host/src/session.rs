@@ -11,7 +11,7 @@ use crate::script::{BadStep, Since, Step};
 const RESET_DEADLINE: Duration = Duration::from_secs(5);
 /// Each chunk's and the final `scan`'s.
 const SCAN_DEADLINE: Duration = Duration::from_secs(5);
-/// An invoice's shot has taken 13.2 s (spec 05, Evidence).
+/// An invoice's shot has taken 13.2 s.
 const SHOT_DEADLINE: Duration = Duration::from_secs(30);
 const TAP_DEADLINE: Duration = Duration::from_secs(5);
 

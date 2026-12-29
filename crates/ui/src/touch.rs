@@ -1,4 +1,4 @@
-//! Specs 01 and 04, Screens: taps, from samples of where the finger is, in panel coordinates.
+//! Specs 01 and 04: taps, from samples of where the finger is, in panel coordinates.
 
 use embedded_graphics::prelude::Point;
 

@@ -1,4 +1,4 @@
-//! Spec 00, Constraints: ESP-IDF's heap counters for internal RAM and PSRAM.
+//! Spec 00, Behaviour: ESP-IDF's heap counters for internal RAM and PSRAM.
 
 use core::fmt;
 

@@ -620,7 +620,7 @@ fn draw_bounds(bounds: &str, held: bool, frame: &mut Frame) {
 }
 
 /// A failed join's `wifi_err_reason_t` in words, as ESP-IDF's tables read it; no code alone
-/// means a wrong password (spec 02, Evidence).
+/// means a wrong password (spec 02, External evidence).
 const fn failed(reason: u16) -> &'static str {
     match reason {
         15 | 204 => "Wrong password?",

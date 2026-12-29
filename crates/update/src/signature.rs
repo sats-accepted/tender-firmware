@@ -6,7 +6,7 @@ use fips205::traits::{SerDes, Verifier};
 use crate::file::SIGNATURE;
 
 /// What the DER of an SLH-DSA-SHA2-128s public key starts with, before its 32 bytes (spec 04,
-/// Evidence).
+/// External evidence).
 const DER: [u8; 18] = [
     0x30, 0x30, 0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x14, 0x03,
     0x21, 0x00,

@@ -1,5 +1,5 @@
-//! Specs 01 and 04, Rendering and The update: how main and the node's tasks end the wait of the
-//! node's loop.
+//! Specs 01 and 04, Rendering and backer boundary, and The update: how main and the node's tasks
+//! end the wait of the node's loop.
 
 use core::task::Waker;
 use core::time::Duration;

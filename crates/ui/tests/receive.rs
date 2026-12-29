@@ -112,7 +112,7 @@ fn a_failed_handout_draws_no_qr_code() {
 
 #[test]
 fn an_address_with_an_amount_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
-    // Segwit's longest program, 40 bytes (spec 01, Evidence).
+    // Segwit's longest program, 40 bytes (spec 01, External evidence).
     let longest = segwit::encode(Network::Mutinynet.hrp(), VERSION_1, &[0; 40])?;
     let addresses = [
         ("tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg", 4),

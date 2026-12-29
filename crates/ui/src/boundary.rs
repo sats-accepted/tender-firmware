@@ -1,4 +1,4 @@
-//! Spec 01, Rendering: what passes between the UI and whatever backs it, the node or a fake.
+//! Spec 01, Rendering and backer boundary: what the UI and its backer exchange.
 
 use emlit_seed::Entropy;
 use emlit_seed::words::Count;
@@ -298,7 +298,7 @@ impl Ticket {
     }
 }
 
-/// The most characters of the node's error an answer keeps (spec 01, Failure Modes).
+/// Most characters an answer keeps of the node's error (spec 01, Rendering and backer boundary).
 pub const REASON_MAX: usize = 160;
 
 /// The node's error as text, at most `REASON_MAX` characters, cut with an ellipsis when
@@ -481,7 +481,7 @@ fn amount_of(invoice: Option<&Msat>) -> String {
 pub enum NoCreate {
     #[error("the board does not take it now")]
     Elsewhere(#[source] Elsewhere),
-    /// The firmware's reading of the RNG's entropy source, as its text (spec 03, Constraints).
+    /// The firmware's reading of the RNG's source, as text (spec 03, Boundaries & constraints).
     #[error("refusing to draw a seed: {reason}")]
     Off { reason: String },
     /// The firmware's reason, as its text.
@@ -491,7 +491,7 @@ pub enum NoCreate {
     Stored,
     #[error("asking to create a seed")]
     Unsent(#[source] Unsent),
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
     #[error("writing the seed to NVS: {reason}")]
     Write { reason: String },
 }
@@ -508,7 +508,7 @@ pub enum NoJoin {
     PinDamaged,
     #[error("setup already shows")]
     Showing,
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
     #[error("storing the credentials: {reason}")]
     Store { reason: String },
     #[error("asking to join")]
@@ -521,7 +521,7 @@ pub enum NoJoin {
 pub enum NoStore {
     #[error("no seed is stored whose backup to acknowledge")]
     Absent,
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
     #[error("clearing the count of boot restarts: {reason}")]
     Count { reason: String },
     #[error("another seed is already stored, and a seed is never replaced")]
@@ -533,7 +533,7 @@ pub enum NoStore {
     Read { reason: String },
     #[error("asking to store the seed")]
     Unsent(#[source] Unsent),
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
     #[error("writing the seed to NVS: {reason}")]
     Write { reason: String },
 }
@@ -542,7 +542,7 @@ pub enum NoStore {
 /// it was (spec 04, The update).
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoUpdate {
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
     #[error("clearing the count of boot restarts: {reason}")]
     Count { reason: String },
     #[error("the board does not take it now")]
@@ -561,7 +561,7 @@ pub enum NoUpdate {
 /// Why a scan has no result.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoScan {
-    /// ESP-IDF's error, as its text (spec 02, Boundaries).
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
     #[error("scanning: {reason}")]
     Driver { reason: String },
     #[error("the board does not take it now")]

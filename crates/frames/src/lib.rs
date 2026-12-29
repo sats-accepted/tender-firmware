@@ -1,5 +1,5 @@
-//! Spec 00, Constraints: whether emlit's functions in a firmware image keep their stack frames
-//! within their limits.
+//! Spec 00, Boundaries & constraints: whether emlit's functions in a firmware image keep their
+//! stack frames within their limits.
 
 mod image;
 mod owner;

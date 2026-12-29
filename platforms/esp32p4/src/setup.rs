@@ -31,7 +31,7 @@ use crate::{Outboxes, Waiting, pin, stacks};
 /// The NVS key, in namespace `emlit`, the credentials are stored under.
 pub const KEY: &CStr = c"wifi";
 
-/// Writes `stored` over the credentials in one write (spec 02, Evidence).
+/// Writes `stored` over the credentials in one write (spec 02, External evidence).
 pub fn put(nvs: &EspNvs<NvsDefault>, stored: &Stored) -> Result<(), EspError> {
     nvs::put(nvs, KEY, &Vec::from(stored))
 }
@@ -74,7 +74,7 @@ fn sweep(wifi: &mut EspWifi<'static>) -> Result<Scan, NoScan> {
         }
         return Err(driver(error));
     }
-    // Through ESP-Hosted the call leaves `kept` as passed (spec 02, Evidence).
+    // Through ESP-Hosted the call leaves `kept` as passed (spec 02, External evidence).
     let kept = kept.min(found);
     records.truncate(usize::from(kept));
     log::info!("scan found {found} access points, kept {kept}");

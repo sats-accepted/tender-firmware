@@ -1,4 +1,4 @@
-//! Spec 07, The stored PIN: the value NVS holds and the marker beside it.
+//! Spec 07, Stored PIN: the value NVS holds and the marker beside it.
 
 use crate::{Hash, Iterations, Pin, Salt, derive};
 

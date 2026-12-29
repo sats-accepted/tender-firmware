@@ -1,5 +1,5 @@
-//! Spec 01, Screens and Rendering: the pending parts a balance read shows and logs, one saturating
-//! sum per reason.
+//! Spec 01, Screens, and Rendering and backer boundary: the pending parts a balance read shows and
+//! logs, one saturating sum per reason.
 
 use core::fmt;
 

@@ -3,13 +3,13 @@
 use core::fmt;
 use core::str::FromStr;
 
-/// In bytes: ESP-IDF's station SSID field (spec 02, Constraints).
+/// In bytes: ESP-IDF's station SSID field (spec 02, Boundaries & constraints).
 pub const SSID_MAX: usize = 32;
-/// In characters, the shortest WPA2 passphrase (spec 02, Evidence).
+/// In characters, the shortest WPA2 passphrase (spec 02, External evidence).
 pub const PASSPHRASE_MIN: usize = 8;
-/// In characters, the longest WPA2 passphrase (spec 02, Evidence).
+/// In characters, the longest WPA2 passphrase (spec 02, External evidence).
 pub const PASSPHRASE_MAX: usize = 63;
-/// In hexadecimal digits, a raw WPA2 key (spec 02, Evidence).
+/// In hexadecimal digits, a raw WPA2 key (spec 02, External evidence).
 pub const KEY_LEN: usize = 64;
 
 pub const VERSION: u8 = 1;
@@ -19,7 +19,7 @@ pub const STORED_MAX: usize = 3 + SSID_MAX + KEY_LEN;
 const PROVEN: u8 = 0b01;
 const SETUP: u8 = 0b10;
 
-/// 1 to [`SSID_MAX`] bytes of UTF-8 without NUL, which ends the driver's SSID (spec 02, Evidence).
+/// 1 to [`SSID_MAX`] bytes of UTF-8 without NUL, the terminator (spec 02, External evidence).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Ssid(String);
 
@@ -134,7 +134,7 @@ pub struct Credentials {
     pub password: Password,
 }
 
-/// Access points a scan keeps: the bound passed to the driver (spec 02, Constraints).
+/// Access points a scan keeps: the bound passed to the driver (spec 02, Boundaries & constraints).
 pub const SCAN_MAX: usize = 20;
 
 /// At most [`SCAN_MAX`] access points a scan found.

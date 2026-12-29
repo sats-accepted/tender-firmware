@@ -1,5 +1,5 @@
-//! Spec 01, the iteration loop: a script of taps drives the screens on the host, and the frame
-//! after each tap matches its golden.
+//! Spec 01, UI-only image and frame dumps: a script of taps drives the screens on the host, and the
+//! frame after each tap matches its golden.
 
 use core::time::Duration;
 use std::error::Error;

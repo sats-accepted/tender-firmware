@@ -85,7 +85,7 @@ const RGS_URL: Option<&str> = non_empty(option_env!("EMLIT_RGS_URL"));
 const LSP_NODE_ID: Option<&str> = non_empty(option_env!("EMLIT_LSP_NODE_ID"));
 const LSP_ADDRESS: Option<&str> = non_empty(option_env!("EMLIT_LSP_ADDRESS"));
 
-/// Mutinynet shares signet's genesis block (spec 00, Evidence).
+/// Mutinynet shares signet's genesis block (spec 00, External evidence).
 #[cfg(not(feature = "regtest"))]
 const NETWORK: Network = Network::Signet;
 #[cfg(not(feature = "regtest"))]
@@ -106,9 +106,9 @@ const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
 
 /// Requests the on-chain wallet's sync keeps in flight; each walk holds its own page's prevouts
-/// and the transactions it fetched (spec 00, Boundaries).
+/// and the transactions it fetched (spec 00, Boundaries & constraints).
 const WALLET_SYNC_REQUESTS: u32 = 1;
-/// Bytes of any non-raw body read whole: JSON, hex or text (spec 00, Boundaries).
+/// Bytes of any non-raw body read whole: JSON, hex or text (spec 00, Boundaries & constraints).
 const MAX_RESPONSE: u32 = 1024 * 1024;
 /// Bytes of prevouts one transaction may count; past it every on-chain sync fails (spec 00).
 const MAX_TX_PREVOUTS: u32 = 1024 * 1024;
@@ -118,19 +118,19 @@ const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
 const WORKERS: usize = 1;
 /// Fewer lets lookups stopped followers leave, one an invoice, or send work fill the pool and stall.
 const BLOCKING_THREADS: usize = 7 + INVOICES_PER_BOOT as usize;
-/// One frame of LDK's peer handler takes 166,176 B (spec 00, Evidence).
+/// One frame of LDK's peer handler takes 166,176 B (spec 00, External evidence).
 pub const WORKER_STACK: usize = 384 * 1024;
-/// File descriptors for ESP-IDF's eventfd VFS, which tokio's I/O driver needs (spec 00, Evidence).
+/// ESP-IDF eventfd VFS descriptors, needed by tokio's I/O driver (spec 00, External evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
 const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
-/// How long dropping the runtime waits for its blocking work (spec 00, Failure Modes).
+/// How long dropping the runtime waits for its blocking work (spec 00, Failure modes).
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
-/// Shared deadline a halt gives in-flight receive, send, and parse tasks (spec 00, Failure Modes).
+/// Shared deadline a halt gives in-flight receive, send, and parse tasks (spec 00, Failure modes).
 const HALT_DRAIN: Duration = Duration::from_secs(60);
 /// How often a follower re-reads a send still negotiating, so none waits on an event alone (spec
-/// 01, Screens).
+/// 01, On-chain send flow).
 const ONCHAIN_REPOLL: Duration = Duration::from_secs(3);
 
 /// What main forwards from the UI to the node.
@@ -426,7 +426,7 @@ impl fmt::Display for Wake {
 }
 
 /// `None` for an event that changes no balance (`FailedBack`, `InvoiceExpired`) or that the
-/// on-chain sync trigger already covers (`OnchainReceived`) (spec 01, Rendering).
+/// sync trigger already covers (`OnchainReceived`) (spec 01, Rendering and backer boundary).
 const fn wake(event: &WalletEvent) -> Option<Wake> {
     let (event, payment_hash) = match *event {
         WalletEvent::FailedBack { .. }
@@ -1137,7 +1137,7 @@ fn reported(halting: impl FnOnce(Error), error: Error) -> Reported {
     Reported(())
 }
 
-/// Leaves what outlasts [`RUNTIME_DROP`] running, so no halt waits on it (spec 00, Failure Modes).
+/// Leaves what outlasts [`RUNTIME_DROP`] running, so no halt waits on it (spec 00, Failure modes).
 fn drop_runtime(runtime: Runtime) {
     let dropping = Instant::now();
     runtime.shutdown_timeout(RUNTIME_DROP);
@@ -1344,7 +1344,7 @@ where
 }
 
 fn prepare() -> Result<(NodeStarted, Runtime), Error> {
-    // Never unregistered: VSS's runtime and work left running may still use it (spec 00, Evidence).
+    // Never unregistered: VSS's runtime and leftover work may use it (spec 00, External evidence).
     core::mem::forget(MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?);
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
     let node_started = NodeStarted::default();
@@ -1480,7 +1480,7 @@ fn start(
 }
 
 /// Warns of a lock record rebuilt at this start, and of coins held since this or an earlier one
-/// (spec 00, Failure Modes).
+/// (spec 00, Failure modes).
 fn warn_of_locks(runtime: &Runtime, wallet: &Wallet, fail_stop: &FailStopCell) {
     let report = match block_on_or_fail_stop(runtime, fail_stop, wallet.lock_report()) {
         Err(Stopped { finished: None, .. }) => return,
@@ -2097,7 +2097,7 @@ fn onchain_attempt(
     })
 }
 
-/// Logs the order without the address (spec 05, Console observability).
+/// Logs the order without the address (spec 05, Console observability and faucet safety).
 fn log_onchain_attempt(order: OnchainOrder) {
     let amount = match order.amount {
         OnchainAmount::All => "all".to_owned(),
@@ -2114,7 +2114,7 @@ fn log_onchain_attempt(order: OnchainOrder) {
     log::info!("onchain send attempt: amount={amount} rate={rate} dup={duplicate}");
 }
 
-/// Logs where an on-chain send ended, without the address (spec 05, Console observability).
+/// Logs an on-chain send's end, no address (spec 05, Console observability and faucet safety).
 fn log_onchain_end(end: &Result<SentPayment, NoSend>) {
     match *end {
         Err(NoSend::OnchainFailed { reason }) => {
@@ -3402,7 +3402,7 @@ impl NodeStarted {
     }
 }
 
-/// Moves the calling thread to `ESP_TASK_PRIO_MIN`, the idle tasks' (spec 00, Constraints).
+/// Lowers this thread to `ESP_TASK_PRIO_MIN`, as idle (spec 00, Boundaries & constraints).
 fn share_core_with_idle() {
     // Moving priority 0 into ThreadSpawnConfiguration panics, and ESP-IDF would read it as unset
     // (esp-idf-hal 0.47.0 `src/task.rs:451`, ESP-IDF v5.5.2 `components/pthread/pthread.c:336`).

@@ -1,4 +1,4 @@
-//! Specs 01 and 05, Screens: the activity list, one entry's detail, and the paging between them.
+//! Specs 01 and 05, Screens and Permissions: the activity list, detail and paging.
 
 use core::fmt::{self, Write};
 

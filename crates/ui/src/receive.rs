@@ -60,7 +60,7 @@ mod alphanumeric {
     use super::Unencodable;
 
     /// QR's alphanumeric set: qrcode 0.15.0 encodes any other byte as `0` without an error
-    /// (`src/bits.rs`, `alphanumeric_digit`; spec 01, Evidence).
+    /// (`src/bits.rs`, `alphanumeric_digit`; spec 01, External evidence).
     const SET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
     /// Text whose every byte is in QR's alphanumeric set: only [`checked`] makes one.
@@ -525,7 +525,7 @@ mod tests {
         Ok(Address::new(&text, Network::Mutinynet)?)
     }
 
-    /// Segwit's longest program, 40 bytes (spec 01, Evidence).
+    /// Segwit's longest program, 40 bytes (spec 01, External evidence).
     fn longest() -> Result<Address, Box<dyn Error>> {
         segwit(VERSION_1, 40)
     }

@@ -1,4 +1,4 @@
-//! Spec 01, Boundaries and Failure Modes: the touch controller, an FT6336 on I2C0.
+//! Spec 01, Boundaries & constraints and Failure modes: the touch controller, an FT6336 on I2C0.
 
 use core::time::Duration;
 
@@ -10,11 +10,11 @@ use ft6x36::{Dimension, Ft6x36, TouchType};
 
 use crate::i2c::{self, Bus, Device, I2C_TIMEOUT_MS};
 
-/// The FT6336's address, then the GT911's two (spec 01, Evidence).
+/// The FT6336's address, then the GT911's two (spec 01, External evidence).
 const ADDRESSES: [u8; 3] = [FT6336, 0x5D, 0x14];
 const FT6336: u8 = 0x38;
 const SCL_HZ: u32 = 400_000;
-/// Reset pulse low time from Espressif's `esp_lcd_touch_ft5x06` (spec 01, Evidence).
+/// Reset pulse low time from Espressif's `esp_lcd_touch_ft5x06` (spec 01, External evidence).
 const RESET: Duration = Duration::from_millis(10);
 /// ft6x36 0.6.2 `init()` reads `ChipId..ReleaseCode` (src/lib.rs:438-454);
 /// 10 ms returned zeros on the board, so wait 300 ms after releasing reset.
@@ -22,7 +22,7 @@ const STARTUP: Duration = Duration::from_millis(300);
 #[expect(clippy::cast_possible_truncation, reason = "320 and 480")]
 const SIZE: Dimension = Dimension(WIDTH as u16, HEIGHT as u16);
 
-/// The touch controller's pins, as the board's schematic wires them (spec 01, Evidence).
+/// The touch controller's pins, as the board's schematic wires them (spec 01, External evidence).
 pub struct Pins {
     pub reset: Gpio29<'static>,
     pub scl: Gpio8<'static>,
@@ -45,7 +45,7 @@ pub enum Error {
     Reset(#[source] EspError),
 }
 
-/// Out of reset for as long as this lives: the board pulls the reset line low (spec 01, Evidence).
+/// Out of reset while this lives: the board pulls the line low (spec 01, External evidence).
 pub struct Controller {
     ft6336: Ft6x36<Device>,
     _reset: PinDriver<'static, Output>,

@@ -1,4 +1,4 @@
-//! Spec 01, Rendering: the 320x480 RGB565 frame, in the panel's portrait orientation.
+//! Spec 01, Rendering and backer boundary: the 320x480 RGB565 frame, in portrait.
 
 use core::convert::Infallible;
 use core::ops::ControlFlow;

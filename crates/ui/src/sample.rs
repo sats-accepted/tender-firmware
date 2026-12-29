@@ -1,4 +1,4 @@
-//! Spec 01, the iteration loop: fixed models the host renders and the UI-only image shows.
+//! Spec 01, UI-only image and frame dumps: fixed models to render and show.
 
 use core::num::NonZeroU64;
 use core::time::Duration;

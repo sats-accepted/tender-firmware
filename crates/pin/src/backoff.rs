@@ -1,4 +1,4 @@
-//! Spec 07, Lockout: how long wrong attempts keep the next one out, on the time since boot.
+//! Spec 07, Attempts and lockout: how long wrong attempts delay the next, on time since boot.
 
 use std::time::Duration;
 

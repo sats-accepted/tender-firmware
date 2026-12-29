@@ -1,4 +1,4 @@
-//! Spec 01, Rendering: the view model, a pure value the shell builds from the node's readings.
+//! Spec 01, Rendering and backer boundary: the view model, built from node readings.
 
 use core::fmt;
 use core::time::Duration;
@@ -609,7 +609,7 @@ pub enum Network {
 }
 
 impl Network {
-    /// Its segwit addresses' human-readable part (spec 01, Evidence).
+    /// Its segwit addresses' human-readable part (spec 01, External evidence).
     pub const fn hrp(self) -> Hrp {
         match self {
             Self::Mutinynet => hrp::TB,
@@ -617,7 +617,7 @@ impl Network {
         }
     }
 
-    /// Its invoices' prefix, per BOLT 11 (spec 01, Evidence).
+    /// Its invoices' prefix, per BOLT 11 (spec 01, External evidence).
     #[must_use]
     pub const fn invoice_prefix(self) -> &'static str {
         match self {
@@ -1615,7 +1615,7 @@ impl Synced {
     }
 }
 
-/// Whole minutes from which a sync age is stale: Tender's 300 s default (spec 01, Evidence).
+/// Minutes from which a sync is stale: Tender's 300 s default (spec 01, External evidence).
 const STALE_MINUTES: u64 = 5;
 
 impl fmt::Display for Synced {

@@ -1,5 +1,6 @@
-//! Spec 01, the iteration loop: reads a console on stdin and saves the next `count` frames dumped
-//! in it as `<dir>/<name>.png`, each compared with the host's render of the sample of that name.
+//! Spec 01, UI-only image and frame dumps: reads a console on stdin and saves the next `count`
+//! frames dumped in it as `<dir>/<name>.png`, each compared with the host's render of the sample of
+//! that name.
 
 use std::collections::HashMap;
 use std::fs::{self, File};

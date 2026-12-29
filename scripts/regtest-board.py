@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Spec 05, Regtest board tests: drives the host program against a regtest stack.
+# Spec 05: drives the host program against a regtest stack.
 
 import argparse
 import functools
@@ -1432,7 +1432,7 @@ def run_force_close(session, clients):
     sweep_fee_msat = check_sweep_balance(
         initial.spendable_msat, recovered_msat, MAX_SWEEP_FEE_MSAT
     )
-    # Tender clears uncounted once the on-chain wallet confirms the sweep (spec 01, Evidence).
+    # Tender clears uncounted when the sweep confirms on-chain (spec 01, External evidence).
     swept, _ = session.wait_status(
         cursor,
         lambda snap: (

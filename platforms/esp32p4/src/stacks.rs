@@ -1,4 +1,4 @@
-//! Spec 00, Behavior and Constraints: each thread measures its own stack, with no lock held.
+//! Spec 00, Behaviour and Boundaries & constraints: each thread checks its stack, lock-free.
 
 use core::time::Duration;
 use std::sync::{Mutex, PoisonError};
@@ -10,7 +10,7 @@ use esp_idf_svc::sys::{ESP_TASK_MAIN_STACK, uxTaskGetStackHighWaterMark};
 
 use crate::{NODE_STACK, node};
 
-/// A walk of a tokio thread's 384 KiB stack holds it for milliseconds (spec 00, Constraints).
+/// Walking a 384 KiB tokio stack takes milliseconds (spec 00, Boundaries & constraints).
 const WORKER_EVERY: Duration = Duration::from_secs(60);
 
 static LOW_WATER: LowWater = LowWater::new();

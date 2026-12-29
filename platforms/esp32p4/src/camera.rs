@@ -52,7 +52,7 @@ use esp_idf_svc::sys::{
 };
 
 const STACK: usize = 64 * 1024;
-/// Below UI priority 5 and remote priority 4 (spec 06, Behavior).
+/// Below UI priority 5 and remote priority 4 (spec 06, Behaviour).
 const PRIORITY: u8 = 3;
 const SCCB_HZ: u32 = 100_000;
 const MIPI_LDO_CHAN: i32 = 3;

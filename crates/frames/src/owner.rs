@@ -1,4 +1,4 @@
-//! Spec 00, Constraints: whose a demangled function is, emlit's or a library's.
+//! Spec 00, Boundaries & constraints: whose a demangled function is, emlit's or a library's.
 
 /// Library functions that run a closure or future they are given, which is inlined into them.
 const RUNNERS: [&str; 4] = [

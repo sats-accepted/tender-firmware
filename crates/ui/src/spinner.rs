@@ -1,4 +1,4 @@
-//! Spec 01, Screens: the spinner a waiting screen shows, a ring of dots stepping round.
+//! Spec 01, Buttons, taps, and spinners: the spinner a waiting screen shows, dots stepping round.
 
 use core::time::Duration;
 

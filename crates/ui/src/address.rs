@@ -32,7 +32,7 @@ impl Address {
     }
 
     /// The BIP 321 URI a QR code carries: the scheme in lowercase, as a phone could not handle
-    /// it in uppercase (spec 01, Evidence), and the address in uppercase.
+    /// it in uppercase (spec 01, External evidence), and the address in uppercase.
     pub fn uri(&self) -> String {
         format!("bitcoin:{}", self.0.to_ascii_uppercase())
     }

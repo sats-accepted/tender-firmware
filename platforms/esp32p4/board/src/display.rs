@@ -1,4 +1,4 @@
-//! Spec 01, Boundaries: the panel, an ST7796 on SPI2, and its backlight.
+//! Spec 01, Boundaries & constraints: the panel, an ST7796 on SPI2, and its backlight.
 
 use emlit_ui::Update;
 use esp_idf_svc::hal::delay::Delay;
@@ -24,7 +24,7 @@ type Spi = SpiDeviceDriver<'static, SpiDriver<'static>>;
 type Pin = PinDriver<'static, Output>;
 type PanelError = SpiError<esp_idf_svc::hal::spi::SpiError, GpioError>;
 
-/// The panel's pins, as the board's schematic wires them (spec 01, Evidence).
+/// The panel's pins, as the board's schematic wires them (spec 01, External evidence).
 pub struct Pins {
     pub backlight: Gpio28<'static>,
     pub cs: Gpio23<'static>,
@@ -68,7 +68,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    /// Initialises the panel as Waveshare's BSP does (spec 01, Evidence), its backlight off.
+    /// Initialises the panel as Waveshare's BSP does (spec 01, External evidence), unlit.
     pub(crate) fn new(spi: SPI2<'static>, pins: Pins) -> Result<Self, Error> {
         let backlight = PinDriver::output(pins.backlight).map_err(Error::Backlight)?;
         let spi = SpiDeviceDriver::new_single(

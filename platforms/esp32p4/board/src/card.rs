@@ -1,4 +1,4 @@
-//! Spec 04, Constraints: the microSD card, on SDMMC slot 0.
+//! Spec 04, Boundaries & constraints: the microSD card, on SDMMC slot 0.
 
 use esp_idf_svc::fs::fatfs::Fatfs;
 use esp_idf_svc::hal::gpio::{AnyIOPin, Gpio39, Gpio40, Gpio41, Gpio42, Gpio43, Gpio44};
@@ -11,13 +11,13 @@ use esp_idf_svc::sys::EspError;
 /// Where the card's files are.
 pub const ROOT: &str = "/card";
 
-/// LDO channel 4's voltage for the card's lines, in mV (spec 04, Evidence).
+/// LDO channel 4's voltage for the card's lines, in mV (spec 04, External evidence).
 const VOLTAGE: i32 = 3_300;
-/// High speed, as the board's factory firmware runs the card (spec 04, Evidence).
+/// High speed, as the board's factory firmware runs the card (spec 04, External evidence).
 const SPEED_KHZ: u32 = 40_000;
 const OPEN_FILES: usize = 1;
 
-/// The card's pins, as the board's schematic wires them (spec 04, Evidence).
+/// The card's pins, as the board's schematic wires them (spec 04, External evidence).
 pub struct Pins {
     pub clk: Gpio43<'static>,
     pub cmd: Gpio44<'static>,
@@ -42,7 +42,7 @@ pub enum Error {
 type Driver = SdCardDriver<SdMmcHostDriver<'static>>;
 
 /// The card's volume, mounted at [`ROOT`] for as long as this lives. Dropping it stops the whole
-/// SDMMC host, ESP-Hosted's slot included (spec 04, Evidence), and turns the card's lines off.
+/// SDMMC host, ESP-Hosted's slot too (spec 04, External evidence), and unpowers the card's lines.
 pub struct Card {
     _volume: MountedFatfs<Fatfs<Driver>>,
     /// Dropped after the volume, so the card has power until it is unmounted.

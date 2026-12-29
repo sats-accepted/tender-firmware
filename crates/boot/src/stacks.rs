@@ -1,4 +1,4 @@
-//! Spec 00, Behavior: the least stack the node's threads have had free.
+//! Spec 00, Behaviour: the least stack the node's threads have had free.
 
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};

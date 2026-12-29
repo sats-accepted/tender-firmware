@@ -1,4 +1,4 @@
-//! Spec 01, the iteration loop: a frame as a PNG, through the one RGB565-to-RGB888 widening.
+//! Spec 01, UI-only image and frame dumps: a frame as a PNG, by the one RGB888 widening.
 
 use std::io::Write;
 
