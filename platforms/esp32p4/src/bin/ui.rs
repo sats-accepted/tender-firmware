@@ -35,6 +35,8 @@ const IMAGE: Image = match Scenario::named(NAME) {
 };
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 const FAKE_POLL: Duration = Duration::from_millis(50);
+/// ESP-IDF's default 3 KiB pthread stack overflows in `fake_node` (spec 01).
+const FAKE_NODE_STACK: usize = 16 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -80,6 +82,7 @@ fn main() -> Result<(), Error> {
             let fake = Fake::new(scenario, boot);
             std::thread::Builder::new()
                 .name("fake-node".to_owned())
+                .stack_size(FAKE_NODE_STACK)
                 .spawn(move || fake_node(fake, &backer, started))
                 .map_err(|source| Error::Spawn {
                     thread: "fake-node",
