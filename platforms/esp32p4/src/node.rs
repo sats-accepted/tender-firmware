@@ -34,6 +34,7 @@ use emlit_boot::send::{
     fail_reason_tag, fee_error_tag, parse_refusal_tag, reject_zero_amount,
     send_fail_reason_from_code, send_refusal_tag,
 };
+use emlit_boot::single_flight::{SingleFlight, Submit, collect_latest};
 use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
 use emlit_ui::{
@@ -116,8 +117,8 @@ const MAX_TX_PREVOUTS: u32 = 1024 * 1024;
 const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
 
 const WORKERS: usize = 1;
-/// Fewer lets lookups stopped followers leave, one an invoice, or send work fill the pool and stall.
-const BLOCKING_THREADS: usize = 7 + INVOICES_PER_BOOT as usize;
+/// Fewer lets stopped followers' lookups, send work, a page read and a fee estimate fill the pool.
+const BLOCKING_THREADS: usize = 9 + INVOICES_PER_BOOT as usize;
 /// One frame of LDK's peer handler takes 166,176 B (spec 00, External evidence).
 pub const WORKER_STACK: usize = 384 * 1024;
 /// ESP-IDF eventfd VFS descriptors, needed by tokio's I/O driver (spec 00, External evidence).
@@ -127,7 +128,7 @@ const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 /// How long dropping the runtime waits for its blocking work (spec 00, Failure modes).
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
-/// Shared deadline a halt gives in-flight receive, send, and parse tasks (spec 00, Failure modes).
+/// Shared deadline a halt gives in-flight tasks that hold a blocking thread (spec 00, Failure modes).
 const HALT_DRAIN: Duration = Duration::from_secs(60);
 /// How often a follower re-reads a send still negotiating, so none waits on an event alone (spec
 /// 01, On-chain send flow).
@@ -615,7 +616,7 @@ type PageResult = Result<ActivityPage<ActivityPageEntry>, ActivityPageError>;
 
 /// The one activity page read under way, for the request that took `ticket`.
 struct Listing {
-    handle: JoinHandle<Result<PageResult, Stopped<FailStopReason, PageResult>>>,
+    handle: JoinHandle<PageResult>,
     ticket: Ticket,
 }
 
@@ -744,15 +745,35 @@ enum FollowHalt {
     FailStopped(FailStopReason),
 }
 
+/// A page read asked for, its cursor already checked.
+struct PendingActivity {
+    cursor: Option<ActivityCursor>,
+    ticket: Ticket,
+}
+
+#[derive(Default)]
+struct ActivityLoop {
+    flight: SingleFlight<PendingActivity>,
+    pages: Outbox<Answer>,
+}
+
+struct PendingEstimate {
+    amount: Option<Typed>,
+    max_fee: Msat,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+}
+
 #[derive(Default)]
 struct SendLoop {
+    estimate_flight: SingleFlight<PendingEstimate>,
     estimates: Outbox<Answer>,
     latest: Option<Ticket>,
     outbox: Outbox<Answer>,
     slot: SendSlot<PendingDestination>,
 }
 
-/// Whether a halt's shared drain of in-flight receive, send, and parse tasks ran out.
+/// Whether a halt's shared drain of in-flight tasks ran out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Drained {
     Abandoned,
@@ -1008,6 +1029,68 @@ fn drain_parse(
     drained
 }
 
+/// Waits up to `within` before aborting the activity page read under way, logging no store key.
+// Kept out of `stop_wallet` so `stop_wallet` stays under its 2048 B frame limit (`just frames`).
+#[inline(never)]
+fn drain_activity(runtime: &Runtime, activity: Option<Listing>, within: Duration) -> Drained {
+    let Some(Listing { handle, ticket }) = activity else {
+        return Drained::Clear;
+    };
+    let (joined, drained) = waited(runtime, handle, within);
+    match (joined, drained) {
+        (Err(_), Drained::Abandoned) => log::warn!(
+            "abandoned activity read for ticket {} after {HALT_DRAIN:?}",
+            ticket.0
+        ),
+        (Err(_), Drained::Clear) => log::warn!(
+            "activity read for ticket {} ended without result while stopping",
+            ticket.0
+        ),
+        (Ok(_), _) => log::info!(
+            "activity read for ticket {} finished while stopping",
+            ticket.0
+        ),
+    }
+    drained
+}
+
+/// Waits up to `within` before aborting the fee estimate under way, logging no payment hash.
+// Kept out of `stop_wallet` so `stop_wallet` stays under its 2048 B frame limit (`just frames`).
+#[inline(never)]
+fn drain_estimate(
+    runtime: &Runtime,
+    estimate: Option<Estimating>,
+    within: Duration,
+    fail_stop: &FailStopCell,
+) -> Drained {
+    let Some(Estimating { handle, ticket }) = estimate else {
+        return Drained::Clear;
+    };
+    let (joined, drained) = waited(runtime, handle, within);
+    match (joined, drained) {
+        (Err(_), Drained::Abandoned) => log::warn!(
+            "abandoned fee estimate for ticket {} after {HALT_DRAIN:?}",
+            ticket.0
+        ),
+        (Err(_), Drained::Clear) => log::warn!(
+            "fee estimate for ticket {} ended without result while stopping",
+            ticket.0
+        ),
+        (Ok(Err(RoutingFeeError::FailStopped { stop, .. })), _) => {
+            let _ = fail_stop.publish((*stop).clone());
+            log::warn!(
+                "fee estimate for ticket {} hit fail-stop while stopping",
+                ticket.0
+            );
+        }
+        (Ok(_), _) => log::info!(
+            "fee estimate for ticket {} finished while stopping",
+            ticket.0
+        ),
+    }
+    drained
+}
+
 /// Returns only once the follower has dropped its wallet, which `Wallet::stop` needs unshared.
 fn unfollow<T, R>(runtime: &Runtime, follow: Option<T>, handle: impl FnOnce(T) -> JoinHandle<R>) {
     if let Some(follow) = follow {
@@ -1055,7 +1138,8 @@ fn status_or_fail_stop(
     )
 }
 
-/// Drains receive, send, and parse within one shared deadline, then stops the rest (spec 00).
+/// Drains receive, send, parse, the page read and the fee estimate within one shared deadline, then
+/// stops the rest (spec 00).
 fn stop_wallet(
     runtime: &Runtime,
     WalletTasks {
@@ -1091,13 +1175,30 @@ fn stop_wallet(
         deadline.saturating_duration_since(Instant::now()),
         fail_stop,
     );
-    let drained = match (receive_drained, send_drained, parse_drained) {
-        (Drained::Clear, Drained::Clear, Drained::Clear) => Drained::Clear,
-        _ => Drained::Abandoned,
+    let activity_drained = drain_activity(
+        runtime,
+        activity,
+        deadline.saturating_duration_since(Instant::now()),
+    );
+    let estimate_drained = drain_estimate(
+        runtime,
+        estimate,
+        deadline.saturating_duration_since(Instant::now()),
+        fail_stop,
+    );
+    let abandoned = [
+        receive_drained,
+        send_drained,
+        parse_drained,
+        activity_drained,
+        estimate_drained,
+    ]
+    .contains(&Drained::Abandoned);
+    let drained = if abandoned {
+        Drained::Abandoned
+    } else {
+        Drained::Clear
     };
-    // A page read and a dry run record nothing, so they are aborted rather than drained.
-    unfollow(runtime, activity, |listing| listing.handle);
-    unfollow(runtime, estimate, |estimating| estimating.handle);
     unfollow(runtime, follow, |following| following.handle);
     unfollow(runtime, follow_send, |following| following.handle);
     reader.abort();
@@ -1604,7 +1705,7 @@ fn serve_loop(
     let running_since = Instant::now();
     let mut logged = running_since;
     let mut outbox = Outbox::default();
-    let mut pages = Outbox::default();
+    let mut activity = ActivityLoop::default();
     let mut send_loop = SendLoop::default();
     let mut issued = Issued::default();
     let waker = asks.waker();
@@ -1651,7 +1752,15 @@ fn serve_loop(
             return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
         // After the send's outbox, so `Sent` crosses before an advisory page.
-        if let Err(cause) = finish_activity(tasks, &mut pages, answerer, &waker, fail_stop) {
+        if let Err(cause) = finish_activity(
+            runtime,
+            wallet,
+            tasks,
+            &mut activity,
+            answerer,
+            &waker,
+            fail_stop,
+        ) {
             return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
         if let Some(ended) = wallet.events_ended() {
@@ -1682,7 +1791,7 @@ fn serve_loop(
                 wallet,
                 tasks,
                 &mut outbox,
-                &mut pages,
+                &mut activity,
                 &mut send_loop,
                 &mut issued,
                 answerer,
@@ -1706,7 +1815,8 @@ fn poll_send_tasks(
     fail_stop: &FailStopCell,
 ) -> Result<(), FollowHalt> {
     finish_parse(tasks, send_loop, answerer, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
-    finish_estimate(tasks, send_loop, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
+    finish_estimate(runtime, wallet, tasks, send_loop, waker, fail_stop)
+        .map_err(FollowHalt::FailStopped)?;
     // Before `follow_send`, so a follower spawned here registers its waker on this round.
     finish_send(runtime, wallet, tasks, send_loop, waker, fail_stop)
         .map_err(FollowHalt::FailStopped)?;
@@ -1739,7 +1849,7 @@ fn handle_ask(
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     outbox: &mut Outbox<Answer>,
-    pages: &mut Outbox<Answer>,
+    activity: &mut ActivityLoop,
     send_loop: &mut SendLoop,
     issued: &mut Issued,
     answerer: &Answerer,
@@ -1748,7 +1858,7 @@ fn handle_ask(
 ) -> Result<(), FailStopReason> {
     match ask {
         NodeAsk::Activity { cursor, ticket } => {
-            ask_activity(runtime, wallet, tasks, pages, fail_stop, cursor, ticket)?;
+            ask_activity(runtime, wallet, tasks, activity, fail_stop, cursor, ticket)?;
         }
         NodeAsk::Address => {
             if let Some(cause) = fail_stop.check() {
@@ -1771,17 +1881,13 @@ fn handle_ask(
             parse_ticket,
             ticket,
         } => {
-            ask_estimate(
-                runtime,
-                wallet,
-                tasks,
-                send_loop,
-                fail_stop,
-                parse_ticket,
-                ticket,
+            let request = PendingEstimate {
                 amount,
                 max_fee,
-            )?;
+                parse_ticket,
+                ticket,
+            };
+            ask_estimate(runtime, wallet, tasks, send_loop, fail_stop, request)?;
         }
         NodeAsk::Invoice { ticket, amount } => {
             if let Some(cause) = fail_stop.check() {
@@ -1852,7 +1958,7 @@ fn ask_activity(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
-    pages: &mut Outbox<Answer>,
+    activity: &mut ActivityLoop,
     fail_stop: &FailStopCell,
     cursor: Option<emlit_ui::ActivityCursor>,
     ticket: Ticket,
@@ -1860,23 +1966,24 @@ fn ask_activity(
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
-    pages.supersede(ticket);
-    unfollow_or_fail_stop(
-        runtime,
-        &mut tasks.activity,
-        |listing| &mut listing.handle,
-        fail_stop,
-    )?;
+    activity.pages.supersede(ticket);
     match cursor
         .map(|cursor| ActivityCursor::new(cursor.as_bytes().to_vec()))
         .transpose()
     {
         Err(error) => {
             log::warn!("activity cursor for ticket {}: {error}", ticket.0);
-            offer_page(pages, ticket, Err(NoActivity::InvalidCursor));
+            activity.flight.clear_pending();
+            offer_page(&mut activity.pages, ticket, Err(NoActivity::InvalidCursor));
         }
         Ok(cursor) => {
-            tasks.activity = Some(spawn_activity(runtime, wallet, fail_stop, cursor, ticket));
+            let request = PendingActivity { cursor, ticket };
+            match activity.flight.submit(tasks.activity.is_some(), request) {
+                Submit::Queued => {}
+                Submit::Start(request) => {
+                    tasks.activity = Some(spawn_activity(runtime, wallet, request));
+                }
+            }
         }
     }
     Ok(())
@@ -1884,36 +1991,45 @@ fn ask_activity(
 
 #[inline(never)]
 fn finish_activity(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
-    pages: &mut Outbox<Answer>,
+    activity: &mut ActivityLoop,
     answerer: &Answerer,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FailStopReason> {
-    if let Some((Listing { ticket, .. }, joined)) =
-        take_ended(&mut tasks.activity, |listing| &mut listing.handle, waker)
-    {
-        // The causes are dropped unlogged: a store key can carry a payment hash.
-        let raw = match joined {
-            Err(_) | Ok(Err(_)) => Err(RawPageError::Shutdown),
-            Ok(Ok(Err(error))) => Err(raw_page_error(&error)),
-            Ok(Ok(Ok(page))) => Ok(raw_page(page)),
-        };
-        match classify_page(raw, fail_stop.is_set()) {
-            PageOutcome::Halt => return Err(fail_stop_cause(fail_stop, None)),
-            PageOutcome::Shown(page) => {
-                match &page {
-                    Err(error) => log::warn!("activity for ticket {}: {error}", ticket.0),
-                    Ok(page) => log::info!(
-                        "activity page of {} entries for ticket {}",
-                        page.items().len(),
-                        ticket.0
-                    ),
+    let ActivityLoop { flight, pages } = activity;
+    collect_latest(
+        flight,
+        &mut (&mut tasks.activity, &mut *pages),
+        |(task, _)| take_ended(task, |listing| &mut listing.handle, waker),
+        |_| fail_stop.check(),
+        |(task, _), next| **task = Some(spawn_activity(runtime, wallet, next)),
+        |(_, pages), (Listing { ticket, .. }, joined)| {
+            // The causes are dropped unlogged: a store key can carry a payment hash.
+            let raw = match joined {
+                Err(_) => Err(RawPageError::Shutdown),
+                Ok(Err(error)) => Err(raw_page_error(&error)),
+                Ok(Ok(page)) => Ok(raw_page(page)),
+            };
+            match classify_page(raw, fail_stop.is_set()) {
+                PageOutcome::Halt => return Err(fail_stop_cause(fail_stop, None)),
+                PageOutcome::Shown(page) => {
+                    match &page {
+                        Err(error) => log::warn!("activity for ticket {}: {error}", ticket.0),
+                        Ok(page) => log::info!(
+                            "activity page of {} entries for ticket {}",
+                            page.items().len(),
+                            ticket.0
+                        ),
+                    }
+                    offer_page(pages, ticket, page);
                 }
-                offer_page(pages, ticket, page);
             }
-        }
-    }
+            Ok(())
+        },
+    )?;
     flush_unless_fail_stopped(pages, answerer, fail_stop)
 }
 
@@ -1951,10 +2067,6 @@ fn ask_parse(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "estimate ask handler takes the loop's task slots, send state, fail-stop cell, and ask fields"
-)]
 #[inline(never)]
 fn ask_estimate(
     runtime: &Runtime,
@@ -1962,45 +2074,64 @@ fn ask_estimate(
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
     fail_stop: &FailStopCell,
-    parse_ticket: Ticket,
-    ticket: Ticket,
-    amount: Option<Typed>,
-    max_fee: Msat,
+    request: PendingEstimate,
 ) -> Result<(), FailStopReason> {
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
-    send_loop.estimates.supersede(ticket);
-    unfollow_or_fail_stop(
-        runtime,
-        &mut tasks.estimate,
-        |estimating| &mut estimating.handle,
-        fail_stop,
-    )?;
-    let held = send_loop.slot.payable(parse_ticket);
-    match held.and_then(|held| match held {
-        PendingDestination::Bolt11(payable) => Some(payable),
-        PendingDestination::OnChain { .. } => None,
-    }) {
-        None => {
-            log::warn!(
-                "fee estimate for ticket {}: invoice no longer held",
-                ticket.0
-            );
-            offer_estimate(&mut send_loop.estimates, ticket, FeeEstimate::Unavailable);
-        }
-        Some(payable) => {
-            tasks.estimate = Some(spawn_estimate(
+    send_loop.estimates.supersede(request.ticket);
+    match send_loop
+        .estimate_flight
+        .submit(tasks.estimate.is_some(), request)
+    {
+        Submit::Queued => {}
+        Submit::Start(request) => {
+            tasks.estimate = start_estimate(
                 runtime,
                 wallet,
-                Payable::clone(payable),
-                amount.map(Msat::from),
-                max_fee,
-                ticket,
-            ));
+                &send_loop.slot,
+                &mut send_loop.estimates,
+                request,
+            );
         }
     }
     Ok(())
+}
+
+/// The dry run for `request`, or none, answered as unavailable, if its invoice is no longer held.
+#[inline(never)]
+fn start_estimate(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    slot: &SendSlot<PendingDestination>,
+    estimates: &mut Outbox<Answer>,
+    PendingEstimate {
+        amount,
+        max_fee,
+        parse_ticket,
+        ticket,
+    }: PendingEstimate,
+) -> Option<Estimating> {
+    let held = slot.payable(parse_ticket).and_then(|held| match held {
+        PendingDestination::Bolt11(payable) => Some(payable),
+        PendingDestination::OnChain { .. } => None,
+    });
+    let Some(payable) = held else {
+        log::warn!(
+            "fee estimate for ticket {}: invoice no longer held",
+            ticket.0
+        );
+        offer_estimate(estimates, ticket, FeeEstimate::Unavailable);
+        return None;
+    };
+    Some(spawn_estimate(
+        runtime,
+        wallet,
+        Payable::clone(payable),
+        amount.map(Msat::from),
+        max_fee,
+        ticket,
+    ))
 }
 
 #[expect(
@@ -2321,41 +2452,57 @@ fn mint_onchain_send_id() -> OnchainSendId {
 
 #[inline(never)]
 fn finish_estimate(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FailStopReason> {
-    let Some((Estimating { ticket, .. }, joined)) =
-        take_ended(&mut tasks.estimate, |task| &mut task.handle, waker)
-    else {
-        return Ok(());
-    };
-    if let Some(cause) = fail_stop.check() {
-        return Err(cause);
-    }
-    let raw = match &joined {
-        Err(_) => Err(RawFeeError::Shutdown),
-        Ok(Err(error)) => Err(raw_fee_error(error)),
-        Ok(Ok(estimate)) => Ok(raw_fee_estimate(*estimate)),
-    };
-    let estimate = match classify_estimate(raw, fail_stop.is_set()) {
-        EstimateOutcome::Failed(error) => {
-            log::warn!("fee estimate failed: {}", fee_error_tag(error));
-            FeeEstimate::Unavailable
-        }
-        EstimateOutcome::Halt => {
-            let stop = match &joined {
-                Ok(Err(RoutingFeeError::FailStopped { stop, .. })) => Some((**stop).clone()),
-                _ => None,
+    let SendLoop {
+        estimate_flight,
+        estimates,
+        slot,
+        ..
+    } = send_loop;
+    collect_latest(
+        estimate_flight,
+        &mut (&mut tasks.estimate, estimates),
+        |(task, _)| take_ended(task, |estimating| &mut estimating.handle, waker),
+        // A superseded run's own fail-stop halts too, before anything newer starts.
+        |(_, joined)| {
+            if let Some(cause) = fail_stop.get() {
+                return Some(FailStopReason::Recorded(cause));
+            }
+            if let Ok(Err(RoutingFeeError::FailStopped { stop, .. })) = joined {
+                return Some(FailStopReason::Recorded(
+                    fail_stop.publish((**stop).clone()),
+                ));
+            }
+            fail_stop.check()
+        },
+        |(task, estimates), next| {
+            **task = start_estimate(runtime, wallet, slot, estimates, next);
+        },
+        |(_, estimates), (Estimating { ticket, .. }, joined)| {
+            let raw = match &joined {
+                Err(_) => Err(RawFeeError::Shutdown),
+                Ok(Err(error)) => Err(raw_fee_error(error)),
+                Ok(Ok(estimate)) => Ok(raw_fee_estimate(*estimate)),
             };
-            return Err(fail_stop.observe(stop));
-        }
-        EstimateOutcome::Shown(estimate) => estimate,
-    };
-    log::info!("{estimate} for ticket {}", ticket.0);
-    offer_estimate(&mut send_loop.estimates, ticket, estimate);
-    Ok(())
+            let estimate = match classify_estimate(raw, fail_stop.is_set()) {
+                EstimateOutcome::Failed(error) => {
+                    log::warn!("fee estimate failed: {}", fee_error_tag(error));
+                    FeeEstimate::Unavailable
+                }
+                EstimateOutcome::Halt => return Err(fail_stop_cause(fail_stop, None)),
+                EstimateOutcome::Shown(estimate) => estimate,
+            };
+            log::info!("{estimate} for ticket {}", ticket.0);
+            offer_estimate(estimates, ticket, estimate);
+            Ok(())
+        },
+    )
 }
 
 #[inline(never)]
@@ -2699,18 +2846,14 @@ fn note_offline(flag: &AtomicBool, status: &WalletStatus, running: &Running, sin
 fn spawn_activity(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
-    fail_stop: &FailStopCell,
-    cursor: Option<ActivityCursor>,
-    ticket: Ticket,
+    PendingActivity { cursor, ticket }: PendingActivity,
 ) -> Listing {
     let wallet = Arc::clone(wallet);
-    let fail_stop = fail_stop.clone();
     let handle = runtime.spawn(async move {
-        let wake = fail_stop.notified();
         // Type-erased so the read's state inflates no frame and avoids `Send` solver overflow.
         let work: core::pin::Pin<Box<dyn core::future::Future<Output = PageResult> + Send + '_>> =
             Box::pin(wallet.activity(cursor));
-        until_fail_stop(work, wake, || fail_stop.check()).await
+        work.await
     });
     Listing { handle, ticket }
 }

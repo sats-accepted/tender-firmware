@@ -281,19 +281,28 @@ A running node halts in a fixed order:
    further screen requests as halted except setup (spec 02), update (spec 04)
    and the PIN check that setup asks for (spec 07), routing send refusals
    through the retained send-answer slot (spec 01) so a waiting send screen never spins indefinitely.
-2. In-flight receive, send, and QR parse operations drain within one shared
-   60 s deadline (`HALT_DRAIN`), logging those that finish and abandoning any
-   that outlast it. Fee estimates and activity-page reads record nothing and
-   are aborted. An in-flight send is never aborted on Back or a new scan
-   because Tender runs hand-over on a blocking thread.
+2. In-flight receive, send, and QR parse operations, the activity-page read and
+   the fee estimate drain within one shared 60 s deadline (`HALT_DRAIN`),
+   logging those that finish and abandoning any that outlast it. The page read
+   and the estimate record nothing, but each holds a blocking thread that
+   aborting its task would not free. A request queued behind one is dropped. An
+   in-flight send is never aborted on Back or a new scan because Tender runs
+   hand-over on a blocking thread. An on-chain send stops waiting early on a
+   fail-stop (which already leaks the runtime); Tender's spawned splice-out task
+   may still finish hand-over, with the same funds and state rules as an
+   abandoned send below.
    - **Abandoned send (funds & state):** Tender's detached blocking task may
      still hand the send over after halt without the firmware logging it. LDK
      and VSS hold the payment record and channel state. If handed over, the
      payment settles to the payee or fails back (off-chain or on-chain), and
      the next boot's balance reflects the outcome (or shows `outgoing` pending
-     until resolved). Duplicate protection blocks resending only while pending
-     or succeeded; a failed or never-recorded payment can be paid again on
-     rescan. If hand-over did not happen, the wallet keeps the funds.
+     until resolved). For BOLT 11, duplicate protection blocks resending while
+     the payment is pending or succeeded, and a failed or unrecorded invoice can
+     be paid again on rescan. For an on-chain send, rescanning the address mints
+     a fresh `OnchainSendId`: Tender warns while an identical send is still in
+     flight (subject to override and readable records), but treats a rescan
+     after confirmation as a new payment. If hand-over did not happen, the
+     wallet keeps the funds.
    - **Abandoned receive:** Tender's detached half may still record an invoice
      unlogged (a normal receive can take ~70 s). If still waiting for a
      splice-in to start, nothing is bought. A recorded bought-capacity invoice
@@ -310,14 +319,15 @@ A running node halts in a fixed order:
    reads reflect the result. Detached Tender lookups poll no timer of the node
    runtime (External evidence).
 4. `Wallet::stop` runs, and the runtime is dropped unless the node fail-stopped
-   or abandoned a receive, send, or parse—in which case the runtime is leaked
+   or abandoned a receive, send, parse, activity read, or fee estimate, in
+   which case the runtime is leaked
    (`core::mem::forget`) until reset so detached `ldk-node` futures polling
    tokio timers do not panic and reboot the board (External evidence;
    inferred). A dropped runtime cancels spawned tasks at their next yield and
    waits up to 10 s for blocking threads, leaving stuck DNS lookups running and
    logged.
 
-Stopping tasks and `Wallet::stop` can queue behind the 23-thread blocking pool
+Stopping tasks and `Wallet::stop` can queue behind the 25-thread blocking pool
 because `event_handled` (`block_on`) and `Wallet::stop` need blocking threads,
 and dropped DNS lookups stay queued until lwIP gives up. Halt-to-stopped takes
 at most 70 s beyond `Wallet::stop` and that wait. `Wallet::stop` itself is
@@ -415,17 +425,21 @@ has not yet delivered to the LSP.
 
 To prevent deadlock from invoice and send lookups waiting on `ldk-node` locks
 during a VSS stall (while `event_handled` holds the worker), the blocking pool
-has 23 threads (`7 + 16`): 16 for the maximum invoices per boot (one stranded
-lookup per aborted follower), 4 baseline, and 3 for the send path (single-slot
-QR parse, in-flight send, aborted send follower). QR parse refuses concurrent
-scans as busy instead of aborting. Two sources are not bounded by the 23:
+has 25 threads (`9 + 16`): 16 for the maximum invoices per boot (one stranded
+lookup per aborted follower), 4 baseline, 3 for the send path (single-slot QR
+parse, in-flight send, aborted send follower), 1 for the activity-page read and
+1 for the fee estimate. QR parse refuses concurrent scans as busy instead of
+aborting.
 
-- Aborted fee-estimate dry runs (spec 01) linger until completion (waiting on
-  no store write) and, combined with 4 stuck DNS lookups (lwIP's concurrency
-  cap), can temporarily stall the pool.
-- Aborted activity-page live joins (`Wallet::activity`, spec 01) can wait on
-  `mutation_lock` during a VSS stall; repeated screen reopenings have no bound
-  and can exhaust the pool (inferred).
+The activity-page read (`Wallet::activity`) and the fee-estimate dry run (spec
+01) are single-flight: aborting one would leave its blocking call running, so at
+most one of each runs, the newest request waits behind it, and a newer one
+replaces that. The price is that during a VSS stall, where the live join of a
+page read waits on `mutation_lock`, a later read waits for the one in flight
+instead of taking another thread.
+
+Up to 4 stuck DNS lookups (lwIP's concurrency cap) come on top of these and can
+temporarily stall the pool.
 
 If ESP-IDF refuses to spawn a thread (`ENOMEM`), tokio panics and resets the
 board.
@@ -1119,13 +1133,11 @@ halts with both errors.
   Tender's activity feed (up to 10,000 entries, indexed at startup) and
   worst-case concurrent Esplora responses beside a mainnet graph are
   unmeasured. Settled by measuring both on the board.
-- **Unbounded activity-page blocking threads & `bitreq` header wrap:** repeated
-  activity-screen reopenings during a VSS stall can strand unbounded
-  `Wallet::activity` blocking calls waiting on `mutation_lock` and exhaust the
-  23-thread pool (whose send-path sizing is also untested on device); `bitreq`
-  0.3.8's bare-LF header-budget wrap remains unmitigated for LDK sync and VSS.
-  Settled by bounding activity joins (e.g. single-slot like QR parse) and
-  fixing or replacing `bitreq`'s header-budget arithmetic.
+- **Blocking-pool sizing & `bitreq` header wrap:** the pool's allowance for the
+  send path, the activity-page read and the fee estimate is untested on device;
+  `bitreq` 0.3.8's bare-LF header-budget wrap remains unmitigated for LDK sync
+  and VSS. Settled by a board run under a VSS stall, and by fixing or replacing
+  `bitreq`'s header-budget arithmetic.
 - **Force-close on device:** unilateral force-close (zero-fee commitment + CPFP
   child via `submitpackage`) is tested only in Tender's host regtest suite, not
   on the board. Settled by a regtest hardware run.
