@@ -13,6 +13,8 @@ use crate::model::Network;
 pub struct Address(String);
 
 impl Address {
+    pub(crate) const URI_SCHEME: &str = "bitcoin:";
+
     /// Parses `address` as a segwit address on `network`.
     pub fn new(address: &str, network: Network) -> Result<Self, ParseAddressError> {
         let owned = || address.to_owned();
@@ -34,7 +36,7 @@ impl Address {
     /// The BIP 321 URI a QR code carries: the scheme in lowercase, as a phone could not handle
     /// it in uppercase (spec 01, External evidence), and the address in uppercase.
     pub fn uri(&self) -> String {
-        format!("bitcoin:{}", self.0.to_ascii_uppercase())
+        format!("{}{}", Self::URI_SCHEME, self.0.to_ascii_uppercase())
     }
 }
 

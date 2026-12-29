@@ -80,12 +80,14 @@ impl Body {
         self.paragraph(error, TEXT, SUBTITLE, frame);
     }
 
-    /// `text` wrapped from row `top`.
-    pub fn paragraph(self, text: &str, color: Rgb565, top: i32, frame: &mut Frame) {
-        wrap(text, columns(BODY_FONT, LINE), rows(top, self.bottom))
+    /// `text` wrapped from row `top`, returning the number of lines drawn.
+    pub fn paragraph(self, text: &str, color: Rgb565, top: i32, frame: &mut Frame) -> usize {
+        let lines = wrap(text, columns(BODY_FONT, LINE), rows(top, self.bottom));
+        lines
             .iter()
             .zip((0..).map(|row| top + row * LINE_HEIGHT))
             .for_each(|(line, y)| self::text(line, BODY_FONT, color, y, frame));
+        lines.len()
     }
 }
 

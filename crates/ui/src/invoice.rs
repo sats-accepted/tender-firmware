@@ -38,6 +38,7 @@ pub struct InvoiceText<'a> {
 pub struct Invoice {
     bolt11: String,
     qr: String,
+    qr_prefix_len: usize,
     amount: Typed,
     fee: Option<PositiveSats>,
     expires: Time,
@@ -77,10 +78,11 @@ impl Invoice {
                 invoice: amount,
             }));
         }
-        check_qr(qr, &bolt11).map_err(NoInvoice::Invalid)?;
+        let qr_prefix_len = check_qr(qr, &bolt11).map_err(NoInvoice::Invalid)?;
         Ok(Self {
             bolt11,
             qr: qr.to_owned(),
+            qr_prefix_len,
             amount: asked,
             fee: fee(asked_msat, lsp_fee),
             expires,
@@ -88,10 +90,9 @@ impl Invoice {
         })
     }
 
-    /// The URI a QR code carries, as the node gave it.
-    #[must_use]
-    pub fn uri(&self) -> &str {
-        &self.qr
+    /// The QR URI split into its byte-mode prefix and uppercase alphanumeric invoice.
+    pub(crate) fn uri_parts(&self) -> (&str, &str) {
+        self.qr.split_at(self.qr_prefix_len)
     }
 
     #[must_use]
@@ -123,8 +124,8 @@ impl AsRef<str> for Invoice {
     }
 }
 
-/// Checks that `qr` is at most [`QR_PREFIX_MAX`] bytes to its last `=`, then `bolt11` in uppercase.
-fn check_qr(qr: &str, bolt11: &str) -> Result<(), InvalidInvoice> {
+/// `qr`'s prefix length, if it is at most [`QR_PREFIX_MAX`] bytes and uppercase `bolt11` follows.
+fn check_qr(qr: &str, bolt11: &str) -> Result<usize, InvalidInvoice> {
     let start = || cut(qr, QR_START_MAX);
     let at = qr.rfind('=').map_or(0, |at| at + 1);
     let (prefix, payload) = qr.split_at(at);
@@ -140,7 +141,7 @@ fn check_qr(qr: &str, bolt11: &str) -> Result<(), InvalidInvoice> {
             start: start(),
         });
     }
-    Ok(())
+    Ok(at)
 }
 
 /// `lsp_fee` in whole sat rounded up, at most `amount`, of whole sat; none without a fee.
@@ -223,8 +224,8 @@ mod tests {
         );
         assert_eq!(invoice.as_ref().map(AsRef::as_ref), Ok(BOLT11));
         assert_eq!(
-            invoice.as_ref().map(Invoice::uri),
-            Ok("bitcoin:?lightning=LNTBS200U1PQQQQQQQQQQQ")
+            invoice.as_ref().map(Invoice::uri_parts),
+            Ok(("bitcoin:?lightning=", "LNTBS200U1PQQQQQQQQQQQ"))
         );
     }
 
@@ -478,7 +479,13 @@ mod tests {
         };
         let accepted = parse(regtest_bolt11, &regtest_qr, Network::Regtest);
         assert_eq!(accepted.as_ref().map(AsRef::as_ref), Ok(regtest_bolt11));
-        assert_eq!(accepted.as_ref().map(Invoice::uri), Ok(regtest_qr.as_str()));
+        assert_eq!(
+            accepted.as_ref().map(Invoice::uri_parts),
+            Ok((
+                "bitcoin:?lightning=",
+                regtest_bolt11.to_ascii_uppercase().as_str()
+            ))
+        );
         assert_eq!(
             parse(
                 &regtest_bolt11.to_ascii_uppercase(),

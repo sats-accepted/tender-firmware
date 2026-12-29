@@ -1,6 +1,7 @@
 //! Spec 01, Rendering and backer boundary: the 320x480 RGB565 frame, in portrait.
 
 use core::convert::Infallible;
+use core::fmt;
 use core::ops::ControlFlow;
 
 use embedded_graphics::geometry::Dimensions;
@@ -70,18 +71,138 @@ impl Region {
     }
 }
 
+pub(crate) struct QrBlit<'a> {
+    pub colors: &'a [qrcode::Color],
+    pub dark: Rgb565,
+    pub left: usize,
+    pub light: Rgb565,
+    pub modules: usize,
+    pub quiet: usize,
+    pub scale: usize,
+    pub top: usize,
+}
+
 /// One screenful of pixels, row by row from the top left, as raw RGB565 `u16`s.
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Frame {
     pixels: Box<[u16]>,
+    qr_cache: Option<Box<crate::receive::QrCache>>,
 }
+
+impl Clone for Frame {
+    fn clone(&self) -> Self {
+        Self {
+            pixels: self.pixels.clone(),
+            qr_cache: None,
+        }
+    }
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Frame")
+            .field("pixels", &self.pixels)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Frame {
+    fn eq(&self, other: &Self) -> bool {
+        self.pixels == other.pixels
+    }
+}
+
+impl Eq for Frame {}
 
 impl Frame {
     /// A black frame.
     pub fn new() -> Self {
         Self {
             pixels: vec![raw(Rgb565::BLACK); PIXELS].into_boxed_slice(),
+            qr_cache: None,
         }
+    }
+
+    pub(crate) const fn take_qr_cache(&mut self) -> Option<Box<crate::receive::QrCache>> {
+        self.qr_cache.take()
+    }
+
+    pub(crate) fn put_qr_cache(&mut self, cache: Option<Box<crate::receive::QrCache>>) {
+        self.qr_cache = cache;
+    }
+
+    /// Blits a QR grid and its quiet zone into the frame, no-oping on out-of-bounds input.
+    pub(crate) fn draw_qr(&mut self, blit: &QrBlit<'_>) {
+        let Some(quiet_px) = blit.quiet.checked_mul(blit.scale) else {
+            return;
+        };
+        let Some(body_px) = blit.modules.checked_mul(blit.scale) else {
+            return;
+        };
+        let Some(side) = quiet_px
+            .checked_mul(2)
+            .and_then(|quiet| quiet.checked_add(body_px))
+        else {
+            return;
+        };
+        let Some(right) = blit.left.checked_add(side) else {
+            return;
+        };
+        let Some(bottom) = blit.top.checked_add(side) else {
+            return;
+        };
+        if blit.scale == 0
+            || blit.modules == 0
+            || right > WIDTH as usize
+            || bottom > HEIGHT as usize
+            || blit.colors.len() < blit.modules.saturating_mul(blit.modules)
+        {
+            return;
+        }
+        let dark_raw = raw(blit.dark);
+        let light_raw = raw(blit.light);
+        let (rows, _) = self.pixels.as_chunks_mut::<{ WIDTH as usize }>();
+        let Some(band) = rows.get_mut(blit.top..bottom) else {
+            return;
+        };
+        let Some((top_quiet, rest)) = band.split_at_mut_checked(quiet_px) else {
+            return;
+        };
+        top_quiet
+            .iter_mut()
+            .filter_map(|row| row.get_mut(blit.left..right))
+            .for_each(|span| span.fill(light_raw));
+        let Some((body_rows, bottom_quiet)) = rest.split_at_mut_checked(body_px) else {
+            return;
+        };
+        body_rows
+            .chunks_exact_mut(blit.scale)
+            .zip(blit.colors.chunks_exact(blit.modules))
+            .for_each(|(row_band, module_row)| {
+                let Some((first_row, dup_rows)) = row_band.split_first_mut() else {
+                    return;
+                };
+                let Some(first_span) = first_row.get_mut(blit.left..right) else {
+                    return;
+                };
+                first_span.fill(light_raw);
+                module_row.chunk_by(|a, b| a == b).fold(quiet_px, |x, run| {
+                    let px = run.len() * blit.scale;
+                    if run.first() == Some(&qrcode::Color::Dark)
+                        && let Some(dark_span) = first_span.get_mut(x..x + px)
+                    {
+                        dark_span.fill(dark_raw);
+                    }
+                    x + px
+                });
+                dup_rows
+                    .iter_mut()
+                    .filter_map(|dup| dup.get_mut(blit.left..right))
+                    .for_each(|dup_span| dup_span.copy_from_slice(first_span));
+            });
+        bottom_quiet
+            .iter_mut()
+            .filter_map(|row| row.get_mut(blit.left..right))
+            .for_each(|span| span.fill(light_raw));
     }
 
     pub fn pixels(&self) -> impl ExactSizeIterator<Item = Rgb565> + DoubleEndedIterator + '_ {
@@ -211,6 +332,7 @@ impl TryFrom<Vec<u16>> for Frame {
         if pixels.len() == PIXELS {
             Ok(Self {
                 pixels: pixels.into_boxed_slice(),
+                qr_cache: None,
             })
         } else {
             Err(pixels)

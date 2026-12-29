@@ -382,13 +382,32 @@ fn truncated(bytes: &[u8; 32]) -> String {
     format!("{}...{}", hex(head), hex(tail))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Age {
+    Days(u64),
+    Hours(u64),
+    Minutes(u64),
+    UnderMinute,
+}
+
+impl Age {
+    const fn of(at: u64, now: Time) -> Self {
+        match now.0.as_secs().saturating_sub(at) / 60 {
+            0 => Self::UnderMinute,
+            minutes @ 1..60 => Self::Minutes(minutes),
+            minutes @ 60..1_440 => Self::Hours(minutes / 60),
+            minutes => Self::Days(minutes / 1_440),
+        }
+    }
+}
+
 /// How long before `now` the time `at` was; a clock reading earlier than it is under a minute.
 fn age(at: u64, now: Time) -> String {
-    match now.0.as_secs().saturating_sub(at) / 60 {
-        0 => "<1 min ago".to_owned(),
-        minutes @ 1..60 => format!("{minutes} min ago"),
-        minutes @ 60..1_440 => format!("{} h ago", minutes / 60),
-        minutes => format!("{} d ago", minutes / 1_440),
+    match Age::of(at, now) {
+        Age::Days(days) => format!("{days} d ago"),
+        Age::Hours(hours) => format!("{hours} h ago"),
+        Age::Minutes(minutes) => format!("{minutes} min ago"),
+        Age::UnderMinute => "<1 min ago".to_owned(),
     }
 }
 
@@ -784,12 +803,20 @@ impl ActivityScreen {
                 let ago = |list: &List, row| {
                     list.item(row)
                         .and_then(ActivityItem::created)
-                        .map(|at| age(at, list.now))
+                        .map(|at| Age::of(at, list.now))
                 };
                 a == b && same_page(left, right) && ago(left, *a) == ago(right, *b)
             }
             (Self::List(left), Self::List(right)) => {
-                left.time == right.time && same_page(left, right) && left.times().eq(right.times())
+                left.time == right.time
+                    && same_page(left, right)
+                    && match left.time {
+                        TimeFormat::Age => left.visible().all(|item| {
+                            item.created()
+                                .is_none_or(|at| Age::of(at, left.now) == Age::of(at, right.now))
+                        }),
+                        TimeFormat::Utc => true,
+                    }
             }
             (left, right) => left == right,
         }
@@ -1245,5 +1272,108 @@ mod tests {
             .clone()
             .ticked(Time(NOW.0 + Duration::from_hours(48)));
         assert!(!screen.same_shown(&older));
+    }
+
+    #[test]
+    fn same_shown_matches_formatted_times_across_all_age_boundaries_and_50_item_lists() {
+        let base = 1_000_000_u64;
+        let offsets: [u64; 16] = [
+            0, 1, 59, 60, 61, 119, 120, 3_599, 3_600, 7_199, 7_200, 86_399, 86_400, 172_799,
+            172_800, 500_000,
+        ];
+        for &a in &offsets {
+            for &b in &offsets {
+                let t1 = Time(Duration::from_secs(base + a));
+                let t2 = Time(Duration::from_secs(base + b));
+                for at in [base.saturating_sub(10), base, base + 10] {
+                    assert_eq!(
+                        Age::of(at, t1) == Age::of(at, t2),
+                        age(at, t1) == age(at, t2),
+                        "at={at} t1={t1:?} t2={t2:?}"
+                    );
+                }
+            }
+        }
+
+        let items: Vec<ActivityItem> = (0..ACTIVITY_PAGE_CAP)
+            .map(|i| {
+                if i == 2 {
+                    ActivityItem::Unreadable
+                } else {
+                    ActivityItem::LnSend {
+                        at: base.saturating_sub((i as u64) * 3_599),
+                        amount: Msat(1_000),
+                        fee: Some(Msat(0)),
+                        payment_hash: PaymentHash([u8::try_from(i).unwrap_or(0); 32]),
+                        state: LnSendState::Settled,
+                    }
+                }
+            })
+            .collect();
+        let full_page = ActivityPage::new(items, None).unwrap();
+        let list_age = answered(opened(), full_page);
+        let ActivityTap::Stay(list_utc, None) =
+            list_age.clone().tapped(Target::TimeFormat, NOW, Ticket(9))
+        else {
+            panic!("expected list");
+        };
+        let ActivityTap::Stay(detail_screen, None) =
+            list_age
+                .clone()
+                .tapped(Target::ActivityRow(0), NOW, Ticket(9))
+        else {
+            panic!("expected detail");
+        };
+
+        let probe_times = [
+            base.saturating_sub(10),
+            base,
+            base + 30,
+            base + 59,
+            base + 60,
+            base + 119,
+            base + 120,
+            base + 3_599,
+            base + 3_600,
+            base + 86_399,
+            base + 86_400,
+            base + 200_000,
+        ];
+        for &s1 in &probe_times {
+            for &s2 in &probe_times {
+                let t1 = Time(Duration::from_secs(s1));
+                let t2 = Time(Duration::from_secs(s2));
+
+                let a1 = list_age.clone().ticked(t1);
+                let a2 = list_age.clone().ticked(t2);
+                let (ActivityScreen::List(l1), ActivityScreen::List(l2)) = (&a1, &a2) else {
+                    panic!("expected lists");
+                };
+                assert_eq!(
+                    a1.same_shown(&a2),
+                    l1.times().eq(l2.times()),
+                    "age {s1} vs {s2}"
+                );
+
+                let u1 = list_utc.clone().ticked(t1);
+                let u2 = list_utc.clone().ticked(t2);
+                let (ActivityScreen::List(ul1), ActivityScreen::List(ul2)) = (&u1, &u2) else {
+                    panic!("expected utc lists");
+                };
+                assert!(
+                    u1.same_shown(&u2),
+                    "utc never changes with now ({s1} vs {s2})"
+                );
+                assert!(ul1.times().eq(ul2.times()));
+
+                let d1 = detail_screen.clone().ticked(t1);
+                let d2 = detail_screen.clone().ticked(t2);
+                assert_eq!(
+                    d1.same_shown(&d2),
+                    age(base, t1) == age(base, t2),
+                    "detail {s1} vs {s2}"
+                );
+            }
+        }
     }
 }

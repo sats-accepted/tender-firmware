@@ -1,5 +1,6 @@
 //! Spec 01, Screens: fitting monospace text to the screen's width.
 
+use core::num::NonZeroUsize;
 use core::ops::ControlFlow;
 
 use embedded_graphics::mono_font::MonoFont;
@@ -25,40 +26,66 @@ pub fn fitting<'a>(
         .unwrap_or(fallback)
 }
 
+fn char_chunks(mut rest: &str, columns: NonZeroUsize) -> impl Iterator<Item = (&str, usize)> {
+    let columns = columns.get();
+    core::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut count = 0;
+        let split = rest
+            .char_indices()
+            .find_map(|(byte, _)| {
+                if count == columns {
+                    Some(byte)
+                } else {
+                    count += 1;
+                    None
+                }
+            })
+            .unwrap_or(rest.len());
+        let (piece, tail) = rest.split_at(split);
+        rest = tail;
+        Some((piece, count))
+    })
+}
+
 /// `text` broken at spaces into lines of at most `columns` characters, words longer than a line
 /// split, and cut to `rows` lines, the last ending in "..." when something was cut.
 pub fn wrap(text: &str, columns: usize, rows: usize) -> Vec<String> {
-    if columns == 0 {
+    let Some(width) = NonZeroUsize::new(columns) else {
+        return Vec::new();
+    };
+    if rows == 0 {
         return Vec::new();
     }
-    let mut pieces = text.split_whitespace().flat_map(|word| {
-        let mut chars = word.chars();
-        core::iter::from_fn(move || {
-            let piece: String = chars.by_ref().take(columns).collect();
-            (!piece.is_empty()).then_some(piece)
-        })
-    });
-    let (ControlFlow::Break(mut lines) | ControlFlow::Continue(mut lines)) =
-        pieces.try_fold(Vec::<String>::new(), |mut lines, piece| {
-            match lines.last_mut() {
-                Some(line) if line.chars().count() + 1 + piece.chars().count() <= columns => {
-                    line.push(' ');
-                    line.push_str(&piece);
+    let mut pieces = text
+        .split_whitespace()
+        .flat_map(|word| char_chunks(word, width));
+    let (ControlFlow::Break((lines, _)) | ControlFlow::Continue((lines, _))) = pieces.try_fold(
+        (Vec::<String>::new(), 0_usize),
+        |(mut lines, last_chars), (piece, piece_chars)| {
+            let fits = columns
+                .checked_sub(last_chars)
+                .and_then(|room| room.checked_sub(1))
+                .is_some_and(|room| piece_chars <= room);
+            if fits && let Some(line) = lines.last_mut() {
+                line.push(' ');
+                line.push_str(piece);
+                ControlFlow::Continue((lines, last_chars + 1 + piece_chars))
+            } else if lines.len() == rows {
+                if let Some(last) = lines.last_mut() {
+                    *last = ellipsized(last, columns);
                 }
-                _ => lines.push(piece),
-            }
-            if lines.len() > rows {
-                ControlFlow::Break(lines)
+                ControlFlow::Break((lines, last_chars))
             } else {
-                ControlFlow::Continue(lines)
+                let mut line = String::with_capacity(columns.min(text.len()).max(piece.len()));
+                line.push_str(piece);
+                lines.push(line);
+                ControlFlow::Continue((lines, piece_chars))
             }
-        });
-    if lines.len() > rows {
-        lines.truncate(rows);
-        if let Some(last) = lines.last_mut() {
-            *last = ellipsized(last, columns);
-        }
-    }
+        },
+    );
     lines
 }
 
@@ -157,5 +184,75 @@ mod tests {
     #[test]
     fn no_text_is_no_lines() {
         assert_eq!(wrap(" ", 10, 3), Vec::<String>::new());
+    }
+
+    fn reference_wrap(text: &str, columns: usize, rows: usize) -> Vec<String> {
+        if columns == 0 {
+            return Vec::new();
+        }
+        let mut pieces = text.split_whitespace().flat_map(|word| {
+            let mut chars = word.chars();
+            core::iter::from_fn(move || {
+                let piece: String = chars.by_ref().take(columns).collect();
+                (!piece.is_empty()).then_some(piece)
+            })
+        });
+        let (ControlFlow::Break(mut lines) | ControlFlow::Continue(mut lines)) =
+            pieces.try_fold(Vec::<String>::new(), |mut lines, piece| {
+                match lines.last_mut() {
+                    Some(line) if line.chars().count() + 1 + piece.chars().count() <= columns => {
+                        line.push(' ');
+                        line.push_str(&piece);
+                    }
+                    _ => lines.push(piece),
+                }
+                if lines.len() > rows {
+                    ControlFlow::Break(lines)
+                } else {
+                    ControlFlow::Continue(lines)
+                }
+            });
+        if lines.len() > rows {
+            lines.truncate(rows);
+            if let Some(last) = lines.last_mut() {
+                *last = ellipsized(last, columns);
+            }
+        }
+        lines
+    }
+
+    #[test]
+    fn wrap_matches_reference_across_multibyte_utf8_and_edge_cases() {
+        let samples = [
+            "",
+            "   \t\n  ",
+            "café naïve résumé über",
+            "€€€€€€€€€€ €€€",
+            "😀😃😄😁😆😅😂🤣 🦀🔥⚡",
+            "日本語のテキストはスペースなしでとても長くなることがあります",
+            "a bb ccc dddd eeeee ffffff",
+        ];
+        for sample in samples {
+            for cols in [0, 1, 2, 3, 4, 5, 8, 12, 37] {
+                for rows in [0, 1, 2, 3, 5, usize::MAX] {
+                    assert_eq!(
+                        wrap(sample, cols, rows),
+                        reference_wrap(sample, cols, rows),
+                        "sample={sample:?} cols={cols} rows={rows}"
+                    );
+                }
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn wrap_matches_reference_over_arbitrary_utf8_and_bounds(
+            text in "[a-z é€😀\\t\\n]{0,160}",
+            columns in 0_usize..=40,
+            rows in 0_usize..=8,
+        ) {
+            proptest::prop_assert_eq!(wrap(&text, columns, rows), reference_wrap(&text, columns, rows));
+        }
     }
 }

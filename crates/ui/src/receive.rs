@@ -2,6 +2,7 @@
 //! typed for it, and the invoice screen, an invoice as a QR code with its amount and its fee, and
 //! the explanation of that fee.
 
+use std::borrow::Cow;
 use std::iter::successors;
 
 use embedded_graphics::Drawable;
@@ -18,7 +19,7 @@ use crate::amount_entry::Typed;
 use crate::boundary::{Paid, Reason, Withheld};
 use crate::button;
 use crate::causes::chain;
-use crate::frame::{Frame, WIDTH};
+use crate::frame::{Frame, QrBlit, WIDTH};
 use crate::invoice::Invoice;
 use crate::layout::{Body, LINE, LINE_HEIGHT, RULE, SUBTITLE, centred, figure, text_at, title};
 use crate::model::{ANSWER_WITHIN, INVOICE_WITHIN, Invoicing, Receive};
@@ -56,6 +57,27 @@ struct Code {
     modules: u32,
 }
 
+pub(crate) struct QrCache {
+    code: Code,
+    payload: Box<str>,
+    prefix: Box<str>,
+    query: Option<Box<str>>,
+}
+
+impl QrCache {
+    fn matches(&self, prefix: &str, payload: &str, query: Option<&str>) -> bool {
+        self.prefix.as_ref() == prefix
+            && self.payload.as_ref() == payload
+            && self.query.as_deref() == query
+    }
+
+    fn matches_ascii_ci(&self, prefix: &str, payload: &str, query: Option<&str>) -> bool {
+        self.prefix.as_ref() == prefix
+            && self.payload.eq_ignore_ascii_case(payload)
+            && self.query.as_deref() == query
+    }
+}
+
 mod alphanumeric {
     use super::Unencodable;
 
@@ -63,38 +85,66 @@ mod alphanumeric {
     /// (`src/bits.rs`, `alphanumeric_digit`; spec 01, External evidence).
     const SET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
-    /// Text whose every byte is in QR's alphanumeric set: only [`checked`] makes one.
-    #[derive(Debug, Eq, PartialEq)]
-    pub(super) struct Alphanumeric(String);
+    const MASK: u64 = {
+        let mut mask = 0_u64;
+        let mut rest = SET;
+        while let [byte, tail @ ..] = rest {
+            mask |= 1_u64 << (*byte - 32);
+            rest = tail;
+        }
+        mask
+    };
 
-    /// `text` if every byte of it is in the set.
-    pub(super) fn checked(text: String) -> Result<Alphanumeric, Unencodable> {
+    const fn contains(byte: u8) -> bool {
+        let shifted = byte.wrapping_sub(32);
+        shifted < 64 && (MASK & (1_u64 << shifted)) != 0
+    }
+
+    /// Borrowed text whose every byte is in QR's alphanumeric set: only [`checked`] makes one.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct Alphanumeric<'a>(&'a str);
+
+    impl<'a> Alphanumeric<'a> {
+        pub(super) const fn as_bytes(self) -> &'a [u8] {
+            self.0.as_bytes()
+        }
+
+        pub(super) const fn len(self) -> usize {
+            self.0.len()
+        }
+    }
+
+    pub(super) fn checked(text: &str) -> Result<Alphanumeric<'_>, Unencodable> {
         text.bytes()
-            .find(|byte| !SET.contains(byte))
+            .find(|&byte| !contains(byte))
             .map_or(Ok(Alphanumeric(text)), |byte| {
                 Err(Unencodable::Outside { byte })
             })
     }
 
-    impl AsRef<[u8]> for Alphanumeric {
-        fn as_ref(&self) -> &[u8] {
-            self.0.as_bytes()
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bitmask_matches_the_set_across_ascii_and_rejects_non_ascii_utf8() {
+            for byte in 0..=127_u8 {
+                let expected = SET.contains(&byte);
+                let bytes = [byte];
+                let text = core::str::from_utf8(&bytes).unwrap_or_default();
+                assert_eq!(checked(text).is_ok(), expected, "byte {byte:#04x}");
+            }
+            for (sample, first_byte) in [("é", 0xC3), ("€", 0xE2), ("😀", 0xF0)] {
+                assert_eq!(
+                    checked(sample),
+                    Err(Unencodable::Outside { byte: first_byte })
+                );
+            }
         }
     }
 }
 
 use alphanumeric::Alphanumeric;
-
-/// The URI a QR code carries, in its segments.
-#[derive(Debug, Eq, PartialEq)]
-struct Uri {
-    /// The scheme, and for an invoice the key, in byte mode.
-    prefix: String,
-    /// The address or the invoice.
-    payload: Alphanumeric,
-    /// `?amount=` and the amount in decimal bitcoin, in byte mode, if one was typed.
-    query: Option<String>,
-}
 
 /// Why an address or an invoice is not drawn as a QR code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -109,34 +159,52 @@ enum Unencodable {
     Tall { rows: usize },
 }
 
-impl Uri {
-    fn new(address: &Address, amount: Option<Typed>) -> Result<Self, Unencodable> {
-        let query = amount.map(|typed| format!("?amount={}", btc_decimal(typed.into())));
-        Self::split(&address.uri(), query)
+/// `text` split after its last `:` or `=`, neither of which bech32 has.
+fn split_uri(text: &str) -> (&str, &str) {
+    let at = text.rfind([':', '=']).map_or(0, |at| at + 1);
+    text.split_at(at)
+}
+
+/// Holds a BIP 321 `?amount=` query, at most 29 ASCII bytes.
+struct QueryBuf {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl QueryBuf {
+    fn new(sats: Sats) -> Self {
+        let mut buf = Self {
+            bytes: [0; 32],
+            len: 0,
+        };
+        let _ = write_btc_query(&mut buf, sats);
+        buf
     }
 
-    fn invoice(invoice: &Invoice) -> Result<Self, Unencodable> {
-        Self::split(invoice.uri(), None)
-    }
-
-    /// `text` split after its last `:` or `=`, neither of which bech32 has.
-    fn split(text: &str, query: Option<String>) -> Result<Self, Unencodable> {
-        let at = text.rfind([':', '=']).map_or(0, |at| at + 1);
-        let (prefix, payload) = text.split_at(at);
-        Ok(Self {
-            prefix: prefix.to_owned(),
-            payload: alphanumeric::checked(payload.to_owned())?,
-            query,
-        })
+    fn as_str(&self) -> &str {
+        self.bytes
+            .get(..self.len)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
     }
 }
 
-/// `sats` in decimal bitcoin, as BIP 321 requires: the whole bitcoins, then, if any satoshis
-/// remain, a period and the eight-digit remainder without its trailing zeros.
-fn btc_decimal(sats: Sats) -> String {
+impl core::fmt::Write for QueryBuf {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let src = s.as_bytes();
+        let end = self.len.checked_add(src.len()).ok_or(core::fmt::Error)?;
+        let dst = self.bytes.get_mut(self.len..end).ok_or(core::fmt::Error)?;
+        dst.copy_from_slice(src);
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Writes `sats` in BIP 321 decimal bitcoin without trailing fractional zeros.
+fn write_btc_decimal(out: &mut impl core::fmt::Write, sats: Sats) -> core::fmt::Result {
     let (whole, remainder) = (sats.0 / SATS_PER_BTC, sats.0 % SATS_PER_BTC);
     if remainder == 0 {
-        return whole.to_string();
+        return write!(out, "{whole}");
     }
     let (remainder, places) = (0..8).fold((remainder, 8), |(digits, places), _| {
         if digits % 10 == 0 {
@@ -145,27 +213,38 @@ fn btc_decimal(sats: Sats) -> String {
             (digits, places)
         }
     });
-    format!("{whole}.{remainder:0places$}")
+    write!(out, "{whole}.{remainder:0places$}")
+}
+
+fn write_btc_query(out: &mut impl core::fmt::Write, sats: Sats) -> core::fmt::Result {
+    out.write_str("?amount=")?;
+    write_btc_decimal(out, sats)
 }
 
 pub fn draw(receive: &Receive, amount: Option<Typed>, body: Body, frame: &mut Frame) {
     match receive {
-        Receive::Address(address) => match fitted(address, amount) {
-            Err(error) => {
-                body.failure("No address", &format!("{address} {}", chain(&error)), frame);
-            }
-            Ok((code, scale)) => {
-                let below = code_drawn(&code, scale, frame);
-                if let Some(typed) = amount {
-                    amount_drawn(typed.into(), below, frame);
+        Receive::Address(address) => {
+            let lines = address_lines(address);
+            let under = Under {
+                amount: amount.is_some(),
+                lines: lines.len(),
+            };
+            match draw_address_code(address, amount, under, frame) {
+                Err(error) => {
+                    body.failure("No address", &format!("{address} {}", chain(&error)), frame);
                 }
-                let first = below + under(address, amount).first();
-                address_lines(address)
-                    .iter()
-                    .zip((0..).map(|row| first + row * LINE_HEIGHT))
-                    .for_each(|(line, y)| centred(line, BODY_FONT, MUTED, y, frame));
+                Ok(below) => {
+                    if let Some(typed) = amount {
+                        amount_drawn(typed.into(), below, frame);
+                    }
+                    let first = below + under.first();
+                    lines
+                        .iter()
+                        .zip((0..).map(|row| first + row * LINE_HEIGHT))
+                        .for_each(|(line, y)| centred(line, BODY_FONT, MUTED, y, frame));
+                }
             }
-        },
+        }
         Receive::Asking { spinner, .. } => {
             spinner.draw(SPINNER, frame);
             let square = spinner::area(SPINNER);
@@ -205,10 +284,9 @@ pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
             frame,
         ),
         Invoicing::Received(paid) => received(paid, body, frame),
-        Invoicing::Shown { invoice, .. } => match fitted_invoice(invoice) {
+        Invoicing::Shown { invoice, .. } => match draw_invoice_code(invoice, frame) {
             Err(error) => body.failure("No invoice", &chain(&error), frame),
-            Ok((code, scale)) => {
-                let below = code_drawn(&code, scale, frame);
+            Ok(below) => {
                 amount_drawn(invoice.amount().into(), below, frame);
                 if let Some(fee) = invoice.fee() {
                     let first = below + under_invoice(invoice).first();
@@ -252,27 +330,25 @@ fn kept_row(withheld: Withheld) -> Option<String> {
 pub fn draw_why(fee: PositiveSats, body: Body, frame: &mut Frame) {
     title("Why a fee?", TEXT, frame);
     why(fee).iter().fold(SUBTITLE, |top, paragraph| {
-        body.paragraph(paragraph, TEXT, top, frame);
-        let rows = i32::try_from(lines(paragraph) + 1).unwrap_or(i32::MAX);
+        let drawn = body.paragraph(paragraph, TEXT, top, frame);
+        let rows = i32::try_from(drawn.saturating_add(1)).unwrap_or(i32::MAX);
         top.saturating_add(LINE_HEIGHT.saturating_mul(rows))
     });
 }
 
 /// The explanation's paragraphs.
-fn why(fee: PositiveSats) -> [String; 3] {
+fn why(fee: PositiveSats) -> [Cow<'static, str>; 3] {
     let fee = Sats::from(fee);
     [
-        "Think of your wallet as a jar. It can only hold what it has space for, and this payment \
-         needs a bigger jar."
-            .to_owned(),
-        format!("Making it bigger costs up to {fee}, taken from this payment."),
-        "Payments that still fit in the jar are free.".to_owned(),
+        Cow::Borrowed(
+            "Think of your wallet as a jar. It can only hold what it has space for, and this \
+             payment needs a bigger jar.",
+        ),
+        Cow::Owned(format!(
+            "Making it bigger costs up to {fee}, taken from this payment."
+        )),
+        Cow::Borrowed("Payments that still fit in the jar are free."),
     ]
-}
-
-/// Lines `row` takes, wrapped across the line.
-fn lines(row: &str) -> usize {
-    wrap(row, columns(BODY_FONT, LINE), usize::MAX).len()
 }
 
 /// `amount`, large, under a code whose bottom is `code`.
@@ -327,12 +403,19 @@ fn mark(at: Point, frame: &mut Frame) {
 
 /// Whether a tap at `point` asks why: under a charging invoice's code and above the button.
 pub fn on_fee(invoice: &Invoice, point: Point) -> bool {
-    invoice.fee().is_some()
-        && placed_invoice(invoice).is_ok_and(|(version, _, scale)| {
-            let top = TOP + side(modules(version), scale).cast_signed();
-            let height = (button::AREA.top_left.y - top).unsigned_abs();
-            Rectangle::new(Point::new(0, top), Size::new(WIDTH, height)).contains(point)
-        })
+    if invoice.fee().is_none() {
+        return false;
+    }
+    let (prefix, payload) = invoice.uri_parts();
+    let Some(version) = min_version(prefix.len(), payload.len(), None) else {
+        return false;
+    };
+    let mods = modules(version);
+    scale(mods, under_invoice(invoice)).is_some_and(|scale| {
+        let top = TOP + side(mods, scale).cast_signed();
+        let height = (button::AREA.top_left.y - top).unsigned_abs();
+        Rectangle::new(Point::new(0, top), Size::new(WIDTH, height)).contains(point)
+    })
 }
 
 /// What is under an invoice's code: its amount, and its fee's line if it has one.
@@ -343,26 +426,90 @@ fn under_invoice(invoice: &Invoice) -> Under {
     }
 }
 
-/// The version and bits of the code for `invoice`, and the pixels per module it is drawn at.
-fn placed_invoice(invoice: &Invoice) -> Result<(i16, Bits, u32), Unencodable> {
-    let (version, bits) = versioned(&Uri::invoice(invoice)?)?;
-    let under = under_invoice(invoice);
+/// Encodes a URI at the smallest level-M QR version and largest pixel scale above `under`.
+fn encode_fitted(
+    prefix: &str,
+    payload: &str,
+    query: Option<&str>,
+    under: Under,
+) -> Result<(Code, u32), Unencodable> {
+    let payload = alphanumeric::checked(payload)?;
+    let version =
+        min_version(prefix.len(), payload.len(), query.map(str::len)).ok_or(Unencodable::Long)?;
     let scale = scale(modules(version), under).ok_or(Unencodable::Tall { rows: under.lines })?;
-    Ok((version, bits, scale))
-}
-
-/// The code for `invoice`, and the pixels per module it is drawn at.
-fn fitted_invoice(invoice: &Invoice) -> Result<(Code, u32), Unencodable> {
-    let (version, bits, scale) = placed_invoice(invoice)?;
+    let bits = bits_parts(prefix, payload, query, version).ok_or(Unencodable::Long)?;
     Ok((coded(version, bits)?, scale))
 }
 
-/// The code for `address` with `amount`, and the pixels per module it is drawn at.
-fn fitted(address: &Address, amount: Option<Typed>) -> Result<(Code, u32), Unencodable> {
-    let code = encode(&Uri::new(address, amount)?)?;
-    let under = under(address, amount);
-    let scale = scale(code.modules, under).ok_or(Unencodable::Tall { rows: under.lines })?;
-    Ok((code, scale))
+/// Draws `address` (with `amount`) using `frame`'s single-entry QR cache, returning the row under it.
+fn draw_address_code(
+    address: &Address,
+    amount: Option<Typed>,
+    under: Under,
+    frame: &mut Frame,
+) -> Result<i32, Unencodable> {
+    let query_buf = amount.map(|typed| QueryBuf::new(typed.into()));
+    let query = query_buf.as_ref().map(QueryBuf::as_str);
+    let cached = frame.take_qr_cache();
+    if let Some(cache) = cached.as_ref()
+        && cache.matches_ascii_ci(Address::URI_SCHEME, address.as_ref(), query)
+    {
+        let result = scale(cache.code.modules, under)
+            .ok_or(Unencodable::Tall { rows: under.lines })
+            .map(|scale| code_drawn(&cache.code, scale, frame));
+        frame.put_qr_cache(cached);
+        return result;
+    }
+    let uri = address.uri();
+    let (prefix, payload) = split_uri(&uri);
+    match encode_fitted(prefix, payload, query, under) {
+        Err(error) => {
+            frame.put_qr_cache(cached);
+            Err(error)
+        }
+        Ok((code, scale)) => {
+            let below = code_drawn(&code, scale, frame);
+            frame.put_qr_cache(Some(Box::new(QrCache {
+                code,
+                payload: payload.into(),
+                prefix: prefix.into(),
+                query: query.map(Into::into),
+            })));
+            Ok(below)
+        }
+    }
+}
+
+/// Draws `invoice` using `frame`'s single-entry QR cache, returning the row under it.
+fn draw_invoice_code(invoice: &Invoice, frame: &mut Frame) -> Result<i32, Unencodable> {
+    let (prefix, payload) = invoice.uri_parts();
+    let under = under_invoice(invoice);
+    let cached = frame.take_qr_cache();
+    if let Some(cache) = cached.as_ref()
+        && cache.matches(prefix, payload, None)
+    {
+        let result = scale(cache.code.modules, under)
+            .ok_or(Unencodable::Tall { rows: under.lines })
+            .map(|scale| code_drawn(&cache.code, scale, frame));
+        frame.put_qr_cache(cached);
+        return result;
+    }
+    match encode_fitted(prefix, payload, None, under) {
+        Err(error) => {
+            frame.put_qr_cache(cached);
+            Err(error)
+        }
+        Ok((code, scale)) => {
+            let below = code_drawn(&code, scale, frame);
+            frame.put_qr_cache(Some(Box::new(QrCache {
+                code,
+                payload: payload.into(),
+                prefix: prefix.into(),
+                query: None,
+            })));
+            Ok(below)
+        }
+    }
 }
 
 /// The address as the lines of text under its code.
@@ -370,25 +517,52 @@ fn address_lines(address: &Address) -> Vec<String> {
     wrap(&grouped(address), columns(BODY_FONT, LINE), usize::MAX)
 }
 
-/// What is under an address's code: the amount, if one was typed, and the address.
-fn under(address: &Address, amount: Option<Typed>) -> Under {
-    Under {
-        amount: amount.is_some(),
-        lines: address_lines(address).len(),
-    }
+/// Level-M data bit capacities for QR versions 1 to 40 (ISO/IEC 18004:2006 §6.4.10 Table 7;
+/// qrcode 0.15.0 `src/bits.rs`, `DATA_LENGTHS`).
+const LEVEL_M_BITS: [usize; 40] = [
+    128, 224, 352, 512, 688, 864, 992, 1_232, 1_456, 1_728, 2_032, 2_320, 2_672, 2_920, 3_320,
+    3_624, 4_056, 4_504, 5_016, 5_352, 5_712, 6_256, 6_880, 7_312, 8_000, 8_496, 9_024, 9_544,
+    10_136, 10_984, 11_640, 12_328, 13_048, 13_800, 14_496, 15_312, 15_936, 16_816, 17_728, 18_672,
+];
+
+/// Data bits for byte `prefix`, alphanumeric `payload`, and optional byte `query` in one band.
+fn encoded_bits(
+    prefix_len: usize,
+    payload_len: usize,
+    query_len: Option<usize>,
+    byte_len_bits: usize,
+    alpha_len_bits: usize,
+) -> usize {
+    let byte_segment = |len: usize| {
+        4_usize
+            .saturating_add(byte_len_bits)
+            .saturating_add(len.saturating_mul(8))
+    };
+    let alpha_segment = 4_usize
+        .saturating_add(alpha_len_bits)
+        .saturating_add(payload_len.saturating_mul(11).div_ceil(2));
+    byte_segment(prefix_len)
+        .saturating_add(alpha_segment)
+        .saturating_add(query_len.map_or(0, byte_segment))
 }
 
-/// `uri` at level M, at the smallest version it fits.
-fn encode(uri: &Uri) -> Result<Code, Unencodable> {
-    let (version, bits) = versioned(uri)?;
-    coded(version, bits)
-}
-
-/// The smallest version `uri` fits at level M, and its bits there.
-fn versioned(uri: &Uri) -> Result<(i16, Bits), Unencodable> {
-    (1..=40)
-        .find_map(|version| bits(uri, version).map(|bits| (version, bits)))
-        .ok_or(Unencodable::Long)
+/// Smallest QR version (1..=40) that fits byte `prefix`, alphanumeric `payload`, and `query`.
+fn min_version(prefix_len: usize, payload_len: usize, query_len: Option<usize>) -> Option<i16> {
+    // Version bands where Mode::length_bits_count changes (qrcode 0.15.0 `src/types.rs`).
+    const BANDS: [(usize, usize, usize, usize); 3] =
+        [(0, 9, 8, 9), (9, 26, 16, 11), (26, 40, 16, 13)];
+    BANDS
+        .into_iter()
+        .find_map(|(start, end, byte_bits, alpha_bits)| {
+            let needed = encoded_bits(prefix_len, payload_len, query_len, byte_bits, alpha_bits);
+            let slice = LEVEL_M_BITS.get(start..end)?;
+            let offset = slice.partition_point(|&cap| cap < needed);
+            if offset < slice.len() {
+                i16::try_from(start + offset + 1).ok()
+            } else {
+                None
+            }
+        })
 }
 
 /// The code of `bits` at `version`.
@@ -405,12 +579,17 @@ fn modules(version: i16) -> u32 {
     u32::from(Version::Normal(version).width().unsigned_abs())
 }
 
-/// `uri` at `version`, a segment for each of its parts, if it fits at level M.
-fn bits(uri: &Uri, version: i16) -> Option<Bits> {
+/// Encodes byte `prefix`, alphanumeric `payload`, and optional byte `query` at `version` level M.
+fn bits_parts(
+    prefix: &str,
+    payload: Alphanumeric<'_>,
+    query: Option<&str>,
+    version: i16,
+) -> Option<Bits> {
     let mut bits = Bits::new(Version::Normal(version));
-    bits.push_byte_data(uri.prefix.as_bytes()).ok()?;
-    bits.push_alphanumeric_data(uri.payload.as_ref()).ok()?;
-    if let Some(query) = &uri.query {
+    bits.push_byte_data(prefix.as_bytes()).ok()?;
+    bits.push_alphanumeric_data(payload.as_bytes()).ok()?;
+    if let Some(query) = query {
         bits.push_byte_data(query.as_bytes()).ok()?;
     }
     bits.push_terminator(EcLevel::M).ok()?;
@@ -447,10 +626,13 @@ impl Under {
 
 /// Pixels per module: the most at which the code, its quiet zone and `under` fit above the button.
 fn scale(modules: u32, under: Under) -> Option<u32> {
-    (1..=WIDTH / (modules + 2 * QUIET)).rev().find(|&scale| {
-        let below = TOP + side(modules, scale).cast_signed();
-        below.saturating_add(under.height()) <= button::ABOVE
-    })
+    let total = modules.checked_add(2 * QUIET)?;
+    let room = button::ABOVE
+        .checked_sub(TOP)?
+        .checked_sub(under.height())?;
+    let max_side = u32::try_from(room).ok()?.min(WIDTH);
+    let scale = max_side / total;
+    (scale >= 1).then_some(scale)
 }
 
 /// Pixels on a side of the code with its quiet zone, at `scale` pixels a module.
@@ -461,17 +643,17 @@ const fn side(modules: u32, scale: u32) -> u32 {
 /// Draws `code` at `scale`, centred and dark on light, and returns the row under it.
 fn code_drawn(code: &Code, scale: u32, frame: &mut Frame) -> i32 {
     let side = side(code.modules, scale);
-    let corner = Point::new(((WIDTH - side) / 2).cast_signed(), TOP);
-    let Ok(()) = frame.fill_solid(&Rectangle::new(corner, Size::new_equal(side)), LIGHT);
-    let origin = corner + Point::new_equal((QUIET * scale).cast_signed());
-    let modules = code.modules.cast_signed();
-    let dark = (0..)
-        .flat_map(|y| (0..modules).map(move |x| Point::new(x, y)))
-        .zip(&code.colors)
-        .filter(|(_, color)| **color == Color::Dark);
-    dark.for_each(|(at, _)| {
-        let module = Rectangle::new(origin + at * scale.cast_signed(), Size::new_equal(scale));
-        let Ok(()) = frame.fill_solid(&module, DARK);
+    let left = ((WIDTH - side) / 2) as usize;
+    let top = TOP.unsigned_abs() as usize;
+    frame.draw_qr(&QrBlit {
+        colors: &code.colors,
+        dark: DARK,
+        left,
+        light: LIGHT,
+        modules: code.modules as usize,
+        quiet: QUIET as usize,
+        scale: scale as usize,
+        top,
     });
     TOP + side.cast_signed()
 }
@@ -520,6 +702,53 @@ mod tests {
         Typed::try_from(Sats(sats)).ok()
     }
 
+    fn btc_decimal(sats: Sats) -> String {
+        let mut out = String::new();
+        let _ = write_btc_decimal(&mut out, sats);
+        out
+    }
+
+    fn lines(row: &str) -> usize {
+        wrap(row, columns(BODY_FONT, LINE), usize::MAX).len()
+    }
+
+    fn under(address: &Address, amount: Option<Typed>) -> Under {
+        Under {
+            amount: amount.is_some(),
+            lines: address_lines(address).len(),
+        }
+    }
+
+    fn encode_parts(prefix: &str, payload: &str, query: Option<&str>) -> Result<Code, Unencodable> {
+        encode_fitted(
+            prefix,
+            payload,
+            query,
+            Under {
+                amount: false,
+                lines: 0,
+            },
+        )
+        .map(|(code, _)| code)
+    }
+
+    fn fitted(address: &Address, amount: Option<Typed>) -> Result<(Code, u32), Unencodable> {
+        let query_buf = amount.map(|typed| QueryBuf::new(typed.into()));
+        let uri = address.uri();
+        let (prefix, payload) = split_uri(&uri);
+        encode_fitted(
+            prefix,
+            payload,
+            query_buf.as_ref().map(QueryBuf::as_str),
+            under(address, amount),
+        )
+    }
+
+    fn fitted_invoice(invoice: &Invoice) -> Result<(Code, u32), Unencodable> {
+        let (prefix, payload) = invoice.uri_parts();
+        encode_fitted(prefix, payload, None, under_invoice(invoice))
+    }
+
     fn segwit(version: Fe32, length: usize) -> Result<Address, Box<dyn Error>> {
         let text = segwit::encode(Network::Mutinynet.hrp(), version, &vec![0; length])?;
         Ok(Address::new(&text, Network::Mutinynet)?)
@@ -552,8 +781,10 @@ mod tests {
     fn the_drawn_code_is_a_byte_scheme_then_an_alphanumeric_address() -> Result<(), Box<dyn Error>>
     {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
-        let uri = Uri::new(&address, None)?;
-        let segment = || bits(&uri, 3).ok_or("the URI does not fit version 3");
+        let uri = address.uri();
+        let (prefix, payload) = split_uri(&uri);
+        let checked = alphanumeric::checked(payload)?;
+        let segment = || bits_parts(prefix, checked, None, 3).ok_or("the URI does not fit v3");
         let bytes = segment()?.into_bytes();
         let ([first, second, ..], Some([tenth, eleventh, twelfth])) =
             (bytes.as_slice(), bytes.get(9..12))
@@ -570,34 +801,44 @@ mod tests {
         );
         assert_eq!(address, (0b0010, 42));
         let code = QrCode::with_bits(segment()?, EcLevel::M).map_err(|error| error.to_string())?;
-        assert_eq!(encode(&uri)?.colors, code.into_colors());
+        assert_eq!(
+            encode_parts(prefix, payload, None)?.colors,
+            code.into_colors()
+        );
         Ok(())
     }
 
     #[test]
     fn no_amount_gives_the_plain_uri_at_version_3() -> Result<(), Box<dyn Error>> {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
-        let uri = Uri::new(&address, None)?;
+        let uri = address.uri();
+        let (prefix, payload) = split_uri(&uri);
         assert_eq!(
-            (uri.prefix.as_str(), uri.payload.as_ref()),
-            (
-                "bitcoin:",
-                b"TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG".as_slice()
-            )
+            (prefix, payload),
+            ("bitcoin:", "TB1QGHFHMD4ZH7NCPMXL3QZHMQ566JK8CKQ4GAFNMG")
         );
-        assert_eq!(uri.query, None);
-        assert_eq!(encode(&uri)?.modules, 29, "version 3");
+        assert_eq!(
+            encode_parts(prefix, payload, None)?.modules,
+            29,
+            "version 3"
+        );
         Ok(())
     }
 
     #[test]
     fn an_amount_goes_on_as_bip_321_decimal_bitcoin() -> Result<(), Box<dyn Error>> {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
-        let uri = Uri::new(&address, typed(20_000))?;
-        assert_eq!(uri.query.as_deref(), Some("?amount=0.0002"));
+        let query = QueryBuf::new(Sats(20_000));
+        assert_eq!(query.as_str(), "?amount=0.0002");
+        assert_eq!(
+            QueryBuf::new(Sats(u64::MAX)).as_str(),
+            "?amount=184467440737.09551615"
+        );
+        let uri = address.uri();
+        let (prefix, payload) = split_uri(&uri);
         let modules = |sats| {
-            Uri::new(&address, typed(sats))
-                .and_then(|uri| encode(&uri))
+            let query = QueryBuf::new(Sats(sats));
+            encode_parts(prefix, payload, Some(query.as_str()))
                 .map(|code| code.modules)
                 .ok()
         };
@@ -688,12 +929,12 @@ mod tests {
     fn a_non_alphanumeric_address_byte_is_refused_not_zeroed() {
         let text = "TB1Q?A=1";
         assert_eq!(
-            alphanumeric::checked(text.to_owned()),
+            alphanumeric::checked(text),
             Err(Unencodable::Outside { byte: b'?' })
         );
         assert_eq!(
-            alphanumeric::checked("TB1QGHFH".to_owned()).map(|text| text.as_ref().to_vec()),
-            Ok(b"TB1QGHFH".to_vec())
+            alphanumeric::checked("TB1QGHFH").map(Alphanumeric::as_bytes),
+            Ok(b"TB1QGHFH".as_slice())
         );
         // What the check stands in front of: qrcode pushes `?` and `=` as `0`, without an error.
         let pushed = |text: &str| {
@@ -758,23 +999,25 @@ mod tests {
         }
     }
 
-    /// The URI of an invoice of `length` characters.
-    fn lightning(length: usize) -> Result<Uri, Unencodable> {
-        Uri::split(&format!("bitcoin:?lightning={}", "Q".repeat(length)), None)
+    /// Encoded QR code for a synthetic lightning invoice URI of `length` characters.
+    fn lightning(length: usize) -> Result<Code, Unencodable> {
+        let uri = format!("bitcoin:?lightning={}", "Q".repeat(length));
+        let (prefix, payload) = split_uri(&uri);
+        encode_parts(prefix, payload, None)
     }
 
     #[test]
     fn invoices_of_387_and_388_characters_are_v12_and_v13() -> Result<(), Box<dyn Error>> {
-        assert_eq!(encode(&lightning(387)?)?.modules, 65, "version 12");
-        assert_eq!(encode(&lightning(388)?)?.modules, 69, "version 13");
+        assert_eq!(lightning(387)?.modules, 65, "version 12");
+        assert_eq!(lightning(388)?.modules, 69, "version 13");
         Ok(())
     }
 
     #[test]
     fn invoices_of_451_and_452_characters_are_v13_and_refused() -> Result<(), Box<dyn Error>> {
-        assert_eq!(encode(&lightning(451)?)?.modules, 69, "version 13");
+        assert_eq!(lightning(451)?.modules, 69, "version 13");
         // 452 would need version 14, which draws at 3 px; the invoice's cap refuses it first.
-        assert_eq!(encode(&lightning(452)?)?.modules, 73, "version 14");
+        assert_eq!(lightning(452)?.modules, 73, "version 14");
         let longer = format!("lntbs200u1{}", "q".repeat(INVOICE_MAX - 9));
         assert_eq!(
             made_from(&longer, 20_000, Msat(0)),
@@ -1064,5 +1307,210 @@ mod tests {
             address(P2WPKH).map(|a| grouped(&a)),
             Some("tb1q ghfh md4z h7nc pmxl 3qzh mq56 6jk8 ckq4 gafn mg".to_owned())
         );
+    }
+
+    fn trial_version(
+        prefix_len: usize,
+        payload_len: usize,
+        query_len: Option<usize>,
+    ) -> Option<i16> {
+        let prefix = "a".repeat(prefix_len);
+        let payload = "Q".repeat(payload_len);
+        let checked = alphanumeric::checked(&payload).ok()?;
+        let query = query_len.map(|len| "b".repeat(len));
+        (1..=40).find(|&version| bits_parts(&prefix, checked, query.as_deref(), version).is_some())
+    }
+
+    #[test]
+    fn min_version_matches_trial_encoding_across_all_40_versions_and_overflow()
+    -> Result<(), Box<dyn Error>> {
+        let prefix_len = "bitcoin:?lightning=".len();
+        for payload_len in 0..=3_500 {
+            assert_eq!(
+                min_version(prefix_len, payload_len, None),
+                trial_version(prefix_len, payload_len, None),
+                "payload_len={payload_len}"
+            );
+        }
+        for addr in every_address()? {
+            let uri = addr.uri();
+            let (prefix, payload) = split_uri(&uri);
+            for sats in AMOUNTS {
+                let query_buf = sats.and_then(typed).map(|t| QueryBuf::new(t.into()));
+                let query_len = query_buf.as_ref().map(|q| q.as_str().len());
+                assert_eq!(
+                    min_version(prefix.len(), payload.len(), query_len),
+                    trial_version(prefix.len(), payload.len(), query_len),
+                    "{addr} {sats:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn min_version_matches_trial_encoding_for_arbitrary_segment_lengths(
+            prefix_len in 0_usize..=40,
+            payload_len in 0_usize..=3_600,
+            query_len in prop::option::of(0_usize..=40),
+        ) {
+            prop_assert_eq!(
+                min_version(prefix_len, payload_len, query_len),
+                trial_version(prefix_len, payload_len, query_len),
+            );
+        }
+    }
+
+    fn reference_code_drawn(code: &Code, scale: u32, frame: &mut Frame) -> i32 {
+        let side = side(code.modules, scale);
+        let corner = Point::new(((WIDTH - side) / 2).cast_signed(), TOP);
+        let Ok(()) = frame.fill_solid(&Rectangle::new(corner, Size::new_equal(side)), LIGHT);
+        let origin = corner + Point::new_equal((QUIET * scale).cast_signed());
+        let modules = code.modules.cast_signed();
+        (0..)
+            .flat_map(|y| (0..modules).map(move |x| Point::new(x, y)))
+            .zip(&code.colors)
+            .filter(|(_, color)| **color == Color::Dark)
+            .for_each(|(at, _)| {
+                let module =
+                    Rectangle::new(origin + at * scale.cast_signed(), Size::new_equal(scale));
+                let Ok(()) = frame.fill_solid(&module, DARK);
+            });
+        TOP + side.cast_signed()
+    }
+
+    #[test]
+    fn fast_qr_blit_matches_per_module_fill_solid_across_versions_and_scales()
+    -> Result<(), Box<dyn Error>> {
+        let p2wpkh = Address::new(P2WPKH, Network::Mutinynet)?;
+        let longest_addr = longest()?;
+        let head = "lntbs9999999990n1";
+        let max_bolt11 = format!("{head}{}", "q".repeat(INVOICE_MAX - head.len()));
+        let max_invoice = made_from(&max_bolt11, 999_999_999, Msat(10_000_000))?;
+        let short_invoice = made_from(
+            &format!("{head}{}", "q".repeat(387 - head.len())),
+            20_000,
+            Msat(0),
+        )?;
+        let cases = [
+            fitted(&p2wpkh, None)?,
+            fitted(&p2wpkh, typed(20_000))?,
+            fitted(&longest_addr, typed(999_999_999))?,
+            fitted_invoice(&short_invoice)?,
+            fitted_invoice(&max_invoice)?,
+        ];
+        for (code, s) in cases {
+            let mut fast = Frame::new();
+            let mut reference = Frame::new();
+            assert_eq!(
+                code_drawn(&code, s, &mut fast),
+                reference_code_drawn(&code, s, &mut reference)
+            );
+            assert_eq!(fast, reference, "modules={} scale={s}", code.modules);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qr_cache_matches_cold_draws_and_stays_invisible_to_frame_equality()
+    -> Result<(), Box<dyn Error>> {
+        let addr = Address::new(P2WPKH, Network::Mutinynet)?;
+        let amount = typed(20_000);
+        let head = "lntbs9999999990n1";
+        let max_bolt11 = format!("{head}{}", "q".repeat(INVOICE_MAX - head.len()));
+        let invoice = made_from(&max_bolt11, 999_999_999, Msat(10_000_000))?;
+        let shown = Invoicing::Shown {
+            ticket: Ticket::default(),
+            invoice,
+        };
+        let mut reused = Frame::new();
+        let draw_addr_fresh = |amt| {
+            let mut fresh = Frame::new();
+            let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut fresh);
+            draw(&Receive::Address(addr.clone()), amt, body, &mut fresh);
+            fresh
+        };
+        let draw_inv_fresh = || {
+            let mut fresh = Frame::new();
+            let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut fresh);
+            draw_invoice(&shown, body, &mut fresh);
+            fresh
+        };
+
+        let cache_addr = |frame: &mut Frame| -> Option<usize> {
+            let cached = frame.take_qr_cache();
+            let addr = cached
+                .as_ref()
+                .map(|entry| core::ptr::from_ref(entry.as_ref()) as usize);
+            frame.put_qr_cache(cached);
+            addr
+        };
+
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+        draw(&Receive::Address(addr.clone()), None, body, &mut reused);
+        assert_eq!(reused, draw_addr_fresh(None));
+        let first_addr = cache_addr(&mut reused);
+        assert!(first_addr.is_some());
+
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+        draw(&Receive::Address(addr.clone()), None, body, &mut reused);
+        assert_eq!(reused, draw_addr_fresh(None));
+        assert_eq!(cache_addr(&mut reused), first_addr);
+
+        let too_tall = Under {
+            amount: true,
+            lines: 100,
+        };
+        assert_eq!(
+            draw_address_code(&addr, amount, too_tall, &mut reused),
+            Err(Unencodable::Tall { rows: 100 })
+        );
+        assert_eq!(cache_addr(&mut reused), first_addr);
+
+        for amt in [amount, amount] {
+            let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+            draw(&Receive::Address(addr.clone()), amt, body, &mut reused);
+            assert_eq!(reused, draw_addr_fresh(amt));
+        }
+
+        let other = longest()?;
+        let mut other_fresh = Frame::new();
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut other_fresh);
+        draw(
+            &Receive::Address(other.clone()),
+            amount,
+            body,
+            &mut other_fresh,
+        );
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+        draw(&Receive::Address(other.clone()), amount, body, &mut reused);
+        assert_eq!(reused, other_fresh);
+        let cached = reused.take_qr_cache();
+        assert_eq!(
+            cached.as_ref().map(|entry| entry.payload.as_ref()),
+            Some(other.as_ref().to_ascii_uppercase().as_str())
+        );
+        reused.put_qr_cache(cached);
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+        draw_invoice(&shown, body, &mut reused);
+        assert_eq!(reused, draw_inv_fresh());
+        let inv_addr = cache_addr(&mut reused);
+        assert!(inv_addr.is_some());
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+        draw_invoice(&shown, body, &mut reused);
+        assert_eq!(reused, draw_inv_fresh());
+        assert_eq!(cache_addr(&mut reused), inv_addr);
+        let fee = PositiveSats::new(Sats(10_000)).ok_or("fee")?;
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+        draw_why(fee, body, &mut reused);
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
+        draw_invoice(&shown, body, &mut reused);
+        assert_eq!(reused, draw_inv_fresh());
+        assert_eq!(reused.clone(), reused);
+
+        let Ok(()) = reused.clear(Rgb565::BLACK);
+        assert_eq!(reused, Frame::new());
+        Ok(())
     }
 }
