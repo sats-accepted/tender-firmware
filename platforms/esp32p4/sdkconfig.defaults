@@ -18,8 +18,16 @@ CONFIG_CACHE_L2_CACHE_256KB=y
 # ignore a custom table set here
 # Throughput is window / RTT: the 5,760 B default gave ~14 KB/s from rapidsync at ~250 ms
 CONFIG_LWIP_TCP_WND_DEFAULT=65535
+# Default 5,760 B caps outbound TCP near 23 KB/s at 250 ms RTT (lwip/Kconfig:654)
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=24576
 # A full window of 1,440 B segments (46) has to fit the mailbox
 CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
+# Kconfig cap without LWIP_WND_SCALE is 64 (lwip/Kconfig:307)
+CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
+# Per-PCB cap (0..12, default 4, lwip/Kconfig:735); ESP-Hosted copies RX so DMA stays free
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
+CONFIG_LWIP_TCP_SACK_OUT=y
+CONFIG_LWIP_MAX_SOCKETS=16
 # Single device: drop lwIP's RFC 4330 random 0-5 s delay before the first SNTP query
 CONFIG_LWIP_SNTP_STARTUP_DELAY=n
 # An image the updater selects gets one boot to mark itself valid (spec 04, Rollback); no eFuse

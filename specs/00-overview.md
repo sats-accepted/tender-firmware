@@ -755,10 +755,17 @@ halts with both errors.
   (GPIO 54) on boot (`transport_drv_reconfigure` / `reset_slave`), calls
   `esp_restart` itself when C6 stops answering over SDIO
   (`hosted_restart_host`), gives synchronous RPCs a 5 s timeout, and allocates
-  DMA buffers in internal RAM and general buffers via `malloc`. Checked
-  2026-11-15, 2026-11-27, and 2026-11-29: `esp_hosted` 1.4.7 `transport_drv.c`,
-  `sdio_drv.c`, `os_wrapper.c`, `os_wrapper.h`, `rpc_wrap.c:58`,
-  `rpc_core.c:782`.
+  DMA buffers in internal RAM and general buffers via `malloc`. STA TX draws
+  zero-copy internal DMA buffers (`os_wrapper.h:105`) from
+  `chan_arr[ESP_STA_IF]->memp` (`transport_drv.c:238`, `sdio_drv.c:392-398`),
+  whose freelist grows up to peak concurrency (bounded by the 20-entry SDIO TX
+  queue, `CONFIG_ESP_HOSTED_SDIO_TX_Q_SIZE=20`, plus the buffer being written
+  and one per blocked sender) without shrinking (`mempool.c:133-146`). STA RX
+  copies frames into `malloc` buffers and frees the SDIO buffer before handing
+  them to lwIP (`sdio_drv.c:976-981`), so lwIP out-of-order queues do not pin
+  SDIO DMA buffers. Checked 2026-11-15, 2026-11-27, 2026-11-29, and 2026-12-30:
+  `esp_hosted` 1.4.7 `transport_drv.c`, `sdio_drv.c`, `mempool.c`,
+  `os_wrapper.c`, `os_wrapper.h`, `rpc_wrap.c:58`, `rpc_core.c:782`.
 - **Observed C6 Wi-Fi failure quirks:** on the board, boots that associate
   without getting a DHCP address never recover on that boot (even after 60 s or
   disconnect/rejoin); roughly 1 in 10 boots fails association with
