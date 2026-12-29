@@ -19,8 +19,8 @@ use emlit_boot::asks::take_ended;
 use emlit_boot::follow::{FollowStep, Followed, follow_step};
 use emlit_boot::locks::lock_warning;
 use emlit_boot::node::{
-    AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, Running, StatusSample, StopReason,
-    Stopped, offline, until_fail_stop,
+    AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, FailStopLatch, Running,
+    StatusSample, StopReason, Stopped, leak_runtime, offline, until_fail_stop,
 };
 use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
 use emlit_boot::pending::{PendingParts, PendingReason};
@@ -31,8 +31,8 @@ use emlit_boot::send::{
     RawOnchainSendReason, RawParseError, RawPayError, RawRateRefused, RawScanError, RawSendEnd,
     RawSendNodeError, RawSendState, RawSignedState, SendHalt, SendSlot, classify_estimate,
     classify_follow, classify_onchain_payment, classify_onchain_send, classify_parse, classify_pay,
-    fail_reason_tag, fee_error_tag, parse_refusal_tag, send_fail_reason_from_code,
-    send_refusal_tag,
+    fail_reason_tag, fee_error_tag, parse_refusal_tag, reject_zero_amount,
+    send_fail_reason_from_code, send_refusal_tag,
 };
 use emlit_boot::stacks::Thread;
 use emlit_seed::Entropy;
@@ -457,12 +457,29 @@ enum FailStopReason {
     Unrecorded,
 }
 
+impl FailStopReason {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Recorded(cause) => Error::FailStopped(cause),
+            Self::Unrecorded => Error::FailStoppedUnrecorded,
+        }
+    }
+
+    fn into_recorded(self) -> Option<FailStop> {
+        match self {
+            Self::Recorded(cause) => Some(cause),
+            Self::Unrecorded => None,
+        }
+    }
+}
+
 type Stop = StopReason<EventsEnded, ReadBalanceError, StatusError, FailStopReason>;
 
 struct FailStopInner {
     /// `Boot`'s condvar, woken without acquiring `Boot`'s phase lock.
     boot_left: Arc<Condvar>,
-    cause: OnceLock<FailStop>,
+    /// Single publication point shared with the UI's fail-stop flag.
+    latch: FailStopLatch<FailStop>,
     /// `Asks::waker()`, set once before starting the node.
     loop_wake: OnceLock<Waker>,
     notify: Notify,
@@ -473,35 +490,63 @@ struct FailStopInner {
 pub struct FailStopCell(Arc<FailStopInner>);
 
 impl FailStopCell {
-    pub fn new(boot_left: Arc<Condvar>) -> Self {
+    pub fn new(boot_left: Arc<Condvar>, fail_stopped: Arc<AtomicBool>) -> Self {
         Self(Arc::new(FailStopInner {
             boot_left,
-            cause: OnceLock::new(),
+            latch: FailStopLatch::new(fail_stopped),
             loop_wake: OnceLock::new(),
             notify: Notify::new(),
         }))
     }
 
+    fn notify_all(&self) {
+        self.0.notify.notify_waiters();
+        self.0.boot_left.notify_all();
+        if let Some(waker) = self.0.loop_wake.get() {
+            waker.wake_by_ref();
+        }
+    }
+
+    fn publish(&self, stop: FailStop) -> FailStop {
+        self.0.latch.set(stop.clone());
+        self.notify_all();
+        self.0.latch.get().cloned().unwrap_or(stop)
+    }
+
+    fn check(&self) -> Option<FailStopReason> {
+        self.get()
+            .map(FailStopReason::Recorded)
+            .or_else(|| self.is_set().then_some(FailStopReason::Unrecorded))
+    }
+
+    fn observe(&self, carried: Option<FailStop>) -> FailStopReason {
+        if let Some(cause) = self.get() {
+            return FailStopReason::Recorded(cause);
+        }
+        if let Some(stop) = carried {
+            FailStopReason::Recorded(self.publish(stop))
+        } else {
+            self.0.latch.mark_unrecorded();
+            self.notify_all();
+            FailStopReason::Unrecorded
+        }
+    }
+
     /// Tender calls it once, maybe in a `Drop` or under an ldk-node lock, so it only stores and
     /// signals leaf primitives without taking `Boot`'s lock or logging (`Wallet::start_with_store`).
     fn handler(&self) -> impl Fn(&FailStop) + Send + Sync + 'static {
-        let inner = Arc::clone(&self.0);
+        let cell = self.clone();
         move |stop| {
-            let _ = inner.cause.set(stop.clone());
-            inner.notify.notify_waiters();
-            inner.boot_left.notify_all();
-            if let Some(waker) = inner.loop_wake.get() {
-                waker.wake_by_ref();
-            }
+            let _ = cell.publish(stop.clone());
         }
     }
 
     pub fn get(&self) -> Option<FailStop> {
-        self.0.cause.get().cloned()
+        self.0.latch.get().cloned()
     }
 
     pub fn is_set(&self) -> bool {
-        self.0.cause.get().is_some()
+        self.0.latch.is_set()
     }
 
     fn notified(&self) -> impl Future<Output = ()> + '_ {
@@ -519,10 +564,10 @@ fn block_on_or_fail_stop<F: Future>(
     runtime: &Runtime,
     fail_stop: &FailStopCell,
     work: F,
-) -> Result<F::Output, Stopped<FailStop, F::Output>> {
-    // Construct `Notified` before the first `fail_stop.get()` inside `until_fail_stop`.
+) -> Result<F::Output, Stopped<FailStopReason, F::Output>> {
+    // Construct `Notified` before the first `fail_stop.check()` inside `until_fail_stop`.
     let wake = fail_stop.notified();
-    runtime.block_on(until_fail_stop(work, wake, || fail_stop.get()))
+    runtime.block_on(until_fail_stop(work, wake, || fail_stop.check()))
 }
 
 pub struct Hooks<S, H, E> {
@@ -570,7 +615,7 @@ type PageResult = Result<ActivityPage<ActivityPageEntry>, ActivityPageError>;
 
 /// The one activity page read under way, for the request that took `ticket`.
 struct Listing {
-    handle: JoinHandle<Result<PageResult, Stopped<FailStop, PageResult>>>,
+    handle: JoinHandle<Result<PageResult, Stopped<FailStopReason, PageResult>>>,
     ticket: Ticket,
 }
 
@@ -641,7 +686,7 @@ enum SendOutput {
     OnChain {
         events: Subscription,
         id: OnchainSendId,
-        result: Result<HandOver, Stopped<FailStop, HandOver>>,
+        result: Result<HandOver, Stopped<FailStopReason, HandOver>>,
     },
 }
 
@@ -669,6 +714,7 @@ enum ParseFailure {
     Invoice(ParseInvoiceError),
     Preflight(Box<PayError>),
     Scan(Box<ScanError>),
+    ZeroAmount,
 }
 
 impl ParseFailure {
@@ -680,13 +726,14 @@ impl ParseFailure {
                 source: raw_pay_error(error),
             },
             Self::Scan(error) => RawParseError::Scan(raw_scan_error(error)),
+            Self::ZeroAmount => RawParseError::ZeroAmount,
         }
     }
 
     fn pay_source(&self) -> Option<&PayError> {
         match self {
             Self::Invoice(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
-            Self::Clock | Self::Invoice(_) | Self::Scan(_) => None,
+            Self::Clock | Self::Invoice(_) | Self::Scan(_) | Self::ZeroAmount => None,
             Self::Preflight(source) => Some(source),
         }
     }
@@ -895,6 +942,7 @@ fn drain_send(
             result: Err(error), ..
         }) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
             PayOutcome::Halt => {
+                let _ = fail_stop_cause(fail_stop, Some(&error));
                 log::warn!("send for ticket {} hit fail-stop while stopping", ticket.0);
             }
             PayOutcome::Refused(refusal) => log_refusal(refusal),
@@ -903,8 +951,13 @@ fn drain_send(
             log::info!("send for ticket {} handed over while stopping", ticket.0);
         }
         Ok(SendOutput::OnChain { result, .. }) => {
-            match hand_over_end(&result, fail_stop.is_set()).outcome {
-                OnchainPollOutcome::Halt(_) => {
+            let end = hand_over_end(&result, fail_stop.is_set());
+            match end.outcome {
+                OnchainPollOutcome::Halt(SendHalt::EventsEnded) => {
+                    log::warn!("send for ticket {} saw events end while stopping", ticket.0);
+                }
+                OnchainPollOutcome::Halt(SendHalt::FailStopped) => {
+                    let _ = onchain_stop_cause(fail_stop, end.stop);
                     log::warn!("send for ticket {} hit fail-stop while stopping", ticket.0);
                 }
                 OnchainPollOutcome::KeepWaiting => log::info!("onchain send negotiating"),
@@ -943,6 +996,7 @@ fn drain_parse(
         }
         (Ok(Err(error)), _) => match classify_parse(error.raw(), fail_stop.is_set()) {
             ParseOutcome::Halt => {
+                let _ = fail_stop_cause(fail_stop, error.pay_source());
                 log::warn!("parse for ticket {} hit fail-stop while stopping", ticket.0);
             }
             ParseOutcome::Refused(refusal) => {
@@ -969,7 +1023,7 @@ fn unfollow_or_fail_stop<T, R>(
     slot: &mut Option<T>,
     handle: impl FnOnce(&mut T) -> &mut JoinHandle<R>,
     fail_stop: &FailStopCell,
-) -> Result<(), FailStop> {
+) -> Result<(), FailStopReason> {
     let Some(following) = slot.as_mut() else {
         return Ok(());
     };
@@ -990,7 +1044,7 @@ fn status_or_fail_stop(
     runtime: &Runtime,
     wallet: &Wallet,
     fail_stop: &FailStopCell,
-) -> Result<Result<WalletStatus, StatusError>, FailStop> {
+) -> Result<Result<WalletStatus, StatusError>, FailStopReason> {
     block_on_or_fail_stop(runtime, fail_stop, wallet.status()).map_err(
         |Stopped { cause, finished }| {
             if let Some(Err(error)) = finished {
@@ -1063,6 +1117,17 @@ fn stop_wallet(
                 chain(&*unhandled)
             ),
             Err(error @ (StopError::Node { .. } | StopError::Shutdown { .. })) => {
+                // `Node::stop` returns `NotRunning` when its fail-stop cell is set (ldk-node
+                // a68c67c `src/lib.rs:1078-1083`).
+                if matches!(
+                    error,
+                    StopError::Node {
+                        source: NodeError::FailStopped | NodeError::NotRunning,
+                        ..
+                    }
+                ) {
+                    let _ = fail_stop.observe(None);
+                }
                 log::warn!("stopping Tender wallet: {}", chain(&error));
             }
             Ok(()) => {}
@@ -1118,7 +1183,7 @@ fn halt_error(
         },
         StopReason::StatusFailed(source) => Error::Status(source),
     };
-    let (reason, replaced) = reason.outranked_by(fail_stop.get().map(FailStopReason::Recorded));
+    let (reason, replaced) = reason.outranked_by(fail_stop.check());
     if let Some(replaced) = replaced {
         log::warn!(
             "halting on the fail-stop, not on: {}",
@@ -1154,15 +1219,15 @@ fn wait_for_initial_balance(
 ) -> Result<AwaitingStart, Stop> {
     let state = AwaitingInitial::new();
     loop {
-        if let Some(cause) = fail_stop.get() {
-            return Err(state.on_fail_stopped(FailStopReason::Recorded(cause)));
+        if let Some(cause) = fail_stop.check() {
+            return Err(state.on_fail_stopped(cause));
         }
         if let Some(ended) = wallet.events_ended() {
             return Err(state.on_events_ended(ended));
         }
         if halted() {
-            if let Some(cause) = fail_stop.get() {
-                return Err(state.on_fail_stopped(FailStopReason::Recorded(cause)));
+            if let Some(cause) = fail_stop.check() {
+                return Err(state.on_fail_stopped(cause));
             }
             return Err(state.on_halted());
         }
@@ -1179,11 +1244,11 @@ fn finish_start(
     started: impl FnOnce() -> bool,
     fail_stop: &FailStopCell,
 ) -> Result<(Running, emlit_ui::Readings, WalletStatus), Stop> {
-    if let Some(cause) = fail_stop.get() {
-        return Err(starting.on_fail_stopped(FailStopReason::Recorded(cause)));
+    if let Some(cause) = fail_stop.check() {
+        return Err(starting.on_fail_stopped(cause));
     }
     let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
-        Err(cause) => return Err(starting.on_fail_stopped(FailStopReason::Recorded(cause))),
+        Err(cause) => return Err(starting.on_fail_stopped(cause)),
         Ok(Err(error)) => return Err(starting.on_status_failed(error)),
         Ok(Ok(status)) => status,
     };
@@ -1191,8 +1256,8 @@ fn finish_start(
         return Err(starting.on_events_ended(ended));
     }
     let accepted = started();
-    if !accepted && let Some(cause) = fail_stop.get() {
-        return Err(starting.on_fail_stopped(FailStopReason::Recorded(cause)));
+    if !accepted && let Some(cause) = fail_stop.check() {
+        return Err(starting.on_fail_stopped(cause));
     }
     starting
         .on_started(accepted, status_sample(&status))
@@ -1329,13 +1394,13 @@ where
             }
         }
     };
-    // ldk-node's own stop or an update-stop's background wallet drop may still run on it, and
-    // shutting down the runtime can panic that work (ldk-node 45974b5 `src/runtime.rs:258-270`).
-    let stopping = fail_stop.is_set() || fail_stopped || matches!(ended, RunEnd::Stopped);
-    // A detached receive, send, or parse half still runs on it: a shutdown stops the time driver,
-    // and its next timer panics (tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
-    let abandoned = drained == Drained::Abandoned;
-    if stopping || abandoned {
+    // Detached shutdown or drained work may still poll timers (ldk-node a68c67c
+    // `src/runtime.rs:242-270`, tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
+    if leak_runtime(
+        fail_stop.is_set() || fail_stopped,
+        matches!(ended, RunEnd::Stopped),
+        drained == Drained::Abandoned,
+    ) {
         core::mem::forget(runtime);
     } else {
         drop_runtime(runtime);
@@ -1371,11 +1436,16 @@ fn prepare() -> Result<(NodeStarted, Runtime), Error> {
 
 /// A start that fails after the node fail-stopped halts on the fail-stop, logging the start's error.
 fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
-    match (fail_stop.get(), error) {
-        (None, error) | (Some(_), error @ Error::FailStopped(_)) => error,
+    match (fail_stop.check(), error) {
+        (None, error)
+        | (Some(_), error @ Error::FailStopped(_))
+        | (Some(FailStopReason::Unrecorded), error @ Error::FailStoppedUnrecorded) => error,
+        (Some(FailStopReason::Recorded(cause)), Error::FailStoppedUnrecorded) => {
+            Error::FailStopped(cause)
+        }
         (Some(cause), replaced) => {
             log::warn!("halting on the fail-stop, not on: {}", chain(&replaced));
-            Error::FailStopped(cause)
+            cause.into_error()
         }
     }
 }
@@ -1441,13 +1511,24 @@ fn start_wallet(
                      fail-stop; dropping the wallet"
                 ),
             }
-            Err(Error::FailStopped(cause))
+            Err(cause.into_error())
         }
-        Ok(Err(source)) => Err(Error::Start {
-            source: *source,
-            store_id: store_id.clone(),
-            vss_url,
-        }),
+        Ok(Err(source)) => {
+            if matches!(
+                *source,
+                StartError::Start {
+                    source: NodeError::FailStopped,
+                    ..
+                }
+            ) {
+                return Err(fail_stop.observe(None).into_error());
+            }
+            Err(Error::Start {
+                source: *source,
+                store_id: store_id.clone(),
+                vss_url,
+            })
+        }
         Ok(Ok(wallet)) => Ok(*wallet),
     }
 }
@@ -1531,8 +1612,8 @@ fn serve_loop(
         if update_stop.load(Ordering::Acquire) {
             return LoopEnd::Update;
         }
-        if let Some(cause) = fail_stop.get() {
-            return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
+        if let Some(cause) = fail_stop.check() {
+            return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
         // Before the follower, so one started here is looked at, and its end wakes, this round.
         if let Err(cause) = finish_receive(
@@ -1544,7 +1625,7 @@ fn serve_loop(
             &waker,
             fail_stop,
         ) {
-            return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
+            return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
         if let Some((following, joined)) =
             take_ended(&mut tasks.follow, |following| &mut following.handle, &waker)
@@ -1566,8 +1647,8 @@ fn serve_loop(
                 FollowHalt::FailStopped(cause) => running.on_fail_stopped(cause),
             });
         }
-        if let Some(answer) = outbox.head() {
-            outbox.sent(Sent::from(answerer.answer(answer.clone())));
+        if let Err(cause) = flush_unless_fail_stopped(&mut outbox, answerer, fail_stop) {
+            return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
         // After the send's outbox, so `Sent` crosses before an advisory page.
         if let Err(cause) = finish_activity(tasks, &mut pages, answerer, &waker, fail_stop) {
@@ -1578,7 +1659,7 @@ fn serve_loop(
         }
         let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
             Err(cause) => {
-                return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
+                return LoopEnd::Halt(running.on_fail_stopped(cause));
             }
             Ok(Err(error)) => return LoopEnd::Halt(running.on_status_failed(error)),
             Ok(Ok(status)) => status,
@@ -1609,7 +1690,7 @@ fn serve_loop(
                 ask,
             )
         {
-            return LoopEnd::Halt(running.on_fail_stopped(FailStopReason::Recorded(cause)));
+            return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
     }
 }
@@ -1631,11 +1712,21 @@ fn poll_send_tasks(
         .map_err(FollowHalt::FailStopped)?;
     finish_follow_send(wallet, tasks, send_loop, waker, fail_stop)?;
     for outbox in [&mut send_loop.outbox, &mut send_loop.estimates] {
-        if let Some(answer) = outbox.head() {
-            outbox.sent(Sent::from(answerer.answer(answer.clone())));
-        }
+        flush_unless_fail_stopped(outbox, answerer, fail_stop).map_err(FollowHalt::FailStopped)?;
     }
     Ok(())
+}
+
+/// Sends the outbox's head, or drops all it holds once the node has fail-stopped.
+fn flush_unless_fail_stopped(
+    outbox: &mut Outbox<Answer>,
+    answerer: &Answerer,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    outbox.flush_unless_halted(
+        || fail_stop.check(),
+        |answer| Sent::from(answerer.answer(answer.clone())),
+    )
 }
 
 #[expect(
@@ -1654,17 +1745,17 @@ fn handle_ask(
     answerer: &Answerer,
     fail_stop: &FailStopCell,
     ask: NodeAsk,
-) -> Result<(), FailStop> {
+) -> Result<(), FailStopReason> {
     match ask {
         NodeAsk::Activity { cursor, ticket } => {
             ask_activity(runtime, wallet, tasks, pages, fail_stop, cursor, ticket)?;
         }
         NodeAsk::Address => {
-            if let Some(cause) = fail_stop.get() {
+            if let Some(cause) = fail_stop.check() {
                 return Err(cause);
             }
             let address = address(runtime, wallet, fail_stop)?;
-            if let Some(cause) = fail_stop.get() {
+            if let Some(cause) = fail_stop.check() {
                 if let Err(error) = address {
                     log::warn!("halting on the fail-stop, not on: {}", chain(&error));
                 }
@@ -1693,7 +1784,7 @@ fn handle_ask(
             )?;
         }
         NodeAsk::Invoice { ticket, amount } => {
-            if let Some(cause) = fail_stop.get() {
+            if let Some(cause) = fail_stop.check() {
                 return Err(cause);
             }
             outbox.supersede(ticket);
@@ -1765,8 +1856,8 @@ fn ask_activity(
     fail_stop: &FailStopCell,
     cursor: Option<emlit_ui::ActivityCursor>,
     ticket: Ticket,
-) -> Result<(), FailStop> {
-    if let Some(cause) = fail_stop.get() {
+) -> Result<(), FailStopReason> {
+    if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
     pages.supersede(ticket);
@@ -1823,10 +1914,7 @@ fn finish_activity(
             }
         }
     }
-    if let Some(answer) = pages.head() {
-        pages.sent(Sent::from(answerer.answer(answer.clone())));
-    }
-    Ok(())
+    flush_unless_fail_stopped(pages, answerer, fail_stop)
 }
 
 #[inline(never)]
@@ -1838,8 +1926,8 @@ fn ask_parse(
     fail_stop: &FailStopCell,
     ticket: Ticket,
     raw: &ScanText,
-) -> Result<(), FailStop> {
-    if let Some(cause) = fail_stop.get() {
+) -> Result<(), FailStopReason> {
+    if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
     unfollow_or_fail_stop(
@@ -1878,8 +1966,8 @@ fn ask_estimate(
     ticket: Ticket,
     amount: Option<Typed>,
     max_fee: Msat,
-) -> Result<(), FailStop> {
-    if let Some(cause) = fail_stop.get() {
+) -> Result<(), FailStopReason> {
+    if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
     send_loop.estimates.supersede(ticket);
@@ -1930,8 +2018,8 @@ fn ask_send(
     ticket: Ticket,
     amount: Option<Typed>,
     max_fee: Msat,
-) -> Result<(), FailStop> {
-    if let Some(cause) = fail_stop.get() {
+) -> Result<(), FailStopReason> {
+    if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
     send_loop.latest = Some(ticket);
@@ -1986,8 +2074,8 @@ fn ask_send_onchain(
     parse_ticket: Ticket,
     ticket: Ticket,
     order: OnchainOrder,
-) -> Result<(), FailStop> {
-    if let Some(cause) = fail_stop.get() {
+) -> Result<(), FailStopReason> {
+    if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
     send_loop.latest = Some(ticket);
@@ -2020,7 +2108,7 @@ fn unfollow_other_send(
     tasks: &mut WalletTasks,
     fail_stop: &FailStopCell,
     parse_ticket: Ticket,
-) -> Result<(), FailStop> {
+) -> Result<(), FailStopReason> {
     if tasks
         .follow_send
         .as_ref()
@@ -2156,8 +2244,8 @@ fn finish_parse(
     else {
         return Ok(());
     };
-    if let Some(cause) = fail_stop.get() {
-        return Err(FailStopReason::Recorded(cause));
+    if let Some(cause) = fail_stop.check() {
+        return Err(cause);
     }
     let parsed = match joined {
         Err(_) => match classify_parse(RawParseError::Shutdown, fail_stop.is_set()) {
@@ -2243,8 +2331,8 @@ fn finish_estimate(
     else {
         return Ok(());
     };
-    if let Some(cause) = fail_stop.get() {
-        return Err(FailStopReason::Recorded(cause));
+    if let Some(cause) = fail_stop.check() {
+        return Err(cause);
     }
     let raw = match &joined {
         Err(_) => Err(RawFeeError::Shutdown),
@@ -2261,10 +2349,7 @@ fn finish_estimate(
                 Ok(Err(RoutingFeeError::FailStopped { stop, .. })) => Some((**stop).clone()),
                 _ => None,
             };
-            return Err(fail_stop
-                .get()
-                .or(stop)
-                .map_or(FailStopReason::Unrecorded, FailStopReason::Recorded));
+            return Err(fail_stop.observe(stop));
         }
         EstimateOutcome::Shown(estimate) => estimate,
     };
@@ -2286,8 +2371,8 @@ fn finish_send(
     else {
         return Ok(());
     };
-    if let Some(cause) = fail_stop.get() {
-        return Err(FailStopReason::Recorded(cause));
+    if let Some(cause) = fail_stop.check() {
+        return Err(cause);
     }
     let ui_ticket = (send_loop.latest == Some(sending.ticket)).then_some(sending.ticket);
     let outcome = match joined.map(|output| *output) {
@@ -2316,6 +2401,7 @@ fn finish_send(
                         sending.parse_ticket,
                         payment_hash,
                         ui_ticket,
+                        fail_stop.clone(),
                     ));
                 }
                 return Ok(());
@@ -2378,8 +2464,7 @@ fn make_way(
             &mut tasks.follow_send,
             |following| &mut following.handle,
             fail_stop,
-        )
-        .map_err(FailStopReason::Recorded)?;
+        )?;
     }
     Ok(tasks.follow_send.is_none())
 }
@@ -2481,21 +2566,18 @@ fn followed_onchain(
 }
 
 fn onchain_stop_cause(fail_stop: &FailStopCell, carried: Option<FailStop>) -> FailStopReason {
-    fail_stop
-        .get()
-        .or(carried)
-        .map_or(FailStopReason::Unrecorded, FailStopReason::Recorded)
+    fail_stop.observe(carried)
 }
 
 /// Where a finished hand-over leaves its send.
 fn hand_over_end(
-    result: &Result<HandOver, Stopped<FailStop, HandOver>>,
+    result: &Result<HandOver, Stopped<FailStopReason, HandOver>>,
     fail_stopped: bool,
 ) -> OnchainEnd {
     match result {
         Err(Stopped { cause, .. }) => OnchainEnd {
             outcome: OnchainPollOutcome::Halt(SendHalt::FailStopped),
-            stop: Some(cause.clone()),
+            stop: cause.clone().into_recorded(),
         },
         Ok(Err(error)) => OnchainEnd {
             outcome: match classify_onchain_send(&raw_onchain_reason(error.reason()), fail_stopped)
@@ -2520,7 +2602,7 @@ fn finish_receive(
     issued: &mut Issued,
     waker: &Waker,
     fail_stop: &FailStopCell,
-) -> Result<(), FailStop> {
+) -> Result<(), FailStopReason> {
     let Some((Receiving { amount, ticket, .. }, joined)) =
         take_ended(&mut tasks.receive, |receiving| &mut receiving.handle, waker)
     else {
@@ -2628,7 +2710,7 @@ fn spawn_activity(
         // Type-erased so the read's state inflates no frame and avoids `Send` solver overflow.
         let work: core::pin::Pin<Box<dyn core::future::Future<Output = PageResult> + Send + '_>> =
             Box::pin(wallet.activity(cursor));
-        until_fail_stop(work, wake, || fail_stop.get()).await
+        until_fail_stop(work, wake, || fail_stop.check()).await
     });
     Listing { handle, ticket }
 }
@@ -2653,6 +2735,10 @@ fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &Sc
                 .map_err(ParseFailure::Invoice)?,
             Err(error) => return Err(ParseFailure::Scan(Box::new(error))),
         };
+        // Before preflight, which refuses a channelless node first.
+        if reject_zero_amount(payable.invoice().amount_milli_satoshis().map(Msat)).is_err() {
+            return Err(ParseFailure::ZeroAmount);
+        }
         // Refuses at scan time what `Wallet::send` would refuse; it still checks at `Pay`.
         wallet
             .preflight_send(&payable, None, None)
@@ -2739,7 +2825,7 @@ fn spawn_send_onchain(
         // Boxed and type-erased, as `spawn_activity`'s read is.
         let work: Pin<Box<dyn Future<Output = HandOver> + Send + '_>> =
             Box::pin(wallet.send_onchain(id, address, amount, fee_rate, duplicate));
-        let result = until_fail_stop(work, wake, || fail_stop.get()).await;
+        let result = until_fail_stop(work, wake, || fail_stop.check()).await;
         Box::new(SendOutput::OnChain { events, id, result })
     });
     Sending {
@@ -2765,11 +2851,11 @@ fn spawn_follow_onchain(
         let wake = fail_stop.notified();
         let work: Pin<Box<dyn Future<Output = OnchainEnd> + Send + '_>> =
             Box::pin(follow_onchain(&wallet, &fail_stop, events, id));
-        let end = until_fail_stop(work, wake, || fail_stop.get())
+        let end = until_fail_stop(work, wake, || fail_stop.check())
             .await
             .unwrap_or_else(|Stopped { cause, .. }| OnchainEnd {
                 outcome: OnchainPollOutcome::Halt(SendHalt::FailStopped),
-                stop: Some(cause),
+                stop: cause.into_recorded(),
             });
         match end.outcome {
             OnchainPollOutcome::Halt(_) | OnchainPollOutcome::KeepWaiting => {}
@@ -2860,26 +2946,28 @@ fn spawn_follow_send(
     parse_ticket: Ticket,
     payment_hash: PaymentHash,
     ui_ticket: Option<Ticket>,
+    fail_stop: FailStopCell,
 ) -> FollowingSend {
     let wallet = Arc::clone(wallet);
     let handle = runtime.spawn(async move {
         let ended = wallet.follow_send(payment_hash).await;
-        match &ended {
-            Ok(SendEnd::Failed { reason }) => {
+        let logged = (!fail_stop.is_set()).then_some(&ended);
+        match logged {
+            None | Some(Err(_)) => {}
+            Some(Ok(SendEnd::Failed { reason })) => {
                 let mapped = reason.and_then(|r| send_fail_reason_from_code(r.code()));
                 log::warn!("send failed: reason={}", fail_reason_tag(mapped));
             }
-            Ok(SendEnd::Succeeded { fee: Some(fee) }) => {
+            Some(Ok(SendEnd::Succeeded { fee: None })) => {
+                log::info!("send succeeded: amount={} msat fee=unknown msat", amount.0);
+            }
+            Some(Ok(SendEnd::Succeeded { fee: Some(fee) })) => {
                 log::info!(
                     "send succeeded: amount={} msat fee={} msat",
                     amount.0,
                     fee.0
                 );
             }
-            Ok(SendEnd::Succeeded { fee: None }) => {
-                log::info!("send succeeded: amount={} msat fee=unknown msat", amount.0);
-            }
-            Err(_) => {}
         }
         FollowOutput::Bolt11 { amount, ended }
     });
@@ -2891,13 +2979,11 @@ fn spawn_follow_send(
 }
 
 fn fail_stop_cause(fail_stop: &FailStopCell, pay_error: Option<&PayError>) -> FailStopReason {
-    fail_stop
-        .get()
-        .or_else(|| match pay_error {
-            Some(PayError::FailStopped { stop, .. }) => Some((**stop).clone()),
-            _ => None,
-        })
-        .map_or(FailStopReason::Unrecorded, FailStopReason::Recorded)
+    let carried = match pay_error {
+        Some(PayError::FailStopped { stop, .. }) => Some((**stop).clone()),
+        _ => None,
+    };
+    fail_stop.observe(carried)
 }
 
 fn parsed_invoice(payable: &Payable) -> ParsedInvoice {
@@ -3554,7 +3640,7 @@ fn address(
     runtime: &Runtime,
     wallet: &Wallet,
     fail_stop: &FailStopCell,
-) -> Result<Result<emlit_ui::Address, NoAddress>, FailStop> {
+) -> Result<Result<emlit_ui::Address, NoAddress>, FailStopReason> {
     let address = match block_on_or_fail_stop(runtime, fail_stop, wallet.new_address()) {
         Err(Stopped { cause, finished }) => {
             if let Some(Err(error)) = finished {

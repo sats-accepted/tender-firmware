@@ -315,8 +315,9 @@ fn main() -> Result<Infallible, Error> {
         Err(off) => log::warn!("{off}"),
     }
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
-    let (ui, backer) = ui::boundary();
-    let boot = Arc::new(Boot::new(backer.reporter()));
+    let fail_stopped = Arc::new(AtomicBool::new(false));
+    let (ui, backer) = ui::boundary_with_fail_stop(Arc::clone(&fail_stopped));
+    let boot = Arc::new(Boot::new(backer.reporter(), fail_stopped));
     let deadline = Arc::clone(&boot);
     // Before bring_up's spawn_threads_in_psram, or this stack lands in PSRAM and its NVS writes
     // can panic (spec 00, External evidence).
@@ -363,9 +364,9 @@ struct Boot {
 }
 
 impl Boot {
-    fn new(reporter: Reporter) -> Self {
+    fn new(reporter: Reporter, fail_stopped: Arc<AtomicBool>) -> Self {
         let left = Arc::new(Condvar::new());
-        let fail_stop = node::FailStopCell::new(Arc::clone(&left));
+        let fail_stop = node::FailStopCell::new(Arc::clone(&left), fail_stopped);
         Self {
             phase: Mutex::new(Phase::Booting),
             left,
@@ -474,7 +475,7 @@ impl Boot {
             .unwrap_or_else(PoisonError::into_inner);
         match phase.deadline(
             self.count.get().map(|count| (count, count.stored)),
-            self.fail_stop.get(),
+            self.fail_stop.is_set().then(|| self.fail_stop.get()),
         ) {
             // Here, not on the node's thread: a flash write from a stack in PSRAM can fail ESP-IDF's
             // assert (v5.5.6 `components/spi_flash/cache_utils.c:141`).
@@ -489,7 +490,9 @@ impl Boot {
                 self.halt_in(&mut phase, &error);
             }
             Deadline::FailStopped(cause) => {
-                let error = Error::Node(node::Error::FailStopped(cause));
+                let error = Error::Node(
+                    cause.map_or(node::Error::FailStoppedUnrecorded, node::Error::FailStopped),
+                );
                 self.halt_in(&mut phase, &error);
             }
             Deadline::Nothing => {}

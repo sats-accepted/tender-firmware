@@ -286,6 +286,33 @@ pub enum Answer {
     Update(NoUpdate),
 }
 
+impl Answer {
+    /// The node makes it, though main also refuses some of these requests itself.
+    #[must_use]
+    pub const fn is_node_owned(&self) -> bool {
+        match self {
+            Self::Acknowledge(_)
+            | Self::Create(_)
+            | Self::Import(_)
+            | Self::Join(_)
+            | Self::PinRemoved { .. }
+            | Self::PinSet { .. }
+            | Self::PinVerified { .. }
+            | Self::Scan(_)
+            | Self::Setup(_)
+            | Self::SetupUnlocked { .. }
+            | Self::Update(_) => false,
+            Self::Activity { .. }
+            | Self::Address(_)
+            | Self::EstimatedFee { .. }
+            | Self::Invoice { .. }
+            | Self::Invoiced { .. }
+            | Self::Parsed { .. }
+            | Self::Sent { .. } => true,
+        }
+    }
+}
+
 /// The number an invoice request and every answer to it carry. The screen takes a new one for
 /// each request, wrapping from `u32::MAX` to 0 (spec 01, Screens).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -589,6 +616,71 @@ pub enum Unsent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_answer_is_node_owned_or_not() {
+        let ticket = Ticket(0);
+        let closed = Unsent::Closed;
+        let node = [
+            Answer::Activity {
+                page: Err(NoActivity::Unsent(closed)),
+                ticket,
+            },
+            Answer::Address(Err(NoAddress::Unsent(closed))),
+            Answer::EstimatedFee {
+                estimate: FeeEstimate::Unavailable,
+                ticket,
+            },
+            Answer::Invoice {
+                ticket,
+                invoice: Err(NoInvoice::Unsent(closed)),
+            },
+            Answer::Invoiced {
+                ticket,
+                payment_hash: PaymentHash([0; 32]),
+                end: Err(NoPayment::Expired),
+            },
+            Answer::Parsed {
+                parsed: Err(NoParse::Unsent(closed)),
+                ticket,
+            },
+            Answer::Sent {
+                outcome: Err(NoSend::Unsent(closed)),
+                ticket,
+            },
+        ];
+        let main = [
+            Answer::Acknowledge(NoStore::Unsent(closed)),
+            Answer::Create(Err(NoCreate::Unsent(closed))),
+            Answer::Import(NoStore::Unsent(closed)),
+            Answer::Join(NoJoin::Unsent(closed)),
+            Answer::PinRemoved {
+                outcome: Err(NoPin::Unsent(closed)),
+                ticket,
+            },
+            Answer::PinSet {
+                outcome: Err(NoPin::Unsent(closed)),
+                ticket,
+            },
+            Answer::PinVerified {
+                outcome: PinOutcome::Refused(NoPin::Unsent(closed)),
+                ticket,
+            },
+            Answer::Scan(Err(NoScan::Unsent(closed))),
+            Answer::Setup(NoJoin::Unsent(closed)),
+            Answer::SetupUnlocked {
+                outcome: Err(NoPin::Unsent(closed)),
+                ticket,
+            },
+            Answer::Update(NoUpdate::Unsent(closed)),
+        ];
+        for answer in node {
+            assert!(answer.is_node_owned(), "{answer:?}");
+        }
+        for answer in main {
+            assert!(!answer.is_node_owned(), "{answer:?}");
+        }
+    }
 
     #[test]
     fn withheld_from_msat_at_0_1_999_1000_1999() {

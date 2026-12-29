@@ -413,6 +413,10 @@ mod tests {
                 Phase::Booting.deadline(count, Some("fs")),
                 Deadline::FailStopped("fs")
             );
+            assert_eq!(
+                Phase::Booting.deadline(count, Some(None::<&str>)),
+                Deadline::FailStopped(None)
+            );
         }
         let (phase, action) = Phase::Booting.halt(HaltCause::FailStop);
         assert_eq!(action, HaltAction::Report);

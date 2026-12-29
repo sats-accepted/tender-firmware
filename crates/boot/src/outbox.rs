@@ -97,6 +97,28 @@ impl<A> Outbox<A> {
             }
         }
     }
+
+    /// Drops every answer held, keeping the latest ticket.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Sends the head, unless `halted` names a cause: then everything held is dropped unsent.
+    pub fn flush_unless_halted<C>(
+        &mut self,
+        halted: impl FnOnce() -> Option<C>,
+        send: impl FnOnce(&A) -> Sent,
+    ) -> Result<(), C> {
+        if let Some(cause) = halted() {
+            self.clear();
+            return Err(cause);
+        }
+        if let Some(head) = self.head() {
+            let outcome = send(head);
+            self.sent(outcome);
+        }
+        Ok(())
+    }
 }
 
 /// Invoices made this boot, in memory, so a reset starts the count over (spec 01, Failure modes).
@@ -185,6 +207,30 @@ mod tests {
         assert_eq!(outbox.offer(Ticket(0), "invoice"), Ok(Offered::Held));
         assert_eq!(outbox.offer(Ticket(0), "end"), Ok(Offered::Held));
         outbox.sent(Sent::Closed);
+        assert_eq!(outbox.head(), None);
+    }
+
+    #[test]
+    fn a_fail_stop_drops_the_retained_answer_unsent() {
+        let mut outbox = held(&[3]);
+        assert_eq!(outbox.offer(Ticket(3), "sent"), Ok(Offered::Held));
+        assert_eq!(
+            outbox.flush_unless_halted(|| None::<&str>, |_| Sent::Full),
+            Ok(())
+        );
+        assert_eq!(outbox.head(), Some(&"sent"));
+        let mut calls = 0;
+        assert_eq!(
+            outbox.flush_unless_halted(
+                || Some("fail-stop"),
+                |_| {
+                    calls += 1;
+                    Sent::Queued
+                }
+            ),
+            Err("fail-stop")
+        );
+        assert_eq!(calls, 0);
         assert_eq!(outbox.head(), None);
     }
 

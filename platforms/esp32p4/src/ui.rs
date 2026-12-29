@@ -2,6 +2,7 @@
 
 use core::convert::Infallible;
 use core::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -72,6 +73,7 @@ pub struct Ui {
     answers: Receiver<Answer>,
     #[cfg(feature = "remote")]
     desk: Option<Desk>,
+    fail_stopped: Arc<AtomicBool>,
     requests: SyncSender<Request>,
     slots: Arc<Slots>,
 }
@@ -119,8 +121,15 @@ impl Answerer {
     }
 }
 
+/// A boundary whose UI no fail-stop reaches.
 #[must_use]
 pub fn boundary() -> (Ui, Backer) {
+    boundary_with_fail_stop(Arc::new(AtomicBool::new(false)))
+}
+
+/// Once `fail_stopped` is set, the UI drops the node's answers.
+#[must_use]
+pub fn boundary_with_fail_stop(fail_stopped: Arc<AtomicBool>) -> (Ui, Backer) {
     let slots = Arc::new(Slots::default());
     let (requests, asked) = mpsc::sync_channel(ROOM);
     let (answered, answers) = mpsc::sync_channel(ROOM);
@@ -128,6 +137,7 @@ pub fn boundary() -> (Ui, Backer) {
         answers,
         #[cfg(feature = "remote")]
         desk: None,
+        fail_stopped,
         requests,
         slots: Arc::clone(&slots),
     };
@@ -297,6 +307,10 @@ const fn is_camera_open(model: &Model) -> bool {
     )
 }
 
+fn suppressed(ui: &Ui, answer: &Answer) -> bool {
+    ui.fail_stopped.load(Ordering::Acquire) && answer.is_node_owned()
+}
+
 #[inline(never)]
 fn send_request(ui: &Ui, model: Model, request: Option<Request>, now: Time) -> Model {
     match request {
@@ -306,8 +320,13 @@ fn send_request(ui: &Ui, model: Model, request: Option<Request>, now: Time) -> M
             Err(error) => {
                 let unsent = unsent(&error);
                 let (TrySendError::Disconnected(request) | TrySendError::Full(request)) = error;
-                // An `Err` answer or an estimate never asks for more.
-                model.answered(unanswerable(&request, unsent), now).0
+                let answer = unanswerable(&request, unsent);
+                if suppressed(ui, &answer) {
+                    model
+                } else {
+                    // An `Err` answer or an estimate never asks for more.
+                    model.answered(answer, now).0
+                }
             }
         },
     }
@@ -316,7 +335,12 @@ fn send_request(ui: &Ui, model: Model, request: Option<Request>, now: Time) -> M
 #[inline(never)]
 fn apply_answers(ui: &Ui, model: &mut Option<Model>, now: Time) {
     if let Some(current) = model.take() {
-        *model = Some(ui.answers.try_iter().fold(current, |acc, answer| {
+        // Each answer is received before the latch is read, so the one-slot queue always drains.
+        let live = ui
+            .answers
+            .try_iter()
+            .filter(|answer| !suppressed(ui, answer));
+        *model = Some(live.fold(current, |acc, answer| {
             let (model, request) = acc.answered(answer, now);
             send_request(ui, model, request, now)
         }));

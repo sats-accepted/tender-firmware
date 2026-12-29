@@ -67,7 +67,7 @@ pub enum RawPayError {
 }
 
 /// 1:1 mirror of all 6 Tender `ParseInvoiceError` variants, stripped of raw input, and the
-/// `preflight_send` refusal that follows a parse.
+/// refusals that follow a parse.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawParseError {
     Clock,
@@ -77,6 +77,15 @@ pub enum RawParseError {
     SentToAnother { state: RawSendState },
     Shutdown,
     Unchecked { source: RawPayError },
+    ZeroAmount,
+}
+
+/// Refuses an invoice whose fixed amount is zero millisatoshis.
+pub const fn reject_zero_amount(amount: Option<Msat>) -> Result<(), RawParseError> {
+    match amount {
+        None | Some(Msat(1..)) => Ok(()),
+        Some(Msat(0)) => Err(RawParseError::ZeroAmount),
+    }
 }
 
 /// 1:1 mirror of all 5 Tender `FollowError` variants, stripped of inner causes.
@@ -421,6 +430,7 @@ pub const fn classify_parse(error: RawParseError, fail_stopped: bool) -> ParseOu
                 ParseOutcome::Refused(NoParse::Unchecked)
             }
         }
+        RawParseError::ZeroAmount => ParseOutcome::Refused(NoParse::ZeroAmount),
     }
 }
 
@@ -1044,7 +1054,8 @@ mod tests {
         | RawParseError::Scan(_)
         | RawParseError::SentToAnother { .. }
         | RawParseError::Shutdown
-        | RawParseError::Unchecked { .. } => {}
+        | RawParseError::Unchecked { .. }
+        | RawParseError::ZeroAmount => {}
     };
     const _: fn(RawPayError) = |value| match value {
         RawPayError::AmountGiven
@@ -1361,6 +1372,10 @@ mod tests {
         let non_scan = [
             (RawParseError::Clock, ParseOutcome::Refused(NoParse::Clock)),
             (
+                RawParseError::ZeroAmount,
+                ParseOutcome::Refused(NoParse::ZeroAmount),
+            ),
+            (
                 RawParseError::Duplicate {
                     state: RawSendState::Failed,
                 },
@@ -1425,6 +1440,16 @@ mod tests {
             assert_eq!(classify_parse(raw, false), expected);
             assert_eq!(classify_parse(raw, true), ParseOutcome::Halt);
         }
+    }
+
+    #[test]
+    fn only_a_fixed_zero_amount_is_refused() {
+        assert_eq!(reject_zero_amount(None), Ok(()));
+        assert_eq!(
+            reject_zero_amount(Some(Msat(0))),
+            Err(RawParseError::ZeroAmount)
+        );
+        assert_eq!(reject_zero_amount(Some(Msat(1))), Ok(()));
     }
 
     #[test]
@@ -2357,6 +2382,7 @@ mod tests {
             arb_state().prop_map(|state| RawParseError::SentToAnother { state }),
             Just(RawParseError::Shutdown),
             arb_pay_error().prop_map(|source| RawParseError::Unchecked { source }),
+            Just(RawParseError::ZeroAmount),
         ]
     }
 

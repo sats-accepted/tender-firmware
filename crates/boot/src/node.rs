@@ -3,6 +3,8 @@
 
 use core::task::Poll;
 use core::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use emlit_ui::{Msat, PositiveSats, Readings, Sats, Time};
 
@@ -238,6 +240,52 @@ impl Running {
             trigger_balance,
         }
     }
+}
+
+/// Single-publication fail-stop latch shared with the UI flag. `published` flips to `true` after
+/// the winning writer stores its cause, when a concurrent writer publishes while the winning
+/// writer's cause is still pending, or when `mark_unrecorded` publishes without a cause. Every
+/// reader checks `published` with `Acquire` before reading `cause`.
+pub struct FailStopLatch<T> {
+    cause: OnceLock<T>,
+    claimed: AtomicBool,
+    published: Arc<AtomicBool>,
+}
+
+impl<T> FailStopLatch<T> {
+    pub fn new(published: Arc<AtomicBool>) -> Self {
+        Self {
+            cause: OnceLock::new(),
+            claimed: AtomicBool::new(false),
+            published,
+        }
+    }
+
+    /// Records the first writer's `cause` without waiting on a concurrent writer, then publishes.
+    pub fn set(&self, cause: T) {
+        if !self.claimed.swap(true, Ordering::AcqRel) {
+            let _ = self.cause.set(cause);
+        }
+        self.published.store(true, Ordering::Release);
+    }
+
+    /// Publishes the shared flag when fail-stop was observed without a carried cause.
+    pub fn mark_unrecorded(&self) {
+        self.published.store(true, Ordering::Release);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.published.load(Ordering::Acquire)
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        self.is_set().then(|| self.cause.get()).flatten()
+    }
+}
+
+/// Whether the node runtime must stay leaked instead of shutting down (spec 00, Failure modes).
+pub const fn leak_runtime(fail_stopped: bool, stopped_for_update: bool, abandoned: bool) -> bool {
+    fail_stopped || stopped_for_update || abandoned
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -980,5 +1028,128 @@ mod tests {
         let due = [(true, 0), (false, 10), (true, 20), (true, 30)]
             .map(|(offline, secs)| limit.due(offline, Duration::from_secs(secs)));
         assert_eq!(due, [true, false, true, false]);
+    }
+
+    #[test]
+    fn fail_stop_latch_hides_cause_until_the_shared_flag_is_published() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let latch = FailStopLatch::new(Arc::clone(&flag));
+        assert!(!latch.is_set());
+        assert_eq!(latch.get(), None);
+
+        let _ = latch.cause.set("vss write");
+        assert!(!latch.is_set());
+        assert_eq!(latch.get(), None);
+        assert!(!flag.load(Ordering::Acquire));
+
+        flag.store(true, Ordering::Release);
+        assert!(latch.is_set());
+        assert_eq!(latch.get(), Some(&"vss write"));
+    }
+
+    #[test]
+    fn fail_stop_latch_publishes_carried_cause_before_handler_runs() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let latch = FailStopLatch::new(Arc::clone(&flag));
+        latch.set("carried");
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(latch.get(), Some(&"carried"));
+        latch.set("handler");
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(latch.get(), Some(&"carried"));
+
+        let flag2 = Arc::new(AtomicBool::new(false));
+        let latch2 = FailStopLatch::new(Arc::clone(&flag2));
+        latch2.claimed.store(true, Ordering::Release);
+        let _ = latch2.cause.set("handler");
+        assert_eq!(latch2.get(), None);
+        latch2.set("carried");
+        assert!(flag2.load(Ordering::Acquire));
+        assert_eq!(latch2.get(), Some(&"handler"));
+
+        let flag3 = Arc::new(AtomicBool::new(false));
+        let latch3 = FailStopLatch::new(Arc::clone(&flag3));
+        latch3.claimed.store(true, Ordering::Release);
+        latch3.set("handler");
+        assert!(latch3.is_set());
+        assert!(flag3.load(Ordering::Acquire));
+        assert_eq!(latch3.get(), None);
+        assert!(leak_runtime(latch3.is_set(), false, false));
+        let _ = latch3.cause.set("first");
+        assert_eq!(latch3.get(), Some(&"first"));
+
+        let flag4 = Arc::new(AtomicBool::new(false));
+        let latch4 = FailStopLatch::new(Arc::clone(&flag4));
+        assert!(!leak_runtime(latch4.is_set(), false, false));
+        latch4.mark_unrecorded();
+        assert!(latch4.is_set());
+        assert!(flag4.load(Ordering::Acquire));
+        assert_eq!(latch4.get(), None);
+        assert!(leak_runtime(latch4.is_set(), false, false));
+        latch4.set("handler");
+        assert_eq!(latch4.get(), Some(&"handler"));
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "multi-threaded test exercising FailStopLatch publication across threads"
+    )]
+    #[test]
+    fn fail_stop_latch_publishes_cause_and_flag_together_across_threads() {
+        for _ in 0..200 {
+            let flag = Arc::new(AtomicBool::new(false));
+            let latch = Arc::new(FailStopLatch::new(Arc::clone(&flag)));
+            let writer_latch = Arc::clone(&latch);
+            let writer = std::thread::spawn(move || {
+                writer_latch.set("vss write");
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(cause) = latch.get() {
+                    assert_eq!(*cause, "vss write");
+                    assert!(flag.load(Ordering::Acquire));
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for FailStopLatch publication"
+                );
+                std::hint::spin_loop();
+            }
+            writer.join().expect("writer thread");
+        }
+    }
+
+    #[test]
+    fn until_fail_stop_cancels_on_first_notify_while_winning_writer_is_suspended() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let latch = FailStopLatch::<&'static str>::new(Arc::clone(&flag));
+        let notified = core::cell::Cell::new(false);
+        let wake = core::future::poll_fn(|_| {
+            if notified.replace(false) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let mut fut = core::pin::pin!(until_fail_stop(core::future::pending::<()>(), wake, || {
+            latch.is_set().then(|| latch.get().copied())
+        }));
+        let waker = std::task::Waker::noop();
+        let mut cx = core::task::Context::from_waker(waker);
+
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+
+        latch.claimed.store(true, Ordering::Release);
+        latch.set("carried");
+        notified.set(true);
+
+        assert_eq!(
+            fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(Stopped {
+                cause: None,
+                finished: None,
+            }))
+        );
     }
 }
