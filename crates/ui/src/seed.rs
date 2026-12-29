@@ -149,13 +149,10 @@ impl Typing {
         };
         match self.place {
             Place::Changing { at, mut review } => {
-                review.phrase.replace(at, word);
+                review.replace(at, word);
                 Seed::Review(review)
             }
-            Place::Last(leading) => Seed::Review(Review {
-                page: 0,
-                phrase: leading.with(word),
-            }),
+            Place::Last(leading) => Seed::Review(Review::new(leading.with(word))),
             Place::Next(partial) => Seed::Word(Self::new(match partial.push(word) {
                 Progress::Leading(leading) => Place::Last(leading),
                 Progress::Partial(partial) => Place::Next(partial),
@@ -175,11 +172,12 @@ impl Typing {
     }
 }
 
-/// The full phrase and the page of it shown.
+/// `valid` caches whether `phrase`'s BIP 39 checksum holds.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Review {
     page: usize,
     phrase: Phrase,
+    valid: bool,
 }
 
 /// Words on a review page, in two columns of [`COLUMN`].
@@ -187,6 +185,20 @@ const PER_PAGE: usize = 12;
 const COLUMN: usize = PER_PAGE / 2;
 
 impl Review {
+    fn new(phrase: Phrase) -> Self {
+        let valid = Entropy::try_from(&phrase).is_ok();
+        Self {
+            page: 0,
+            phrase,
+            valid,
+        }
+    }
+
+    fn replace(&mut self, at: At, word: Word) {
+        self.phrase.replace(at, word);
+        self.valid = Entropy::try_from(&self.phrase).is_ok();
+    }
+
     fn pages(&self) -> usize {
         pages(self.phrase.count().words())
     }
@@ -294,7 +306,7 @@ impl Seed {
                 ..
             }) => Bar::Empty,
             Self::Review(review) => {
-                let import = live_if(review.entropy().is_some(), Button::Import);
+                let import = live_if(review.valid, Button::Import);
                 if review.pages() > 1 {
                     Bar::Two(Shown::Live(Button::More), import)
                 } else {
@@ -698,7 +710,7 @@ fn draw_review(review: &Review, frame: &mut Frame) {
     );
     text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
     draw_words(review.shown(), frame);
-    if review.entropy().is_none() {
+    if !review.valid {
         let below = WORDS_TOP + WORD_ROW * i32::try_from(COLUMN).unwrap_or(0) + 8;
         text(
             "A word is wrong: the checksum fails",
@@ -1159,5 +1171,34 @@ mod tests {
                 .iter()
                 .all(|other| area.intersection(other).is_zero_sized())
         }));
+    }
+
+    #[test]
+    fn review_cached_validity_tracks_entropy_across_12_and_24_word_edits() {
+        const ZEROS_24: &str = "abandon abandon abandon abandon abandon abandon abandon abandon \
+                                abandon abandon abandon abandon abandon abandon abandon abandon \
+                                abandon abandon abandon abandon abandon abandon abandon art";
+        let check = |seed: &Seed, expected_valid: bool| {
+            let Seed::Review(review) = seed else {
+                panic!("expected Review, got {seed:?}");
+            };
+            assert_eq!(review.valid, expected_valid);
+            assert_eq!(review.entropy().is_some(), expected_valid);
+        };
+        for (phrase, count_btn, fix_word) in [
+            (ZEROS_12, Button::TwelveWords, "abandon"),
+            (ZEROS_24, Button::TwentyFourWords, "abandon"),
+        ] {
+            let valid = restored(phrase, count_btn);
+            check(&valid, true);
+            let paged = tap(valid.clone(), Button::More.into());
+            check(&paged, true);
+            let broken = typed(tap(valid, Target::Word(3)), "ability");
+            check(&broken, false);
+            assert_eq!(broken.clone().tapped(Button::Import.into(), NOW).1, None);
+            let fixed = typed(tap(broken, Target::Word(3)), fix_word);
+            check(&fixed, true);
+            assert!(fixed.tapped(Button::Import.into(), NOW).1.is_some());
+        }
     }
 }

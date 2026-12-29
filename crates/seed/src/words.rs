@@ -104,19 +104,12 @@ impl Letters {
         core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 
-    /// The first `len` letters of `word`, or all of them.
-    fn start(word: Word, len: usize) -> Self {
-        let text = word.text().as_bytes();
-        let mut bytes = [0; LONGEST];
-        bytes
-            .iter_mut()
-            .zip(text)
-            .take(len)
-            .for_each(|(slot, &byte)| *slot = byte);
-        Self {
-            bytes,
-            len: len.min(text.len()).min(LONGEST),
-        }
+    /// `self` with `letter` appended, or `None` if already at [`LONGEST`].
+    fn with(&self, letter: Letter) -> Option<Self> {
+        let mut next = self.clone();
+        *next.bytes.get_mut(next.len)? = letter.0;
+        next.len += 1;
+        Some(next)
     }
 
     #[expect(clippy::indexing_slicing, reason = "len is at most LONGEST")]
@@ -235,72 +228,124 @@ impl From<&Leading> for Pool {
     }
 }
 
-enum PoolWords<'a> {
-    All(core::ops::Range<usize>),
-    Last(core::slice::Iter<'a, Word>),
+/// Bitmask of first letters present in BIP 39's English list, a to z except x (spec 03, External
+/// evidence).
+const ALL_FIRST_LETTERS: u32 = ((1_u32 << 26) - 1) & !(1_u32 << (b'x' - b'a'));
+
+/// Range of words starting with `prefix` in a slice sorted in ascending ASCII order.
+fn matching_all(words: &[&str], prefix: &str) -> core::ops::Range<usize> {
+    let lo = words.partition_point(|&word| word < prefix);
+    let len = words.get(lo..).map_or(0, |tail| {
+        tail.partition_point(|&word| word.starts_with(prefix))
+    });
+    lo..lo + len
 }
 
-impl Iterator for PoolWords<'_> {
-    type Item = Word;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::All(range) => range
-                .next()
-                .and_then(|index| u16::try_from(index).ok().map(Word)),
-            Self::Last(words) => words.next().copied(),
-        }
-    }
+/// Range of words starting with `prefix` in a slice sorted by ascending word text.
+fn matching_last(words: &[Word], prefix: &str) -> core::ops::Range<usize> {
+    let lo = words.partition_point(|word| word.text() < prefix);
+    let len = words.get(lo..).map_or(0, |tail| {
+        tail.partition_point(|word| word.text().starts_with(prefix))
+    });
+    lo..lo + len
 }
 
 impl Pool {
     pub const ALL: Self = Self(Kind::All);
 
-    fn words(&self) -> PoolWords<'_> {
-        match &self.0 {
-            Kind::All => PoolWords::All(0..LIST),
-            Kind::Last(words) => PoolWords::Last(words.iter()),
-        }
-    }
-
-    fn matching<'a>(&'a self, letters: &'a Letters) -> impl Iterator<Item = Word> + 'a {
-        self.words()
-            .filter(move |word| word.text().starts_with(letters.as_str()))
-    }
-
     /// `letters` and then `letter`, if a word of the pool begins with them.
     pub fn typed(&self, letters: &Letters, letter: Letter) -> Option<Letters> {
-        self.matching(letters)
-            .find(|word| word.text().as_bytes().get(letters.len) == Some(&letter.0))
-            .map(|word| Letters::start(word, letters.len + 1))
+        let next = letters.with(letter)?;
+        let prefix = next.as_str();
+        let starts = match &self.0 {
+            Kind::All => {
+                let words = list();
+                let lo = words.partition_point(|&word| word < prefix);
+                words.get(lo).is_some_and(|word| word.starts_with(prefix))
+            }
+            Kind::Last(words) => {
+                let lo = words.partition_point(|word| word.text() < prefix);
+                words
+                    .get(lo)
+                    .is_some_and(|word| word.text().starts_with(prefix))
+            }
+        };
+        starts.then_some(next)
     }
 
     pub fn live(&self, letters: &Letters) -> Live {
-        Live(
-            self.matching(letters)
-                .filter_map(|word| word.text().as_bytes().get(letters.len).copied())
-                .fold(0, |live, byte| live | Letter(byte).bit()),
-        )
+        if letters.len >= LONGEST {
+            return Live(0);
+        }
+        let next_at = letters.len;
+        match &self.0 {
+            Kind::All if next_at == 0 => Live(ALL_FIRST_LETTERS),
+            Kind::All => {
+                let words = list();
+                let range = matching_all(words, letters.as_str());
+                Live(
+                    words
+                        .get(range)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|word| word.as_bytes().get(next_at).copied())
+                        .fold(0, |live, byte| live | Letter(byte).bit()),
+                )
+            }
+            Kind::Last(words) => {
+                let range = matching_last(words, letters.as_str());
+                Live(
+                    words
+                        .get(range)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|word| word.text().as_bytes().get(next_at).copied())
+                        .fold(0, |live, byte| live | Letter(byte).bit()),
+                )
+            }
+        }
     }
 
     pub fn offer(&self, letters: &Letters) -> Offer {
-        let mut offered = [None; OFFERED];
         let typed = letters.as_str();
-        let (count, exact) = self
-            .matching(letters)
-            .fold((0, None), |(count, exact), word| {
-                if let Some(slot) = offered.get_mut(count) {
-                    *slot = Some(word);
+        match &self.0 {
+            Kind::All if typed.is_empty() => Offer::Count(LIST),
+            Kind::All => {
+                let words = list();
+                let range = matching_all(words, typed);
+                let count = range.len();
+                if count <= OFFERED {
+                    let mut offered = [None; OFFERED];
+                    offered.iter_mut().zip(range).for_each(|(slot, index)| {
+                        *slot = u16::try_from(index).ok().map(Word);
+                    });
+                    return Offer::Words(Offered(offered));
                 }
-                let exact = exact.or_else(|| (word.text() == typed).then_some(word));
-                (count + 1, exact)
-            });
-        if count <= OFFERED {
-            return Offer::Words(Offered(offered));
-        }
-        match exact {
-            None => Offer::Count(count),
-            Some(word) => Offer::Typed(word),
+                if words.get(range.start) == Some(&typed)
+                    && let Ok(index) = u16::try_from(range.start)
+                {
+                    Offer::Typed(Word(index))
+                } else {
+                    Offer::Count(count)
+                }
+            }
+            Kind::Last(words) => {
+                let range = matching_last(words, typed);
+                let slice = words.get(range).unwrap_or_default();
+                let count = slice.len();
+                if count <= OFFERED {
+                    let mut offered = [None; OFFERED];
+                    offered
+                        .iter_mut()
+                        .zip(slice.iter().copied())
+                        .for_each(|(slot, word)| *slot = Some(word));
+                    return Offer::Words(Offered(offered));
+                }
+                match slice.first().copied().filter(|word| word.text() == typed) {
+                    Some(word) => Offer::Typed(word),
+                    None => Offer::Count(count),
+                }
+            }
         }
     }
 }
@@ -565,8 +610,44 @@ fn checksum(entropy: &[u8], count: Count) -> u16 {
 mod tests {
     use super::*;
 
+    enum PoolWords<'a> {
+        All(core::ops::Range<usize>),
+        Last(core::slice::Iter<'a, Word>),
+    }
+
+    impl Iterator for PoolWords<'_> {
+        type Item = Word;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            match self {
+                Self::All(range) => range
+                    .next()
+                    .and_then(|index| u16::try_from(index).ok().map(Word)),
+                Self::Last(words) => words.next().copied(),
+            }
+        }
+    }
+
+    fn pool_words(pool: &Pool) -> PoolWords<'_> {
+        match &pool.0 {
+            Kind::All => PoolWords::All(0..LIST),
+            Kind::Last(words) => PoolWords::Last(words.iter()),
+        }
+    }
+
+    fn pool_matching<'a>(pool: &'a Pool, letters: &Letters) -> PoolWords<'a> {
+        let prefix = letters.as_str();
+        match &pool.0 {
+            Kind::All => PoolWords::All(matching_all(list(), prefix)),
+            Kind::Last(words) => {
+                let range = matching_last(words, prefix);
+                PoolWords::Last(words.get(range).unwrap_or_default().iter())
+            }
+        }
+    }
+
     fn word(text: &str) -> Option<Word> {
-        Pool::ALL.words().find(|word| word.text() == text)
+        pool_words(&Pool::ALL).find(|word| word.text() == text)
     }
 
     /// Empty if any word is not in the list, so a typo fails the test that uses it.
@@ -783,16 +864,16 @@ mod tests {
 
     #[test]
     fn four_letters_identify_every_word() {
-        assert!(Pool::ALL.words().all(|word| {
+        assert!(pool_words(&Pool::ALL).all(|word| {
             let text = word.text();
             let prefix = letters(text.get(..4).unwrap_or(text));
-            Pool::ALL.matching(&prefix).count() == 1 || text.len() < 4
+            pool_matching(&Pool::ALL, &prefix).count() == 1 || text.len() < 4
         }));
     }
 
     #[test]
     fn no_letter_continues_a_whole_word_so_letters_never_overfill() {
-        assert!(Pool::ALL.words().all(|word| {
+        assert!(pool_words(&Pool::ALL).all(|word| {
             let typed = letters(word.text());
             typed.as_str() == word.text() && Pool::ALL.live(&typed) == Live(0)
                 || word.text().len() < LONGEST
@@ -838,5 +919,107 @@ mod tests {
             "Some(Word(..)) Letters(2) Words(Offered(2 words)) Count(..) Typed(Word(..)) \
              Live(2 letters)"
         );
+    }
+
+    #[test]
+    fn word_list_is_strictly_sorted_lowercase_ascii() {
+        let words = list();
+        assert!(words.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(
+            words
+                .iter()
+                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
+        );
+    }
+
+    fn linear_offer(pool: &Pool, letters: &Letters) -> Offer {
+        let mut offered = [None; OFFERED];
+        let typed = letters.as_str();
+        let (count, exact) = pool_words(pool)
+            .filter(|word| word.text().starts_with(typed))
+            .fold((0, None), |(count, exact), word| {
+                if let Some(slot) = offered.get_mut(count) {
+                    *slot = Some(word);
+                }
+                let exact = exact.or_else(|| (word.text() == typed).then_some(word));
+                (count + 1, exact)
+            });
+        if count <= OFFERED {
+            return Offer::Words(Offered(offered));
+        }
+        match exact {
+            None => Offer::Count(count),
+            Some(word) => Offer::Typed(word),
+        }
+    }
+
+    fn linear_live(pool: &Pool, letters: &Letters) -> Live {
+        let typed = letters.as_str();
+        Live(
+            pool_words(pool)
+                .filter(|word| word.text().starts_with(typed))
+                .filter_map(|word| word.text().as_bytes().get(letters.len).copied())
+                .fold(0, |live, byte| live | Letter(byte).bit()),
+        )
+    }
+
+    fn linear_typed(pool: &Pool, letters: &Letters, letter: Letter) -> Option<Letters> {
+        let typed = letters.as_str();
+        pool_words(pool)
+            .filter(|word| word.text().starts_with(typed))
+            .find(|word| word.text().as_bytes().get(letters.len) == Some(&letter.0))
+            .and_then(|_| letters.with(letter))
+    }
+
+    #[test]
+    fn binary_search_matches_linear_scan_across_all_prefixes_and_last_pools() {
+        let check_pool = |pool: &Pool, check_typed_all: bool| {
+            let empty = Letters::default();
+            assert_eq!(pool.offer(&empty), linear_offer(pool, &empty));
+            assert_eq!(pool.live(&empty), linear_live(pool, &empty));
+            for letter in Letter::all() {
+                assert_eq!(
+                    pool.typed(&empty, letter),
+                    linear_typed(pool, &empty, letter)
+                );
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for word in pool_words(pool) {
+                let text = word.text();
+                for len in 1..=text.len() {
+                    let Some(prefix) = text.get(..len) else {
+                        continue;
+                    };
+                    if !seen.insert(prefix) {
+                        continue;
+                    }
+                    let typed = letters(prefix);
+                    assert_eq!(pool.offer(&typed), linear_offer(pool, &typed), "{prefix}");
+                    assert_eq!(pool.live(&typed), linear_live(pool, &typed), "{prefix}");
+                    let fast_matches: Vec<Word> = pool_matching(pool, &typed).collect();
+                    let slow_matches: Vec<Word> = pool_words(pool)
+                        .filter(|w| w.text().starts_with(prefix))
+                        .collect();
+                    assert_eq!(fast_matches, slow_matches, "{prefix}");
+                    if check_typed_all || len <= 2 {
+                        for letter in Letter::all() {
+                            assert_eq!(
+                                pool.typed(&typed, letter),
+                                linear_typed(pool, &typed, letter),
+                                "{prefix}+{:?}",
+                                letter.char()
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        check_pool(&Pool::ALL, false);
+        for text in [ZEROS_12, SEVENS_12, ZEROS_24] {
+            let phrase = full(text).unwrap();
+            let pool = last(&phrase);
+            check_pool(&pool, true);
+        }
     }
 }
