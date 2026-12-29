@@ -108,6 +108,8 @@
             util-linux
             # Supply chain: advisories, sources, bans, licenses
             cargo-deny
+            # Fallback C/C++ compiler cache for ESP-IDF and CMake builds
+            ccache
             # just sign-update: SLH-DSA from 3.5 on
             openssl
             # llvm-symbolizer for just size; bintools-unwrapped would shadow GNU ld/ar/nm
@@ -130,6 +132,21 @@
 
             echo "Configuring Project..."
             git config core.hooksPath .githooks
+
+            if [ -z "''${CMAKE_C_COMPILER_LAUNCHER:-}" ]; then
+              if command -v kache >/dev/null 2>&1; then
+                export CMAKE_C_COMPILER_LAUNCHER=kache
+              elif command -v ccache >/dev/null 2>&1; then
+                export CMAKE_C_COMPILER_LAUNCHER=ccache
+              fi
+            fi
+            if [ -z "''${CMAKE_CXX_COMPILER_LAUNCHER:-}" ]; then
+              if command -v kache >/dev/null 2>&1; then
+                export CMAKE_CXX_COMPILER_LAUNCHER=kache
+              elif command -v ccache >/dev/null 2>&1; then
+                export CMAKE_CXX_COMPILER_LAUNCHER=ccache
+              fi
+            fi
 
             echo "Development Environment Ready."
             echo "================================================================================"

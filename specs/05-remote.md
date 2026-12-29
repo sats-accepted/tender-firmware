@@ -250,10 +250,13 @@ node, and `espflash` locks that node already (External evidence).
   cannot disagree.
 - Remote and regtest images use dedicated recipes and target directories
   (`target/remote` and `target/regtest`), flashing with their own bootloaders
-  and setting `CARGO_WORKSPACE_DIR` in their builds and lints so sdkconfig
-  defaults are not silently dropped (spec 04, External evidence). Each build
-  verifies that its generated sdkconfig retains all defaults (chip revision,
-  PSRAM, rollback) and passes `just frames`.
+  and setting `CARGO_WORKSPACE_DIR` in their builds so sdkconfig defaults are
+  not silently dropped (spec 04, External evidence). `just lint` and `just fix`
+  run `cargo clippy` for `remote` and `regtest` in `target/` because clippy
+  links no firmware image, so `target/` gets no `remote` or `regtest`
+  `emlit-esp32p4` binary. Each remote and regtest build verifies that its
+  generated sdkconfig retains all defaults (chip revision, PSRAM, rollback) and
+  passes `just frames`.
 - `build-regtest` clears the five `EMLIT_*` variables from `.env.local`,
   validates `.env.regtest` (all five non-empty, no trailing `/` on Esplora or
   RGS URLs), and fails closed if any endpoint authority or LSP node id overlaps

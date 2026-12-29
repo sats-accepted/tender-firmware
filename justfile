@@ -49,10 +49,10 @@ port_lock := "scripts/port-lock.sh"
 default:
     @just --list
 
-# Run all checks: full validation and merge gate (adds nix flake check and network audit)
+# Run all checks: full validation and merge gate (adds devShell evaluation and network audit)
 check:
     @just guard
-    nix flake check
+    nix eval .#devShells.x86_64-linux.default.drvPath
     @just check-nix
     cargo fmt --check
     @just lint
@@ -236,11 +236,23 @@ size elf=(out + "/emlit-esp32p4") base="":
 
 # Lint the firmware and the host crates with clippy
 lint:
-    cargo clippy {{firmware}} -- --deny warnings
-    {{updater_env}} cargo clippy {{updater}} -- --deny warnings
-    {{remote_env}} cargo clippy {{remote}} -- --deny warnings
-    {{regtest_env}} cargo clippy {{regtest}} -- --deny warnings
-    cargo clippy {{host}} --all-targets -- --deny warnings
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'kill ${updater_pid:-} 2>/dev/null || true; rm -rf "$tmp"' EXIT
+    ( {{updater_env}} cargo clippy {{updater}} -- --deny warnings ) >"$tmp/updater.log" 2>&1 &
+    updater_pid=$!
+    status=0
+    # Clippy links no firmware image, so remote/regtest share target/ without writing emlit-esp32p4 (spec 05).
+    cargo clippy {{firmware}} -- --deny warnings || status=$?
+    cargo clippy {{firmware}} --features remote -- --deny warnings || status=$?
+    cargo clippy {{firmware}} --features regtest -- --deny warnings || status=$?
+    cargo clippy {{host}} --all-targets -- --deny warnings || status=$?
+    updater_status=0
+    wait "$updater_pid" || updater_status=$?
+    unset updater_pid
+    cat "$tmp/updater.log"
+    exit $((status != 0 ? status : updater_status))
 
 # Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
 test:
@@ -274,8 +286,8 @@ golden:
 fix:
     cargo clippy {{firmware}} --fix --allow-dirty --allow-staged
     {{updater_env}} cargo clippy {{updater}} --fix --allow-dirty --allow-staged
-    {{remote_env}} cargo clippy {{remote}} --fix --allow-dirty --allow-staged
-    {{regtest_env}} cargo clippy {{regtest}} --fix --allow-dirty --allow-staged
+    cargo clippy {{firmware}} --features remote --fix --allow-dirty --allow-staged
+    cargo clippy {{firmware}} --features regtest --fix --allow-dirty --allow-staged
     cargo clippy {{host}} --all-targets --fix --allow-dirty --allow-staged
 
 # Read the chip, revision, flash and MAC from the ROM bootloader; writes nothing

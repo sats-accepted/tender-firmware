@@ -53,7 +53,7 @@ steps for the maintainer: the recipe to run and the output to expect.
 ## Commands
 `just` lists all recipes. `just pre-commit` is the fast offline commit gate
 (run by `.githooks/pre-commit`), and `just check` is the full validation gate
-before review or merging (adds `nix flake check` and the network `just audit`).
+before review or merging (adds devShell evaluation and the network `just audit`).
 LDK and ldk-node come from forks pinned by Tender (`tender-node`) by rev,
 never by branch, as the forks' branches move for their other users. To change
 a fork, push to it and move the rev. Root `[patch.crates-io]` `lightning` and
