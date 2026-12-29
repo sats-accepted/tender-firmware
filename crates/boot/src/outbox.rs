@@ -235,6 +235,43 @@ mod tests {
     }
 
     #[test]
+    fn a_retained_answer_survives_a_handoff_to_a_second_flush_loop_unless_fail_stopped() {
+        fn first_loop(outbox: &mut Outbox<&'static str>) {
+            assert_eq!(outbox.offer(Ticket(3), "not serving"), Ok(Offered::Held));
+            assert_eq!(
+                outbox.flush_unless_halted(|| None::<()>, |_| Sent::Full),
+                Ok(())
+            );
+        }
+        fn second_loop(
+            outbox: &mut Outbox<&'static str>,
+            fail_stopped: bool,
+        ) -> (Result<(), ()>, Vec<&'static str>) {
+            let mut crossed = Vec::new();
+            let result = outbox.flush_unless_halted(
+                || fail_stopped.then_some(()),
+                |answer| {
+                    crossed.push(*answer);
+                    Sent::Queued
+                },
+            );
+            (result, crossed)
+        }
+        for (fail_stopped, expected_result, expected_crossed) in [
+            (false, Ok(()), vec!["not serving"]),
+            (true, Err(()), vec![]),
+        ] {
+            let mut outbox = held(&[3]);
+            first_loop(&mut outbox);
+            assert_eq!(
+                second_loop(&mut outbox, fail_stopped),
+                (expected_result, expected_crossed)
+            );
+            assert_eq!(outbox.head(), None);
+        }
+    }
+
+    #[test]
     fn a_newer_ticket_supersedes_the_old_entries() {
         let mut outbox = held(&[u32::MAX]);
         assert_eq!(outbox.offer(Ticket(u32::MAX), "old"), Ok(Offered::Held));

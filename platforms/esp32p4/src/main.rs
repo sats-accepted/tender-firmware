@@ -337,7 +337,16 @@ fn main() -> Result<Infallible, Error> {
         first_shown,
     );
     heap::log();
-    let mut held = match bring_up(peripherals.modem, &boot, &backer, taps, &shown) {
+    let mut outboxes = Outboxes::default();
+    let brought = bring_up(
+        peripherals.modem,
+        &boot,
+        &backer,
+        taps,
+        &shown,
+        &mut outboxes,
+    );
+    let mut held = match brought {
         HaltOutcome::Held { error, held, link } => {
             boot.halt(&error);
             drop(link);
@@ -348,7 +357,7 @@ fn main() -> Result<Infallible, Error> {
             None
         }
     };
-    halted(&backer, held.as_deref_mut(), &boot)
+    halted(&backer, held.as_deref_mut(), &boot, &mut outboxes)
 }
 
 struct Boot {
@@ -756,6 +765,7 @@ fn bring_up(
     backer: &Backer,
     taps: Taps,
     shown: &Receiver<()>,
+    outboxes: &mut Outboxes,
 ) -> HaltOutcome {
     let (mut held, provision) = match read(boot, backer, taps, shown) {
         Ok(read) => read,
@@ -771,7 +781,9 @@ fn bring_up(
             };
         }
     };
-    let Err(error) = run(boot, backer, &mut held, &mut link, provision, taps);
+    let Err(error) = run(
+        boot, backer, &mut held, &mut link, provision, taps, outboxes,
+    );
     HaltOutcome::Held {
         error,
         held,
@@ -827,6 +839,7 @@ fn run(
     link: &mut Link,
     provision: node::Provision,
     taps: Taps,
+    outboxes: &mut Outboxes,
 ) -> Result<Infallible, Error> {
     let Link { reason, wifi, .. } = link;
     let setup = Waiting {
@@ -899,7 +912,6 @@ fn run(
     let begun = Instant::now();
     let mut checked = begun;
     let mut probe = ProbeLimit::default();
-    let mut outboxes = Outboxes::default();
     let mut update_stop = UpdateStop::Idle;
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
         check_update_stop_cap(update_stop, begun);
@@ -914,15 +926,7 @@ fn run(
             flag: &stop_flag,
             state: &mut update_stop,
         };
-        serve(
-            wifi,
-            backer,
-            &forward,
-            &mut outboxes,
-            held,
-            boot,
-            &mut update,
-        );
+        serve(wifi, backer, &forward, outboxes, held, boot, &mut update);
     }
     Err(finish_node(node, update_stop))
 }
@@ -968,18 +972,22 @@ struct Outboxes {
 }
 
 impl Outboxes {
+    /// Sends the head of each, except that after a fail-stop the send's answers are dropped:
+    /// the halt takes precedence, while the halted screen still needs its PIN answers.
     #[inline(never)]
-    fn flush(&mut self, backer: &Backer) {
-        for outbox in [&mut self.pin, &mut self.send] {
-            if let Some(answer) = outbox.head() {
-                outbox.sent(Sent::from(backer.answer(answer.clone())));
-            }
+    fn flush(&mut self, backer: &Backer, fail_stopped: bool) {
+        for (outbox, dropped) in [(&mut self.pin, false), (&mut self.send, fail_stopped)] {
+            // `Err` only says the answers were dropped.
+            let _ = outbox.flush_unless_halted(
+                || dropped.then_some(()),
+                |answer| Sent::from(backer.answer(answer.clone())),
+            );
         }
     }
 
     /// Sends `answer`, holding one to a send or a PIN request until it crosses.
     #[inline(never)]
-    fn answer(&mut self, backer: &Backer, answer: Answer) {
+    fn answer(&mut self, backer: &Backer, fail_stopped: bool, answer: Answer) {
         let held = match &answer {
             Answer::Acknowledge(_)
             | Answer::Activity { .. }
@@ -1010,7 +1018,7 @@ impl Outboxes {
         if let Err(error) = outbox.offer(ticket, answer) {
             log::warn!("holding an answer: {error}");
         }
-        self.flush(backer);
+        self.flush(backer, fail_stopped);
     }
 }
 
@@ -1030,7 +1038,7 @@ fn serve(
     boot: &Boot,
     update: &mut UpdateControl<'_>,
 ) {
-    outboxes.flush(backer);
+    outboxes.flush(backer, boot.fail_stop.is_set());
     let request = match backer.request(POLL) {
         Ok(Some(request)) => request,
         Ok(None) => return,
@@ -1042,18 +1050,19 @@ fn serve(
     pin::heard(&mut held.gate, &request);
     match update.state.incoming(&request) {
         Incoming::Refuse(Some(answer)) => {
-            outboxes.answer(backer, answer);
+            outboxes.answer(backer, boot.fail_stop.is_set(), answer);
             return;
         }
         Incoming::Refuse(None) => return,
         Incoming::Serve => {}
     }
     if !boot.goes_on() {
-        outboxes.answer(backer, halted_answer(&request, Some(held), boot));
+        let answer = halted_answer(&request, Some(held), boot);
+        outboxes.answer(backer, boot.fail_stop.is_set(), answer);
         return;
     }
     if let Some(refused) = pin::refusal(&held.gate, &request) {
-        outboxes.answer(backer, refused);
+        outboxes.answer(backer, boot.fail_stop.is_set(), refused);
         return;
     }
     let namespace = &held.namespace;
@@ -1178,7 +1187,7 @@ fn serve(
         }
     };
     if let Some(answer) = answer {
-        outboxes.answer(backer, answer);
+        outboxes.answer(backer, boot.fail_stop.is_set(), answer);
     }
 }
 
@@ -1216,10 +1225,9 @@ fn forward_send(
 
 /// Answers the UI after a halt: the halted screen's Wi-Fi and Update buttons, the PIN that
 /// guards the former, and nothing else (specs 02, 04 and 07).
-fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot) -> ! {
-    let mut outboxes = Outboxes::default();
+fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot, outboxes: &mut Outboxes) -> ! {
     loop {
-        outboxes.flush(backer);
+        outboxes.flush(backer, boot.fail_stop.is_set());
         let request = match backer.request(POLL) {
             Ok(Some(request)) => request,
             Ok(None) => continue,
@@ -1231,7 +1239,7 @@ fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot) -> ! {
             pin::heard(&mut held.gate, &request);
         }
         let answer = halted_answer(&request, held.as_deref_mut(), boot);
-        outboxes.answer(backer, answer);
+        outboxes.answer(backer, boot.fail_stop.is_set(), answer);
     }
 }
 

@@ -40,7 +40,7 @@ use emlit_seed::Entropy;
 use emlit_ui::{
     Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice,
     NoParse, NoPayment, NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder,
-    Paid, ParsedDestination, ParsedInvoice, ParsedOnchain, Report, Sats, ScanText, SendFee,
+    Paid, ParsedDestination, ParsedInvoice, ParsedOnchain, Reason, Report, Sats, ScanText, SendFee,
     SentPayment, Ticket, Time, Typed, UnsupportedMethod, chain,
 };
 
@@ -55,15 +55,15 @@ use tender_node::{
     ActivityCursor, ActivityEntry, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
     DEFAULT_EXPIRY_SECS, DuplicateSend, EntropyError, EsploraLimits, EsploraSyncConcurrency,
-    EventsEnded, ExactAmount, FailStop, FailedBack, FollowError, InvoiceEnd, InvoiceError,
-    LnSendActivityStatus, LockReportError, LogSink, Lsp, MaxActivityEntries, MaxLiquidityFee,
-    MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic, NamedRate, Network,
-    NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus, OnchainAmount as SendAmount,
-    OnchainPayment, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
-    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState, ParseInvoiceError,
-    PayError, Payable, PaymentHash, PendingPart, RateRefused, Receivable, ReceiveError,
-    RoutingFeeError, RoutingFeeEstimate, SatPerVb, ScanError, SendEnd, SendState, Settings,
-    SettingsError, SettleError, SignedSend, SignedState, SocketAddressParseError,
+    EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack, FollowError, InvoiceEnd,
+    InvoiceError, LnSendActivityStatus, LockReportError, LogSink, Lsp, MaxActivityEntries,
+    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic,
+    NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus,
+    OnchainAmount as SendAmount, OnchainPayment, OnchainRefused, OnchainSendActivityStatus,
+    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
+    ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart, RateRefused, Receivable,
+    ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerVb, ScanError, SendEnd, SendState,
+    Settings, SettingsError, SettleError, SignedSend, SignedState, SocketAddressParseError,
     SpliceInActivityStatus, StartError, StatusError, StopError, StuckSendAfter, Subscription,
     ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus,
     ldk_network, receive_qr,
@@ -214,7 +214,7 @@ pub enum Error {
     #[error("Tender's event loop ended")]
     EventsEnded(#[source] EventsEnded),
     #[error("fail-stop")]
-    FailStopped(#[source] FailStop),
+    FailStopped(#[source] BoundedFailStop),
     #[error("fail-stop")]
     FailStoppedUnrecorded,
     #[error("the node started after the boot had halted, so it is stopped again")]
@@ -454,7 +454,7 @@ const fn wake(event: &WalletEvent) -> Option<Wake> {
 
 #[derive(Clone, Debug)]
 enum FailStopReason {
-    Recorded(FailStop),
+    Recorded(BoundedFailStop),
     Unrecorded,
 }
 
@@ -466,7 +466,7 @@ impl FailStopReason {
         }
     }
 
-    fn into_recorded(self) -> Option<FailStop> {
+    fn into_recorded(self) -> Option<BoundedFailStop> {
         match self {
             Self::Recorded(cause) => Some(cause),
             Self::Unrecorded => None,
@@ -480,10 +480,32 @@ struct FailStopInner {
     /// `Boot`'s condvar, woken without acquiring `Boot`'s phase lock.
     boot_left: Arc<Condvar>,
     /// Single publication point shared with the UI's fail-stop flag.
-    latch: FailStopLatch<FailStop>,
+    latch: FailStopLatch<BoundedFailStop>,
     /// `Asks::waker()`, set once before starting the node.
     loop_wake: OnceLock<Waker>,
     notify: Notify,
+}
+
+/// A fail-stop whose I/O message is cut to a [`Reason`], as a VSS error carries the server's
+/// message at any length (vss-client-ng 0.6.0 `src/error.rs`).
+#[derive(Clone, Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct BoundedFailStop(FailStop);
+
+impl BoundedFailStop {
+    pub fn from_stop(stop: &FailStop) -> Self {
+        Self(FailStop {
+            operation: stop.operation,
+            record: stop.record,
+            cause: match &stop.cause {
+                FailStopCause::Cancelled => FailStopCause::Cancelled,
+                FailStopCause::Io { kind, message } => FailStopCause::Io {
+                    kind: *kind,
+                    message: Reason::from(message.as_str()).to_string(),
+                },
+            },
+        })
+    }
 }
 
 /// The node's fail-stop, kept by its handler for the node's thread and boot deadline to halt on.
@@ -508,7 +530,7 @@ impl FailStopCell {
         }
     }
 
-    fn publish(&self, stop: FailStop) -> FailStop {
+    fn publish(&self, stop: BoundedFailStop) -> BoundedFailStop {
         self.0.latch.set(stop.clone());
         self.notify_all();
         self.0.latch.get().cloned().unwrap_or(stop)
@@ -520,7 +542,7 @@ impl FailStopCell {
             .or_else(|| self.is_set().then_some(FailStopReason::Unrecorded))
     }
 
-    fn observe(&self, carried: Option<FailStop>) -> FailStopReason {
+    fn observe(&self, carried: Option<BoundedFailStop>) -> FailStopReason {
         if let Some(cause) = self.get() {
             return FailStopReason::Recorded(cause);
         }
@@ -538,11 +560,11 @@ impl FailStopCell {
     fn handler(&self) -> impl Fn(&FailStop) + Send + Sync + 'static {
         let cell = self.clone();
         move |stop| {
-            let _ = cell.publish(stop.clone());
+            let _ = cell.publish(BoundedFailStop::from_stop(stop));
         }
     }
 
-    pub fn get(&self) -> Option<FailStop> {
+    pub fn get(&self) -> Option<BoundedFailStop> {
         self.0.latch.get().cloned()
     }
 
@@ -652,7 +674,7 @@ enum FollowOutput {
 /// Where an on-chain send stands, with the fail-stop an error carried.
 struct OnchainEnd {
     outcome: OnchainPollOutcome,
-    stop: Option<FailStop>,
+    stop: Option<BoundedFailStop>,
 }
 
 /// The single-slot QR parse under way, for the request that took `ticket`.
@@ -1077,7 +1099,7 @@ fn drain_estimate(
             ticket.0
         ),
         (Ok(Err(RoutingFeeError::FailStopped { stop, .. })), _) => {
-            let _ = fail_stop.publish((*stop).clone());
+            let _ = fail_stop.publish(BoundedFailStop::from_stop(&stop));
             log::warn!(
                 "fee estimate for ticket {} hit fail-stop while stopping",
                 ticket.0
@@ -1212,12 +1234,8 @@ fn stop_wallet(
         );
     }
     match Arc::try_unwrap(wallet) {
-        Ok(wallet) => match runtime.block_on(wallet.stop()) {
-            Err(StopError::Events(unhandled)) => log::warn!(
-                "Tender wallet stopped, but its event loop had failed: {}",
-                chain(&*unhandled)
-            ),
-            Err(error @ (StopError::Node { .. } | StopError::Shutdown { .. })) => {
+        Ok(wallet) => {
+            if let Err(error) = runtime.block_on(wallet.stop()) {
                 // `Node::stop` returns `NotRunning` when its fail-stop cell is set (ldk-node
                 // a68c67c `src/lib.rs:1078-1083`).
                 if matches!(
@@ -1229,10 +1247,9 @@ fn stop_wallet(
                 ) {
                     let _ = fail_stop.observe(None);
                 }
-                log::warn!("stopping Tender wallet: {}", chain(&error));
+                log_stop_error(&error);
             }
-            Ok(()) => {}
-        },
+        }
         Err(wallet) => {
             log::warn!(
                 "dropping Tender wallet with {} references remaining; shutdown runs in background",
@@ -1242,6 +1259,37 @@ fn stop_wallet(
         }
     }
     drained
+}
+
+/// Logs each part of `StopError` through `chain`, bypassing Tender's unbounded `Display`
+/// formatter (`loop_ended_on`).
+#[inline(never)]
+fn log_stop_error(error: &StopError) {
+    match error {
+        StopError::Events(unhandled) => log::warn!(
+            "Tender wallet stopped, but its event loop had failed: {}",
+            chain(&**unhandled)
+        ),
+        StopError::Node { source, unhandled } => match unhandled {
+            None => log::warn!("stopping Tender wallet: {}", chain(source)),
+            Some(unhandled) => log::warn!(
+                "stopping Tender wallet: {} (event loop ended on: {})",
+                chain(source),
+                chain(&**unhandled)
+            ),
+        },
+        StopError::Shutdown { source, unhandled } => match unhandled {
+            None => log::warn!(
+                "stopping Tender wallet (runtime shut down): {}",
+                chain(source)
+            ),
+            Some(unhandled) => log::warn!(
+                "stopping Tender wallet (runtime shut down): {} (event loop ended on: {})",
+                chain(source),
+                chain(&**unhandled)
+            ),
+        },
+    }
 }
 
 /// Halts on `error` before the stop, so the halt shows while the wallet stops (spec 00, Failure
@@ -2476,7 +2524,7 @@ fn finish_estimate(
             }
             if let Ok(Err(RoutingFeeError::FailStopped { stop, .. })) = joined {
                 return Some(FailStopReason::Recorded(
-                    fail_stop.publish((**stop).clone()),
+                    fail_stop.publish(BoundedFailStop::from_stop(stop)),
                 ));
             }
             fail_stop.check()
@@ -2712,7 +2760,10 @@ fn followed_onchain(
     }
 }
 
-fn onchain_stop_cause(fail_stop: &FailStopCell, carried: Option<FailStop>) -> FailStopReason {
+fn onchain_stop_cause(
+    fail_stop: &FailStopCell,
+    carried: Option<BoundedFailStop>,
+) -> FailStopReason {
     fail_stop.observe(carried)
 }
 
@@ -3040,7 +3091,7 @@ async fn follow_onchain(
 
 type OnchainRead = (
     Result<Option<RawOnchainPayment>, RawOnchainReadError>,
-    Option<FailStop>,
+    Option<BoundedFailStop>,
 );
 
 // Out of line and boxed, so Tender's read and record stay off the follower's frame.
@@ -3123,7 +3174,7 @@ fn spawn_follow_send(
 
 fn fail_stop_cause(fail_stop: &FailStopCell, pay_error: Option<&PayError>) -> FailStopReason {
     let carried = match pay_error {
-        Some(PayError::FailStopped { stop, .. }) => Some((**stop).clone()),
+        Some(PayError::FailStopped { stop, .. }) => Some(BoundedFailStop::from_stop(stop)),
         _ => None,
     };
     fail_stop.observe(carried)
@@ -3381,9 +3432,9 @@ const fn raw_settle_error(error: &SettleError) -> RawOnchainNodeError {
 }
 
 /// The fail-stop inside an on-chain send's error, if it carries one.
-fn carried_stop(reason: &OnchainSendReason) -> Option<FailStop> {
+fn carried_stop(reason: &OnchainSendReason) -> Option<BoundedFailStop> {
     match reason {
-        OnchainSendReason::FailStopped(stop) => Some((**stop).clone()),
+        OnchainSendReason::FailStopped(stop) => Some(BoundedFailStop::from_stop(stop)),
         OnchainSendReason::Unsettled { why, .. } => carried_stop(why),
         _ => None,
     }

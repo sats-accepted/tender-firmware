@@ -134,7 +134,8 @@ pub(crate) fn wait(
     let zero = || boot.zero();
     let mut outboxes = Outboxes::default();
     loop {
-        outboxes.flush(backer);
+        // No node runs during setup, so nothing can have fail-stopped.
+        outboxes.flush(backer, false);
         let request = match backer.request(crate::POLL) {
             Err(stopped) => return stopped,
             Ok(None) => continue,
@@ -142,7 +143,7 @@ pub(crate) fn wait(
         };
         pin::heard(gate, &request);
         if let Some(refused) = pin::refusal(gate, &request) {
-            outboxes.answer(backer, refused);
+            outboxes.answer(backer, false, refused);
             continue;
         }
         let answer = match request {
@@ -197,7 +198,7 @@ pub(crate) fn wait(
                 Answer::PinVerified { outcome, ticket }
             }
         };
-        outboxes.answer(backer, answer);
+        outboxes.answer(backer, false, answer);
     }
 }
 

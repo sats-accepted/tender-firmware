@@ -179,23 +179,24 @@ payment lock, the lock-record lock, or run inside `Drop`; External evidence).
 Because lock records mutate during splice-in, startup, and post-sync sweeps, a
 node that never sends can still fail-stop.
 
-The handler stores only the cause and wakes the boot-deadline thread, the node
-thread, and in-flight wallet calls without taking the boot-phase lock; it never
-logs, blocks, or calls the wallet (logging there would nest the console lock
-under `ldk-node`'s lock). The node thread checks for fail-stop before other
-checks (about once a second, and before and after requesting an address) so it
-answers no request after a fail-stop. The handler also sets a latch the UI
-thread reads. Once it is set, the node clears the answers it retains rather than
-sending them, and the UI discards any node answer it receives, so the halt takes
-precedence. Main's refusals of node requests are discarded the same way, which
-is safe because the halt screen replaces the screen that waited for them. The
-wakeup cancels in-flight wallet start, lock report, status read, follower join,
-and address calls, detaching their blocking tasks on the runtime so slow VSS
-writes cannot delay the halt. While waiting for the first balance, the
-boot-deadline thread wakes immediately to show the halt screen and the node
-thread stops the wallet within 1 s. The firmware halts with the fail-stop cause
-(logging it and any superseded reason); cancelled calls discard their own errors
-and an abandoned start is logged.
+The handler records the fail-stop, with its I/O cause message shortened to 160
+characters, sets a latch the UI thread reads, and wakes the boot-deadline
+thread, the node thread, and in-flight wallet calls without taking the
+boot-phase lock; it never logs, blocks, or calls the wallet (logging there
+would nest the console lock under `ldk-node`'s lock). The node thread checks
+for fail-stop before other checks (about once a second, and before and after
+requesting an address) so it answers no request after a fail-stop. Once the
+latch is set, the node clears the answers it retains rather than sending them,
+and the UI discards any node answer it receives, so the halt takes precedence.
+Main drops its own answers to sends unsent, and the UI discards its other
+refusals of node requests, which is safe because the halt screen replaces the
+screen that waited for them. The wakeup cancels in-flight wallet start, lock
+report, status read, follower join, and address calls, detaching their blocking
+tasks on the runtime so slow VSS writes cannot delay the halt. While waiting
+for the first balance, the boot-deadline thread wakes immediately to show the
+halt screen and the node thread stops the wallet within 1 s. The firmware halts
+with the fail-stop cause (logging it and any superseded reason); cancelled
+calls discard their own errors and an abandoned start is logged.
 
 `Wallet::stop` then lets Tender finish its current event and returns
 `NotRunning`. `ldk-node`'s own stop runs detached on a separate thread with no
