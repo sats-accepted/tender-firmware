@@ -963,8 +963,7 @@ fn finish_node(node: std::thread::JoinHandle<node::RunEnd>, update_stop: UpdateS
     }
 }
 
-/// The answers to the latest send and the latest PIN request, held while the UI's one slot is
-/// full.
+/// Latest send and PIN answers retained while the UI answer slot is full.
 #[derive(Default)]
 struct Outboxes {
     pin: Outbox<Answer>,

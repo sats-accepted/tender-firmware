@@ -242,10 +242,7 @@ impl Running {
     }
 }
 
-/// Single-publication fail-stop latch shared with the UI flag. `published` flips to `true` after
-/// the winning writer stores its cause, when a concurrent writer publishes while the winning
-/// writer's cause is still pending, or when `mark_unrecorded` publishes without a cause. Every
-/// reader checks `published` with `Acquire` before reading `cause`.
+/// Single-publication fail-stop latch; readers check the shared Acquire flag before reading cause.
 pub struct FailStopLatch<T> {
     cause: OnceLock<T>,
     claimed: AtomicBool,
@@ -1120,36 +1117,66 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "multi-threaded test exercising until_fail_stop with real Tokio Notify"
+    )]
     #[test]
     fn until_fail_stop_cancels_on_first_notify_while_winning_writer_is_suspended() {
+        use std::sync::mpsc;
+        use tokio::sync::Notify;
+
         let flag = Arc::new(AtomicBool::new(false));
-        let latch = FailStopLatch::<&'static str>::new(Arc::clone(&flag));
-        let notified = core::cell::Cell::new(false);
-        let wake = core::future::poll_fn(|_| {
-            if notified.replace(false) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        });
-        let mut fut = core::pin::pin!(until_fail_stop(core::future::pending::<()>(), wake, || {
-            latch.is_set().then(|| latch.get().copied())
-        }));
-        let waker = std::task::Waker::noop();
-        let mut cx = core::task::Context::from_waker(waker);
+        let latch = Arc::new(FailStopLatch::<&'static str>::new(Arc::clone(&flag)));
+        let notify = Arc::new(Notify::new());
+        let (polled_tx, polled_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
 
-        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        let setter = {
+            let latch = Arc::clone(&latch);
+            let notify = Arc::clone(&notify);
+            std::thread::spawn(move || {
+                polled_rx.recv().expect("work polled once");
+                // Keeps the cause unset: a winning writer suspended before storing it.
+                latch.claimed.store(true, Ordering::Release);
+                latch.set("carried");
+                notify.notify_waiters();
+            })
+        };
 
-        latch.claimed.store(true, Ordering::Release);
-        latch.set("carried");
-        notified.set(true);
+        let consumer = {
+            let latch = Arc::clone(&latch);
+            let notify = Arc::clone(&notify);
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("runtime");
+                let mut sent = Some(polled_tx);
+                let work = core::future::poll_fn(move |_| {
+                    if let Some(tx) = sent.take() {
+                        let _ = tx.send(());
+                    }
+                    Poll::<()>::Pending
+                });
+                let wake = notify.notified();
+                let result = runtime.block_on(until_fail_stop(work, wake, || {
+                    latch.is_set().then(|| latch.get().copied())
+                }));
+                let _ = done_tx.send(result);
+            })
+        };
 
+        let result = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("until_fail_stop must wake on Notify even when cause is still unset");
+        setter.join().expect("setter thread");
+        consumer.join().expect("consumer thread");
         assert_eq!(
-            fut.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Stopped {
+            result,
+            Err(Stopped {
                 cause: None,
                 finished: None,
-            }))
+            })
         );
     }
 }

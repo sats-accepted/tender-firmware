@@ -50,9 +50,7 @@ impl<Req> SingleFlight<Req> {
     }
 }
 
-/// Takes ended runs until none is left to take or one is delivered, so a run `start` began that
-/// has already ended is taken in the same pass. `halted` is asked before anything else is done
-/// with an ended run.
+/// Drains ended runs until one delivers or none remain, checking `halted` before handling each.
 pub fn collect_latest<S, Req, T, C>(
     flight: &mut SingleFlight<Req>,
     state: &mut S,

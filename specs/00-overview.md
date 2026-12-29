@@ -195,8 +195,9 @@ report, status read, follower join, and address calls, detaching their blocking
 tasks on the runtime so slow VSS writes cannot delay the halt. While waiting
 for the first balance, the boot-deadline thread wakes immediately to show the
 halt screen and the node thread stops the wallet within 1 s. The firmware halts
-with the fail-stop cause (logging it and any superseded reason); cancelled
-calls discard their own errors and an abandoned start is logged.
+with the fail-stop cause (or an unrecorded fail-stop if the cause is still
+unstored when the halt reads it), logging it and any superseded reason;
+cancelled calls discard their own errors and an abandoned start is logged.
 
 `Wallet::stop` then lets Tender finish its current event and returns
 `NotRunning`. `ldk-node`'s own stop runs detached on a separate thread with no
@@ -331,7 +332,8 @@ A running node halts in a fixed order:
 Stopping tasks and `Wallet::stop` can queue behind the 25-thread blocking pool
 because `event_handled` (`block_on`) and `Wallet::stop` need blocking threads,
 and dropped DNS lookups stay queued until lwIP gives up. Halt-to-stopped takes
-at most 70 s beyond `Wallet::stop` and that wait. `Wallet::stop` itself is
+at most 70 s (60 s `HALT_DRAIN` plus 10 s runtime shutdown) beyond
+`Wallet::stop`, task joins, and that pool wait. `Wallet::stop` itself is
 unbounded: Tender finishes its current event (including VSS writes), then
 `ldk-node` waits unboundedly for cancellable tasks, up to 5 s per other
 background task, and up to 30 s for LDK's background processor (including final
