@@ -7,7 +7,7 @@ use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::task::Waker;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -809,6 +809,7 @@ impl BalanceReader {
         runtime: &Runtime,
         wallet: Arc<Wallet>,
         mut subscription: Subscription,
+        loop_wake: Waker,
     ) -> (Self, WalletTasks) {
         let refresh = Arc::new(Notify::new());
         let slot = Arc::new(BalanceSlot::default());
@@ -864,6 +865,7 @@ impl BalanceReader {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner) = Some(read);
                 task_slot.ready.notify_one();
+                loop_wake.wake_by_ref();
                 let _ = tokio::time::timeout(BALANCE_BACKSTOP, task_refresh.notified()).await;
             }
         });
@@ -1485,7 +1487,8 @@ where
         // Kept out of `start`, which is near its frame limit (`just frames`).
         warn_of_locks(&runtime, &wallet, &fail_stop);
         let subscription = wallet.subscribe();
-        let (reader, mut tasks) = BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription);
+        let (reader, mut tasks) =
+            BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription, asks.waker());
         let starting = match wait_for_initial_balance(&wallet, &reader, &halted, &fail_stop) {
             Ok(starting) => starting,
             Err(reason) => {
@@ -1562,15 +1565,15 @@ fn prepare() -> Result<(NodeStarted, Runtime), Error> {
     core::mem::forget(MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?);
     psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
     let node_started = NodeStarted::default();
-    let lower = node_started.hook();
+    let lower = node_started.on_unpark();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
         .max_blocking_threads(BLOCKING_THREADS)
         .thread_stack_size(WORKER_STACK)
-        .on_thread_start(node_started.hook())
+        .on_thread_start(node_started.on_start())
         .on_thread_unpark(move || {
             lower();
-            stacks::measure_worker();
+            stacks::measure_periodic(Thread::Tokio);
         })
         // Runs on the exiting thread, so its figure outlives it.
         .on_thread_stop(|| {
@@ -3671,12 +3674,33 @@ impl NodeStarted {
         self.0.store(true, Ordering::Relaxed);
     }
 
-    /// Lowers the calling thread on every call that reads the flag set; repeats change nothing.
-    fn hook(&self) -> impl Fn() + Send + Sync + 'static {
+    /// Lowers a starting thread if the node has started.
+    fn on_start(&self) -> impl Fn() + Send + Sync + 'static {
         let started = Arc::clone(&self.0);
         move || {
             if started.load(Ordering::Relaxed) {
                 share_core_with_idle();
+            }
+        }
+    }
+
+    /// Lowers the worker on unpark after start while skipping repeats on the same task handle.
+    fn on_unpark(&self) -> impl Fn() + Send + Sync + 'static {
+        const _: () = assert!(WORKERS == 1, "single-slot cache assumes one tokio worker");
+        let started = Arc::clone(&self.0);
+        let lowered = AtomicUsize::new(0);
+        move || {
+            if started.load(Ordering::Relaxed) {
+                match esp_idf_svc::hal::task::current() {
+                    Some(handle) => {
+                        let current = handle.addr();
+                        if lowered.load(Ordering::Relaxed) != current {
+                            share_core_with_idle();
+                            lowered.store(current, Ordering::Relaxed);
+                        }
+                    }
+                    None => share_core_with_idle(),
+                }
             }
         }
     }

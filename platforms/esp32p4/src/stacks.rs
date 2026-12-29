@@ -1,19 +1,20 @@
 //! Spec 00, Behaviour and Boundaries & constraints: each thread checks its stack, lock-free.
 
-use core::time::Duration;
-use std::sync::{Mutex, PoisonError};
+use core::num::NonZeroU32;
+use std::sync::OnceLock;
 use std::time::Instant;
 
-use emlit_boot::stacks::{LowWater, Thread};
+use emlit_boot::stacks::{LowWater, SampleGates, Thread};
 use emlit_esp32p4::ui;
 use esp_idf_svc::sys::{ESP_TASK_MAIN_STACK, uxTaskGetStackHighWaterMark};
 
 use crate::{NODE_STACK, node};
 
-/// Walking a 384 KiB tokio stack takes milliseconds (spec 00, Boundaries & constraints).
-const WORKER_EVERY: Duration = Duration::from_secs(60);
+/// Period for main, tokio, and UI stack walks (spec 00, Boundaries & constraints).
+const SAMPLE_EVERY: NonZeroU32 = NonZeroU32::MIN.saturating_add(59);
 
 static LOW_WATER: LowWater = LowWater::new();
+static GATES: SampleGates = SampleGates::new(SAMPLE_EVERY);
 
 /// Records the least the calling thread's stack has had free as `thread`'s, and returns it, in
 /// bytes. It reads all of that free part.
@@ -25,13 +26,13 @@ pub fn measure(thread: Thread) -> u32 {
     free
 }
 
-/// [`measure`] for tokio's worker, at most once in [`WORKER_EVERY`] whichever thread it is.
-pub fn measure_worker() {
-    static MEASURED: Mutex<Option<Instant>> = Mutex::new(None);
-    let mut measured = MEASURED.lock().unwrap_or_else(PoisonError::into_inner);
-    if measured.is_none_or(|at| at.elapsed() >= WORKER_EVERY) {
-        measure(Thread::Tokio);
-        *measured = Some(Instant::now());
+/// [`measure`] for `thread`, lock-free and at most once in [`SAMPLE_EVERY`].
+pub fn measure_periodic(thread: Thread) {
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(Instant::now).elapsed().as_secs();
+    let now_secs = u32::try_from(elapsed).unwrap_or(u32::MAX - 1);
+    if GATES.claim(thread, now_secs) {
+        measure(thread);
     }
 }
 

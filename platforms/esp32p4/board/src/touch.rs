@@ -1,6 +1,7 @@
 //! Spec 01, Boundaries & constraints and Failure modes: the touch controller, an FT6336 on I2C0.
 
 use core::time::Duration;
+use std::time::Instant;
 
 use embedded_hal::i2c::I2c as _;
 use emlit_ui::{HEIGHT, Point, WIDTH, chain};
@@ -45,6 +46,12 @@ pub enum Error {
     Reset(#[source] EspError),
 }
 
+/// Touch reset line released; I2C0 probing must wait until [`STARTUP`] after `released_at`.
+pub(crate) struct Resetting {
+    pin: PinDriver<'static, Output>,
+    released_at: Instant,
+}
+
 /// Out of reset while this lives: the board pulls the line low (spec 01, External evidence).
 pub struct Controller {
     ft6336: Ft6x36<Device>,
@@ -52,12 +59,22 @@ pub struct Controller {
 }
 
 impl Controller {
-    pub(crate) fn new(bus: &Bus, reset_pin: Gpio29<'static>) -> Result<Self, Error> {
-        let mut reset = PinDriver::output(reset_pin).map_err(Error::Reset)?;
-        reset.set_low().map_err(Error::Drive)?;
+    pub(crate) fn reset(reset_pin: Gpio29<'static>) -> Result<Resetting, Error> {
+        let mut pin = PinDriver::output(reset_pin).map_err(Error::Reset)?;
+        pin.set_low().map_err(Error::Drive)?;
         std::thread::sleep(RESET);
-        reset.set_high().map_err(Error::Drive)?;
-        std::thread::sleep(STARTUP);
+        pin.set_high().map_err(Error::Drive)?;
+        Ok(Resetting {
+            pin,
+            released_at: Instant::now(),
+        })
+    }
+
+    pub(crate) fn attach(bus: &Bus, resetting: Resetting) -> Result<Self, Error> {
+        let remaining = STARTUP.saturating_sub(resetting.released_at.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
+        }
         // Probe with a 1-byte read rather than `i2c_master_probe`: ESP-IDF's probe leaves
         // stale read indices for the ISR (`i2c_master.c:768-770,1372-1387`).
         let answered: Vec<u8> = ADDRESSES
@@ -91,7 +108,7 @@ impl Controller {
         }
         Ok(Self {
             ft6336,
-            _reset: reset,
+            _reset: resetting.pin,
         })
     }
 

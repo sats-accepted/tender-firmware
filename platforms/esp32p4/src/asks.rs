@@ -22,6 +22,10 @@ impl<A> Line<A> {
 
 impl<A: Send + 'static> Wake for Line<A> {
     fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
         self.waiting().ring();
         self.ready.notify_one();
     }

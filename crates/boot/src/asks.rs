@@ -1,5 +1,5 @@
 //! Spec 01, Rendering and backer boundary: what ends the running node's wait between polls, an ask
-//! from main or the end of a task its loop started.
+//! from main, a balance read, or the end of a task its loop started.
 
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};

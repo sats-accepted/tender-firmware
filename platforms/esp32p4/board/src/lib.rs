@@ -77,10 +77,17 @@ pub fn devices_with_bus(
     let bus = i2c::Bus::new(i2c, touch.sda, touch.scl)
         .inspect_err(|error| log::warn!("no I2C0 bus: {error}"))
         .ok();
-    let controller = bus.as_ref().and_then(|bus| {
-        Controller::new(bus, touch.reset)
+    // Moving this reset below Panel::new adds 300 ms to boot (spec 01, Boundaries & constraints).
+    let resetting = bus.as_ref().and_then(|_| {
+        Controller::reset(touch.reset)
             .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
             .ok()
     });
-    Ok((Panel::new(spi, display)?, controller, bus))
+    let panel = Panel::new(spi, display)?;
+    let controller = bus.as_ref().zip(resetting).and_then(|(bus, resetting)| {
+        Controller::attach(bus, resetting)
+            .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
+            .ok()
+    });
+    Ok((panel, controller, bus))
 }

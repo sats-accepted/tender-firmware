@@ -576,7 +576,7 @@ fn start_ui(
                 first_shown.send(()).ok();
             };
             let measured = |_| {
-                stacks::measure(Thread::Ui);
+                stacks::measure_periodic(Thread::Ui);
             };
             let Err(error) = ui::run_observed(
                 panel,
@@ -915,7 +915,7 @@ fn run(
     let mut update_stop = UpdateStop::Idle;
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
         check_update_stop_cap(update_stop, begun);
-        stacks::measure(Thread::Main);
+        stacks::measure_periodic(Thread::Main);
         if checked.elapsed() >= LINK_CHECK {
             let lost = offline.load(Ordering::Relaxed);
             keep_up(wifi, lost, &mut probe, begun.elapsed());

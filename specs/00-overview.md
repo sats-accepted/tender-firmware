@@ -614,9 +614,10 @@ halts with both errors.
   so violations can pass tests and panic later (External evidence).
 - **Stack monitoring limits:** the main, node, tokio (one combined figure,
   sampled on worker unpark at most once per minute and on thread exit), and UI
-  threads measure their own high-water marks lock-free (a byte walk over 384
-  KiB takes several milliseconds). Measurements miss peak depth since the last
-  sample, reused blocking threads that never exit, ESP-IDF tasks, the boot
+  threads measure their own high-water marks lock-free (main at most once per
+  minute while running, UI at most once per minute on redraw; a byte walk over
+  384 KiB takes several milliseconds). Measurements miss peak depth since the
+  last sample, reused blocking threads that never exit, ESP-IDF tasks, the boot
   deadline thread, `VssStore`'s runtime, and dependency-spawned threads.
 - **Static stack-frame check:** fat-LTO node builds (`build`, `build-remote`,
   and `build-regtest`) inspect `-Zemit-stack-sizes` records and fail if any
@@ -710,12 +711,15 @@ halts with both errors.
   roughly half-and-half with the idle task; inferred). Task watchdog defaults
   to 5 s on both cores' idle tasks. `pthread_create` treats priority 0 as unset
   (`CONFIG_PTHREAD_TASK_PRIO_DEFAULT = 5`), `esp-idf-hal` 0.47.0 panics on
-  priority < 1, and `vTaskPrioritySet` accepts 0. `uxTaskGetStackHighWaterMark`
-  walks unused stack lock-free (~5 instructions/byte, >= 5.4 ms for 384 KiB at
-  360 MHz plus PSRAM misses), whereas `uxTaskGetSystemState` masks interrupts
-  across all walks. FreeRTOS TCB is 340 B in internal RAM. Checked 2026-11-30
-  and 2026-12-23: ESP-IDF v5.5.6 `FreeRTOSConfig.h`, `tasks.c`, `pthread.c`,
-  `esp_idf_hal` `src/task.rs:451`.
+  priority < 1, and `vTaskPrioritySet` accepts 0 (taking `xKernelLock` in
+  `taskENTER_CRITICAL` unconditionally before checking whether the priority
+  changed, `tasks.c:1804-1825`). `uxTaskGetStackHighWaterMark` walks the
+  one-time `0xA5` fill bytes from the stack bottom lock-free (~5
+  instructions/byte, >= 5.4 ms for 384 KiB at 360 MHz plus PSRAM misses;
+  `tasks.c:4807-4888`), whereas `uxTaskGetSystemState` masks interrupts across
+  all walks. FreeRTOS TCB is 340 B in internal RAM. Checked 2026-11-30,
+  2026-12-23, and 2026-12-29: ESP-IDF v5.5.6 `FreeRTOSConfig.h`, `tasks.c`,
+  `pthread.c`, `esp_idf_hal` `src/task.rs:451`.
 - **eventfd VFS:** `mio` 1.2.5 uses `eventfd(0, 0)` on `espidf`, requiring
   `MountedEventfs::mount`. Unregistering eventfd VFS frees its table without
   checking for open descriptors. Checked 2026-11-17 and 2026-12-22: `mio` 1.2.5

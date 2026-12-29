@@ -1,10 +1,13 @@
 //! Spec 00, Behaviour: the least stack the node's threads have had free.
 
 use core::fmt;
+use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// What a thread's figure holds until it is first measured.
 const UNMEASURED: u32 = u32::MAX;
+/// Sentinel timestamp for a [`SampleGate`] that has not admitted a caller yet.
+const UNSET: u32 = u32::MAX;
 
 /// The threads whose stacks the node reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +85,67 @@ impl Default for LowWater {
     }
 }
 
+/// Lock-free gate that admits at most one caller every `period_secs` seconds.
+#[derive(Debug)]
+pub struct SampleGate {
+    last: AtomicU32,
+    period_secs: NonZeroU32,
+}
+
+impl SampleGate {
+    #[must_use]
+    pub const fn new(period_secs: NonZeroU32) -> Self {
+        Self {
+            last: AtomicU32::new(UNSET),
+            period_secs,
+        }
+    }
+
+    /// True for the single caller that advances the gate at `now_secs` (monotonic seconds).
+    pub fn claim(&self, now_secs: u32) -> bool {
+        let stamp = now_secs.min(UNSET - 1);
+        let last = self.last.load(Ordering::Relaxed);
+        let due = last == UNSET || stamp.saturating_sub(last) >= self.period_secs.get();
+        due && self
+            .last
+            .compare_exchange(last, stamp, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
+#[derive(Debug)]
+pub struct SampleGates {
+    main: SampleGate,
+    node: SampleGate,
+    tokio: SampleGate,
+    ui: SampleGate,
+}
+
+impl SampleGates {
+    #[must_use]
+    pub const fn new(period_secs: NonZeroU32) -> Self {
+        Self {
+            main: SampleGate::new(period_secs),
+            node: SampleGate::new(period_secs),
+            tokio: SampleGate::new(period_secs),
+            ui: SampleGate::new(period_secs),
+        }
+    }
+
+    pub fn claim(&self, thread: Thread, now_secs: u32) -> bool {
+        self.of(thread).claim(now_secs)
+    }
+
+    const fn of(&self, thread: Thread) -> &SampleGate {
+        match thread {
+            Thread::Main => &self.main,
+            Thread::Node => &self.node,
+            Thread::Tokio => &self.tokio,
+            Thread::Ui => &self.ui,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +185,81 @@ mod tests {
             low.line(size),
             "least stack free: main 9140 of 1 B, node 20 of 2 B, tokio 30 of 3 B, ui 0 of 4 B"
         );
+    }
+
+    #[test]
+    fn sample_gate_admits_first_call_then_throttles_until_period_elapses() {
+        let gate = SampleGate::new(NonZeroU32::new(60).expect("non-zero"));
+        assert!(gate.claim(0), "initial sample at boot must run immediately");
+        assert!(!gate.claim(0));
+        assert!(!gate.claim(1));
+        assert!(!gate.claim(59));
+        assert!(gate.claim(60));
+        assert!(!gate.claim(60));
+        assert!(
+            !gate.claim(59),
+            "backward timestamp must not underflow or claim"
+        );
+        assert!(!gate.claim(119));
+        assert!(gate.claim(120));
+    }
+
+    #[test]
+    fn sample_gate_clamps_u32_max_without_reentering_unset() {
+        let gate = SampleGate::new(NonZeroU32::new(60).expect("non-zero"));
+        assert!(gate.claim(u32::MAX));
+        assert!(
+            !gate.claim(u32::MAX),
+            "u32::MAX must not store the UNSET sentinel"
+        );
+    }
+
+    #[test]
+    fn sample_gates_throttle_each_thread_independently() {
+        let gates = SampleGates::new(NonZeroU32::new(60).expect("non-zero"));
+        let main_samples = (0..1_200_u32)
+            .filter(|&tick| gates.claim(Thread::Main, tick / 10))
+            .count();
+        assert_eq!(main_samples, 2);
+
+        let ui_samples = (0..960_u32)
+            .filter(|&redraw| gates.claim(Thread::Ui, redraw / 8))
+            .count();
+        assert_eq!(ui_samples, 2);
+
+        let tokio_samples = (0..1_000_u32)
+            .filter(|_| gates.claim(Thread::Tokio, 0))
+            .count();
+        assert_eq!(tokio_samples, 1);
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "multi-threaded contention test verifying SampleGate::claim exclusivity"
+    )]
+    #[test]
+    fn concurrent_claims_at_the_same_timestamp_admit_exactly_one_caller() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 8;
+        let gate = Arc::new(SampleGate::new(NonZeroU32::new(60).expect("non-zero")));
+        for now_secs in [0_u32, 60, 120, 180] {
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    let gate = Arc::clone(&gate);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        usize::from(gate.claim(now_secs))
+                    })
+                })
+                .collect();
+            let winners: usize = handles
+                .into_iter()
+                .map(|h| h.join().expect("worker joined"))
+                .sum();
+            assert_eq!(winners, 1, "exactly one thread must claim at t={now_secs}");
+        }
     }
 }
