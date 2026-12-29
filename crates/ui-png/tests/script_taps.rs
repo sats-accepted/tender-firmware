@@ -2,8 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::sync::LazyLock;
 
-use emlit_ui::{Button, Point, Target, Touch, samples};
+use emlit_ui::{Button, Point, Sample, Target, Touch, samples};
+
+static SAMPLES: LazyLock<Vec<Sample>> = LazyLock::new(samples);
 
 const REGTEST: &str = include_str!("../../../scripts/regtest-board.py");
 const RECEIVE_TEST: &str = include_str!("../../../scripts/receive-test.py");
@@ -126,7 +129,7 @@ fn the_regtest_scripts_points_land_on_their_targets() -> Result<(), Box<dyn Erro
 fn checked(script: &str, aims: &[Aim], keypads: &[&str]) -> Result<(), Box<dyn Error>> {
     let mut points = points(script)?;
     let wake = points.remove(WAKE).ok_or(WAKE)?;
-    for sample in samples() {
+    for sample in &*SAMPLES {
         assert_eq!(
             landed(sample.name, wake)?,
             None,
@@ -163,13 +166,13 @@ fn checked(script: &str, aims: &[Aim], keypads: &[&str]) -> Result<(), Box<dyn E
 
 /// What a press and a release at `at` tap on the sample screen `name`.
 fn landed(name: &str, at: Point) -> Result<Option<Target>, Box<dyn Error>> {
-    let model = samples()
-        .into_iter()
+    let model = &SAMPLES
+        .iter()
         .find(|sample| sample.name == name)
         .ok_or_else(|| format!("no sample {name}"))?
         .model;
-    let (touch, _) = Touch::Up.sampled(&model, Some(at));
-    Ok(touch.sampled(&model, None).1)
+    let (touch, _) = Touch::Up.sampled(model, Some(at));
+    Ok(touch.sampled(model, None).1)
 }
 
 fn point(text: &str) -> Result<Point, Box<dyn Error>> {

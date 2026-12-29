@@ -798,14 +798,26 @@ fn stopped(test: &str, faucet: &'static [Faucet], deadlines: &'static str) -> Fa
 
 #[test]
 fn an_unclear_answer_stops_the_run() -> Fallible {
-    let reason = stopped("unclear", &[Faucet::Error("Too many payments")], "")?;
+    let [unclear, garbage, dropped] = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| {
+            stopped("unclear", &[Faucet::Error("Too many payments")], "")
+                .map_err(|error| error.to_string())
+        });
+        let h2 = scope.spawn(|| {
+            stopped("garbage", &[Faucet::Garbage], "").map_err(|error| error.to_string())
+        });
+        let h3 = scope
+            .spawn(|| stopped("dropped", &[Faucet::Drops], "").map_err(|error| error.to_string()));
+        [h1, h2, h3].map(|handle| handle.join().map_err(|_| "worker panicked".to_owned())?)
+    });
+    let reason = unclear?;
     assert!(reason.contains("unclear: HTTP 200:"), "{reason}");
-    let reason = stopped("garbage", &[Faucet::Garbage], "")?;
+    let reason = garbage?;
     assert!(
         reason.contains("unclear: HTTP 500: 'Error: no'"),
         "{reason}"
     );
-    let reason = stopped("dropped", &[Faucet::Drops], "")?;
+    let reason = dropped?;
     assert!(reason.contains("unclear: no answer:"), "{reason}");
     Ok(())
 }
@@ -904,18 +916,25 @@ fn an_invoice_the_console_did_not_make_is_never_paid() -> Fallible {
                 ..Setup::default()
             },
         )
+        .map_err(|error| error.to_string())
     };
-    let reason = faulty("other-invoice", Fault::LoggedOther)?;
+    let [other, longer, length] = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| faulty("other-invoice", Fault::LoggedOther));
+        let h2 = scope.spawn(|| faulty("longer-invoice", Fault::LoggedLonger));
+        let h3 = scope.spawn(|| faulty("other-length", Fault::RecordedLength));
+        [h1, h2, h3].map(|handle| handle.join().map_err(|_| "worker panicked".to_owned())?)
+    });
+    let reason = other?;
     assert!(
         reason.contains("no line holding 'nvoice created: lntbs10000n1"),
         "{reason}"
     );
-    let reason = faulty("longer-invoice", Fault::LoggedLonger)?;
+    let reason = longer?;
     assert!(
         reason.starts_with("FAIL invoice: the console's invoice is longer than the code's"),
         "{reason}"
     );
-    let reason = faulty("other-length", Fault::RecordedLength)?;
+    let reason = length?;
     assert!(
         reason.starts_with("FAIL invoice: the recorded line is not this invoice's"),
         "{reason}"
@@ -945,20 +964,26 @@ fn an_offer_that_sends_the_invoice_elsewhere_or_pays_too_little_is_never_asked()
         offer: (Some("http://127.0.0.2:9"), None),
         ..Setup::default()
     };
-    let reason = never_paid("elsewhere", &elsewhere)?;
-    assert!(reason.contains("sends the invoice elsewhere"), "{reason}");
     let no_url = Setup {
         offer: (Some("http://[x"), None),
         ..Setup::default()
     };
-    let reason = never_paid("no-url", &no_url)?;
-    assert!(reason.contains("gives no callback URL"), "{reason}");
     let little = Setup {
         offer: (None, Some(999_999)),
         ..Setup::default()
     };
+    let [r_elsewhere, r_no_url, r_little] = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| never_paid("elsewhere", &elsewhere).map_err(|e| e.to_string()));
+        let h2 = scope.spawn(|| never_paid("no-url", &no_url).map_err(|e| e.to_string()));
+        let h3 = scope.spawn(|| never_paid("little", &little).map_err(|e| e.to_string()));
+        [h1, h2, h3].map(|handle| handle.join().map_err(|_| "worker panicked".to_owned())?)
+    });
+    let reason = r_elsewhere?;
+    assert!(reason.contains("sends the invoice elsewhere"), "{reason}");
+    let reason = r_no_url?;
+    assert!(reason.contains("gives no callback URL"), "{reason}");
     assert_eq!(
-        never_paid("little", &little)?,
+        r_little?,
         "FAIL invoice: the faucet pays 0 to 999999 msat, not 1000000"
     );
     Ok(())
@@ -1096,21 +1121,31 @@ fn a_run_over_its_limits_is_refused_before_anything_starts() -> Fallible {
 
 #[test]
 fn a_redirect_is_not_followed_and_stops_the_run() -> Fallible {
-    for (test, faucet) in [
+    let cases = [
         (
             "redirect-elsewhere",
             &[Faucet::RedirectsElsewhere] as &'static [Faucet],
         ),
         ("redirect-back", &[Faucet::RedirectsBack]),
-    ] {
-        let ran = run(
-            test,
-            &Setup {
-                deadlines: "FAUCET_S=5",
-                faucet,
-                ..Setup::default()
-            },
-        )?;
+    ];
+    let runs = std::thread::scope(|scope| {
+        let handles = cases.map(|(test, faucet)| {
+            scope.spawn(move || {
+                run(
+                    test,
+                    &Setup {
+                        deadlines: "FAUCET_S=5",
+                        faucet,
+                        ..Setup::default()
+                    },
+                )
+                .map_err(|error| error.to_string())
+            })
+        });
+        handles.map(|handle| handle.join().map_err(|_| "worker panicked".to_owned())?)
+    });
+    for ran in runs {
+        let ran = ran?;
         assert_eq!(ran.verdicts(), ["PASS address", "STOPPED"], "{}", ran.out());
         assert_eq!(ran.hashes(), hashes(&[1]));
         assert!(!ran.went_elsewhere);
@@ -1135,6 +1170,7 @@ fn a_back_that_does_nothing_fails_before_anything_is_paid() -> Fallible {
     let ran = run(
         "back-ignored",
         &Setup {
+            deadlines: "SHOTS=2",
             fault: Some(Fault::BackIgnored),
             ..Setup::default()
         },
@@ -1157,6 +1193,7 @@ fn a_received_screen_with_a_code_that_does_not_read_fails() -> Fallible {
     let ran = run(
         "unreadable",
         &Setup {
+            deadlines: "SHOTS=2",
             fault: Some(Fault::ReceivedUnreadable),
             ..Setup::default()
         },

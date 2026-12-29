@@ -184,6 +184,7 @@ impl Pointer {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::sync::LazyLock;
 
     use emlit_ui::{Answer, Button, Halt, NoInvoice, Report, Sample, Ticket, Time, samples};
     use proptest::prelude::*;
@@ -201,11 +202,13 @@ mod tests {
     const ROW: Point = Point::new(160, 100);
     const NOW: Time = Time(core::time::Duration::from_hours(490_032));
 
+    static SAMPLES: LazyLock<Vec<Sample>> = LazyLock::new(samples);
+
     fn screen(name: &str) -> Model {
-        samples()
-            .into_iter()
+        SAMPLES
+            .iter()
             .find(|sample| sample.name == name)
-            .map(|Sample { model, .. }| model)
+            .map(|sample| sample.model.clone())
             .unwrap()
     }
 
@@ -650,7 +653,7 @@ mod tests {
     }
 
     /// Screens open and withheld, with and without something at the sampled points.
-    fn models() -> Vec<Model> {
+    static MODELS: LazyLock<Vec<Model>> = LazyLock::new(|| {
         [
             "status-running",
             "status-halted",
@@ -664,7 +667,7 @@ mod tests {
         ]
         .map(screen)
         .to_vec()
-    }
+    });
 
     fn point() -> impl Strategy<Value = Point> {
         prop_oneof![Just(RECEIVE), Just(SEND), Just(LEFT), Just(BLANK)]
@@ -684,7 +687,7 @@ mod tests {
         /// A script changes nothing a finger does, and taps only its point's open target.
         #[test]
         fn a_script_never_adds_to_or_takes_from_the_fingers_taps(reads in reads()) {
-            let models = models();
+            let models = &*MODELS;
             let mut pointer = Pointer::default();
             let mut alone = Touch::Up;
             let mut waiting: Option<(Tap, usize)> = None;

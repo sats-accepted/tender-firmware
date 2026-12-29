@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::{Child, Command as Process, Output, Stdio};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -166,8 +167,7 @@ fn refuse(master: &OwnedFd, bad: Bad) -> Fallible {
     write(master, format!("{}\r\n", Reply::Error(bad)).as_bytes())
 }
 
-/// The receive sample's frame, and its dump as the board writes it.
-fn dumped(id: Id) -> (Frame, Vec<String>) {
+static RECEIVE_FRAME: LazyLock<Frame> = LazyLock::new(|| {
     let mut frame = Frame::new();
     for sample in samples()
         .into_iter()
@@ -175,8 +175,14 @@ fn dumped(id: Id) -> (Frame, Vec<String>) {
     {
         draw(&sample.model, &mut frame);
     }
+    frame
+});
+
+/// The receive sample's frame, and its dump as the board writes it.
+fn dumped(id: Id) -> (&'static Frame, Vec<String>) {
+    let frame = &*RECEIVE_FRAME;
     let name = format!("shot-{}", id.0);
-    let lines = dump::encode(&name, &frame)
+    let lines = dump::encode(&name, frame)
         .map(|line| format!("{line}\r\n"))
         .collect();
     (frame, lines)
@@ -216,7 +222,7 @@ fn taps_and_a_shot_are_answered() -> Fallible {
         "{ids:?}"
     );
     let mut png = Vec::new();
-    write_png(&dumped(Id(0)).0, &mut png)?;
+    write_png(dumped(Id(0)).0, &mut png)?;
     assert_eq!(fs::read(run.dir.0.join("a.png"))?, png);
     assert!(run.log.ends_with(b" ok\r\n"));
     Ok(())
@@ -353,14 +359,23 @@ fn nothing_found() -> Vec<String> {
 /// Nothing reads the port while a shot is saved.
 #[test]
 fn a_line_already_waiting_is_not_the_next_steps_effect() -> Fallible {
-    let waits = [1, 3, 6]
-        .into_iter()
-        .map(|millis| {
-            let line = b"I (1) node: invoice recorded OLD\r\n";
-            let reports = behind_a_shot(&format!("waiting-{millis}"), millis, line, b"")?;
-            Ok((millis, reports))
-        })
-        .collect::<Fallible<Vec<_>>>()?;
+    let waits = std::thread::scope(|scope| {
+        let handles: Vec<_> = [1, 3, 6]
+            .into_iter()
+            .map(|millis| {
+                scope.spawn(move || {
+                    let line = b"I (1) node: invoice recorded OLD\r\n";
+                    let reports = behind_a_shot(&format!("waiting-{millis}"), millis, line, b"")
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>((millis, reports))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().map_err(|_| "worker panicked".to_owned())?)
+            .collect::<Result<Vec<_>, _>>()
+    })?;
     assert_eq!(waits, [1, 3, 6].map(|millis| (millis, nothing_found())));
     Ok(())
 }

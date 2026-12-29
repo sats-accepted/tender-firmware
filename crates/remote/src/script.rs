@@ -175,11 +175,13 @@ mod tests {
     const RECEIVE: Point = Point::new(140, 421);
     const LIFTED: Result<Option<Point>, Unread> = Ok(None);
 
+    static SAMPLES: std::sync::LazyLock<Vec<Sample>> = std::sync::LazyLock::new(samples);
+
     fn screen(name: &str) -> Model {
-        samples()
-            .into_iter()
+        SAMPLES
+            .iter()
             .find(|sample| sample.name == name)
-            .map(|Sample { model, .. }| model)
+            .map(|sample| sample.model.clone())
             .unwrap()
     }
 

@@ -242,6 +242,8 @@ fn allows_sleep(model: &Model) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use proptest::prelude::*;
 
     use super::*;
@@ -257,22 +259,26 @@ mod tests {
         Duration::from_secs(secs)
     }
 
+    static SAMPLES: LazyLock<Vec<Sample>> = LazyLock::new(samples);
+    static STATUS: LazyLock<Model> = LazyLock::new(|| named("status-running"));
+    static INVOICE_JIT: LazyLock<Model> = LazyLock::new(|| named("invoice-jit"));
+
     fn named(name: &str) -> Model {
-        samples()
-            .into_iter()
+        SAMPLES
+            .iter()
             .find(|sample| sample.name == name)
-            .map_or_else(|| panic!("no sample {name}"), |sample| sample.model)
+            .map_or_else(|| panic!("no sample {name}"), |sample| sample.model.clone())
     }
 
-    fn status() -> Model {
-        named("status-running")
+    fn status() -> &'static Model {
+        &STATUS
     }
 
     /// A screen that fell asleep on the status screen at 60 s.
     fn asleep() -> ScreenPower {
         let mut power = ScreenPower::new(Duration::ZERO);
         assert_eq!(
-            power.observe(&status(), true, SCREEN_TIMEOUT),
+            power.observe(status(), true, SCREEN_TIMEOUT),
             PowerTransition::Slept
         );
         power
@@ -291,17 +297,17 @@ mod tests {
         let mut power = ScreenPower::new(secs(5));
         let short = Duration::new(64, 999_999_999);
         assert_eq!(
-            power.observe(&status(), true, short),
+            power.observe(status(), true, short),
             PowerTransition::Unchanged
         );
         assert!(!power.is_asleep());
         assert_eq!(
-            power.observe(&status(), true, secs(65)),
+            power.observe(status(), true, secs(65)),
             PowerTransition::Slept
         );
         assert!(power.is_asleep());
         assert_eq!(
-            power.observe(&status(), true, secs(200)),
+            power.observe(status(), true, secs(200)),
             PowerTransition::Unchanged
         );
         assert!(power.is_asleep());
@@ -319,11 +325,11 @@ mod tests {
             step(None, false, PowerTransition::Unchanged)
         );
         assert_eq!(
-            power.observe(&status(), true, secs(89)),
+            power.observe(status(), true, secs(89)),
             PowerTransition::Unchanged
         );
         assert_eq!(
-            power.observe(&status(), true, secs(90)),
+            power.observe(status(), true, secs(90)),
             PowerTransition::Slept
         );
     }
@@ -358,16 +364,16 @@ mod tests {
         let mut power = asleep();
         let _ = power.touch_input(Some(FINGER), secs(70));
         assert_eq!(
-            power.observe(&status(), true, secs(500)),
+            power.observe(status(), true, secs(500)),
             PowerTransition::Unchanged
         );
         let _ = power.touch_input(None, secs(500));
         assert_eq!(
-            power.observe(&status(), true, secs(559)),
+            power.observe(status(), true, secs(559)),
             PowerTransition::Unchanged
         );
         assert_eq!(
-            power.observe(&status(), true, secs(560)),
+            power.observe(status(), true, secs(560)),
             PowerTransition::Slept
         );
     }
@@ -378,7 +384,7 @@ mod tests {
         for at in (0..600).map(secs) {
             let _ = power.touch_input(Some(FINGER), at);
             assert_eq!(
-                power.observe(&status(), true, at),
+                power.observe(status(), true, at),
                 PowerTransition::Unchanged
             );
         }
@@ -408,11 +414,11 @@ mod tests {
         assert_eq!(power.note_activity(secs(70)), PowerTransition::Woke);
         assert_eq!(power.note_activity(secs(80)), PowerTransition::Unchanged);
         assert_eq!(
-            power.observe(&status(), true, secs(139)),
+            power.observe(status(), true, secs(139)),
             PowerTransition::Unchanged
         );
         assert_eq!(
-            power.observe(&status(), true, secs(140)),
+            power.observe(status(), true, secs(140)),
             PowerTransition::Slept
         );
     }
@@ -421,20 +427,20 @@ mod tests {
     fn a_screen_that_cannot_sleep_wakes_and_stays_lit() {
         let mut power = asleep();
         assert_eq!(
-            power.observe(&status(), false, secs(70)),
+            power.observe(status(), false, secs(70)),
             PowerTransition::Woke
         );
         assert_eq!(
-            power.observe(&status(), false, secs(600)),
+            power.observe(status(), false, secs(600)),
             PowerTransition::Unchanged
         );
         assert!(!power.is_asleep());
         assert_eq!(
-            power.observe(&status(), true, secs(659)),
+            power.observe(status(), true, secs(659)),
             PowerTransition::Unchanged
         );
         assert_eq!(
-            power.observe(&status(), true, secs(660)),
+            power.observe(status(), true, secs(660)),
             PowerTransition::Slept
         );
     }
@@ -514,7 +520,7 @@ mod tests {
     #[test]
     fn states_without_a_sample_allow_sleep_once_nothing_is_waited_for() {
         let invoice = |invoicing| {
-            let mut model = status();
+            let mut model = status().clone();
             if let Phase::Running { screen, .. } = &mut model.phase {
                 *screen = Screen::Invoice {
                     invoicing,
@@ -626,7 +632,7 @@ mod tests {
         fn transitions_track_the_screen_and_sleep_only_after_the_timeout(
             events in prop::collection::vec((0..90_u64, event()), 1..60),
         ) {
-            let (idle, waiting) = (status(), named("invoice-jit"));
+            let (idle, waiting) = (status(), &*INVOICE_JIT);
             let mut power = ScreenPower::new(Duration::ZERO);
             let mut now = Duration::ZERO;
             let mut active = Duration::ZERO;
@@ -644,7 +650,7 @@ mod tests {
                         power.note_activity(now)
                     }
                     Event::Observe { can_sleep, waited_on } => {
-                        let model = if waited_on { &waiting } else { &idle };
+                        let model = if waited_on { waiting } else { idle };
                         if !can_sleep || waited_on {
                             active = now;
                             if !lit {
