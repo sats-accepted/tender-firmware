@@ -110,6 +110,8 @@
             cargo-deny
             # just sign-update: SLH-DSA from 3.5 on
             openssl
+            # llvm-symbolizer for just size; bintools-unwrapped would shadow GNU ld/ar/nm
+            llvmPackages.llvm
             # Nix tooling
             nixfmt
             shellcheck

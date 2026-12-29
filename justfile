@@ -118,31 +118,15 @@ size elf=(out + "/emlit-esp32p4") base="":
         riscv32-esp-elf-readelf -SW "$1" | sed -nE 's/^ *\[ *[0-9]+\] //p' \
             | awk '$2 != "NOBITS" && $7 ~ /A/ { print $3, $5, ($7 ~ /X/) }' > "$tmp/sections"
         riscv32-esp-elf-nm -SC --size-sort --defined-only "$1" | LC_ALL=C sort -k1,1 -k2,2r > "$tmp/symbols"
-        sed 's/ .*//; s/^/0x/' "$tmp/symbols" | riscv32-esp-elf-addr2line -e "$1" | sed "s/ .*//" \
-            | paste -d ' ' - "$tmp/symbols" | gawk '
+        : > "$tmp/addrs"
+        : > "$tmp/unknown"
+        : > "$tmp/known"
+        gawk -v tmp="$tmp" '
             function crate(n) {
                 sub(/^(<|&|mut |\*const |\*mut |dyn |\[|\()+/, "", n)
                 if (match(n, /^[A-Za-z_][A-Za-z0-9_]*::/)) return substr(n, 1, RLENGTH - 2)
                 if (match(n, / as [A-Za-z_][A-Za-z0-9_]*::/)) return substr(n, RSTART + 4, RLENGTH - 6)
                 return ""
-            }
-            function source(p,   m) {
-                if (match(p, /\/rust\/library\/[^/]+\//)) return substr(p, RSTART + 14, RLENGTH - 15)
-                if (match(p, /\/registry\/src\/[^/]+\/[^/]+-[0-9]+\.[0-9]+[^/]*\//)) {
-                    m = substr(p, RSTART, RLENGTH)
-                    sub(/^\/registry\/src\/[^/]+\//, "", m)
-                    sub(/-[0-9]+\.[0-9]+[^/]*\/$/, "", m)
-                    gsub(/-/, "_", m)
-                    return m
-                }
-                if (match(p, /\/managed_components\/[^/]+\//)) {
-                    m = substr(p, RSTART + 20, RLENGTH - 21)
-                    sub(/__/, "/", m)
-                    return m
-                }
-                if (match(p, /\/components\/[^/]+\//)) return "esp-idf/" substr(p, RSTART + 12, RLENGTH - 13)
-                if (p ~ /\/crosstool-NG\//) return "[toolchain]"
-                return "[no source]"
             }
             NR == FNR {
                 lo[++s] = strtonum("0x" $1); hi[s] = lo[s] + strtonum("0x" $2)
@@ -150,7 +134,7 @@ size elf=(out + "/emlit-esp32p4") base="":
                 next
             }
             {
-                a = strtonum("0x" $2); e = a + strtonum("0x" $3)
+                a = strtonum("0x" $1); e = a + strtonum("0x" $2)
                 for (i = 1; i <= s && !(a >= lo[i] && a < hi[i]); i++) ;
                 # Symbols are sorted by address: an alias or overlap counts once
                 if (i > s || e <= end) next
@@ -158,17 +142,58 @@ size elf=(out + "/emlit-esp32p4") base="":
                 if (e > hi[i]) e = hi[i]
                 end = e
                 n = $0
-                sub(/^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /, "", n)
+                sub(/^[^ ]+ [^ ]+ [^ ]+ /, "", n)
                 c = crate(n)
-                if (c == "") c = source($1)
-                bytes[c, code[i]] += e - a; seen[c]; left[i] -= e - a
+                if (c == "") {
+                    print (code[i] ? "CODE 0x" : "DATA 0x") $1 > (tmp "/addrs")
+                    print (e - a) "\t" code[i] > (tmp "/unknown")
+                } else {
+                    bytes[c, code[i]] += e - a; seen[c]
+                }
+                left[i] -= e - a
             }
             END {
-                for (c in seen) print c "\t" bytes[c, 1] + 0 "\t" bytes[c, 0] + 0
+                for (c in seen) print c "\t" bytes[c, 1] + 0 "\t" bytes[c, 0] + 0 > (tmp "/known")
                 for (i = 1; i <= s; i++) unsymbolled[code[i]] += left[i]
-                print "[no symbol]\t" unsymbolled[1] + 0 "\t" unsymbolled[0] + 0
+                print "[no symbol]\t" unsymbolled[1] + 0 "\t" unsymbolled[0] + 0 > (tmp "/known")
             }
-        ' "$tmp/sections" -
+        ' "$tmp/sections" "$tmp/symbols"
+        : > "$tmp/from_sym"
+        if [ -s "$tmp/addrs" ]; then
+            if ! llvm-symbolizer --no-inlines --functions=none --output-style=LLVM -e "$1" \
+                < "$tmp/addrs" > "$tmp/sym.out" 2> "$tmp/sym.err"; then
+                cat "$tmp/sym.err" >&2
+                return 1
+            fi
+            # LLVM 21 llvm-symbolizer (DIPrinter.cpp): blank-line records, 1 line for CODE, 3 for DATA.
+            gawk 'BEGIN { RS=""; FS="\n" } { print (NF == 1 ? $1 : (NF >= 3 ? $3 : "??:0")) }' "$tmp/sym.out" \
+                | sed "s/ .*//" | paste -d "$(printf '\t')" - "$tmp/unknown" | gawk -F '\t' '
+                function source(p,   m) {
+                    if (match(p, /\/rust\/library\/[^/]+\//)) return substr(p, RSTART + 14, RLENGTH - 15)
+                    if (match(p, /\/registry\/src\/[^/]+\/[^/]+-[0-9]+\.[0-9]+[^/]*\//)) {
+                        m = substr(p, RSTART, RLENGTH)
+                        sub(/^\/registry\/src\/[^/]+\//, "", m)
+                        sub(/-[0-9]+\.[0-9]+[^/]*\/$/, "", m)
+                        gsub(/-/, "_", m)
+                        return m
+                    }
+                    if (match(p, /\/managed_components\/[^/]+\//)) {
+                        m = substr(p, RSTART + 20, RLENGTH - 21)
+                        sub(/__/, "/", m)
+                        return m
+                    }
+                    if (match(p, /\/components\/[^/]+\//)) return "esp-idf/" substr(p, RSTART + 12, RLENGTH - 13)
+                    if (p ~ /\/crosstool-NG\//) return "[toolchain]"
+                    return "[no source]"
+                }
+                { c = source($1); bytes[c, $3] += $2; seen[c] }
+                END { for (c in seen) print c "\t" bytes[c, 1] + 0 "\t" bytes[c, 0] + 0 }
+            ' > "$tmp/from_sym"
+        fi
+        gawk -F '\t' '
+            { code[$1] += $2; data[$1] += $3; seen[$1] }
+            END { for (c in seen) print c "\t" code[c] + 0 "\t" data[c] + 0 }
+        ' "$tmp/known" "$tmp/from_sym"
     }
     by_crate {{quote(elf)}} > "$tmp/elf"
     if [ -n {{quote(base)}} ]; then by_crate {{quote(base)}}; fi > "$tmp/base"
