@@ -6,7 +6,7 @@ use crate::image::HEAD;
 pub const PREFIX: usize = 16;
 pub const SIGNATURE: usize = 7_856;
 pub const HEADER: usize = PREFIX + SIGNATURE;
-const MAGIC: [u8; 8] = *b"EMLITUPD";
+const MAGIC: [u8; 8] = *b"TENDERUP";
 const FORMAT: u8 = 1;
 
 /// Why a file is not an update that fits the node's slot.
@@ -63,15 +63,15 @@ mod tests {
 
     #[test]
     fn an_update_s_prefix_passes() {
-        assert_eq!(check_prefix(*b"EMLITUPD\x01\0\0\0\0\0\0\0"), Ok(()));
+        assert_eq!(check_prefix(*b"TENDERUP\x01\0\0\0\0\0\0\0"), Ok(()));
     }
 
     #[test]
     fn another_magic_is_refused() {
         assert_eq!(
-            check_prefix(*b"EMLITUPE\x01\0\0\0\0\0\0\0"),
+            check_prefix(*b"TENDERUQ\x01\0\0\0\0\0\0\0"),
             Err(FileError::Magic {
-                found: *b"EMLITUPE"
+                found: *b"TENDERUQ"
             })
         );
     }
@@ -79,7 +79,7 @@ mod tests {
     #[test]
     fn another_format_is_refused() {
         assert_eq!(
-            check_prefix(*b"EMLITUPD\x02\0\0\0\0\0\0\0"),
+            check_prefix(*b"TENDERUP\x02\0\0\0\0\0\0\0"),
             Err(FileError::Format { found: 2 })
         );
     }
@@ -87,7 +87,7 @@ mod tests {
     #[test]
     fn reserved_bytes_that_are_not_zero_are_refused() {
         assert_eq!(
-            check_prefix(*b"EMLITUPD\x01\0\0\0\0\0\0\x09"),
+            check_prefix(*b"TENDERUP\x01\0\0\0\0\0\0\x09"),
             Err(FileError::Reserved {
                 found: [0, 0, 0, 0, 0, 0, 9]
             })

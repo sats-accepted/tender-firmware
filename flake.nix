@@ -1,5 +1,5 @@
 {
-  description = "Emlit: a Lightning node on an ESP32-P4";
+  description = "Tender firmware: a Lightning node on an ESP32-P4";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -128,24 +128,16 @@
 
           shellHook = ''
             echo "================================================================================"
-            echo "Emlit Development Environment"
+            echo "Tender Firmware Development Environment"
 
             echo "Configuring Project..."
             git config core.hooksPath .githooks
 
-            if [ -z "''${CMAKE_C_COMPILER_LAUNCHER:-}" ]; then
-              if command -v kache >/dev/null 2>&1; then
-                export CMAKE_C_COMPILER_LAUNCHER=kache
-              elif command -v ccache >/dev/null 2>&1; then
-                export CMAKE_C_COMPILER_LAUNCHER=ccache
-              fi
+            if [ -z "''${CMAKE_C_COMPILER_LAUNCHER:-}" ] && command -v ccache >/dev/null 2>&1; then
+              export CMAKE_C_COMPILER_LAUNCHER=ccache
             fi
-            if [ -z "''${CMAKE_CXX_COMPILER_LAUNCHER:-}" ]; then
-              if command -v kache >/dev/null 2>&1; then
-                export CMAKE_CXX_COMPILER_LAUNCHER=kache
-              elif command -v ccache >/dev/null 2>&1; then
-                export CMAKE_CXX_COMPILER_LAUNCHER=ccache
-              fi
+            if [ -z "''${CMAKE_CXX_COMPILER_LAUNCHER:-}" ] && command -v ccache >/dev/null 2>&1; then
+              export CMAKE_CXX_COMPILER_LAUNCHER=ccache
             fi
 
             echo "Development Environment Ready."

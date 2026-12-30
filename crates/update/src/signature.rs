@@ -11,7 +11,7 @@ const DER: [u8; 18] = [
     0x30, 0x30, 0x30, 0x0B, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x14, 0x03,
     0x21, 0x00,
 ];
-const CONTEXT: &[u8] = b"emlit update v1";
+const CONTEXT: &[u8] = b"tender update v1";
 
 /// An SLH-DSA-SHA2-128s public key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +84,7 @@ pub(crate) mod tests {
         Signed(sha256)
     }
 
-    /// A throwaway key's, and its signature over "emlit update v1" and the digest below, both by
+    /// A throwaway key's, and its signature over "tender update v1" and the digest below, both by
     /// OpenSSL 3.6.5.
     const KEY: &[u8] = include_bytes!("../tests/openssl/key.der");
     const SIGNED: &[u8; SIGNATURE] = include_bytes!("../tests/openssl/signature.bin");

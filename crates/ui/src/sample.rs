@@ -729,7 +729,7 @@ pub fn samples() -> Vec<Sample> {
     push(
         "seed-halted",
         model(Phase::Halted {
-            error: "reading the seed: the seed in NVS key \"emlit\"/\"seed0\" does not \
+            error: "reading the seed: the seed in NVS key \"tender\"/\"seed0\" does not \
                     parse: the stored seed is format version 2, 18 bytes, not version 1"
                 .to_owned(),
             restart: Restart::Idle(Wifi::Withheld),

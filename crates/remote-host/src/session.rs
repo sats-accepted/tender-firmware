@@ -1015,7 +1015,7 @@ mod tests {
         assert_eq!(
             read(
                 &mut session,
-                "W (1) emlit: skipping console reads that fail, the first: eof\r\n"
+                "W (1) tender-fw: skipping console reads that fail, the first: eof\r\n"
             ),
             Vec::<String>::new()
         );
@@ -1295,7 +1295,7 @@ mod tests {
         let mut session = answered_session();
         let (frame, lines) = shot();
         let mut log = Vec::new();
-        let noise = b"I (100) emlit::node: periodic status tick spendable=50000 sat\r\n";
+        let noise = b"I (100) tender_fw::node: periodic status tick spendable=50000 sat\r\n";
         for _ in 0..20_000 {
             log.extend_from_slice(noise);
         }
@@ -1306,7 +1306,7 @@ mod tests {
         let mut stream = Vec::new();
         for (i, line) in lines.iter().enumerate() {
             if i % 10 == 0 {
-                stream.extend_from_slice(b"I (101) emlit: mid-dump ");
+                stream.extend_from_slice(b"I (101) tender-fw: mid-dump ");
             }
             stream.extend_from_slice(line.as_bytes());
             if i % 10 == 0 {

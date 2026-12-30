@@ -14,7 +14,7 @@ node's image does not fit twice. In 16 MiB of flash each slot is about 8.32 MB,
 which is roughly 0.8 MB smaller than the node's 9.1 MB image even when built
 for size without panic messages and with secp256k1's small tables.
 
-Emlit instead has a small updater app in the `factory` slot and the node in one
+Tender firmware instead has a small updater app in the `factory` slot and the node in one
 large `ota_0` slot. The node hands over by erasing the bootloader's selection
 and restarting. The updater checks a signed image on the microSD card. It
 rewrites the node's slot only after the image has passed every check. It
@@ -83,7 +83,7 @@ secure boot can be added beneath it later without changing it.
 **Rejected: the anti-rollback eFuse for versions.** ESP-IDF's anti-rollback
 burns `secure_version` into eFuses as it rises, at most 16 times by default.
 It also expects `ota_0` and `ota_1` without a factory slot (External evidence).
-Emlit keeps the version floor in NVS instead (Behaviour, Versions).
+Tender firmware keeps the version floor in NVS instead (Behaviour, Versions).
 
 **Rejected: the updater updating itself.** The updater is the recovery for
 every failed write of the node's slot. A failed write of its own slot would
@@ -133,16 +133,16 @@ leave only USB. The updater changes only by `just flash-updater`.
   the first segment (External evidence).
 - Every image names itself in its description, each with the workspace's
   version:
-  - the node is `emlit-node`,
-  - the UI-only image is `emlit-ui`,
-  - the updater is `emlit-updater`,
-  - the mutinynet image built for remote control is `emlit-remote`,
-  - the regtest image built for remote control is `emlit-regtest-remote`
+  - the node is `tender-fw-node`,
+  - the UI-only image is `tender-fw-ui`,
+  - the updater is `tender-fw-updater`,
+  - the mutinynet image built for remote control is `tender-fw-remote`,
+  - the regtest image built for remote control is `tender-fw-regtest-remote`
     (spec 05).
 - An update file is a 7,872-byte header followed by the image. The header is
-  the ASCII magic `EMLITUPD`, a format byte of 1, seven zero bytes, and a
+  the ASCII magic `TENDERUP`, a format byte of 1, seven zero bytes, and a
   7,856-byte SLH-DSA-SHA2-128s signature (FIPS 205, the pure variant with an
-  empty context). The signed message is the 15 ASCII bytes `emlit update v1`
+  empty context). The signed message is the 16 ASCII bytes `tender update v1`
   followed by the SHA-256 of the whole image, its appended digest included.
   The image is the rest of the file. The signature's security rests on SHA-256
   alone, and the image's integrity already rests on it.
@@ -153,13 +153,13 @@ leave only USB. The updater changes only by `just flash-updater`.
   app image file or by building the node with cargo, and refuses any image
   built for remote control (spec 05). Cargo-built images are for tests,
   samples, and board checks, signed with a test key and installed by an updater
-  built with that key's `EMLIT_UPDATE_KEY`.
+  built with that key's `TENDER_FW_UPDATE_KEY`.
 - The release key signs only images that the project's Nix build makes with
   crane, and only those images are published as updates. The goal is that
   anyone can rebuild the commit that the release is tagged at, with the build
   inputs that the release publishes, and compare the image's SHA-256 with the
   one on the confirm screen (Open questions, Reproducible builds).
-- An updater built with `EMLIT_UPDATE_KEY` naming another public key's file
+- An updater built with `TENDER_FW_UPDATE_KEY` naming another public key's file
   takes that key instead, so someone building their own images signs them with
   their own key after one `just flash-updater`. The build fails on any file
   that is not an SLH-DSA-SHA2-128s public key.
@@ -171,7 +171,7 @@ leave only USB. The updater changes only by `just flash-updater`.
   3. the image's header: magic `0xE9`, chip id `0x0012` (ESP32-P4), a
      revision range that includes the board's v1.3, at most 16 segments, and
      an appended digest, without which the bootloader checks no SHA-256;
-  4. the description: magic `0xABCD5432`, project `emlit-node`, and a version
+  4. the description: magic `0xABCD5432`, project `tender-fw-node`, and a version
      that parses;
   5. the version (Versions);
   6. the signature, over the SHA-256 of the image as read from the card.
@@ -183,7 +183,7 @@ leave only USB. The updater changes only by `just flash-updater`.
 
 ### Where an image comes from
 
-- An update is the file `EMLIT/UPDATE.BIN` on the card's FAT16 or FAT32
+- An update is the file `TENDER/UPDATE.BIN` on the card's FAT16 or FAT32
   volume. File names are 8.3 (External evidence). The updater reads the file
   and writes nothing to the card.
 - Once the node can download images, it writes a download to that file.
@@ -194,7 +194,7 @@ leave only USB. The updater changes only by `just flash-updater`.
   digits each. Versions are ordered by the first number that differs. Each
   image distributed as an update has a version above every earlier one. Images
   built between releases share the last release's version.
-- NVS namespace `emlit` holds `ver_floor`, the highest version that has run
+- NVS namespace `tender` holds `ver_floor`, the highest version that has run
   on this board.
   - The node raises it to its own version, on main, as soon as NVS is
     initialised and before it reads the seed, so the floor rises before seed
@@ -214,7 +214,7 @@ leave only USB. The updater changes only by `just flash-updater`.
   wrote.
 - The updater reads the floor and writes no NVS value. If it cannot read the
   floor, it installs nothing and says why. It installs an image at or above
-  the floor when the node's slot holds no `emlit-node` image that verifies, or
+  the floor when the node's slot holds no `tender-fw-node` image that verifies, or
   holds one of a lower version. An image with the same version as the
   installed node is not installed again. Anything else that verifies in the
   slot counts as no node, such as the UI-only image or an image flashed over
@@ -268,7 +268,7 @@ leave only USB. The updater changes only by `just flash-updater`.
   4. otherwise shows the installed node's version, the file's version, and
      the SHA-256 of the file's image, and waits for a tap. Install continues
      the update. Cancel goes back to the node, as step 3 does after its 30 s.
-     - When the node's slot holds an `emlit-node` image that verifies and was
+     - When the node's slot holds a `tender-fw-node` image that verifies and was
        not given up on, no tap within 300 s of the screen coming up counts as
        Cancel. The screen shows the time left.
      - With no such node, it waits with no time limit.
@@ -687,7 +687,7 @@ Constraints:
   starting screen, or counting panics as boot restarts, would settle this.
 - **Reproducible builds:** published images come from the project's Nix build,
   and whether it produces identical bytes across machines is open. The Nix
-  build must take the five `EMLIT_*` endpoint/LSP inputs (published with the
+  build must take the five `TENDER_FW_*` endpoint/LSP inputs (published with the
   release), fetch the ESP-IDF components from `components_esp32p4.lock` (whose
   `manifest_hash` must match the generated manifest so the component manager
   does not re-solve ranges, inferred) and `-Zbuild-std`'s dependencies, and

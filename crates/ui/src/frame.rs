@@ -928,7 +928,7 @@ mod tests {
         let fonts = CACHED_FONTS.into_iter().chain([&FONT_6X9]);
         let texts = [
             "",
-            "emlit 1,234 sat ?%",
+            "tender 1,234 sat ?%",
             "\u{7f}",
             "a\u{a0}b",
             "\u{2603}",

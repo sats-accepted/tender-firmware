@@ -50,14 +50,14 @@ node, and `espflash` locks that node already (External evidence).
   - `<id> scan+ <chunk> <crc>` appends 1 to 24 printable non-whitespace ASCII
     bytes (`0x21..=0x7E`, covering BOLT 11, BIP 321 percent-encoded URIs,
     BOLT 12, and LNURL) to the board's staging buffer (`SCAN_TEXT_MAX =
-    2048` B; worst-case wire line 61 B) and replies `EMLIT-REMOTE <id> ok`.
+    2048` B; worst-case wire line 61 B) and replies `TENDER-FW-REMOTE <id> ok`.
     On overflow, the board clears the buffer and replies
-    `EMLIT-REMOTE - error length <length>`, where `<length>` is the line's
+    `TENDER-FW-REMOTE - error length <length>`, where `<length>` is the line's
     bytes without its line feed.
   - `<id> scan <crc>` finalises a non-empty staging buffer, clears it, and
     sends the assembled text to the UI as a scanned QR. It replies
-    `EMLIT-REMOTE <id> ok` (or `withheld`, `no-frame`, or `stopped`). An empty
-    staging buffer replies `EMLIT-REMOTE - error syntax <length>`.
+    `TENDER-FW-REMOTE <id> ok` (or `withheld`, `no-frame`, or `stopped`). An empty
+    staging buffer replies `TENDER-FW-REMOTE - error syntax <length>`.
   - Any command other than `scan+` or `scan`, any bad line (`error`), or any
     resync (`?`) clears the staging buffer.
   - The UI accepts `scan` only on the camera scan screen on mutinynet or
@@ -67,7 +67,7 @@ node, and `espflash` locks that node already (External evidence).
     answers `ok`.
   - Scan chunks and assembled text are wrapped in redacting types, so `Debug`
     output never prints raw QR contents.
-- The board answers each command with one line, `EMLIT-REMOTE <id>` and one of:
+- The board answers each command with one line, `TENDER-FW-REMOTE <id>` and one of:
   - `ok`: the press and release were taken as a finger's would be (and any
     redraw shown), the whole shot was sent, a `scan+` chunk was appended, or a
     finalised `scan` was accepted on the camera screen. A press landing on
@@ -77,7 +77,7 @@ node, and `espflash` locks that node already (External evidence).
   - `no-frame`: nothing has been shown yet, so there is no screen to tap
     either.
   - `stopped`: the UI is not running, or stopped before it answered.
-- A line that is not a command is answered `EMLIT-REMOTE - error <cause>
+- A line that is not a command is answered `TENDER-FW-REMOTE - error <cause>
   <length>`, where `<cause>` is `checksum`, `length`, `point`, or `syntax`, and
   `<length>` is the line's bytes without its line feed. The answer never
   repeats the line.
@@ -99,7 +99,7 @@ node, and `espflash` locks that node already (External evidence).
 - One command is in flight at a time. The host sends the next command only
   after the last one is answered or its deadline has passed.
 - Every board reply is one write, so it is never cut, though it can land inside
-  a log line. The host finds `EMLIT-REMOTE` and `EMLIT-FRAME` at any column,
+  a log line. The host finds `TENDER-FW-REMOTE` and `TENDER-FW-FRAME` at any column,
   extracts that line, and joins the log line around it.
 
 ### Permissions
@@ -254,26 +254,26 @@ node, and `espflash` locks that node already (External evidence).
   not silently dropped (spec 04, External evidence). `just lint` and `just fix`
   run `cargo clippy` for `remote` and `regtest` in `target/` because clippy
   links no firmware image, so `target/` gets no `remote` or `regtest`
-  `emlit-esp32p4` binary. Each remote and regtest build verifies that its
+  `tender-fw-esp32p4` binary. Each remote and regtest build verifies that its
   generated sdkconfig retains all defaults (chip revision, PSRAM, rollback);
   fat-LTO `build-remote` and `build-regtest` also pass `just frames`, while
   opt-in `build-regtest-fast` skips `just frames` (spec 00, Boundaries &
   constraints).
-- `build-regtest` and `build-regtest-fast` clear the five `EMLIT_*` variables
+- `build-regtest` and `build-regtest-fast` clear the five `TENDER_FW_*` variables
   from `.env.local`, validate `.env.regtest` (all five non-empty, no trailing
   `/` on Esplora or RGS URLs), and fail closed if any endpoint authority or LSP
   node id overlaps with `.env.local` (when present) after normalising IP
   literals, case, trailing dots, and default ports (DNS aliases are not
   detected).
-- The image's description names it `emlit-remote` (mutinynet) or
-  `emlit-regtest-remote` (regtest). The updater accepts only `emlit-node`
+- The image's description names it `tender-fw-remote` (mutinynet) or
+  `tender-fw-regtest-remote` (regtest). The updater accepts only `tender-fw-node`
   (spec 04, Behaviour), refusing both even if signed.
 - `just guard` fails if the default device build enables `remote` or `regtest`
   or links the remote crate, if `--features remote` omits that crate, or if
   `--features regtest` omits `regtest`, `remote`, or that crate.
-- The byte string `EMLIT-REMOTE` marks every remote and regtest image.
+- The byte string `TENDER-FW-REMOTE` marks every remote and regtest image.
   `just flash`, `just flash-fast`, and `just sign-update` fail if the file they
-  are about to use contains `EMLIT-REMOTE` (or cannot be read); remote and
+  are about to use contains `TENDER-FW-REMOTE` (or cannot be read); remote and
   regtest builds fail if their image lacks it.
 
 ### Console observability and faucet safety
@@ -350,8 +350,8 @@ holder may inspect and drive everything the two permissions allow (balances,
 invoices, activity history, network names, Wi-Fi scans, and sends and PIN
 changes on mutinynet or regtest); permissions keep seed words, Wi-Fi passwords, setup/seed flows,
 update actions, and capture of the live camera viewfinder withheld, while
-release-image isolation (`just guard`, `EMLIT-REMOTE` mark, updater
-`emlit-node` check, and compile-time network check) ensures remote control
+release-image isolation (`just guard`, `TENDER-FW-REMOTE` mark, updater
+`tender-fw-node` check, and compile-time network check) ensures remote control
 never ships in a release or mainnet image. Remote control does not test the
 touch controller, the physical panel, phone QR readability, or the normal
 image's exact thread/memory layout.

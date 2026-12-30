@@ -23,7 +23,7 @@ at 50 fps (External evidence).
 
 **Rejected: keeping legacy `driver/i2c.h` beside `esp_sccb_intf`.** ESP-IDF
 v5.5.6 refuses to run both legacy `driver/i2c.h` and `driver/i2c_master.h` in
-the same image and aborts on startup (External evidence). `emlit-board` drives
+the same image and aborts on startup (External evidence). `tender-fw-board` drives
 touch through `driver/i2c_master.h`, so both devices share one `I2C0` bus
 handle.
 
@@ -137,13 +137,13 @@ evidence).
 Owns: the transient camera session; MIPI-CSI, ISP, LDO, OV5647, and `quirc`
 integration; preview frame generation; and camera thread lifecycle.
 
-Does not own: `I2C0` master bus creation and teardown (`emlit-board`), the
+Does not own: `I2C0` master bus creation and teardown (`tender-fw-board`), the
 FT6336 touch controller, panel ownership, UI state transitions (spec 01), or
 BOLT 11 and BIP 321 parsing (Tender).
 
 Shares: `I2C0` on GPIO 7 (SDA) and GPIO 8 (SCL) with the FT6336 touch
 controller (`0x38`) through `driver/i2c_master.h` with a 100 ms transaction
-timeout. `emlit_board::i2c::BusInner::io_lock` serialises `sccb_new_i2c_io` and
+timeout. `tender_fw_board::i2c::BusInner::io_lock` serialises `sccb_new_i2c_io` and
 `esp_sccb_del_i2c_io` (via `Bus::with_bus_idle`) against FT6336 touch
 transfers, because `i2c_master_bus_rm_device` checks bus status before taking
 `bus_lock_mux` (External evidence). SCCB register transfers rely on ESP-IDF's
@@ -151,7 +151,7 @@ internal `bus_lock_mux` with `CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT=100`.
 
 Assumes: an OV5647 MIPI-CSI camera module, internal LDO channel 3 at 2,500 mV
 supplying `VDD_MIPI_DPHY`, and no concurrent SPI-flash call from the camera
-thread. The UI-only binary passes no bus (`bus: None`). `emlit-updater` is a
+thread. The UI-only binary passes no bus (`bus: None`). `tender-fw-updater` is a
 separate crate and links no camera components.
 
 Constraints:

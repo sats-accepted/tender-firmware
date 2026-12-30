@@ -30,7 +30,7 @@ use tender_fw_update::{Version, may_install};
 use install::Install;
 use slot::Slot;
 
-tender_fw_board::describe!("emlit-updater");
+tender_fw_board::describe!("tender-fw-updater");
 
 /// How long a person has to read why nothing is installed (spec 04, The update).
 const SHOWN: Duration = Duration::from_secs(30);
@@ -83,7 +83,7 @@ fn main() -> Result<Infallible, Error> {
     // `src/lib.rs:63`).
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    log::info!("emlit updater {}", env!("CARGO_PKG_VERSION"));
+    log::info!("tender-fw updater {}", env!("CARGO_PKG_VERSION"));
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let pins = tender_fw_board::Pins::from(peripherals.pins);
     let mut screen = Screen::new(tender_fw_board::devices(

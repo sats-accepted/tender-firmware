@@ -1,4 +1,4 @@
-//! Spec 00, Boundaries & constraints: fails a firmware image with a stack frame of emlit's past its
+//! Spec 00, Boundaries & constraints: fails a firmware image with a stack frame of ours past its
 //! limit, from its dumped `.stack_sizes` section, named by the argument, and `nm`'s symbols on
 //! stdin.
 
@@ -6,7 +6,7 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tender_fw_frames::{Allowed, Malformed, NoneOfEmlits, Report, Rules, Sizes, Unreadable, check};
+use tender_fw_frames::{Allowed, Malformed, NoneOfOurs, Report, Rules, Sizes, Unreadable, check};
 
 const RULES: Rules = Rules {
     // An eighth of the main task's stack and of the UI thread's.
@@ -45,7 +45,7 @@ enum Error {
     #[error("reading the symbols")]
     Symbols(#[source] std::io::Error),
     #[error(transparent)]
-    NoneOfEmlits(#[from] NoneOfEmlits),
+    NoneOfOurs(#[from] NoneOfOurs),
     #[error(transparent)]
     Unreadable(#[from] Unreadable),
 }

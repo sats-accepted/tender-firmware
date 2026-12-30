@@ -6,8 +6,8 @@ use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::{EspError, esp, nvs_commit, nvs_set_blob};
 
-/// Where every value emlit keeps in NVS is.
-pub const NAMESPACE: &str = "emlit";
+/// Where every value the firmware keeps in NVS is.
+pub const NAMESPACE: &str = "tender";
 
 /// The value NVS holds under `key`, or its length if `buffer` is too short for it.
 pub fn blob<'b>(

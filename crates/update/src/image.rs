@@ -15,7 +15,7 @@ const ESP32_P4: u16 = 0x0012;
 const REVISION: u16 = 103;
 const SEGMENTS_MAX: u8 = 16;
 const DESCRIPTION_MAGIC: u32 = 0xABCD_5432;
-const NODE: &str = "emlit-node";
+const NODE: &str = "tender-fw-node";
 
 /// Why an image is not a node this board runs.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -105,7 +105,7 @@ pub(crate) mod tests {
         head[29] = 1;
         head[32..36].copy_from_slice(&[0x32, 0x54, 0xCD, 0xAB]);
         head[48..53].copy_from_slice(b"1.2.3");
-        head[80..90].copy_from_slice(b"emlit-node");
+        head[80..94].copy_from_slice(b"tender-fw-node");
         head
     }
 
@@ -174,7 +174,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_image_of_another_project_is_refused() {
-        for project in ["emlit-ui\0\0", "libespidf\0", "emlit-nodf"] {
+        for project in ["tender-fw-ui\0\0", "libespidf\0\0\0\0\0", "tender-fw-nodf"] {
             let found = project.trim_end_matches('\0').to_owned();
             assert_eq!(
                 altered(80, project.as_bytes()),

@@ -59,7 +59,7 @@ pub enum Backup {
     Shown,
 }
 
-/// The value NVS keeps under `emlit`/`seed0`.
+/// The value NVS keeps under `tender`/`seed0`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Stored {
     pub backup: Backup,

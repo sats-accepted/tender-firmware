@@ -60,7 +60,7 @@ cannot enter any of these well.
   digits (External evidence). Anything else is refused where it is entered or
   read, never truncated.
 - Credentials are either proven (they have joined at least once) or unproven.
-- The board stores at most one set, in NVS namespace `emlit` under key
+- The board stores at most one set, in NVS namespace `tender` under key
   `wifi`, as one value: a format version, whether it is proven, whether a
   person asked for setup, the SSID and the password. A change to any of them
   writes the whole value again in one write and commit, so a reset during the

@@ -13,7 +13,7 @@ use tender_fw_update::{
 
 use crate::sha256::{self, Sha256};
 
-const NAME: &str = "EMLIT/UPDATE.BIN";
+const NAME: &str = "TENDER/UPDATE.BIN";
 /// Read from the card at a time.
 pub const CHUNK: usize = 64 * 1024;
 /// The card's sector, which FAT reads fast only from the start of.

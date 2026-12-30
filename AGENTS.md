@@ -1,9 +1,9 @@
 ## Project
-Emlit: a Lightning node on an ESP32-P4, in Rust. std on ESP-IDF through
+Tender firmware: a Lightning node on an ESP32-P4, in Rust. std on ESP-IDF through
 esp-idf-svc, Wi-Fi through the board's ESP32-C6 over ESP-Hosted, Lightning
 from LDK. NixOS-native.
 
-**Emlit is open source, under MIT OR Apache-2.0.** Everything committed is
+**Tender firmware is open source, under MIT OR Apache-2.0.** Everything committed is
 public and permanent: code, specs, commit messages and their history.
 - Nothing that identifies a person or a machine goes in: no secrets or Wi-Fi
   credentials, home paths, MAC addresses or serial numbers, and no names of
@@ -111,7 +111,11 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
     move genuine untested gaps to `Open questions` or `Failure modes`.
 - **Verify protocol facts with the `bkb` MCP tool.** BIPs, BOLTs and bLIPs in
   full text. Look up any Lightning or Bitcoin claim there before relying on it,
-  and quote the spec text with its section in `External evidence`.
+  and quote the spec text with its section in `External evidence`. `bkb` is an
+  optional local index of those public documents: readers can verify a quote
+  directly against the public BIPs (https://github.com/bitcoin/bips), BOLTs
+  (https://github.com/lightning/bolts) and bLIPs
+  (https://github.com/lightning/blips) repositories.
 - **Money is integers.** Millisatoshis or satoshis, the unit in the type. No
   floats anywhere in the money path.
 - **Rust error conventions.** Keep rich causes as `#[source]`, use

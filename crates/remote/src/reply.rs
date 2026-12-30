@@ -159,14 +159,14 @@ mod tests {
     fn other_lines_are_no_answer() {
         let lines = [
             "",
-            "I (12) emlit: a log line",
+            "I (12) tender-fw: a log line",
             "TENDER-FW-FRAME END",
             "TENDER-FW-REMOTE",
             "TENDER-FW-REMOTE 5",
             "TENDER-FW-REMOTE 5 okay",
             "TENDER-FW-REMOTE +5 ok",
             "TENDER-FW-REMOTE - ok",
-            "TENDER-FW-REMOTE 5 ok I (12) emlit: a log line",
+            "TENDER-FW-REMOTE 5 ok I (12) tender-fw: a log line",
             "TENDER-FW-REMOTE - error cut 12",
             "TENDER-FW-REMOTE - error syntax",
         ];

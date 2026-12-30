@@ -228,7 +228,7 @@ pub enum Setup {
     Unasked,
 }
 
-/// The value NVS keeps under `emlit`/`wifi`.
+/// The value NVS keeps under `tender`/`wifi`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Stored {
     pub credentials: Credentials,

@@ -1,4 +1,4 @@
-//! Spec 00, Boundaries & constraints: whose a demangled function is, emlit's or a library's.
+//! Spec 00, Boundaries & constraints: whose a demangled function is, ours or a library's.
 
 /// Library functions that run a closure or future they are given, which is inlined into them.
 const RUNNERS: [&str; 4] = [
@@ -10,42 +10,42 @@ const RUNNERS: [&str; 4] = [
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Owner {
-    /// The path, without generics, of emlit's function, closure or future that the frame is; for a
-    /// method of an impl on a type that is not emlit's, the whole demangled name.
-    Emlit(String),
+    /// The path, without generics, of our function, closure or future that the frame is; for a
+    /// method of an impl on a type that is not ours, the whole demangled name.
+    Firmware(String),
     Library {
         /// Without generics.
         path: String,
-        /// Whether its generics name anything of emlit's.
-        over_emlits: bool,
+        /// Whether its generics name anything of ours.
+        over_ours: bool,
     },
 }
 
 #[must_use]
 pub fn owner(name: &str) -> Owner {
     let path = path(name);
-    if is_emlits(&path) {
-        return Owner::Emlit(path);
+    if is_ours(&path) {
+        return Owner::Firmware(path);
     }
     let ran = RUNNERS
         .iter()
         .any(|runner| path.starts_with(runner))
         .then(|| first_argument(name).map(self::path))
         .flatten()
-        .filter(|ran| is_emlits(ran));
+        .filter(|ran| is_ours(ran));
     match ran {
-        Some(ran) => Owner::Emlit(ran),
-        None if impl_names_emlit(name) => Owner::Emlit(name.to_owned()),
+        Some(ran) => Owner::Firmware(ran),
+        None if impl_names_ours(name) => Owner::Firmware(name.to_owned()),
         None => Owner::Library {
-            over_emlits: name.contains("tender_fw_"),
+            over_ours: name.contains("tender_fw_"),
             path,
         },
     }
 }
 
-/// Whether `name` is a method of `<Type as Trait>` naming anything of emlit's: emlit may have
-/// written that impl, and one in doubt counts as emlit's.
-fn impl_names_emlit(name: &str) -> bool {
+/// Whether `name` is a method of `<Type as Trait>` naming anything of ours: we may have
+/// written that impl, and one in doubt counts as ours.
+fn impl_names_ours(name: &str) -> bool {
     qualified(name)
         .is_some_and(|(inside, _)| self_type(inside) != inside && inside.contains("tender_fw_"))
 }
@@ -57,7 +57,7 @@ fn qualified(name: &str) -> Option<(&str, &str)> {
     Some((inner.get(..at)?, inner.get(at.saturating_add(1)..)?))
 }
 
-fn is_emlits(path: &str) -> bool {
+fn is_ours(path: &str) -> bool {
     path.starts_with("tender_fw_")
 }
 
@@ -139,65 +139,65 @@ fn first_argument(name: &str) -> Option<&str> {
 mod tests {
     use super::*;
 
-    fn emlits(path: &str) -> Owner {
-        Owner::Emlit(path.to_owned())
+    fn ours(path: &str) -> Owner {
+        Owner::Firmware(path.to_owned())
     }
 
-    fn library(path: &str, over_emlits: bool) -> Owner {
+    fn library(path: &str, over_ours: bool) -> Owner {
         Owner::Library {
             path: path.to_owned(),
-            over_emlits,
+            over_ours,
         }
     }
 
     #[test]
-    fn emlits_functions_and_methods_are_named_without_generics() {
+    fn our_functions_and_methods_are_named_without_generics() {
         assert_eq!(
             owner("tender_fw_esp32p4::bring_up"),
-            emlits("tender_fw_esp32p4::bring_up")
+            ours("tender_fw_esp32p4::bring_up")
         );
         assert_eq!(
             owner("tender_fw_esp32p4::node::run::<tender_fw_esp32p4::run::{closure#0}>"),
-            emlits("tender_fw_esp32p4::node::run")
+            ours("tender_fw_esp32p4::node::run")
         );
         assert_eq!(
             owner(
                 "<tender_fw_ui::setup::Networks as core::convert::From<tender_fw_wifi::Scan>>::from"
             ),
-            emlits("tender_fw_ui::setup::Networks::from")
+            ours("tender_fw_ui::setup::Networks::from")
         );
         assert_eq!(
             owner("<tender_fw_ui::model::Model>::answered"),
-            emlits("tender_fw_ui::model::Model::answered")
+            ours("tender_fw_ui::model::Model::answered")
         );
     }
 
     #[test]
-    fn a_runners_frame_is_the_closure_or_future_of_emlits_it_runs() {
+    fn a_runners_frame_is_the_closure_or_future_of_ours_it_runs() {
         assert_eq!(
             owner(
                 "<std::thread::lifecycle::spawn_unchecked<tender_fw_esp32p4::start_ui::{closure#0}, ()>\
                  ::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}"
             ),
-            emlits("tender_fw_esp32p4::start_ui::{closure#0}")
+            ours("tender_fw_esp32p4::start_ui::{closure#0}")
         );
         assert_eq!(
             owner(
                 "tokio::runtime::task::raw::poll::<tender_fw_esp32p4::node::follow::{closure#0}, \
                  alloc::sync::Arc<tokio::Handle>>"
             ),
-            emlits("tender_fw_esp32p4::node::follow::{closure#0}")
+            ours("tender_fw_esp32p4::node::follow::{closure#0}")
         );
         assert_eq!(
             owner(
                 "<tokio::runtime::runtime::Runtime>::block_on::<tender_fw_esp32p4::node::f::{closure#0}>"
             ),
-            emlits("tender_fw_esp32p4::node::f::{closure#0}")
+            ours("tender_fw_esp32p4::node::f::{closure#0}")
         );
     }
 
     #[test]
-    fn an_impl_naming_emlit_is_emlits_whatever_its_self_type() {
+    fn an_impl_naming_ours_is_ours_whatever_its_self_type() {
         let impls = [
             "<alloc::vec::Vec<u8> as core::convert::From<&tender_fw_seed::Stored>>::from",
             "<core::option::Option<u8> as tender_fw_ui::setup::Show>::show",
@@ -212,13 +212,13 @@ mod tests {
         let expected: Vec<Owner> = impls
             .into_iter()
             .chain(["tender_fw_ui::T::f"])
-            .map(emlits)
+            .map(ours)
             .collect();
         assert_eq!(owners, expected);
     }
 
     #[test]
-    fn a_librarys_generic_over_emlits_types_stays_the_librarys() {
+    fn a_librarys_generic_over_our_types_stays_the_librarys() {
         assert_eq!(
             owner(
                 "tender_node::build_and_start::<ldk_node::VssStore, \

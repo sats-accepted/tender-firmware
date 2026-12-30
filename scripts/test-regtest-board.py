@@ -221,7 +221,7 @@ class TestLogParsers(unittest.TestCase):
     def test_parse_status_line(self):
         node_id = "03" + "ab" * 32
         line = (
-            f"I (1234) emlit: node {node_id}: running true, lsp_connected true, "
+            f"I (1234) tender-fw: node {node_id}: running true, lsp_connected true, "
             "graph 2 nodes and 1 channels, RGS snapshot of Some(100), "
             "lightning synced at Some(100), onchain synced at Some(100), "
             "spendable 1980000 msat pending 5000 msat held 0 sat uncounted false, "
@@ -236,7 +236,7 @@ class TestLogParsers(unittest.TestCase):
         self.assertEqual(snap.held_sats, 0)
         self.assertFalse(snap.uncounted)
         held_line = (
-            f"I (1235) emlit: node {node_id}: running true, lsp_connected true, "
+            f"I (1235) tender-fw: node {node_id}: running true, lsp_connected true, "
             "graph 2 nodes and 1 channels, RGS snapshot of Some(100), "
             "lightning synced at Some(100), onchain synced at Some(100), "
             "spendable 0 msat pending 0 msat held 1,000 sat uncounted false, "
@@ -514,10 +514,10 @@ class TestSendHelpers(unittest.TestCase):
 
     def test_invoice_command_and_response(self):
         self.assertEqual(
-            MOD.bolt11_receive_args(500), ["bolt11-receive", "500sat", "-d", "emlit regtest send"]
+            MOD.bolt11_receive_args(500), ["bolt11-receive", "500sat", "-d", "tender regtest send"]
         )
         self.assertEqual(
-            MOD.bolt11_receive_args(None), ["bolt11-receive", "-d", "emlit regtest send"]
+            MOD.bolt11_receive_args(None), ["bolt11-receive", "-d", "tender regtest send"]
         )
         self.assertEqual(
             MOD.parse_invoice_response({"invoice": "lnbcrt1x", "payment_hash": HASH}),

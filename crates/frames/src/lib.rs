@@ -1,4 +1,4 @@
-//! Spec 00, Boundaries & constraints: whether emlit's functions in a firmware image keep their
+//! Spec 00, Boundaries & constraints: whether our functions in a firmware image keep their
 //! stack frames within their limits.
 
 mod image;
@@ -9,14 +9,14 @@ use core::fmt;
 pub use image::{Function, Malformed, Sizes, Unreadable};
 pub use owner::{Owner, owner};
 
-/// Frames listed for emlit's own functions, and for libraries'.
+/// Frames listed for our own functions, and for libraries'.
 const OWN_SHOWN: usize = 10;
 const LIBRARY_SHOWN: usize = 5;
 
-/// A function of emlit's allowed a larger frame than the rest.
+/// A function of ours allowed a larger frame than the rest.
 #[derive(Clone, Copy, Debug)]
 pub struct Allowed {
-    /// As [`Owner::Emlit`] names it.
+    /// As [`Owner::Firmware`] names it.
     pub function: &'static str,
     /// In bytes.
     pub limit: u32,
@@ -25,15 +25,15 @@ pub struct Allowed {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rules {
-    /// The largest frame, in bytes, a function of emlit's may have unless it is allowed one.
+    /// The largest frame, in bytes, a function of ours may have unless it is allowed one.
     pub limit: u32,
     pub allowed: &'static [Allowed],
 }
 
 /// Why an image could not be checked, as opposed to failing its check.
 #[derive(Debug, thiserror::Error, Eq, PartialEq)]
-#[error("none of the {functions} functions read is emlit's")]
-pub struct NoneOfEmlits {
+#[error("none of the {functions} functions read is ours")]
+pub struct NoneOfOurs {
     pub functions: usize,
 }
 
@@ -47,10 +47,10 @@ struct Named<F> {
 #[derive(Debug)]
 pub struct Report {
     rules: Rules,
-    /// Emlit's functions, one with no recorded frame first and then the largest.
+    /// Our functions, one with no recorded frame first and then the largest.
     own: Vec<Named<Option<u32>>>,
-    /// Libraries' functions past the limit whose names hold a type or closure of emlit's.
-    over_emlits: Vec<Named<u32>>,
+    /// Libraries' functions past the limit whose names hold a type or closure of ours.
+    over_ours: Vec<Named<u32>>,
     /// Libraries' functions, largest frame first.
     libraries: Vec<Named<u32>>,
     /// Libraries' functions rustc recorded no frame for.
@@ -70,15 +70,15 @@ impl Rules {
     }
 }
 
-/// Sorts `functions` into emlit's and libraries', for [`Report::failures`] to judge.
+/// Sorts `functions` into ours and libraries', for [`Report::failures`] to judge.
 pub fn check(
     functions: impl IntoIterator<Item = Function>,
     rules: Rules,
-) -> Result<Report, NoneOfEmlits> {
+) -> Result<Report, NoneOfOurs> {
     let mut report = Report {
         rules,
         own: Vec::new(),
-        over_emlits: Vec::new(),
+        over_ours: Vec::new(),
         libraries: Vec::new(),
         unrecorded: 0,
     };
@@ -86,13 +86,13 @@ pub fn check(
     for Function { name, frame } in functions {
         read = read.saturating_add(1);
         match (owner(&name), frame) {
-            (Owner::Emlit(name), frame) => report.own.push(Named { name, frame }),
+            (Owner::Firmware(name), frame) => report.own.push(Named { name, frame }),
             (Owner::Library { .. }, None) => {
                 report.unrecorded = report.unrecorded.saturating_add(1);
             }
-            (Owner::Library { path, over_emlits }, Some(frame)) => {
-                if over_emlits && frame > rules.limit {
-                    report.over_emlits.push(Named {
+            (Owner::Library { path, over_ours }, Some(frame)) => {
+                if over_ours && frame > rules.limit {
+                    report.over_ours.push(Named {
                         name: path.clone(),
                         frame,
                     });
@@ -102,11 +102,11 @@ pub fn check(
         }
     }
     if report.own.is_empty() {
-        return Err(NoneOfEmlits { functions: read });
+        return Err(NoneOfOurs { functions: read });
     }
     // An unrecorded frame ranks above any size.
     largest_of_each(&mut report.own, |frame| (frame.is_none(), *frame));
-    largest_of_each(&mut report.over_emlits, |frame| *frame);
+    largest_of_each(&mut report.over_ours, |frame| *frame);
     largest_of_each(&mut report.libraries, |frame| *frame);
     Ok(report)
 }
@@ -127,7 +127,7 @@ fn largest_of_each<F, R: Ord>(list: &mut Vec<Named<F>>, rank: impl Fn(&F) -> R) 
 }
 
 impl Report {
-    /// A line for each function of emlit's past its limit, or with no recorded frame.
+    /// A line for each function of ours past its limit, or with no recorded frame.
     pub fn failures(&self) -> Vec<String> {
         self.own
             .iter()
@@ -164,7 +164,7 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "emlit's largest stack frames, limit {} B:",
+            "firmware's largest stack frames, limit {} B:",
             self.rules.limit
         )?;
         for Named { name, frame } in self.own.iter().take(OWN_SHOWN) {
@@ -179,12 +179,12 @@ impl fmt::Display for Report {
         for allowed in self.unused() {
             writeln!(f, "allowed, but not needed: {}", allowed.function)?;
         }
-        if !self.over_emlits.is_empty() {
+        if !self.over_ours.is_empty() {
             writeln!(
                 f,
-                "libraries' frames past the limit, over emlit's types (not failed):"
+                "libraries' frames past the limit, over firmware's types (not failed):"
             )?;
-            for Named { name, frame } in &self.over_emlits {
+            for Named { name, frame } in &self.over_ours {
                 line(f, Some(*frame), name)?;
                 writeln!(f)?;
             }
@@ -276,10 +276,10 @@ mod tests {
         );
         assert_eq!(
             report.map(|report| report.to_string()),
-            Ok("emlit's largest stack frames, limit 2048 B:\n       \
+            Ok("firmware's largest stack frames, limit 2048 B:\n       \
                 848 B  tender_fw_esp32p4::main\n\
                 allowed, but not needed: tender_fw_esp32p4::bring_up\n\
-                libraries' frames past the limit, over emlit's types (not failed):\n      \
+                libraries' frames past the limit, over firmware's types (not failed):\n      \
                 6192 B  tender_node::start\n\
                 libraries' largest (not failed):\n    \
                 100000 B  lightning::big\n      \
@@ -292,10 +292,10 @@ mod tests {
 
     #[test]
     fn an_image_with_nothing_to_judge_is_unchecked_not_passed() {
-        assert_eq!(check([], RULES).err(), Some(NoneOfEmlits { functions: 0 }));
+        assert_eq!(check([], RULES).err(), Some(NoneOfOurs { functions: 0 }));
         assert_eq!(
             check([function("app_main", 16)], RULES).err(),
-            Some(NoneOfEmlits { functions: 1 })
+            Some(NoneOfOurs { functions: 1 })
         );
     }
 }

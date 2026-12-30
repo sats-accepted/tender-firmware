@@ -2,11 +2,11 @@
 
 ## Motivation
 
-Emlit is a non-custodial Lightning node that runs on a microcontroller. The
-keys and signing live on a device small enough to carry, paying invoices
-without a phone or server holding funds for it. The node is Tender's library
-(`tender-node`, https://github.com/sats-accepted/tender) over `ldk-node` and
-LDK, in Rust.
+Tender firmware is a non-custodial Lightning node that runs on a
+microcontroller. The keys and signing live on a device small enough to carry,
+paying invoices without a phone or server holding funds for it. The node is
+Tender's library (`tender-node`, https://github.com/sats-accepted/tender) over
+`ldk-node` and LDK, in Rust.
 
 The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: an ESP32-P4 with
 32 MB of PSRAM, 16 MB of flash, a microSD slot, and an ESP32-C6 for Wi-Fi. The
@@ -28,7 +28,7 @@ which joins a network from Rust.
 63,000 channels and 20,000 nodes on mainnet (60,000 channels in 0.2.8) and
 stores each channel's announcement and both updates inline, which RGS never
 fills. An empty 0.2.8 graph took 162 MB on desktop and aborted the board while
-allocating 151 MB. Emlit builds LDK from a fork (branch `wallet-0.3` of
+allocating 151 MB. Tender firmware builds LDK from a fork (branch `wallet-0.3` of
 https://github.com/amackillop/rust-lightning, on v0.3-rc5 with LSPS2 and
 splicing patches; External evidence) that lets the caller size the graph, boxes
 gossip announcements and updates, drops x86-64 cache-line alignment under
@@ -42,7 +42,7 @@ the caller, where integration mistakes lose funds. `ldk-node` provides that
 integration with BDK and LSPS2; copying its patterns into plain LDK would
 freeze them and require porting fixes by hand. Plain LDK would omit tokio and
 produce a smaller image by an unmeasured amount, though LDK's `lightning` crate
-is already the dominant share of the binary (inferred). Emlit builds `ldk-node`
+is already the dominant share of the binary (inferred). Tender firmware builds `ldk-node`
 from a fork (branch `wallet-0.3` of https://github.com/amackillop/ldk-node)
 that sizes the graph, configures the RGS timeout, bounds Esplora responses, and
 avoids 64-bit atomics in `VssStore` and RGS counters. `ldk-node`'s TLS uses
@@ -53,11 +53,11 @@ https://github.com/amackillop/aws-lc on v5.16.0) because upstream passes
 ESP-IDF), and includes socket and terminal headers absent from the toolchain
 (External evidence).
 
-**Rejected: emlit's own integration over `ldk-node`.** Tender drains and
-records `ldk-node`'s events and implements the one-LSP policy emlit shares:
-zero-conf opens and splices, zero-fee commitments, no anchor fee reserve, a
-single balance, and spending fee limits. Keeping that policy in Tender avoids
-maintaining a second copy of persistence and event-handling rules.
+**Rejected: Tender firmware's own integration over `ldk-node`.** Tender drains
+and records `ldk-node`'s events and implements the one-LSP policy Tender
+firmware shares: zero-conf opens and splices, zero-fee commitments, no anchor
+fee reserve, a single balance, and spending fee limits. Keeping that policy in
+Tender avoids maintaining a second copy of persistence and event-handling rules.
 
 **Rejected: seeding a software DRBG once and turning the ADC source off.**
 ESP-IDF suggests this when the ADC cannot stay on. LDK already derives its
@@ -130,7 +130,7 @@ would save nothing and make desktop and device measurements incomparable.
 - At startup, before anything draws randomness (TLS, wallet), the firmware
   re-enables the RNG's SAR ADC noise source and keeps it on while the node
   runs. Nothing else uses the ADC.
-- Flash holds emlit's partition table: NVS, the node slot, and an updater app
+- Flash holds Tender firmware's partition table: NVS, the node slot, and an updater app
   that rewrites the node slot from microSD (spec 04).
 - Node images execute code from PSRAM (copied with constants from flash at
   boot); the updater executes from flash (spec 04).
@@ -505,7 +505,7 @@ halts with both errors.
   publish a commitment if the node lacks on-chain coins (Failure modes).
   Outbound splices require 1 confirmation (`outbound_splice_min_depth = 1`),
   the wallet contributes only to its own splices
-  (`contribute_only_to_own_splices = true`), and emlit assumes the LSP imposes
+  (`contribute_only_to_own_splices = true`), and Tender firmware assumes the LSP imposes
   no client reserve (`disable_client_reserve`).
 - **VSS trust and freshness:** the server is trusted for availability and
   freshness. It sees ciphertext, sizes, timing, store ID, a seed-derived public
@@ -578,13 +578,13 @@ halts with both errors.
 - **Flash & build optimisation:** 16 MiB SPI NOR flash (too small for two ~9 MB
   node slots). `secp256k1` builds with `lowmemory`, saving ~1 MB flash and 1 MB
   PSRAM (costing ~64 ms per received payment in PSRAM, measured under `-Os`).
-  The firmware builds with `opt-level = "z"`, except `emlit-ui` at
+  The firmware builds with `opt-level = "z"`, except `tender-fw-ui` at
   `opt-level = "s"` for drawing, `chacha20-poly1305`,
   `bitcoin_hashes`, and `bitcoin-io` at `opt-level = 3` (~50 ms faster received
   payment for ~8 KB; building the whole image at 3 overflows the flash slot),
   `secp256k1-sys` at `opt-level = 3` (+~65 KB code, inlining `fe_storage_cmov`
   and `gej_add_ge`'s `memcpy` calls), `sha2` at `opt-level = 3` for the owner
-  PIN's key derivation (spec 07), and `emlit-update` and `fips205` at
+  PIN's key derivation (spec 07), and `tender-fw-update` and `fips205` at
   `opt-level = 3` for update checks and SLH-DSA signature verification (spec
   04). Rust `std`
   builds with `backtrace-trace-only` and without `optimize_for_size` so
@@ -638,11 +638,13 @@ halts with both errors.
   deadline thread, `VssStore`'s runtime, and dependency-spawned threads.
 - **Static stack-frame check:** fat-LTO node builds (`build`, `build-remote`,
   and `build-regtest`) inspect `-Zemit-stack-sizes` records and fail if any
-  emlit function (or runner of an emlit closure/future) exceeds 2 KiB without an
-  explicit exemption or lacks a record. Opt-in `firmware-dev` recipes
+  Tender firmware function (or runner of a Tender firmware closure/future)
+  exceeds 2 KiB without an explicit exemption or lacks a record. Opt-in
+  `firmware-dev` recipes
   (`build-fast` and `build-regtest-fast`) skip `just frames` because non-fat-LTO
-  codegen changes frame layout. Known blind spots: emlit code inlined into
-  foreign generics or `drop_glue`, uninlined library functions over emlit types
+  codegen changes frame layout. Known blind spots: Tender firmware code inlined
+  into foreign generics or `drop_glue`, uninlined library functions over Tender
+  firmware types
   (listed only), C/C++/assembly, dynamic stack realignment, call-graph depth,
   and the updater / UI-only images.
 
@@ -864,7 +866,7 @@ halts with both errors.
 ### LDK & RGS
 
 - **Pinned fork (`amackillop/rust-lightning`, branch `wallet-0.3`, rev
-  `b050555cf`):** based on v0.3-rc5 with LSPS2/splicing patches plus emlit's
+  `b050555cf`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender firmware's
   graph sizing, boxed gossip announcements/updates, `compact-graph` feature,
   32-bit atomic mutex fallbacks (`lightning-net-tokio`, `FilesystemStore`),
   splice broadcast on monitor update, and output-sweeper updates. `std` changes
@@ -935,7 +937,7 @@ halts with both errors.
 ### ldk-node
 
 - **Pinned fork (`amackillop/ldk-node`, branch `wallet-0.3`, rev `a68c67c`):**
-  carries emlit's graph sizing, 32-bit `VssStore` write counter and RGS
+  carries Tender firmware's graph sizing, 32-bit `VssStore` write counter and RGS
   counter, `Config::our_to_self_delay`, configurable RGS timeout (upstream
   `RGS_SYNC_TIMEOUT_SECS = 5` s; mainnet snapshot takes 9–68 s over the
   internet vs 1.5–1.9 s on LAN; `RGS_SNAPSHOT_MAX_SIZE = 15 MiB`; hourly sync;
@@ -1243,7 +1245,7 @@ halts with both errors.
   on the board. Settled by a regtest hardware run.
 - **Untested board failure paths:** Esplora stall and closed-port startup,
   lwIP DNS give-up time, and startup with a damaged input-owners record have
-  not been exercised on the board (and emlit has no test for a damaged owner
+  not been exercised on the board (and Tender firmware has no test for a damaged owner
   record). Settled by targeted regtest/fault hardware runs.
 - **Snapshot download:** 9–68 s over the internet without TCP window scaling
   (which requires `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP`). Settled if snapshot

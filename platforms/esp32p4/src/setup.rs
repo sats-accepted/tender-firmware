@@ -28,7 +28,7 @@ use tender_fw_board::nvs;
 
 use crate::{Outboxes, Waiting, pin, stacks};
 
-/// The NVS key, in namespace `emlit`, the credentials are stored under.
+/// The NVS key, in namespace `tender`, the credentials are stored under.
 pub const KEY: &CStr = c"wifi";
 
 /// Writes `stored` over the credentials in one write (spec 02, External evidence).

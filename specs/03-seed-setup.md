@@ -76,7 +76,7 @@ to the typed path and cannot replace it.
 
 ### The stored seed
 
-- The board stores a seed in NVS namespace `emlit` under key `seed0`, where
+- The board stores a seed in NVS namespace `tender` under key `seed0`, where
   the digit names its slot. It is one value: a format version, whether its
   backup is shown or acknowledged, and its entropy, 16 bytes for 12 words or
   32 for 24 (18 or 34 bytes total).

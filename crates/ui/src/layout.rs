@@ -54,7 +54,7 @@ pub fn screen(right: &str, bar: Bar, frame: &mut Frame) -> Body {
 /// The app's name, `right`, and a rule under them.
 fn header(right: &str, frame: &mut Frame) {
     text_at(
-        "emlit",
+        "tender",
         HEADING_FONT,
         TEXT,
         Point::new(MARGIN, MARGIN),

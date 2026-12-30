@@ -456,7 +456,7 @@ pub fn samples() -> [(&'static str, Updater); 11] {
         (
             "updater-refused",
             Updater::Refused {
-                why: "opening EMLIT/UPDATE.BIN on the card: No such file or directory".to_owned(),
+                why: "opening TENDER/UPDATE.BIN on the card: No such file or directory".to_owned(),
             },
         ),
         ("updater-starting", Updater::Starting),

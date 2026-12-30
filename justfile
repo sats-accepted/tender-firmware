@@ -97,7 +97,7 @@ check-nix:
     for f in "${files[@]}"; do statix check "$f"; done
     deadnix --fail "${files[@]}"
 
-# Build the firmware, failing on a stack frame of emlit's own past its limit (spec 00)
+# Build the firmware, failing on a stack frame of our own past its limit (spec 00)
 build:
     cargo build {{firmware}}
     @just frames
@@ -106,7 +106,7 @@ build:
 build-fast:
     cargo build {{firmware_dev}} --bin tender-fw-esp32p4
 
-# A node or remote image's largest stack frames; fails when one of emlit's own passes its limit
+# A node or remote image's largest stack frames; fails when one of our own passes its limit
 frames elf=(out + "/tender-fw-esp32p4"):
     #!/usr/bin/env bash
     set -euo pipefail
@@ -305,7 +305,7 @@ board-info port="/dev/ttyACM0":
     {{port_lock}} {{quote(port)}}
     espflash board-info --port {{quote(port)}}
 
-# Flash the node's image with the bootloader ESP-IDF built for it and emlit's partition table
+# Flash the node's image with the bootloader ESP-IDF built for it and the firmware partition table
 flash port="/dev/ttyACM0" *flags: build
     scripts/remote-mark.sh absent {{out}}/tender-fw-esp32p4
     {{port_lock}} {{quote(port)}}
@@ -466,9 +466,9 @@ sign-update key file="target/UPDATE.BIN" image="":
         espflash save-image --chip esp32p4 --flash-size 16mb --flash-freq 80mhz --bootloader {{out}}/build/bootloader.bin {{out}}/tender-fw-esp32p4 "$tmp/image"
     fi
     scripts/remote-mark.sh absent "$tmp/image"
-    { printf 'emlit update v1'; openssl dgst -sha256 -binary "$tmp/image"; } > "$tmp/message"
+    { printf 'tender update v1'; openssl dgst -sha256 -binary "$tmp/image"; } > "$tmp/message"
     openssl pkeyutl -sign -rawin -inkey {{quote(key)}} -in "$tmp/message" -out "$tmp/signature"
-    { printf 'EMLITUPD\x01\0\0\0\0\0\0\0'; cat "$tmp/signature" "$tmp/image"; } > "$tmp/update"
+    { printf 'TENDERUP\x01\0\0\0\0\0\0\0'; cat "$tmp/signature" "$tmp/image"; } > "$tmp/update"
     mv "$tmp/update" {{quote(file)}}
     echo "the image's SHA-256, as the updater shows it:"
     sha256sum < "$tmp/image" | grep -oE '[0-9a-f]{4}' | paste -sd ' ' | fold -sw 20
@@ -536,8 +536,12 @@ fmt-nix:
 nix-files:
     @git ls-files -co --exclude-standard '*.nix' | while read -r f; do [ ! -e "$f" ] || echo "$f"; done
 
-# Untracked files a worktree links from the main checkout; a file tools rewrite by rename must not be one
-wt_links := ".claude/settings.local.json .env.local .env.regtest .isolate"
+# Untracked files linked from main, plus the lines of main's untracked .wt-links; none may be rewritten by rename
+wt_links := ".env.local .env.regtest"
+
+[private]
+wt-links main:
+    @printf '%s\n' {{wt_links}}; [ ! -f "{{main}}/.wt-links" ] || grep -v '^[[:space:]]*$' "{{main}}/.wt-links" || [ $? -eq 1 ]
 
 # Worktree at .worktrees/<branch> (branch reused, else made from base), local files linked, direnv allowed
 wt branch base="HEAD":
@@ -553,11 +557,11 @@ wt branch base="HEAD":
     else
         git worktree add -b "$branch" "$dir" "$base"
     fi
-    for f in {{wt_links}}; do
-        [ -e "$main/$f" ] || continue
+    while IFS= read -r f; do
+        [ -n "$f" ] && [ -e "$main/$f" ] || continue
         mkdir -p "$dir/$(dirname "$f")"
         ln -s "$main/$f" "$dir/$f"
-    done
+    done < <(just wt-links "$main")
     if command -v direnv > /dev/null; then direnv allow "$dir"; fi
     echo "worktree ready: cd $dir"
 

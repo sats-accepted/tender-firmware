@@ -15,7 +15,7 @@ use tender_fw_ui::{
     Fake, Frame, Model, Network, PIXELS, Report, Scenario, Time, Update, draw, dump, same, samples,
 };
 
-tender_fw_board::describe!("emlit-ui");
+tender_fw_board::describe!("tender-fw-ui");
 
 #[derive(Clone, Copy)]
 enum Image {
@@ -70,7 +70,7 @@ fn main() -> Result<(), Error> {
     // `src/lib.rs:63`).
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
-    log::info!("emlit {} UI-only, {NAME}", env!("CARGO_PKG_VERSION"));
+    log::info!("tender-fw {} UI-only, {NAME}", env!("CARGO_PKG_VERSION"));
 
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
     let pins = tender_fw_board::Pins::from(peripherals.pins);

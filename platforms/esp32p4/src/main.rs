@@ -57,11 +57,11 @@ use tender_fw_esp32p4::{heap, trial};
 use crate::asks::Asker;
 
 #[cfg(not(feature = "remote"))]
-tender_fw_board::describe!("emlit-node");
+tender_fw_board::describe!("tender-fw-node");
 #[cfg(all(feature = "remote", not(feature = "regtest")))]
-tender_fw_board::describe!("emlit-remote");
+tender_fw_board::describe!("tender-fw-remote");
 #[cfg(feature = "regtest")]
-tender_fw_board::describe!("emlit-regtest-remote");
+tender_fw_board::describe!("tender-fw-regtest-remote");
 
 const NODE_STACK: usize = 160 * 1024;
 const DEADLINE_STACK: usize = 8 * 1024;
@@ -312,7 +312,7 @@ fn main() -> Result<Infallible, Error> {
     psram::size_unsized_threads().map_err(Error::StackDefault)?;
     entropy::enable();
     esp_idf_svc::log::EspLogger::initialize_default();
-    log::info!("emlit {}", env!("CARGO_PKG_VERSION"));
+    log::info!("tender-fw {}", env!("CARGO_PKG_VERSION"));
     match entropy::check() {
         Ok(()) => log::info!("the RNG's SAR ADC entropy source is on"),
         Err(off) => log::warn!("{off}"),

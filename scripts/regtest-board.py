@@ -693,7 +693,7 @@ def amount_points(sats):
 def bolt11_receive_args(sats):
     """`ldk-server-cli`'s words for an invoice of `sats`, or of no amount."""
     amount = [] if sats is None else [f"{sats}sat"]
-    return ["bolt11-receive", *amount, "-d", "emlit regtest send"]
+    return ["bolt11-receive", *amount, "-d", "tender regtest send"]
 
 
 def parse_invoice_response(data):
@@ -909,7 +909,7 @@ def parse_args(argv):
         words, remote = list(argv), []
     shared = _common_parser()
     parser = argparse.ArgumentParser(
-        description="Regtest board tests for emlit (spec 05).",
+        description="Regtest board tests for tender-fw (spec 05).",
         parents=[shared],
     )
     sub = parser.add_subparsers(dest="command", required=True)

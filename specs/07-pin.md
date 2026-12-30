@@ -98,7 +98,7 @@ screen can set one.
 
 ### Stored PIN
 
-- NVS namespace `emlit` holds the PIN under `pin` and a one-byte marker under
+- NVS namespace `tender` holds the PIN under `pin` and a one-byte marker under
   `pin_on`.
 - `pin` is one value, written whole: a format version, the failed count, the
   iteration count, a random 16-byte salt and the 32-byte hash, 54 bytes.
