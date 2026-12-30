@@ -119,7 +119,7 @@ frames elf=(out + "/tender-fw-esp32p4"):
     [ -e "$tmp/sizes" ] || { echo "no .stack_sizes section: was it built with -Zemit-stack-sizes?" >&2; exit 1; }
     riscv32-esp-elf-nm -C --defined-only {{quote(elf)}} | cargo run -q --release -p tender-fw-frames -- "$tmp/sizes"
 
-# An ELF's loaded code and data by crate and slot budget, or its change from base; approximate, as LTO inlines
+# An ELF's loaded code and data by crate and slot budget, or its change from base (approximate, as LTO inlines), and its soft-float f64 use
 size elf=(out + "/tender-fw-esp32p4") base="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -207,6 +207,40 @@ size elf=(out + "/tender-fw-esp32p4") base="":
             END { for (c in seen) print c "\t" code[c] + 0 "\t" data[c] + 0 }
         ' "$tmp/known" "$tmp/from_sym"
     }
+    # ROM libgcc's linker script defines every helper, called or not (ESP-IDF esp32p4.rom.libgcc.ld): count calls.
+    f64_report() {
+        riscv32-esp-elf-nm -SC --defined-only "$1" > "$tmp/f64_symbols"
+        riscv32-esp-elf-objdump -d --no-show-raw-insn "$1" > "$tmp/disasm"
+        gawk '
+            NR == FNR {
+                if (!match($0, /^([0-9a-f]+) (([0-9a-f]+) )?([A-Za-z]) (.*)$/, m)) next
+                sym_type = m[4]
+                name = m[5]
+                sub(/^compiler_builtins::.*::/, "", name)
+                if (name !~ /^__((add|sub|mul|div|neg|powi|eq|ne|lt|le|gt|ge|unord|cmp)df[23]|fix(uns)?df(si|di|ti)|float(un)?(si|di|ti)df|extend((hf|sf)df|dftf)2|trunc(df(hf|sf)|tfdf)2)$/) next
+                at = strtonum("0x" m[1])
+                if (sym_type ~ /^[TtWw]$/ && !(at in sized) && m[3] != "") {
+                    bytes += strtonum("0x" m[3]); sized[at] = 1; linked[name]
+                }
+                helper[at] = name
+                next
+            }
+            /^[0-9a-f]+ <.*>:$/ { caller = strtonum("0x" $1); next }
+            # A helper calling another, as an alias does its body, is not a use
+            $2 ~ /^(c\.)?(j|jal|jr|jalr)$/ && !(caller in helper) && match($0, /([0-9a-f]+) <.*>$/, m) {
+                at = strtonum("0x" m[1])
+                if (at in helper) { calls[helper[at]]++; sites++ }
+            }
+            END {
+                for (name in calls) used[name]
+                for (name in linked) used[name]
+                PROCINFO["sorted_in"] = "@val_num_desc"
+                for (name in calls) if (++shown <= 3) top = top (shown > 1 ? ", " : " (top: ") name " x" calls[name]
+                printf "soft-float f64 helpers: %d symbols, %d call sites, %d B linked%s\n", \
+                    length(used), sites, bytes, (top == "" ? "" : top ")")
+            }
+        ' "$tmp/f64_symbols" "$tmp/disasm"
+    }
     by_crate {{quote(elf)}} > "$tmp/elf"
     if [ -n {{quote(base)}} ]; then by_crate {{quote(base)}}; fi > "$tmp/base"
     slot_name="node"
@@ -245,6 +279,8 @@ size elf=(out + "/tender-fw-esp32p4") base="":
             }
         }
     '
+    f64_report {{quote(elf)}}
+    if [ -n {{quote(base)}} ]; then printf 'base '; f64_report {{quote(base)}}; fi
 
 # Lint the firmware and the host crates with clippy
 lint:
