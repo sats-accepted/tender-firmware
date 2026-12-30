@@ -37,7 +37,8 @@ impl Model {
         }
     }
 
-    /// Whether a script may give this model a scanned payload: on the camera screen alone.
+    /// Whether a script may give this model a scanned payload: on the send flow's camera screen
+    /// alone.
     #[must_use]
     pub const fn scan_permission(&self) -> Permission {
         match &self.phase {
@@ -288,7 +289,7 @@ const fn pin_screen(network: Network, pin: &PinScreen) -> Permission {
     }
 }
 
-/// Wi-Fi opened from the menu screen: its list is open, what a choice leads to is not.
+/// Wi-Fi opened from the menu screen: its list is open, what a choice or Scan QR leads to is not.
 const fn wifi(Setup { networks, view }: &Setup) -> Permission {
     match view {
         View::Networks => match networks {
@@ -300,7 +301,11 @@ const fn wifi(Setup { networks, view }: &Setup) -> Permission {
             | Networks::Found(_)
             | Networks::Unanswered => Permission::Open,
         },
-        View::Joining(_) | View::Name(_) | View::Password(_) => Permission::Withheld,
+        View::Camera
+        | View::CameraFailed { reason: _ }
+        | View::Joining(_)
+        | View::Name(_)
+        | View::Password(_) => Permission::Withheld,
     }
 }
 
@@ -393,6 +398,7 @@ const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
                 | Button::RemovePin
                 | Button::Restore
                 | Button::ScanAgain
+                | Button::ScanQr
                 | Button::Send
                 | Button::SendAll
                 | Button::SendAnyway
@@ -560,6 +566,8 @@ mod tests {
             ("setup-no-networks", Withheld, ""),
             ("setup-scan-failed", Withheld, ""),
             ("setup-unanswered", Withheld, ""),
+            ("setup-camera", Withheld, ""),
+            ("setup-camera-failed", Withheld, ""),
             ("setup-name", Withheld, ""),
             ("setup-password", Withheld, ""),
             ("setup-password-short", Withheld, ""),
@@ -612,6 +620,8 @@ mod tests {
             ("setup-no-networks", Open, "Back Scan blank"),
             ("setup-scan-failed", Open, "Back Scan blank"),
             ("setup-unanswered", Open, "Back Scan blank"),
+            ("setup-camera", Withheld, ""),
+            ("setup-camera-failed", Withheld, ""),
             ("setup-name", Withheld, ""),
             ("setup-password", Withheld, ""),
             ("setup-password-short", Withheld, ""),
@@ -738,6 +748,8 @@ mod tests {
             Target::Button(Button::Networks),
             Target::Button(Button::Next),
             Target::Button(Button::Restore),
+            Target::Button(Button::ScanAgain),
+            Target::Button(Button::ScanQr),
             Target::Button(Button::TwelveWords),
             Target::Button(Button::TwentyFourWords),
             Target::Button(Button::Written),
@@ -751,7 +763,7 @@ mod tests {
             Target::Row(0),
             Target::Word(0),
         ];
-        assert_eq!(withheld.map(on_setup), [Withheld; 20]);
+        assert_eq!(withheld.map(on_setup), [Withheld; 22]);
     }
 
     #[test]

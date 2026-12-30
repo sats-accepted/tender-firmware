@@ -63,6 +63,8 @@ pub enum Button {
     Scan,
     /// Reopens the camera scan screen after a scan or parse failure.
     ScanAgain,
+    /// Opens the camera to read a Wi-Fi QR code (spec 02).
+    ScanQr,
     /// Opens the camera scan screen to send a payment.
     Send,
     /// Picks every spendable coin as an on-chain send's amount.
@@ -304,6 +306,7 @@ impl Button {
             Self::Restore => "Restore",
             Self::Scan => "Scan",
             Self::ScanAgain => "Scan again",
+            Self::ScanQr => "Scan QR",
             Self::Send => "Send",
             Self::SendAll => "Send all",
             Self::SendAnyway => "Send anyway",
@@ -440,6 +443,11 @@ mod tests {
                 ("setup-no-networks", scan),
                 ("setup-scan-failed", scan),
                 ("setup-unanswered", scan),
+                ("setup-camera", Bar::one(Button::Networks)),
+                (
+                    "setup-camera-failed",
+                    Bar::two(Button::Networks, Button::ScanAgain),
+                ),
                 ("setup-name", Bar::two(Button::Networks, Button::Next)),
                 ("setup-password", join),
                 ("setup-password-short", muted),

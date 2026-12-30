@@ -580,6 +580,8 @@ mod tests {
         "setup-no-networks",
         "setup-scan-failed",
         "setup-unanswered",
+        "setup-camera",
+        "setup-camera-failed",
         "setup-name",
         "setup-password",
         "setup-password-short",

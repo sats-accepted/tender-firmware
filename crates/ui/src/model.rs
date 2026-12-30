@@ -258,7 +258,8 @@ impl Model {
         (model, request)
     }
 
-    /// Submits a scanned QR payload when the camera scan screen is open.
+    /// Takes a scanned QR payload when a camera screen is open: a payment's is sent to be
+    /// parsed, setup's is read here (spec 02).
     #[must_use]
     pub fn scanned(self, raw: ScanText, now: Time) -> (Self, Option<Request>) {
         let Self {
@@ -307,6 +308,41 @@ impl Model {
                     Some(request),
                 )
             }
+            Phase::Running {
+                age,
+                readings,
+                screen: Screen::Setup { mut setup, kept },
+            } => {
+                setup.read_qr(raw.as_str());
+                let phase = Phase::Running {
+                    age,
+                    readings,
+                    screen: Screen::Setup { setup, kept },
+                };
+                (
+                    Self {
+                        battery,
+                        network,
+                        phase,
+                        tickets,
+                        session,
+                    },
+                    None,
+                )
+            }
+            Phase::Setup(mut setup) => {
+                setup.read_qr(raw.as_str());
+                (
+                    Self {
+                        battery,
+                        network,
+                        phase: Phase::Setup(setup),
+                        tickets,
+                        session,
+                    },
+                    None,
+                )
+            }
             phase => (
                 Self {
                     battery,
@@ -320,7 +356,7 @@ impl Model {
         }
     }
 
-    /// Moves the camera scan screen to `CameraFailed` when the camera layer reports `error`.
+    /// Moves an open camera screen to its failure when the camera layer reports `error`.
     #[must_use]
     pub fn camera_failed(self, error: CameraError) -> Self {
         let Self {
@@ -349,6 +385,22 @@ impl Model {
                     kept,
                 },
             },
+            Phase::Running {
+                age,
+                readings,
+                screen: Screen::Setup { mut setup, kept },
+            } => {
+                setup.camera_failed(error);
+                Phase::Running {
+                    age,
+                    readings,
+                    screen: Screen::Setup { setup, kept },
+                }
+            }
+            Phase::Setup(mut setup) => {
+                setup.camera_failed(error);
+                Phase::Setup(setup)
+            }
             phase => phase,
         };
         Self {
@@ -620,13 +672,22 @@ impl Model {
     /// Whether the screen showing takes the camera's preview.
     #[must_use]
     pub const fn is_camera_open(&self) -> bool {
-        matches!(
-            &self.phase,
+        match &self.phase {
             Phase::Running {
                 screen: Screen::Pay { pay, .. },
                 ..
-            } if pay.is_camera_open()
-        )
+            } => pay.is_camera_open(),
+            Phase::Running {
+                screen: Screen::Setup { setup, .. },
+                ..
+            }
+            | Phase::Setup(setup) => setup.is_camera_open(),
+            Phase::Halted { .. }
+            | Phase::Running { .. }
+            | Phase::Seed(_)
+            | Phase::SetupLocked(_)
+            | Phase::Starting { .. } => false,
+        }
     }
 
     /// The spinner's centre and steps, if `next` draws as `self` does but for the spinner's step.

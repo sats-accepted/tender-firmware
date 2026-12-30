@@ -9,16 +9,21 @@ image is built, and a new network costs a rebuild and a two-minute flash. A
 person holding the board should be able to choose a network on its
 touchscreen, once, and have the board remember it.
 
-The mechanism has three parts: a setup screen that lists the networks a scan
-finds, a keyboard for the password (and for the name of a hidden network), and
-one NVS entry that holds what was entered. The boot joins from that entry, and
+The mechanism has four parts: a setup screen that lists the networks a scan
+finds, a keyboard for the password (and for the name of a hidden network), the
+camera reading a network's QR code into the same password screen, and one NVS
+entry that holds what was entered. The boot joins from that entry, and
 only the boot joins. Join stores what was entered and restarts the board.
 Setup opens when there is no entry, when credentials just entered fail to
 associate, and by hand from the menu and halted screens.
 
-**Rejected as the first path: a QR code read by the camera.** It would fill
-the same form as the keyboard, so it adds to the typed path and cannot
-replace it.
+**Rejected: a QR code as the only way in.** Phones and router labels show one,
+but not every network has one at hand, and the camera can fail. The code fills
+the same form as the keyboard, so it adds to the typed path.
+
+**Rejected: joining as soon as a code is read.** The camera takes whatever code
+is in front of it. The password screen shows the network's name, and a person
+taps Join.
 
 **Rejected: credentials compiled in as a development default.** It makes two
 paths to the same state, and no user takes one of them. The typed path would
@@ -93,6 +98,19 @@ cannot enter any of these well.
 - The Wi-Fi driver is initialised with its own NVS storage off, so the driver
   keeps its configuration in RAM and writes no other copy.
 
+### QR code
+
+- Setup reads the `WIFI:` payload (External evidence): `T` the security type,
+  `S` the SSID, `P` the password, each ending at `;`, in any order, with a
+  backslash taking the next character literally. Other fields are ignored.
+- `T` is `WPA`, `WPA2`, `WPA/WPA2` or `SAE`, in any case. A code with no `T`,
+  `nopass`, `WEP` or any other type is refused.
+- The SSID and password obey the bounds of Credentials above. A repeated `T`,
+  `S` or `P`, a missing SSID or password, or a malformed payload is refused.
+- Double quotes are part of the value. ZXing's convention of quoting a value
+  that looks like hex is not read.
+- A refusal says why without repeating any of the payload.
+
 ### The joined station
 
 - Right after the station starts, its power save is set to none
@@ -159,8 +177,8 @@ cannot enter any of these well.
 - The starting screen has no Wi-Fi button: the boot is joining.
 - Setup opened by the boot has no Back, because the boot has no network to
   return to.
-- The network name and password screens have a Networks button. However setup
-  was opened, it returns to the networks screen with the scan that screen
+- The network name, password and camera screens have a Networks button, as
+  does a camera failure. However setup was opened, it returns to the networks screen with the scan that screen
   showed, and stores nothing.
 
 ### The boot while setup shows
@@ -182,7 +200,8 @@ cannot enter any of these well.
   (spec 01, Behaviour). A tap is as spec 01 defines it.
 - **Networks.** One row per scanned SSID (its strongest access point),
   strongest first, showing SSID, 1 to 4 signal bars and whether it is
-  supported. Extra rows page with More; Scan rescans. Open, WEP, WPA-only and
+  supported. Scan QR, at the right of the title, opens the camera whether the
+  scan is running, listed, failed or unanswered. Extra rows page with More; Scan rescans. Open, WEP, WPA-only and
   enterprise networks are muted and ignore taps. "Other network" is the last
   row after every page, and also shows when a scan finds none. Shows a spinner
   while scanning, "No networks found" when empty, and the error on failure.
@@ -195,6 +214,11 @@ cannot enter any of these well.
 - **Password.** SSID title, masked field, Show key (plain text until tapped
   again or the screen is left), keyboard, Networks and Join (muted until the
   password is within its bounds, stated below the field).
+- **Camera.** Title "Scan Wi-Fi QR", the preview of spec 06 and Networks. A
+  Wi-Fi code opens the password screen of its SSID with its password filled in
+  and masked, for the person to check and Join; the SSID need not be in the
+  scan. A camera failure or a refused code shows "Can't scan" with why,
+  Networks and Scan again. Setup's camera has no scan timeout.
 - **Keyboard.** Four layers covering printable ASCII (`0x20` to `0x7E`):
   lower case, upper case, digits with common symbols, and other symbols, with
   QWERTY letters across ten columns, shift/symbol-layer key, letter/symbol
@@ -210,6 +234,8 @@ cannot enter any of these well.
 
 - **No credentials, no screen:** the boot halts with the reason. It cannot
   join without credentials, and nothing can enter them.
+- **The camera fails or the code is refused:** setup says why and stores
+  nothing. The list and the keyboard still work.
 - **The scan fails or finds nothing:** setup says so and offers Scan. A scan
   unanswered for 15 s is given up on, as an address request is (spec 01).
 - **Wrong password, first join:** the station fails to associate, and setup
@@ -248,11 +274,12 @@ must already survive (spec 00).
 
 ## Boundaries & constraints
 
-Owns: the credentials, their NVS entry, the scan's result as shown, the setup
-screens, and the choice between setup, restart and halt after a join fails.
+Owns: the credentials, their NVS entry, the QR payload's reading, the scan's
+result as shown, the setup screens, and the choice between setup, restart and halt after a join fails.
 
 Does not own: the join's bounds, the restart count and the 480 s deadline
-(spec 00), and the panel, touch reading and rendering (spec 01).
+(spec 00), the panel, touch reading and rendering (spec 01), and the camera and
+QR decoding (spec 06).
 
 The UI asks the Wi-Fi owner, not the node, for a scan, a join and setup, as
 requests across spec 01's boundary. A scan is answered with at most 20 access
@@ -400,6 +427,16 @@ Constraints:
 - **C6 flash copy:** that the factory C6 slave wrote the station password to
   the C6's own flash on earlier boots that passed `nvs_enable` is inferred, as
   the factory slave's source and version are unknown.
+
+### ZXing
+
+- **`WIFI:` payload:** `WIFI:T:WPA;S:mynetwork;P:mypass;;`. Fields come in any
+  order. `T` is `WEP`, `WPA`, `WPA2-EAP` or `nopass`, or is omitted for no
+  password. `S` is required. Backslash, `;`, `,`, `"` and `:` are escaped with a
+  backslash. A value that could be read as hex is enclosed in double quotes.
+  `SAE` and `WPA/WPA2` are not listed there; accepting them is this spec's rule.
+  Checked 2026-12-30: ZXing wiki, "Barcode Contents", Wi-Fi network config
+  (https://github.com/zxing/zxing/wiki/Barcode-Contents).
 
 ### esp-idf-svc 0.53.0 & embedded-svc 0.29.0
 

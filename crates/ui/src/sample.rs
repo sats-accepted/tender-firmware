@@ -596,6 +596,8 @@ pub fn samples() -> Vec<Sample> {
     );
     push("setup-scan-failed", setup(scan_failed()));
     push("setup-unanswered", setup(Networks::Unanswered));
+    push("setup-camera", model(Phase::Setup(camera())));
+    push("setup-camera-failed", model(Phase::Setup(camera_failed())));
     push("setup-name", model(Phase::Setup(named_hidden("Hidden"))));
     push("setup-password", entered("correct horse", &[]));
     push("setup-password-short", entered("seven77", &[Key::Shift]));
@@ -886,6 +888,19 @@ fn by_hand() -> Model {
     let (settings, _) = status.tapped(Button::Settings, NOW);
     let (asking, _) = settings.tapped(Button::Wifi, NOW);
     asking.answered(Answer::Scan(Ok(access_points())), NOW).0
+}
+
+/// Setup's camera, opened from the sample scan.
+fn camera() -> Setup {
+    let open = Setup::scanned(Ok(access_points()));
+    open.tapped(Button::ScanQr.into(), NOW).0
+}
+
+/// Setup's camera after it read a code that is not a Wi-Fi code.
+fn camera_failed() -> Setup {
+    let mut setup = camera();
+    setup.read_qr("https://example.com");
+    setup
 }
 
 /// The password screen of the sample scan's first row, `text` typed and then `keys`.

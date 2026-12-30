@@ -1311,6 +1311,13 @@ pub fn draw_roi_guide(frame: &mut Frame) {
     }
 }
 
+/// A camera screen before its first preview: `title`, the hint and the corner guide.
+pub(crate) fn draw_viewfinder(title: &str, frame: &mut Frame) {
+    text(title, BODY_FONT, TEXT, CAMERA_TITLE_Y, frame);
+    centred("Point at a QR code", BODY_FONT, MUTED, CAMERA_HINT_Y, frame);
+    draw_roi_guide(frame);
+}
+
 /// Draws an amount headline rounded up when fractional, returning the next free row beneath it.
 fn draw_amount(amount: Msat, frame: &mut Frame) -> i32 {
     let fractional = amount.0 % 1_000 != 0;
@@ -1331,11 +1338,7 @@ fn draw_amount(amount: Msat, frame: &mut Frame) -> i32 {
 #[inline(never)]
 pub(crate) fn draw(pay: &PayScreen, body: Body, frame: &mut Frame) {
     match pay {
-        PayScreen::Camera { .. } => {
-            text("Scan", BODY_FONT, TEXT, CAMERA_TITLE_Y, frame);
-            centred("Point at a QR code", BODY_FONT, MUTED, CAMERA_HINT_Y, frame);
-            draw_roi_guide(frame);
-        }
+        PayScreen::Camera { .. } => draw_viewfinder("Scan", frame),
         PayScreen::CameraFailed { reason } => {
             body.failure(reason.title(), &reason.message(), frame);
         }

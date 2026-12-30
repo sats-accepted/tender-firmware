@@ -5,18 +5,20 @@ use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, StrokeAlignment,
 };
+use embedded_graphics::text::{Alignment, Baseline};
 use tender_fw_wifi::{
     AccessPoint, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password, SSID_MAX, Scan,
-    Ssid,
+    Ssid, parse_wifi_qr,
 };
 
-use crate::boundary::{Answer, Filled, NoJoin, NoScan, Request};
+use crate::boundary::{Answer, Filled, NoJoin, NoScan, Reason, Request};
 use crate::button::{self, Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::keyboard::{self, Key, Typing};
-use crate::layout::{Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, text_at, title};
+use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, text_at, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
+use crate::pay::{CameraError, draw_viewfinder};
 use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
@@ -42,6 +44,12 @@ pub enum Opened {
 /// The setup screen showing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum View {
+    /// The camera looking for a Wi-Fi QR code.
+    Camera,
+    /// Why the camera or the code it read gave no credentials.
+    CameraFailed {
+        reason: Reason,
+    },
     /// After Join, until the board restarts.
     Joining(Joining),
     Name(Name),
@@ -262,7 +270,15 @@ impl Setup {
         match (&mut self.view, &mut self.networks) {
             (View::Joining(Joining::Asking { spinner, .. }), _)
             | (View::Networks, Networks::Asking { spinner, .. }) => Some((SPINNER, spinner)),
-            (View::Joining(_) | View::Name(_) | View::Networks | View::Password(_), _) => None,
+            (
+                View::Camera
+                | View::CameraFailed { .. }
+                | View::Joining(_)
+                | View::Name(_)
+                | View::Networks
+                | View::Password(_),
+                _,
+            ) => None,
         }
     }
 
@@ -273,6 +289,8 @@ impl Setup {
 
     pub(crate) fn bar(&self, opened: Opened) -> Bar {
         match (&self.view, &self.networks) {
+            (View::Camera, _) => Bar::one(Button::Networks),
+            (View::CameraFailed { .. }, _) => Bar::two(Button::Networks, Button::ScanAgain),
             (View::Joining(Joining::Asking { .. }), _) => Bar::Empty,
             (View::Joining(Joining::Failed { .. } | Joining::Unanswered), _) => {
                 Bar::one(Button::Networks)
@@ -289,23 +307,26 @@ impl Setup {
         }
     }
 
-    /// What a tap at `point` lands on besides the buttons: on the networks screen a row the
-    /// station can join or Other network, on the name and password screens a key.
+    /// What a tap at `point` lands on besides the bar's buttons: on the networks screen Scan QR,
+    /// a row the station can join or Other network, on the name and password screens a key.
     pub(crate) fn at(&self, point: Point) -> Option<Target> {
         match (&self.view, &self.networks) {
             (View::Name(name), _) => keyboard::at(name.0.layer, false, point).map(Target::Key),
+            (View::Networks, _) if SCAN_QR.contains(point) => Some(Target::Button(Button::ScanQr)),
             (View::Networks, Networks::Found(found)) => found.at(point),
             (View::Password(entry), _) => {
                 keyboard::at(entry.typing.layer, true, point).map(Target::Key)
             }
-            (View::Joining(_) | View::Networks, _) => None,
+            (View::Camera | View::CameraFailed { .. } | View::Joining(_) | View::Networks, _) => {
+                None
+            }
         }
     }
 
     /// Setup after a tap on `target` at `now`, and the request it makes. More shows the next
     /// page, Scan asks for a scan, a row opens its password screen and Other network the name
-    /// screen, a key types, Next takes the name to the password screen, Networks goes back to
-    /// the networks screen, and Join asks to join.
+    /// screen, a key types, Next takes the name to the password screen, Scan QR and Scan again
+    /// open the camera, Networks goes back to the networks screen, and Join asks to join.
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
         let Self { networks, view } = self;
         let (networks, view, request) = match (target, view) {
@@ -331,7 +352,9 @@ impl Setup {
             }
             (
                 Target::Button(Button::Networks),
-                View::Joining(Joining::Failed { .. } | Joining::Unanswered)
+                View::Camera
+                | View::CameraFailed { .. }
+                | View::Joining(Joining::Failed { .. } | Joining::Unanswered)
                 | View::Name(_)
                 | View::Password(_),
             ) => (networks, View::Networks, None),
@@ -341,6 +364,8 @@ impl Setup {
                     .map_or(View::Name(name), |ssid| View::Password(Entry::new(ssid)));
                 (networks, view, None)
             }
+            (Target::Button(Button::ScanAgain), View::CameraFailed { .. })
+            | (Target::Button(Button::ScanQr), View::Networks) => (networks, View::Camera, None),
             (Target::Button(button), View::Networks) => {
                 let (networks, request) = networks.tapped(button, now);
                 (networks, View::Networks, request)
@@ -375,6 +400,38 @@ impl Setup {
             (_, view) => (networks, view, None),
         };
         (Self { networks, view }, request)
+    }
+
+    pub(crate) const fn is_camera_open(&self) -> bool {
+        matches!(self.view, View::Camera)
+    }
+
+    /// Says why the camera failed, if it is open.
+    pub(crate) fn camera_failed(&mut self, error: CameraError) {
+        if self.is_camera_open() {
+            self.view = View::CameraFailed {
+                reason: error.to_string().into(),
+            };
+        }
+    }
+
+    /// The password screen for the credentials in a QR `payload` the open camera read, or why
+    /// it holds none. Ignored while the camera is closed.
+    // Out of line so the parser does not sit on the UI loop's frame (`just frames`).
+    #[inline(never)]
+    pub(crate) fn read_qr(&mut self, payload: &str) {
+        if !self.is_camera_open() {
+            return;
+        }
+        self.view = match parse_wifi_qr(payload) {
+            Ok(credentials) => View::Password(Entry::filled(Filled {
+                credentials,
+                reason: None,
+            })),
+            Err(error) => View::CameraFailed {
+                reason: chain(&error).into(),
+            },
+        };
     }
 
     /// Setup once `answer` comes at `now`: a join's refusal or a scan, each shown if waited for.
@@ -505,6 +562,8 @@ fn strongest(mut found: Vec<AccessPoint>) -> Vec<AccessPoint> {
     })
 }
 
+/// Where Scan QR takes a tap: the title row's right, above the first network row.
+const SCAN_QR: Rectangle = Rectangle::new(Point::new(212, 44), Size::new(96, 48));
 /// In pixels, each row's height.
 const ROW: i32 = 40;
 /// The first row's top, under a line for the page.
@@ -516,6 +575,8 @@ const PER_PAGE: usize = ((button::ABOVE - ROWS_TOP) / ROW).unsigned_abs() as usi
 
 pub fn draw(setup: &Setup, body: Body, frame: &mut Frame) {
     match &setup.view {
+        View::Camera => draw_viewfinder("Scan Wi-Fi QR", frame),
+        View::CameraFailed { reason } => body.failure("Can't scan", reason.as_ref(), frame),
         View::Joining(joining) => draw_joining(joining, body, frame),
         View::Name(name) => draw_name(name, frame),
         View::Networks => draw_networks(&setup.networks, body, frame),
@@ -660,6 +721,15 @@ fn draw_networks(networks: &Networks, body: Body, frame: &mut Frame) {
             frame,
         ),
     }
+    let at = Point::new(WIDTH.cast_signed() - MARGIN, BODY);
+    frame.draw_text(
+        "Scan QR",
+        HEADING_FONT,
+        ACCENT,
+        at,
+        Alignment::Right,
+        Baseline::Top,
+    );
 }
 
 const BAR_WIDTH: u32 = 4;
@@ -1000,6 +1070,94 @@ mod tests {
             opened.is_some_and(|setup| tap(setup, Target::Button(Button::Networks))
                 == Setup::scanned(Ok(crate::sample::access_points())))
         );
+    }
+
+    fn camera() -> Setup {
+        tap(
+            Setup::scanned(Ok(crate::sample::access_points())),
+            Target::Button(Button::ScanQr),
+        )
+    }
+
+    #[test]
+    fn scan_qr_opens_the_camera_from_every_networks_state_and_networks_closes_it() {
+        let states = [
+            Setup::by_hand(START),
+            Setup::scanned(Err(NoScan::Driver {
+                reason: "ESP_ERR_WIFI_STATE".to_owned(),
+            })),
+            found(1),
+            Setup {
+                networks: Networks::Unanswered,
+                view: View::Networks,
+            },
+        ];
+        for open in states {
+            assert_eq!(
+                open.at(SCAN_QR.center()),
+                Some(Target::Button(Button::ScanQr))
+            );
+            let (camera, request) = open.clone().tapped(Button::ScanQr.into(), START);
+            assert_eq!((view(&camera), request), (&View::Camera, None));
+            assert_eq!(camera.bar(Opened::Boot), Bar::one(Button::Networks));
+            assert_eq!(tap(camera, Target::Button(Button::Networks)), open);
+        }
+    }
+
+    #[test]
+    fn scan_qr_overlaps_no_row() {
+        let bottom = SCAN_QR.top_left.y + SCAN_QR.size.height.cast_signed();
+        assert!(bottom <= ROWS_TOP);
+    }
+
+    #[test]
+    fn a_wi_fi_code_opens_its_password_screen_filled_and_masked() {
+        let mut setup = camera();
+        setup.read_qr("WIFI:T:WPA;S:Larkspur;P:correct horse;;");
+        assert!(matches!(
+            view(&setup),
+            View::Password(entry) if entry.ssid.as_str() == "Larkspur"
+                && entry.typing.field.as_str() == "correct horse"
+                && !entry.shown
+                && entry.reason.is_none()
+        ));
+    }
+
+    #[test]
+    fn a_code_with_no_credentials_says_why_and_offers_to_scan_again() {
+        let mut setup = camera();
+        setup.read_qr("lnbc1notwifi");
+        assert_eq!(
+            view(&setup),
+            &View::CameraFailed {
+                reason: "the QR code is not a Wi-Fi code".into()
+            }
+        );
+        assert_eq!(
+            setup.bar(Opened::Boot),
+            Bar::two(Button::Networks, Button::ScanAgain)
+        );
+        assert_eq!(
+            view(&tap(setup, Target::Button(Button::ScanAgain))),
+            &View::Camera
+        );
+    }
+
+    #[test]
+    fn a_camera_failure_or_code_is_taken_only_by_the_open_camera() {
+        let mut failed = camera();
+        failed.camera_failed(CameraError::SensorMissing);
+        assert_eq!(
+            view(&failed),
+            &View::CameraFailed {
+                reason: "Camera not found".into()
+            }
+        );
+        let closed = found(1);
+        let mut other = closed.clone();
+        other.camera_failed(CameraError::SensorMissing);
+        other.read_qr("WIFI:T:WPA;S:Larkspur;P:correct horse;;");
+        assert_eq!(other, closed);
     }
 
     #[test]

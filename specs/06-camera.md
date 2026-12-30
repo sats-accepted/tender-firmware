@@ -4,7 +4,7 @@
 
 To send a Lightning payment from the board, you need a way to read a BOLT 11
 invoice or BIP 321 URI without typing a long bech32 string on a 3.5-inch
-screen. The board includes a MIPI-CSI connector wired to an OV5647 sensor. The
+screen. Wi-Fi setup reads a network's QR code the same way (spec 02). The board includes a MIPI-CSI connector wired to an OV5647 sensor. The
 sensor shares `I2C0` with the FT6336 touch controller.
 
 The camera runs only while the scan screen is open. If the pipeline stayed alive
@@ -40,9 +40,10 @@ evidence).
 ## Behaviour
 
 - **Transient RAII lifecycle:** camera hardware is initialised only when the UI
-  enters `PayScreen::Camera` (spec 01). It is torn down immediately on QR
-  decode, `Back`, the 60 s scan timeout, a remote `scan` command (spec 05), or
-  a node halt. Steady-state camera RAM is zero when not scanning.
+  enters a camera screen: `PayScreen::Camera` (spec 01) or setup's camera
+  (spec 02). It is torn down immediately on QR decode, on leaving the screen
+  (`Back`, `Networks`, a lock), on the send screen's 60 s scan timeout or a
+  remote `scan` command (spec 05), or on a node halt. Steady-state camera RAM is zero when not scanning.
 - **Capture pipeline:** OV5647 (`0x36` on shared `I2C0` SCCB at 100 kHz)
   streams 800x640 RAW8 at 50 fps over MIPI-CSI into the ESP32-P4 ISP (80 MHz,
   full-range BT.601). The ISP outputs YUV422 into a 64-byte-aligned PSRAM DMA
@@ -73,14 +74,14 @@ evidence).
   driver boundary is limited to `i2c_master`, `esp_cam_sensor`, `esp_cam_ctlr`,
   `esp_isp`, `esp_ldo`, and `quirc` (External evidence).
 - **Single-owner panel and non-blocking reap:** the UI thread keeps exclusive
-  ownership of the panel and touch controller. Leaving `PayScreen::Camera` sets
+  ownership of the panel and touch controller. Leaving a camera screen sets
   the stop flag and moves `CameraHandle` into a reaping slot without blocking
   on `join()`; subsequent 20 ms UI passes poll `is_finished()` and join when
   done. `CameraHandle::Drop` also sets the stop flag, so an early UI error
-  return shuts down the camera thread cleanly. Re-entering `PayScreen::Camera`
+  return shuts down the camera thread cleanly. Re-entering a camera screen
   while a prior session is still reaping shows the `"Point at a QR code"`
-  placeholder until the reap completes, keeping `PayScreen::Camera`
-  single-state and pure (spec 01). `FRAME_TIMEOUT = 1 s` bounds only the
+  placeholder until the reap completes, keeping the screen single-state and
+  pure (spec 01). `FRAME_TIMEOUT = 1 s` bounds only the
   frame-capture wait; if the thread is mid-`quirc` decode at priority 0,
   higher-priority tasks can delay exit past 1 s.
 - **Viewfinder preview rate cap:** the UI composites the camera screen in
@@ -119,13 +120,13 @@ evidence).
   6. `quirc` (`quirc_destroy` and `heap_caps_free` of PSRAM-allocated
      `quirc_code` and `quirc_data`) (External evidence)
 - **Sensor missing or init failure:** returns a structured `CameraError`, and
-  the UI moves to `CameraFailed` (`"Can't scan"`) with `Back` and `Scan again`
-  (spec 01).
+  the UI moves to `CameraFailed` (`"Can't scan"`) with `Scan again` and `Back`
+  (spec 01) or, in setup, `Networks` (spec 02).
 - **Frame timeout (`FRAME_TIMEOUT = 1 s`):** keeps the CSI receive transaction
   in flight and never requeues `frame_buf` until `FRAME_COUNT` advances,
   preventing DMA from overwriting memory the CPU is reading. A stalled sensor
-  retries until the 60 s scan timeout.
-- **Scan timeout (60 s):** the UI stops the camera thread without blocking and
+  retries until the screen is left.
+- **Scan timeout (60 s, send screen only):** the UI stops the camera thread without blocking and
   moves to `CameraFailed` (`"No QR code found"`).
 - **Oversized or non-UTF-8 QR:** tears down the session and moves to
   `CameraFailed`, without truncating or passing invalid bytes to the parser.

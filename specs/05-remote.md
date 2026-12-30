@@ -60,8 +60,8 @@ node, and `espflash` locks that node already (External evidence).
     staging buffer replies `TENDER-FW-REMOTE - error syntax <length>`.
   - Any command other than `scan+` or `scan`, any bad line (`error`), or any
     resync (`?`) clears the staging buffer.
-  - The UI accepts `scan` only on the camera scan screen on mutinynet or
-    regtest. It answers `withheld` elsewhere (`no-frame` before the first
+  - The UI accepts `scan` only on the send flow's camera screen on mutinynet or
+    regtest, never on setup's. It answers `withheld` elsewhere (`no-frame` before the first
     frame, `stopped` if the UI stopped). On acceptance, it signals camera stop
     without blocking, submits the text to the parse flow (spec 01), and
     answers `ok`.
@@ -116,8 +116,8 @@ node, and `espflash` locks that node already (External evidence).
     mutinynet and regtest
   - a halt
 
-  The `Camera` screen is withheld from capture, so a shot never dumps a live
-  viewfinder over UART.
+  Both camera screens, the send flow's `Camera` and setup's, are withheld from
+  capture, so a shot never dumps a live viewfinder over UART.
 - **Act** is scoped by the current screen and what the point lands on. These
   are allowed:
   - on the running status screen: `Receive`, `Settings` (the menu icon), and
@@ -149,6 +149,7 @@ node, and `espflash` locks that node already (External evidence).
   keep the node offline.
 - Everything else is withheld:
   - choosing a network or Other network (leads to Join, past a password screen)
+  - `Scan QR`, and setup's camera and camera failure screens
   - the name and password screens, and what follows Join
   - setup opened by the boot (can start on the password screen with the stored
     password filled in), and its PIN prompt

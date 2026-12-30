@@ -428,6 +428,7 @@ fn scan_text() -> impl Strategy<Value = ScanText> {
     prop_oneof![
         Just("lntbs500n1test".to_owned()),
         Just("amountless".to_owned()),
+        Just("WIFI:T:WPA;S:Larkspur;P:correct horse;;".to_owned()),
         "[!-~]{1,64}",
     ]
     .prop_filter_map("scan text", |raw| ScanText::new(raw).ok())
