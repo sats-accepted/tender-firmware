@@ -470,6 +470,22 @@ impl Seed {
             seed => seed,
         }
     }
+
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match self {
+            Self::Creating { spinner, .. }
+            | Self::Storing(Storing {
+                state: Stored::Asking { spinner, .. },
+                ..
+            }) => Some((SPINNER, spinner)),
+            Self::Backup(_)
+            | Self::Count(_)
+            | Self::Review(_)
+            | Self::Start(_)
+            | Self::Storing(_)
+            | Self::Word(_) => None,
+        }
+    }
 }
 
 pub fn draw(seed: &Seed, body: Body, frame: &mut Frame) {

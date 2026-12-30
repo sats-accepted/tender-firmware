@@ -14,6 +14,7 @@ use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, Siz
 use embedded_graphics::primitives::Rectangle;
 use embedded_graphics::text::{Alignment, Baseline};
 
+use crate::camera::{PREVIEW_HEIGHT, PREVIEW_TOP, PREVIEW_WIDTH};
 use crate::style::{AMOUNT_FONT, BODY_FONT, FIGURE_FONTS, HEADING_FONT, SMALL_FONT, SYMBOL_FONT};
 
 pub const WIDTH: u32 = 320;
@@ -40,6 +41,15 @@ impl Region {
         top: 0,
         right: (WIDTH - 1) as u16,
         bottom: (HEIGHT - 1) as u16,
+    };
+
+    /// The rows the camera's preview fills.
+    #[expect(clippy::cast_possible_truncation, reason = "inside the frame")]
+    pub(crate) const PREVIEW: Self = Self {
+        left: 0,
+        top: PREVIEW_TOP as u16,
+        right: (PREVIEW_WIDTH - 1) as u16,
+        bottom: (PREVIEW_TOP + PREVIEW_HEIGHT - 1) as u16,
     };
 
     pub const fn left(self) -> u16 {

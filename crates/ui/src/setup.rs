@@ -257,6 +257,15 @@ impl Setup {
             || matches!(self.networks, Networks::Asking { .. })
     }
 
+    /// The spinner the shown view draws.
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match (&mut self.view, &mut self.networks) {
+            (View::Joining(Joining::Asking { spinner, .. }), _)
+            | (View::Networks, Networks::Asking { spinner, .. }) => Some((SPINNER, spinner)),
+            (View::Joining(_) | View::Name(_) | View::Networks | View::Password(_), _) => None,
+        }
+    }
+
     /// Whether Back leaves setup from here; only for setup a person opened, as only it shows Back.
     pub(crate) fn leaves(&self) -> bool {
         self.view == View::Networks

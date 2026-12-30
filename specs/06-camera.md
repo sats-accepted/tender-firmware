@@ -85,7 +85,9 @@ evidence).
   higher-priority tasks can delay exit past 1 s.
 - **Viewfinder preview rate cap:** the UI composites the camera screen in
   order: base screen, 320x256 greyscale preview at `y = 64..320`, and ROI
-  corner guide. Preview blits are capped at `PREVIEW_INTERVAL = 250 ms`
+  corner guide. A new preview on an unchanged model is patched, under the
+  guide, into the preview rows of the frame last sent, and only those rows are
+  sent (spec 01). Preview blits are capped at `PREVIEW_INTERVAL = 250 ms`
   (4 fps max) so they do not interfere with C6 Wi-Fi over SPI2 (spec 01,
   Boundaries & constraints).
 

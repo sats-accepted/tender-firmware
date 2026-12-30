@@ -11,6 +11,7 @@ use proptest::prelude::*;
 
 use crate::activity::{ActivityCursor, ActivityPage, ActivityScreen};
 use crate::amount_entry;
+use crate::camera::PREVIEW_PIXELS;
 use crate::fake::{Route, made};
 use crate::invoice::{Invoice, PaymentHash};
 use crate::model::{Invoicing, Restart, Wifi};
@@ -24,10 +25,12 @@ use crate::pin::{
     IDLE_LOCK_TIMEOUT, NoPin, PinOutcome, PinScreen, PinStatus, SETUP_UNLOCK_WITHIN, SetStep,
     Unlocked,
 };
+use crate::render::{Rendered, check, render};
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::settings::{self, Updating};
 use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
+use crate::update::Frames;
 use crate::{
     Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
     NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid,
@@ -1626,14 +1629,21 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Spec 01, Rendering and backer boundary: a model gives one frame, whatever it held.
+    /// Spec 01, Rendering and backer boundary: a model gives one frame, whatever it held, and
+    /// the region a pass sends holds every pixel that changed.
     #[test]
     fn every_model_a_sequence_reaches_draws_the_same_frame_over_any_other(
         report in report(),
-        inputs in prop::collection::vec((gap(), input()), 1..40),
+        inputs in prop::collection::vec(
+            (gap(), input(), prop::bool::weighted(0.05), prop::option::of(any::<u8>())),
+            1..40,
+        ),
     ) {
         let mut shown = Frame::new();
-        inputs.into_iter().try_fold(first(report), |ui, (gap, input)| {
+        let mut frames = Frames::default();
+        let mut on_panel: Option<Model> = None;
+        let mut latest: Option<Vec<u8>> = None;
+        inputs.into_iter().try_fold(first(report), |ui, (gap, input, slept, preview)| {
             let previous = ui.model.clone();
             let (ui, _) = step(later(ui, gap), input)?;
             let mut fresh = Frame::new();
@@ -1645,6 +1655,31 @@ proptest! {
                 draw(&previous, &mut before);
                 prop_assert_eq!(before.raw_pixels(), fresh.raw_pixels());
             }
+            latest = if ui.model.is_camera_open() {
+                preview
+                    .map(|luma| vec![luma; PREVIEW_PIXELS])
+                    .or_else(|| latest.take())
+            } else {
+                None
+            };
+            if slept {
+                frames.invalidate();
+            }
+            let was = frames.sent().clone();
+            let rendered = render(
+                &mut frames,
+                on_panel.as_ref(),
+                &ui.model,
+                preview.is_some(),
+                check::blit(latest.as_deref()),
+            );
+            if matches!(rendered, Rendered::Redrawn(_)) {
+                on_panel = Some(ui.model.clone());
+            }
+            let sent = check::region(rendered);
+            let full = check::fresh(&ui.model, latest.as_deref());
+            prop_assert_eq!(frames.sent(), &full);
+            prop_assert!(check::covers(sent, &full, &was), "{:?} from {:?}", sent, previous);
             Ok(ui)
         })?;
     }

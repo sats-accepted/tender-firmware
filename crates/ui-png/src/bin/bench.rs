@@ -7,8 +7,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use emlit_ui::{
-    Frame, Frames, Installing, Model, Region, Stage, Time, Updater, chain, draw, draw_updater,
-    samples, update_updater,
+    Frame, Frames, Installing, Model, PREVIEW_PIXELS, PREVIEW_TOP, Region, Stage, Time, Update,
+    Updater, chain, draw, draw_roi_guide, draw_updater, render, samples, update_updater,
 };
 use emlit_update::Version;
 
@@ -175,6 +175,10 @@ fn run() -> Result<(), Error> {
     let note = format!("{}x{} px ({bytes} B)", region.width(), region.height());
     print_row("changed/spinner-tick", dirty, &note);
 
+    pack(config, &frame0)?;
+    spinner_tick(config, &step0, &step1)?;
+    preview_tick(config, find("pay-camera")?)?;
+
     let offered = Version::new(0, 2, 0);
     let stages = [Stage::Erasing, Stage::Writing, Stage::Checking];
     let updater_full = measure(config, || {
@@ -216,6 +220,57 @@ fn run() -> Result<(), Error> {
         "partial patch in place",
     );
 
+    Ok(())
+}
+
+fn pack(config: Config, frame: &Frame) -> Result<(), Error> {
+    let mut chunk = vec![0_u8; 16 * 1024];
+    let summary = measure(config, || {
+        let mut packer = Update::whole(black_box(frame)).be_packer();
+        while packer.fill(black_box(&mut chunk)) != 0 {}
+    })?;
+    print_row(
+        "pack_be/whole-320x480",
+        summary,
+        "307200 B in 16 KiB chunks",
+    );
+    Ok(())
+}
+
+fn spinner_tick(config: Config, step0: &Model, step1: &Model) -> Result<(), Error> {
+    let mut frames = Frames::default();
+    let _ = render(&mut frames, None, step0, false, |_| false);
+    let mut pair = (step0, step1);
+    let summary = measure(config, || {
+        let (shown, next) = pair;
+        let rendered = render(&mut frames, Some(shown), black_box(next), false, |_| false);
+        black_box(rendered);
+        pair = (next, shown);
+    })?;
+    print_row("spinner-tick/fast", summary, "patched in place");
+    Ok(())
+}
+
+fn preview_tick(config: Config, camera: &Model) -> Result<(), Error> {
+    let luma: Vec<u8> = (0..PREVIEW_PIXELS)
+        .map(|at| u8::try_from(at % 251).unwrap_or(0))
+        .collect();
+    let blit = |frame: &mut Frame| {
+        frame.blit_luma_rows(PREVIEW_TOP, black_box(&luma));
+        true
+    };
+    let mut frames = Frames::default();
+    let full = measure(config, || {
+        draw(black_box(camera), frames.drawn());
+        blit(frames.drawn());
+        draw_roi_guide(frames.drawn());
+        black_box(frames.update().map(|update| update.region()));
+    })?;
+    print_row("preview-tick/full", full, "draw + blit + diff");
+    let fast = measure(config, || {
+        black_box(render(&mut frames, Some(camera), camera, true, blit));
+    })?;
+    print_row("preview-tick/fast", fast, "blit patched in place");
     Ok(())
 }
 

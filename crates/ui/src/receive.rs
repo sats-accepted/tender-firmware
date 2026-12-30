@@ -42,7 +42,8 @@ const MARK: u32 = 16;
 /// Pixels between the sentence and its mark.
 const MARK_GAP: u32 = 5;
 /// The waiting spinner's centre: the middle of the widest square a code is drawn in.
-const SPINNER: Point = Point::new(WIDTH.cast_signed() / 2, TOP + WIDTH.cast_signed() / 2);
+pub(crate) const SPINNER: Point =
+    Point::new(WIDTH.cast_signed() / 2, TOP + WIDTH.cast_signed() / 2);
 /// A QR code's colours, whatever the screen's.
 const DARK: Rgb565 = Rgb565::BLACK;
 const LIGHT: Rgb565 = Rgb565::WHITE;

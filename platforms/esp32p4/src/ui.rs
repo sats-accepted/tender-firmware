@@ -10,11 +10,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use emlit_board::display::{self, Panel};
 use emlit_board::i2c::Bus;
 use emlit_board::touch::Controller;
+#[cfg(feature = "remote")]
+use emlit_ui::draw;
 use emlit_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PayScreen, Phase, PinOutcome,
-    PinStatus, PowerTransition, ROOM, Region, Report, Request, Screen, ScreenPower, Time, Unsent,
-    draw, draw_roi_guide,
+    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus,
+    PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time, Unsent, render,
 };
 #[cfg(not(feature = "remote"))]
 use emlit_ui::{Touch, chain};
@@ -286,25 +287,11 @@ pub struct Sent {
     pub region: Region,
 }
 
-/// Timings of one redraw; `sent` is `None` when the drawn frame matched the last sent.
+/// Timings of one redraw; `sent` is `None` when no pixel differed from the frame last sent.
 #[derive(Clone, Copy, Debug)]
 pub struct Redraw {
-    pub diffed: Duration,
-    pub drawn: Duration,
+    pub rendered: Duration,
     pub sent: Option<Sent>,
-}
-
-const fn is_camera_open(model: &Model) -> bool {
-    matches!(
-        model.phase,
-        Phase::Running {
-            screen: Screen::Pay {
-                pay: PayScreen::Camera { .. },
-                ..
-            },
-            ..
-        }
-    )
 }
 
 fn suppressed(ui: &Ui, answer: &Answer) -> bool {
@@ -430,7 +417,7 @@ impl CameraState {
         if self.reaping.as_ref().is_some_and(CameraHandle::is_finished) {
             self.reaping = None;
         }
-        if !is_camera_open(&model) {
+        if !model.is_camera_open() {
             self.begin_reap();
             return (model, None);
         }
@@ -470,16 +457,16 @@ impl CameraState {
     }
 
     #[inline(never)]
-    fn overlay_preview(&mut self, frame: &mut Frame) {
+    fn blit_preview(&mut self, frame: &mut Frame) -> bool {
         let Some(handle) = &mut self.active else {
-            return;
+            return false;
         };
         let seq = handle.blit_preview(frame);
         if seq != 0 {
-            draw_roi_guide(frame);
             self.shown_preview_seq = seq;
             self.last_preview_draw = Some(Instant::now());
         }
+        seq != 0
     }
 }
 
@@ -618,20 +605,14 @@ pub fn run_observed(
             pass_asleep(&mut hands, current, &mut frames);
             continue;
         }
-        let model_changed = !shown
-            .as_ref()
-            .is_some_and(|shown| shown.same_shown(current));
-        let preview_due = is_camera_open(current) && camera.preview_due();
-        if model_changed || preview_due {
-            let draw_start = Instant::now();
-            draw(current, frames.drawn());
-            if is_camera_open(current) {
-                camera.overlay_preview(frames.drawn());
-            }
-            let drawn = draw_start.elapsed();
-            let diff_start = Instant::now();
-            let update = frames.update();
-            let diffed = diff_start.elapsed();
+        let preview_due = camera.preview_due();
+        let render_start = Instant::now();
+        if let Rendered::Redrawn(update) =
+            render(&mut frames, shown.as_ref(), current, preview_due, |frame| {
+                camera.blit_preview(frame)
+            })
+        {
+            let rendered = render_start.elapsed();
             let sent = if let Some(update) = update {
                 let region = update.region();
                 let send_start = Instant::now();
@@ -646,11 +627,7 @@ pub fn run_observed(
             } else {
                 None
             };
-            on_redraw(Redraw {
-                diffed,
-                drawn,
-                sent,
-            });
+            on_redraw(Redraw { rendered, sent });
             shown = Some(current.clone());
         }
         #[cfg(feature = "remote")]

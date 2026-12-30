@@ -172,23 +172,20 @@ fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
 
 fn log_redraw(redraw: Redraw) {
     let active = redraw
-        .drawn
-        .saturating_add(redraw.diffed)
+        .rendered
         .saturating_add(redraw.sent.map_or(Duration::ZERO, |sent| sent.duration));
     match redraw.sent {
         None => {
             log::info!(
-                "redraw: drawn in {:?}, diffed in {:?} (unchanged), active {active:?}",
-                redraw.drawn,
-                redraw.diffed,
+                "redraw: rendered in {:?} (unchanged), active {active:?}",
+                redraw.rendered,
             );
         }
         Some(sent) => {
             let bytes = usize::from(sent.region.width()) * usize::from(sent.region.height()) * 2;
             log::info!(
-                "redraw: drawn in {:?}, diffed in {:?}, sent {}x{} ({bytes} B) in {:?}, active {active:?}",
-                redraw.drawn,
-                redraw.diffed,
+                "redraw: rendered in {:?}, sent {}x{} ({bytes} B) in {:?}, active {active:?}",
+                redraw.rendered,
                 sent.region.width(),
                 sent.region.height(),
                 sent.duration,

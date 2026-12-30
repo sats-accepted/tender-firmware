@@ -614,6 +614,21 @@ impl PayScreen {
         matches!(self, Self::Camera { .. })
     }
 
+    pub(crate) fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match self {
+            Self::Camera { .. }
+            | Self::CameraFailed { .. }
+            | Self::Confirm { .. }
+            | Self::SendAmount { .. }
+            | Self::SendFailed { .. }
+            | Self::Sent { .. } => None,
+            Self::Onchain(onchain) => onchain.spinner_mut(),
+            Self::Parsing { spinner, .. } | Self::Sending { spinner, .. } => {
+                Some((SEND_SPINNER, spinner))
+            }
+        }
+    }
+
     pub(crate) const fn bar(&self) -> Bar {
         match self {
             Self::Camera { .. } | Self::Parsing { .. } | Self::Sent { .. } => {

@@ -2,6 +2,8 @@
 
 use core::num::NonZeroU64;
 
+use embedded_graphics::prelude::Point;
+
 use crate::activity::Txid;
 use crate::amount::{PositiveSats, Sats};
 use crate::amount_entry::{self, Typed};
@@ -213,6 +215,16 @@ impl Onchain {
                 Shown::Muted(Button::Back)
             }),
             OnchainStage::Sent { .. } => Bar::one(Button::Back),
+        }
+    }
+
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match &mut self.stage {
+            OnchainStage::Amount { .. }
+            | OnchainStage::Confirm { .. }
+            | OnchainStage::Failed { .. }
+            | OnchainStage::Sent { .. } => None,
+            OnchainStage::Sending { spinner, .. } => Some((SEND_SPINNER, spinner)),
         }
     }
 

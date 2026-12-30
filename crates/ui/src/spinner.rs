@@ -3,10 +3,12 @@
 use core::time::Duration;
 
 use embedded_graphics::Drawable;
+use embedded_graphics::geometry::Dimensions;
+use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{DrawTarget, Point, Primitive, Size};
 use embedded_graphics::primitives::{Circle, PrimitiveStyle, Rectangle};
 
-use crate::frame::Frame;
+use crate::frame::{Frame, Region};
 use crate::model::Time;
 use crate::style::{BACKGROUND, FAINT, MUTED, WAIT};
 
@@ -41,20 +43,42 @@ impl Spinner {
         Self(step as u8)
     }
 
+    const fn color_at(self, at: u8) -> Rgb565 {
+        match (self.0 + STEPS - at) % STEPS {
+            0 => WAIT,
+            1 | 2 => MUTED,
+            _ => FAINT,
+        }
+    }
+
     /// Clears its square around `centre` and draws the ring, the head brightest.
     pub(crate) fn draw(self, centre: Point, frame: &mut Frame) {
         let Ok(()) = frame.fill_solid(&area(centre), BACKGROUND);
         DOTS.iter().zip(0..STEPS).for_each(|(&dot, at)| {
-            let color = match (self.0 + STEPS - at) % STEPS {
-                0 => WAIT,
-                1 | 2 => MUTED,
-                _ => FAINT,
-            };
             let Ok(()) = Circle::with_center(centre + dot, DOT)
-                .into_styled(PrimitiveStyle::with_fill(color))
+                .into_styled(PrimitiveStyle::with_fill(self.color_at(at)))
                 .draw(frame);
         });
     }
+}
+
+/// The smallest region holding the dots whose colour differs between `from` and `to` around
+/// `centre`; `None` if none does or one lies off the frame.
+pub(crate) fn changed_region(centre: Point, from: Spinner, to: Spinner) -> Option<Region> {
+    DOTS.iter()
+        .zip(0..STEPS)
+        .filter(|&(_, at)| from.color_at(at) != to.color_at(at))
+        .try_fold(None, |union: Option<Region>, (&dot, _)| {
+            let bounds = Circle::with_center(centre + dot, DOT).bounding_box();
+            let corner = bounds.bottom_right()?;
+            let square = Region::from_bounds(
+                u16::try_from(bounds.top_left.x).ok()?,
+                u16::try_from(bounds.top_left.y).ok()?,
+                u16::try_from(corner.x).ok()?,
+                u16::try_from(corner.y).ok()?,
+            )?;
+            Some(Some(union.map_or(square, |union| union.union(square))))
+        })?
 }
 
 /// The square a spinner centred on `centre` draws in.
@@ -64,8 +88,6 @@ pub(crate) fn area(centre: Point) -> Rectangle {
 
 #[cfg(test)]
 mod tests {
-    use embedded_graphics::geometry::Dimensions;
-
     use super::*;
 
     #[test]
@@ -75,6 +97,29 @@ mod tests {
         assert_ne!(at(124), at(125));
         assert_eq!(at(0), at(1_000));
         assert!((0..8).all(|step| (step + 1..8).all(|later| at(step * 125) != at(later * 125))));
+    }
+
+    #[test]
+    fn the_changed_region_holds_every_pixel_a_step_changes() {
+        let centre = Point::new(100, 100);
+        let drawn = |step| {
+            let mut frame = Frame::new();
+            Spinner(step).draw(centre, &mut frame);
+            frame
+        };
+        for from in 0..STEPS {
+            for to in 0..STEPS {
+                let changed = drawn(to).changed(&drawn(from));
+                let region = changed_region(centre, Spinner(from), Spinner(to));
+                assert_eq!(changed.is_some(), region.is_some(), "{from} -> {to}");
+                assert!(
+                    changed
+                        .zip(region)
+                        .is_none_or(|(changed, region)| region.union(changed) == region),
+                    "{from} -> {to}"
+                );
+            }
+        }
     }
 
     #[test]

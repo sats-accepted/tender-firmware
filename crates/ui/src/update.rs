@@ -163,6 +163,19 @@ impl Frames {
         })
     }
 
+    /// As [`Self::patch`], with nothing to send if `draw` returns false. Precondition: `draw`
+    /// modifies only pixels within `region`, and none when it returns false.
+    pub(crate) fn try_patch(
+        &mut self,
+        region: Region,
+        draw: impl FnOnce(&mut Frame) -> bool,
+    ) -> Option<Update<'_>> {
+        (self.any_sent && draw(&mut self.sent)).then_some(Update {
+            frame: &self.sent,
+            region,
+        })
+    }
+
     /// What takes the panel from the frame last sent to the one drawn, taking it as sent: the
     /// whole frame the first time, else the smallest rectangle holding what changed, if any.
     /// An update the panel did not take leaves later ones wrong: after one, drop the frames.

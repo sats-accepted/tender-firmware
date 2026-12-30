@@ -23,6 +23,7 @@ mod pay;
 mod pin;
 mod receive;
 mod remote;
+mod render;
 mod sample;
 mod seed;
 mod settings;
@@ -76,6 +77,7 @@ pub use pin::{
     Unlocked,
 };
 pub use remote::Permission;
+pub use render::{Rendered, render};
 pub use sample::{Sample, address as sample_address, samples};
 pub use sleep::{PowerTransition, ScreenPower, TouchStep};
 pub use spinner::Spinner;

@@ -98,6 +98,13 @@ impl Updating {
         }
     }
 
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match self {
+            Self::Asking { spinner, .. } => Some((SPINNER, spinner)),
+            Self::Failed { .. } | Self::Unanswered => None,
+        }
+    }
+
     /// Why there was no restart, once there was none.
     pub(crate) fn why(&self) -> Option<String> {
         match self {

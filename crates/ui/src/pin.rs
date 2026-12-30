@@ -340,6 +340,15 @@ impl PinUnlock {
         }
     }
 
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match &mut self.stage {
+            UnlockStage::Checking { spinner, .. } => Some((SPINNER, spinner)),
+            UnlockStage::Damaged | UnlockStage::Entering { .. } | UnlockStage::Locked { .. } => {
+                None
+            }
+        }
+    }
+
     pub(crate) fn at(&self, point: Point) -> Option<Target> {
         matches!(self.stage, UnlockStage::Entering { .. })
             .then(|| key_at(&self.entry, point))
@@ -486,6 +495,13 @@ impl SetupGate {
                     *self = Self::Unlock(PinUnlock::noticed(session, UnlockNotice::TimedOut));
                 }
             }
+        }
+    }
+
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match self {
+            Self::Unlock(unlock) => unlock.spinner_mut(),
+            Self::Unlocking { spinner, .. } => Some((SPINNER, spinner)),
         }
     }
 
@@ -842,6 +858,24 @@ impl PinScreen {
                 }
             }
             Self::Unlock { unlock, .. } => unlock.ticked(now, session),
+        }
+    }
+
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match self {
+            Self::Done { .. }
+            | Self::Manage
+            | Self::RemoveConfirm { .. }
+            | Self::Set {
+                step: SetStep::Confirm { .. } | SetStep::EnterNew,
+                ..
+            } => None,
+            Self::Removing { spinner, .. }
+            | Self::Set {
+                step: SetStep::Saving { spinner, .. },
+                ..
+            } => Some((SPINNER, spinner)),
+            Self::Unlock { unlock, .. } => unlock.spinner_mut(),
         }
     }
 

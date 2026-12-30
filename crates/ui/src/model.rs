@@ -4,6 +4,7 @@ use core::fmt;
 use core::time::Duration;
 
 use bech32::{Hrp, hrp};
+use embedded_graphics::prelude::Point;
 
 use crate::activity::{ActivityScreen, ActivityTap};
 use crate::address::Address;
@@ -24,6 +25,7 @@ use crate::settings::Updating;
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
 use crate::target::Target;
+use crate::{receive, status};
 
 /// How long the receive screen waits for an address before giving up on it.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
@@ -594,6 +596,74 @@ impl Model {
                 left.same_shown(right)
             }
             (left, right) => left == right,
+        }
+    }
+}
+
+impl Model {
+    /// Whether the screen showing takes the camera's preview.
+    #[must_use]
+    pub const fn is_camera_open(&self) -> bool {
+        matches!(
+            &self.phase,
+            Phase::Running {
+                screen: Screen::Pay { pay, .. },
+                ..
+            } if pay.is_camera_open()
+        )
+    }
+
+    /// The spinner's centre and steps, if `next` draws as `self` does but for the spinner's step.
+    #[inline(never)]
+    pub(crate) fn spinner_only_change(&self, next: &Self) -> Option<(Point, Spinner, Spinner)> {
+        let mut probe = next.clone();
+        let (_, &mut to) = probe.spinner_mut()?;
+        let mut stepped = self.clone();
+        let (centre, spinner) = stepped.spinner_mut()?;
+        let from = core::mem::replace(spinner, to);
+        (from != to && stepped.same_shown(next)).then_some((centre, from, to))
+    }
+
+    /// The centre and step of the spinner the screen draws, if it draws one.
+    fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match &mut self.phase {
+            Phase::Halted { restart, .. } => match restart {
+                Restart::Idle(_) | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered) => {
+                    None
+                }
+                Restart::PinUnlock(unlock) => unlock.spinner_mut(),
+                Restart::Setup(Joining::Asking { spinner, .. }) => Some((status::SPINNER, spinner)),
+                Restart::Update { update, .. } => update.spinner_mut(),
+            },
+            Phase::Running { screen, .. } => match screen {
+                Screen::Activity { activity, .. } => activity.spinner_mut(),
+                Screen::Amount { .. }
+                | Screen::Settings(_)
+                | Screen::Status(_)
+                | Screen::Why { .. } => None,
+                Screen::Invoice { invoicing, .. } => match invoicing {
+                    Invoicing::Asking { spinner, .. } => Some((receive::SPINNER, spinner)),
+                    Invoicing::Expired
+                    | Invoicing::Failed { .. }
+                    | Invoicing::Lapsed { .. }
+                    | Invoicing::Received(_)
+                    | Invoicing::Shown { .. }
+                    | Invoicing::Unanswered
+                    | Invoicing::Unwatched { .. } => None,
+                },
+                Screen::Pay { pay, .. } => pay.spinner_mut(),
+                Screen::Pin { pin, .. } => pin.spinner_mut(),
+                Screen::Receive { receive, .. } => match receive {
+                    Receive::Address(_) | Receive::Failed { .. } | Receive::Unanswered => None,
+                    Receive::Asking { spinner, .. } => Some((receive::SPINNER, spinner)),
+                },
+                Screen::Setup { setup, .. } => setup.spinner_mut(),
+                Screen::Update { update, .. } => update.spinner_mut(),
+            },
+            Phase::Seed(seed) => seed.spinner_mut(),
+            Phase::Setup(setup) => setup.spinner_mut(),
+            Phase::SetupLocked(gate) => gate.spinner_mut(),
+            Phase::Starting { spinner, .. } => Some((status::SPINNER, spinner)),
         }
     }
 }

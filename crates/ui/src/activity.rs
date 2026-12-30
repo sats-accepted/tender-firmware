@@ -821,6 +821,17 @@ impl ActivityScreen {
         }
     }
 
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match self {
+            Self::Asking { spinner, .. } => Some((SPINNER, spinner)),
+            Self::Detail { .. }
+            | Self::Empty
+            | Self::Failed { .. }
+            | Self::List(_)
+            | Self::Unanswered => None,
+        }
+    }
+
     pub(crate) fn bar(&self) -> Bar {
         match self {
             Self::List(list) if list.paged() => {
