@@ -35,6 +35,8 @@ pub enum Target {
     Row(usize),
     /// The activity list's toggle between ages and dates.
     TimeFormat,
+    /// The amount screen's toggle between sats and the local currency.
+    Unit,
     /// A word on the review screen, by its place in the phrase (spec 03).
     Word(usize),
 }
@@ -57,10 +59,16 @@ impl Target {
                     ..
                 } => activity.at(point),
                 Phase::Running {
-                    screen: Screen::Amount { amount, .. },
+                    screen: Screen::Amount { entry, local, .. },
                     ..
+                } => {
+                    if entry.toggle_at(*local, point) {
+                        Some(Self::Unit)
+                    } else {
+                        entry.at(point).map(Self::Key)
+                    }
                 }
-                | Phase::Running {
+                Phase::Running {
                     screen:
                         Screen::Pay {
                             pay: PayScreen::SendAmount { amount, .. },

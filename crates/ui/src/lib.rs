@@ -24,6 +24,7 @@ mod onboarding;
 mod onchain;
 mod pay;
 mod pin;
+mod rate;
 mod receive;
 mod remote;
 mod render;
@@ -51,7 +52,7 @@ pub use activity::{
 };
 pub use address::{Address, ParseAddressError};
 pub use amount::{Msat, PositiveSats, Sats};
-pub use amount_entry::{Typed, Untypable};
+pub use amount_entry::{Entry, LocalRate, Offer, Typed, Untypable};
 pub use battery::{
     Axp2101Regs, Battery, BatteryPercent, ChargeState, PercentOverFull, PollFailure, PowerPoll,
     PowerReading, battery_asleep,
@@ -88,6 +89,7 @@ pub use pin::{
     PinSetting, PinStatus, PinUnlock, SETUP_UNLOCK_WITHIN, SetStep, SetupGate, UnlockNotice,
     UnlockStage, Unlocked,
 };
+pub use rate::{CurrencyQuote, RateFreshness, RateTable};
 pub use remote::Permission;
 pub use render::{Rendered, render};
 pub use reveal::SeedReveal;
@@ -163,9 +165,9 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             ..
         } => activity.draw(body, model.time_zone, frame),
         Phase::Running {
-            screen: Screen::Amount { amount, .. },
+            screen: Screen::Amount { entry, local, .. },
             ..
-        } => amount_entry::draw(*amount, frame),
+        } => amount_entry::draw_entry(*entry, *local, frame),
         Phase::Running {
             screen: Screen::Invoice { invoicing, .. },
             ..

@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use core::num::NonZeroU64;
 
+use crate::amount_entry::Addressing;
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::mode::{Currency, DeviceMode};
@@ -188,12 +189,15 @@ impl Bar {
                 ..
             } => activity.bar(),
             Phase::Running {
-                screen: Screen::Amount { amount, .. },
+                screen: Screen::Amount { entry, .. },
                 ..
             } => Self::Three(
                 Shown::Live(Button::Back),
-                Shown::Live(Button::Address),
-                if amount.is_some() {
+                match entry.addressed() {
+                    Addressing::Refused => Shown::Muted(Button::Address),
+                    Addressing::With(_) => Shown::Live(Button::Address),
+                },
+                if entry.invoiced().is_some() {
                     Shown::Live(Button::Invoice)
                 } else {
                     Shown::Muted(Button::Invoice)
@@ -442,6 +446,11 @@ mod tests {
             Shown::Live(Button::Address),
             Shown::Muted(Button::Invoice),
         );
+        let expired = Bar::Three(
+            Shown::Live(Button::Back),
+            Shown::Muted(Button::Address),
+            Shown::Muted(Button::Invoice),
+        );
         let scan = Bar::one(Button::Scan);
         let activity_first = Bar::Three(
             Shown::Live(Button::Back),
@@ -510,6 +519,11 @@ mod tests {
                 ("amount-empty", empty),
                 ("amount-typed", amount),
                 ("amount-full", amount),
+                ("amount-fiat", amount),
+                ("amount-fiat-stale", amount),
+                ("amount-fiat-expired", expired),
+                ("amount-fiat-unavailable", empty),
+                ("amount-fiat-krw", amount),
                 ("receive-address-amount", back),
                 ("invoice-asking", back),
                 ("invoice-jit", back),

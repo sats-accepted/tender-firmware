@@ -137,7 +137,11 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
             activity: _,
             kept: _,
         } => on_network(network),
-        Screen::Amount { amount: _, kept: _ }
+        Screen::Amount {
+            entry: _,
+            local: _,
+            kept: _,
+        }
         | Screen::Choosing {
             choosing: _,
             kept: _,
@@ -248,7 +252,11 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             activity: _,
             kept: _,
         } => on_network(network),
-        Screen::Amount { amount: _, kept: _ }
+        Screen::Amount {
+            entry: _,
+            local: _,
+            kept: _,
+        }
         | Screen::Choosing {
             choosing: _,
             kept: _,
@@ -528,7 +536,8 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Wifi,
         )
         | Target::Fee
-        | Target::TimeFormat => Permission::Withheld,
+        | Target::TimeFormat
+        | Target::Unit => Permission::Withheld,
     }
 }
 
@@ -554,6 +563,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             | Target::Button(Button::Next | Button::Prev)
             | Target::TimeFormat,
         )
+        | (Screen::Amount { .. }, Target::Unit)
         | (
             Screen::Choosing { .. },
             Target::Button(Button::PickCurrency(_) | Button::PickMode(_)),
@@ -664,6 +674,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             | Target::Other
             | Target::Row(_)
             | Target::TimeFormat
+            | Target::Unit
             | Target::Word(_),
         ) => Permission::Withheld,
     }
@@ -784,6 +795,11 @@ mod tests {
             ("amount-empty", Open, "Address Back blank key"),
             ("amount-typed", Open, "Address Back Invoice blank key"),
             ("amount-full", Open, "Address Back Invoice blank key"),
+            ("amount-fiat", Open, "Address Back Invoice Unit blank key"),
+            ("amount-fiat-stale", Open, "Address Back Invoice Unit blank key"),
+            ("amount-fiat-expired", Open, "Back Unit blank key"),
+            ("amount-fiat-unavailable", Open, "Address Back blank key"),
+            ("amount-fiat-krw", Open, "Address Back Invoice Unit blank key"),
             ("receive-address-amount", Open, "Back blank"),
             ("invoice-asking", Open, "Back blank"),
             ("invoice-jit", Open, "Back Fee blank"),

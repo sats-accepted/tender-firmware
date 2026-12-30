@@ -630,12 +630,9 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
         Request::Invoice { .. } => matches!(
             phase,
             Phase::Running {
-                screen: Screen::Amount {
-                    amount: Some(_),
-                    ..
-                },
+                screen: Screen::Amount { entry, .. },
                 ..
-            }
+            } if entry.invoiced().is_some()
         ),
         Request::Join { .. } => matches!(
             phase,

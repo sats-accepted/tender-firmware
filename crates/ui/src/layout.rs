@@ -11,8 +11,8 @@ use crate::battery::{Battery, BatteryPercent, ChargeState};
 use crate::button::{self, Bar};
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::style::{
-    ACCENT, BACKGROUND, BAD, BODY_FONT, FIGURE_FALLBACK, FIGURE_FONTS, GOOD, HEADING_FONT, MUTED,
-    SMALL_FONT, TEXT,
+    ACCENT, BACKGROUND, BAD, BODY_FONT, FAINT, FIGURE_FALLBACK, FIGURE_FONTS, GOOD, HEADING_FONT,
+    MUTED, SMALL_FONT, TEXT,
 };
 use crate::text::{columns, fitting, wrap};
 
@@ -182,6 +182,24 @@ impl Body {
 /// The body's title.
 pub fn title(title: &str, color: Rgb565, frame: &mut Frame) {
     text(title, HEADING_FONT, color, BODY, frame);
+}
+
+/// Where a title's toggle is drawn and a tap on it lands.
+pub(crate) const TOGGLE: Rectangle = Rectangle::new(Point::new(228, 48), Size::new(80, 40));
+
+/// The toggle beside a title: its outline, naming what a tap switches to.
+pub(crate) fn toggle(label: &str, frame: &mut Frame) {
+    let Ok(()) = TOGGLE
+        .into_styled(PrimitiveStyle::with_stroke(FAINT, 1))
+        .draw(frame);
+    frame.draw_text(
+        label,
+        BODY_FONT,
+        MUTED,
+        TOGGLE.center(),
+        Alignment::Center,
+        Baseline::Middle,
+    );
 }
 
 /// `figure` in the largest figure font it fits the line at, its top at `y`; returns the font.

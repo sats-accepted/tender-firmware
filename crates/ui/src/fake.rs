@@ -3,6 +3,7 @@
 //! the node's measured delays and a simplified balance model, on a shorter sync interval (spec 01,
 //! External evidence).
 
+use core::num::NonZeroU128;
 use core::time::Duration;
 
 use tender_fw_seed::Entropy;
@@ -16,13 +17,35 @@ use crate::boundary::{
     Request, Ticket,
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
-use crate::mode::Preference;
+use crate::mode::{Currency, Preference};
 use crate::model::{Network, Step, Time};
 use crate::pay::{
     FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice, ScanText, SendFee, SentPayment,
 };
 use crate::pin::{Pin, PinOutcome, PinStatus, Unlocked};
+use crate::rate::{CurrencyQuote, RateTable};
 use crate::sample;
+
+/// How often the fake quotes its rates afresh.
+const QUOTED_EVERY: Duration = Duration::from_secs(300);
+
+/// Sample rates, in each currency's minor units per bitcoin, quoted at `quoted_at`.
+pub(crate) fn sample_rates(quoted_at: Time) -> RateTable {
+    [
+        (Currency::Aud, 7_455_527),
+        (Currency::Cad, 6_600_000),
+        (Currency::Eur, 4_150_000),
+        (Currency::Gbp, 3_600_000),
+        (Currency::Jpy, 7_200_000),
+        (Currency::Krw, 67_500_000),
+        (Currency::Usd, 4_824_647),
+    ]
+    .into_iter()
+    .filter_map(|(currency, rate)| NonZeroU128::new(rate).map(|rate| (currency, rate)))
+    .fold(RateTable::default(), |table, (currency, rate)| {
+        table.with(currency, CurrencyQuote { rate, quoted_at })
+    })
+}
 
 /// Joining Wi-Fi, from the image's start.
 const WIFI: Duration = Duration::from_millis(7_860);
@@ -324,6 +347,16 @@ impl Fake {
             spent: 0,
             welcoming: false,
         }
+    }
+
+    /// The rates at `elapsed` since the image first started, quoted afresh every
+    /// [`QUOTED_EVERY`].
+    #[must_use]
+    pub fn rates(&self, elapsed: Duration) -> RateTable {
+        let since = elapsed.saturating_sub(self.origin);
+        let into = since.as_secs() % QUOTED_EVERY.as_secs();
+        let quoted = Duration::from_secs(since.as_secs() - into);
+        sample_rates(Time(self.boot.0 + quoted))
     }
 
     /// What the gate would publish: no lockout, which the fake does not keep.

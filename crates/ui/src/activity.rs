@@ -6,7 +6,6 @@ use embedded_graphics::Drawable;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{Line, PrimitiveStyle, Rectangle};
-use embedded_graphics::text::{Alignment, Baseline};
 
 use crate::amount::{Msat, Sats};
 use crate::boundary::{NoActivity, Request, Ticket};
@@ -14,7 +13,9 @@ use crate::button::{Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::invoice::PaymentHash;
-use crate::layout::{Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, figure, text, text_at, title};
+use crate::layout::{
+    Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, TOGGLE, figure, text, text_at, title, toggle,
+};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::pay::{SendFailReason, SendFee, failed_reason_copy};
 use crate::spinner::Spinner;
@@ -34,8 +35,6 @@ pub const CURSOR_MAX: usize = 256;
 pub(crate) const ROWS: usize = 5;
 const ROWS_TOP: i32 = 92;
 const ROW_HEIGHT: i32 = 60;
-/// Where the timestamp toggle is drawn and tapped, above the first row.
-const TOGGLE: Rectangle = Rectangle::new(Point::new(228, 48), Size::new(80, 40));
 
 /// The area of the row `index` rows below the first.
 fn row_area(index: usize) -> Rectangle {
@@ -857,7 +856,14 @@ const TITLE: &str = "Activity";
 
 fn draw_list(list: &List, offset: TzOffset, frame: &mut Frame) {
     title(TITLE, TEXT, frame);
-    toggle(list.time, offset, frame);
+    toggle(
+        match list.time {
+            TimeFormat::Age if offset == TzOffset::UTC => "UTC",
+            TimeFormat::Age => "Local",
+            TimeFormat::Date => "Age",
+        },
+        frame,
+    );
     if list.page.items.is_empty() {
         text("no entries on this page", BODY_FONT, MUTED, ROWS_TOP, frame);
     }
@@ -865,26 +871,6 @@ fn draw_list(list: &List, offset: TzOffset, frame: &mut Frame) {
         .zip(list.times(offset))
         .enumerate()
         .for_each(|(index, (item, time))| row(item, time.as_deref(), row_area(index), frame));
-}
-
-/// The toggle's outline, naming the format a tap switches to.
-fn toggle(time: TimeFormat, offset: TzOffset, frame: &mut Frame) {
-    let Ok(()) = TOGGLE
-        .into_styled(PrimitiveStyle::with_stroke(FAINT, 1))
-        .draw(frame);
-    let label = match time {
-        TimeFormat::Age if offset == TzOffset::UTC => "UTC",
-        TimeFormat::Age => "Local",
-        TimeFormat::Date => "Age",
-    };
-    frame.draw_text(
-        label,
-        BODY_FONT,
-        MUTED,
-        TOGGLE.center(),
-        Alignment::Center,
-        Baseline::Middle,
-    );
 }
 
 fn row(item: &ActivityItem, time: Option<&str>, area: Rectangle, frame: &mut Frame) {

@@ -18,8 +18,8 @@ use tender_fw_ui::draw;
 use tender_fw_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoBackup, NoCreate,
     NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, PinOutcome,
-    PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, Region, Rendered,
-    Report, Request, ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain, render,
+    PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, RateTable, Region,
+    Rendered, Report, Request, ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain, render,
 };
 
 use crate::camera::{self, CameraHandle};
@@ -63,6 +63,7 @@ struct Slots {
     pin: Slot<PinStatus>,
     backup_needed: Slot<bool>,
     preferences: Slot<Preferences>,
+    rates: Slot<RateTable>,
     report: Slot<Report>,
     time_zone: Slot<TzOffset>,
 }
@@ -116,6 +117,11 @@ impl Reporter {
     /// Replaces the settings the UI has not read yet, if any.
     pub fn preferences(&self, preferences: Preferences) {
         self.0.preferences.put(preferences);
+    }
+
+    /// Replaces the rates the UI has not read yet, if any.
+    pub fn rates(&self, rates: RateTable) {
+        self.0.rates.put(rates);
     }
 
     /// Replaces the stored time zone offset the UI has not read yet, if any.
@@ -590,6 +596,9 @@ fn take_report(
         }
         if let Some(preferences) = ui.slots.preferences.take() {
             model.set_preferences(preferences);
+        }
+        if let Some(rates) = ui.slots.rates.take() {
+            model.set_rates(rates);
         }
     }
     if let Some(model) = &mut model

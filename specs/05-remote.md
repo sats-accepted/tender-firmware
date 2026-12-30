@@ -141,7 +141,8 @@ node, and `espflash` locks that node already (External evidence).
   - on the running node's PIN screens, on mutinynet and regtest: `Back`,
     `Cancel`, `Change PIN`, `Remove PIN`, `Remove` and the digit pad, except the
     digit pad of the prompt that leads to an update
-  - on the amount screen: the keypad, `Address`, `Invoice`, and `Back`
+  - on the amount screen: the keypad, `Address`, `Invoice`, and `Back`, and, on
+    mutinynet and regtest, the unit toggle
   - on the receive screen: `Back`
   - on the invoice screen: `Back` and a fee's rows
   - on a fee's explanation: `Back to code`

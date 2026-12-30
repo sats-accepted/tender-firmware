@@ -17,7 +17,10 @@ impl fmt::Display for Msat {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Sats(pub u64);
 
-impl fmt::Display for Sats {
+/// A number with its digits grouped in threes.
+pub(crate) struct Grouped(pub u64);
+
+impl fmt::Display for Grouped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let digits = self.0.to_string();
         let len = digits.len();
@@ -26,8 +29,13 @@ impl fmt::Display for Sats {
                 f.write_char(',')?;
             }
             f.write_char(digit)
-        })?;
-        f.write_str(" sat")
+        })
+    }
+}
+
+impl fmt::Display for Sats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} sat", Grouped(self.0))
     }
 }
 

@@ -12,7 +12,7 @@ use crate::activity::{
 };
 use crate::address::Address;
 use crate::amount::{Msat, Sats};
-use crate::amount_entry::Typed;
+use crate::amount_entry::{Entry, LocalRate, Typed};
 use crate::battery::{Battery, BatteryPercent, ChargeState};
 use tender_fw_seed::words::Letter;
 
@@ -21,10 +21,10 @@ use crate::boundary::{
     NoUpdate, Paid, Pending, Readings, Report, Ticket,
 };
 use crate::button::Button;
-use crate::fake::{Route, made, paid};
+use crate::fake::{Route, made, paid, sample_rates};
 use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
-use crate::mode::Preferences;
+use crate::mode::{Currency, DeviceMode, Preferences};
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
 };
@@ -66,6 +66,7 @@ pub fn samples() -> Vec<Sample> {
         network: Some(NETWORK),
         phase,
         preferences: Preferences::default(),
+        rates: std::sync::Arc::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
@@ -91,7 +92,8 @@ pub fn samples() -> Vec<Sample> {
         running_on(
             running(),
             Screen::Amount {
-                amount,
+                entry: Entry::Sats(amount),
+                local: LocalRate::Unwanted,
                 kept: Kept::Nothing,
             },
         )
@@ -328,6 +330,43 @@ pub fn samples() -> Vec<Sample> {
     push(
         "amount-full",
         amount(Typed::try_from(Sats(999_999_999)).ok()),
+    );
+    // A till's amount screen, opened and typed on at `opened` with rates quoted at `quoted`, and
+    // shown at [`NOW`].
+    let till = |currency, quoted: Option<Time>, opened: Time, digits: &str| {
+        let mut till = status(running());
+        till.set_preferences(Preferences {
+            currency,
+            mode: DeviceMode::Merchant,
+        });
+        if let Some(quoted) = quoted {
+            till.set_rates(sample_rates(quoted));
+        }
+        let open = till.tapped(Button::Receive, opened).0;
+        digits
+            .chars()
+            .fold(open, |till, digit| {
+                till.tapped(Target::Key(Key::Char(digit)), opened).0
+            })
+            .ticked(NOW)
+    };
+    let before = |minutes| Time(NOW.0.saturating_sub(Duration::from_mins(minutes)));
+    push("amount-fiat", till(Currency::Usd, Some(NOW), NOW, "450"));
+    push(
+        "amount-fiat-stale",
+        till(Currency::Usd, Some(before(24)), NOW, "450"),
+    );
+    push(
+        "amount-fiat-expired",
+        till(Currency::Usd, Some(before(61)), before(61), "450"),
+    );
+    push(
+        "amount-fiat-unavailable",
+        till(Currency::Usd, None, NOW, ""),
+    );
+    push(
+        "amount-fiat-krw",
+        till(Currency::Krw, Some(NOW), NOW, "5000"),
     );
     push(
         "receive-address-amount",
@@ -948,6 +987,7 @@ fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
         backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
+        rates: std::sync::Arc::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::default(),
@@ -1044,6 +1084,7 @@ fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
         backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
+        rates: std::sync::Arc::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
@@ -1083,6 +1124,7 @@ fn halted() -> Model {
         backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
+        rates: std::sync::Arc::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
@@ -1109,6 +1151,7 @@ fn by_hand() -> Model {
         backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
+        rates: std::sync::Arc::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),

@@ -2,6 +2,7 @@
 
 use core::fmt;
 use core::time::Duration;
+use std::sync::Arc;
 
 use bech32::{Hrp, hrp};
 use embedded_graphics::prelude::Point;
@@ -9,7 +10,7 @@ use embedded_graphics::prelude::Point;
 use crate::activity::{ActivityScreen, ActivityTap};
 use crate::address::Address;
 use crate::amount::PositiveSats;
-use crate::amount_entry::{self, Typed};
+use crate::amount_entry::{Addressing, Entry, LocalRate, Typed};
 use crate::battery::Battery;
 use crate::boundary::{
     Answer, Halt, NoAddress, NoBackup, NoInvoice, NoPayment, NoSave, Paid, Readings, Reason,
@@ -25,6 +26,7 @@ use crate::pin::{
     self, GatedAction, IDLE_LOCK_TIMEOUT, PinEpoch, PinScreen, PinSession, PinStatus, PinUnlock,
     SEED_BACKUP_TIMEOUT, SetupGate,
 };
+use crate::rate::RateTable;
 use crate::reveal::{self, SeedReveal};
 use crate::seed::{Backup, Seed};
 use crate::settings::{Choosing, Pick, Updating};
@@ -53,6 +55,9 @@ pub struct Model {
     pub phase: Phase,
     /// The settings as the board last reported or stored them.
     pub preferences: Preferences,
+    /// The local currencies' rates as last heard, shared so that the model stays small and a
+    /// clone allocates nothing for them.
+    pub(crate) rates: Arc<RateTable>,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
     pub tickets: Ticket,
     /// The offset dates show in.
@@ -72,6 +77,7 @@ impl Model {
             network,
             phase: Phase::after(report, now, None, &session),
             preferences: Preferences::default(),
+            rates: Arc::default(),
             tickets: Ticket::default(),
             time_zone: TzOffset::default(),
             session,
@@ -88,6 +94,11 @@ impl Model {
 
     pub const fn set_preferences(&mut self, preferences: Preferences) {
         self.preferences = preferences;
+    }
+
+    /// Replaces the rates; an open amount screen keeps the one it opened with.
+    pub fn set_rates(&mut self, rates: RateTable) {
+        self.rates = Arc::new(rates);
     }
 
     pub fn set_time_zone(&mut self, time_zone: TzOffset) {
@@ -219,14 +230,22 @@ impl Model {
             network,
             phase,
             preferences,
+            rates,
             tickets,
             time_zone,
             mut session,
         } = self;
         let showed_status = phase.shows_status();
         let mut time_zone = time_zone;
-        let (phase, mut request) =
-            phase.tapped(target.into(), now, tickets, &mut time_zone, &mut session);
+        let local = LocalRate::opened(preferences, &rates, now);
+        let (phase, mut request) = phase.tapped(
+            target.into(),
+            now,
+            tickets,
+            &mut time_zone,
+            &mut session,
+            local,
+        );
         if !showed_status && phase.shows_status() {
             session.relock();
         }
@@ -243,6 +262,7 @@ impl Model {
             network,
             phase,
             preferences,
+            rates,
             tickets,
             time_zone,
             session,
@@ -264,6 +284,7 @@ impl Model {
             network,
             phase,
             preferences,
+            rates,
             tickets,
             time_zone,
             session,
@@ -303,6 +324,7 @@ impl Model {
                         network,
                         phase,
                         preferences,
+                        rates,
                         tickets: tickets.next(),
                         time_zone,
                         session,
@@ -328,6 +350,7 @@ impl Model {
                         network,
                         phase,
                         preferences,
+                        rates,
                         tickets,
                         time_zone,
                         session,
@@ -344,6 +367,7 @@ impl Model {
                         network,
                         phase: Phase::Setup(setup),
                         preferences,
+                        rates,
                         tickets,
                         time_zone,
                         session,
@@ -358,6 +382,7 @@ impl Model {
                     network,
                     phase,
                     preferences,
+                    rates,
                     tickets,
                     time_zone,
                     session,
@@ -376,6 +401,7 @@ impl Model {
             network,
             phase,
             preferences,
+            rates,
             tickets,
             time_zone,
             session,
@@ -423,6 +449,7 @@ impl Model {
             network,
             phase,
             preferences,
+            rates,
             tickets,
             time_zone,
             session,
@@ -444,6 +471,7 @@ impl Model {
             network,
             phase,
             preferences,
+            rates,
             tickets,
             time_zone,
             mut session,
@@ -555,6 +583,7 @@ impl Model {
             network,
             phase,
             preferences,
+            rates,
             tickets,
             time_zone,
             session,
@@ -1139,6 +1168,7 @@ impl Phase {
         tickets: Ticket,
         time_zone: &mut TzOffset,
         session: &mut PinSession,
+        local: LocalRate,
     ) -> (Self, Option<Request>) {
         match self {
             Self::Halted { error, restart } => {
@@ -1158,7 +1188,7 @@ impl Phase {
                     Target::Button(button @ (Button::Save | Button::TimeZone)) => {
                         screen.zone_tapped(button, now, time_zone)
                     }
-                    target => screen.tapped(target, now, tickets, session),
+                    target => screen.tapped(target, now, tickets, session, local),
                 };
                 let phase = Self::Running {
                     age,
@@ -1240,8 +1270,13 @@ pub enum Screen {
         activity: Box<ActivityScreen>,
         kept: Kept,
     },
-    /// The amount screen: the amount typed so far, and what the status screen kept.
-    Amount { amount: Option<Typed>, kept: Kept },
+    /// The amount screen: the amount typed so far, the local rate it opened with, and what the
+    /// status screen kept.
+    Amount {
+        entry: Entry,
+        local: LocalRate,
+        kept: Kept,
+    },
     /// A screen that chooses a setting, and what the status screen kept.
     Choosing { choosing: Choosing, kept: Kept },
     /// The invoice screen, and what the status screen kept, for Back.
@@ -1296,9 +1331,18 @@ impl Screen {
                     activity: right, ..
                 },
             ) => left.same_shown(right),
-            (Self::Amount { amount: left, .. }, Self::Amount { amount: right, .. }) => {
-                left == right
-            }
+            (
+                Self::Amount {
+                    entry: left_entry,
+                    local: left_local,
+                    ..
+                },
+                Self::Amount {
+                    entry: right_entry,
+                    local: right_local,
+                    ..
+                },
+            ) => left_entry == right_entry && left_local == right_local,
             (
                 Self::Choosing { choosing: left, .. },
                 Self::Choosing {
@@ -1481,10 +1525,12 @@ impl Screen {
                 kept: address.map_or(Kept::Nothing, Kept::Address),
             },
             Self::Amount {
-                amount,
+                entry,
+                local,
                 kept: Kept::Asking { since },
             } if waiting(since, now) => Self::Amount {
-                amount,
+                entry,
+                local,
                 kept: address.map_or(Kept::Nothing, Kept::Address),
             },
             Self::Receive {
@@ -1607,6 +1653,7 @@ impl Screen {
         now: Time,
         ticket: Ticket,
         session: &mut PinSession,
+        local: LocalRate,
     ) -> (Self, Option<Request>) {
         match (target, self) {
             (target, Self::Pin { pin, kept }) => {
@@ -1638,9 +1685,8 @@ impl Screen {
             (Target::Button(Button::Activity), Self::Settings(kept)) => {
                 Self::open_activity(kept, now, ticket)
             }
-            (Target::Button(Button::Address), Self::Amount { amount, kept }) => {
-                let (receive, request) = kept.visited(now);
-                (Self::Receive { receive, amount }, request)
+            (Target::Button(Button::Address), Self::Amount { entry, local, kept }) => {
+                Self::address(entry, local, kept, now)
             }
             (target, Self::Activity { activity, kept }) => {
                 Self::activity(activity, kept, target, now, ticket)
@@ -1670,20 +1716,8 @@ impl Screen {
             (Target::Button(Button::Back), Self::Update { update, kept }) if !update.asking() => {
                 (Self::Settings(kept), None)
             }
-            (
-                Target::Button(Button::Invoice),
-                Self::Amount {
-                    amount: Some(amount),
-                    kept,
-                },
-            ) => {
-                let invoicing = Invoicing::Asking {
-                    ticket,
-                    since: now,
-                    spinner: Spinner::at(now),
-                };
-                let request = Request::Invoice { ticket, amount };
-                (Self::Invoice { invoicing, kept }, Some(request))
+            (Target::Button(Button::Invoice), Self::Amount { entry, local, kept }) => {
+                Self::invoice(entry, local, kept, now, ticket)
             }
             (
                 Target::Button(Button::Code),
@@ -1702,7 +1736,7 @@ impl Screen {
                 },
             ) => (Self::why(ticket, invoice, kept, now), None),
             (Target::Button(Button::Receive), Self::Status(kept)) => {
-                (Self::Amount { amount: None, kept }, None)
+                (Self::amount(Entry::from(local), local, kept), None)
             }
             (Target::Button(Button::Send), Self::Status(kept)) => (
                 Self::Pay {
@@ -1734,19 +1768,60 @@ impl Screen {
                     epoch: PinEpoch::default(),
                 }),
             ),
-            (Target::Key(key), Self::Amount { amount, kept }) => (
-                Self::Amount {
-                    amount: amount_entry::pressed(amount, key),
-                    kept,
-                },
-                None,
-            ),
+            (Target::Key(key), Self::Amount { entry, local, kept }) => {
+                (Self::amount(entry.pressed(key), local, kept), None)
+            }
+            (Target::Unit, Self::Amount { entry, local, kept }) => {
+                let local = local.aged(now);
+                let entry = entry.aged(now).switched(local);
+                (Self::amount(entry, local, kept), None)
+            }
             (target, Self::Setup { setup, kept }) => {
                 let (setup, request) = setup.tapped(target, now);
                 (Self::Setup { setup, kept }, request)
             }
             (_, screen) => (screen, None),
         }
+    }
+
+    const fn amount(entry: Entry, local: LocalRate, kept: Kept) -> Self {
+        Self::Amount { entry, local, kept }
+    }
+
+    /// A tap on the amount screen's Address: the rate is aged first, so a tap that beats the
+    /// next tick cannot use an expired one.
+    // Out of line as `activity` is.
+    #[inline(never)]
+    fn address(entry: Entry, local: LocalRate, kept: Kept, now: Time) -> (Self, Option<Request>) {
+        let (entry, local) = (entry.aged(now), local.aged(now));
+        let Addressing::With(amount) = entry.addressed() else {
+            return (Self::amount(entry, local, kept), None);
+        };
+        let (receive, request) = kept.visited(now);
+        (Self::Receive { receive, amount }, request)
+    }
+
+    /// As [`Self::address`], for Invoice.
+    // Out of line as `activity` is.
+    #[inline(never)]
+    fn invoice(
+        entry: Entry,
+        local: LocalRate,
+        kept: Kept,
+        now: Time,
+        ticket: Ticket,
+    ) -> (Self, Option<Request>) {
+        let (entry, local) = (entry.aged(now), local.aged(now));
+        let Some(amount) = entry.invoiced() else {
+            return (Self::amount(entry, local, kept), None);
+        };
+        let invoicing = Invoicing::Asking {
+            ticket,
+            since: now,
+            spinner: Spinner::at(now),
+        };
+        let request = Request::Invoice { ticket, amount };
+        (Self::Invoice { invoicing, kept }, Some(request))
     }
 
     /// A tap on the menu's second page, whose settings a set PIN guards.
@@ -1884,10 +1959,9 @@ impl Screen {
                     kept: kept.ticked(now),
                 }
             }
-            Self::Amount { amount, kept } => Self::Amount {
-                amount,
-                kept: kept.ticked(now),
-            },
+            Self::Amount { entry, local, kept } => {
+                Self::amount(entry.aged(now), local.aged(now), kept.ticked(now))
+            }
             Self::Choosing { choosing, kept } => Self::Choosing {
                 choosing: choosing.ticked(now),
                 kept: kept.ticked(now),
@@ -2216,8 +2290,10 @@ mod tests {
     use crate::boundary::{NoJoin, NoUpdate, Pending, Unsent};
     use crate::button::Bar;
     use crate::keyboard::Key;
+    use crate::mode::{Currency, DeviceMode};
     use crate::pin::PinEpoch;
     use crate::pin::PinStatus;
+    use crate::rate::RateFreshness;
     use crate::sample::{NOW, address, samples};
     use crate::seed::{Stored, Storing};
     use crate::setup::{Joining, Networks, View};
@@ -3169,7 +3245,8 @@ mod tests {
             &kept.phase,
             Phase::Running {
                 screen: Screen::Amount {
-                    amount: None,
+                    entry: Entry::Sats(None),
+                    local: LocalRate::Unwanted,
                     kept: Kept::Address(_),
                 },
                 ..
@@ -3234,7 +3311,8 @@ mod tests {
             &amount.phase,
             Phase::Running {
                 screen: Screen::Amount {
-                    amount: None,
+                    entry: Entry::Sats(None),
+                    local: LocalRate::Unwanted,
                     kept: Kept::Address(_),
                 },
                 ..
@@ -3890,5 +3968,103 @@ mod tests {
             ..mutinynet.clone()
         };
         assert!(!mutinynet.same_shown(&regtest));
+    }
+
+    /// A till's amount screen in US dollars, `digits` typed, on a rate quoted at [`NOW`].
+    fn till(digits: &str) -> Model {
+        let mut model = status();
+        model.set_preferences(Preferences {
+            currency: Currency::Usd,
+            mode: DeviceMode::Merchant,
+        });
+        model.set_rates(crate::fake::sample_rates(NOW));
+        let (opened, _) = model.tapped(Button::Receive, NOW);
+        targets(opened, keyed(digits)).0
+    }
+
+    fn entry(model: &Model) -> Option<Entry> {
+        match &model.phase {
+            Phase::Running {
+                screen: Screen::Amount { entry, .. },
+                ..
+            } => Some(*entry),
+            _ => None,
+        }
+    }
+
+    fn after(seconds: u64) -> Time {
+        Time(NOW.0 + Duration::from_secs(seconds))
+    }
+
+    #[test]
+    fn a_fiat_amount_asks_for_its_sats() {
+        let typed = Typed::try_from(Sats(9_327)).unwrap();
+        let (_, request) = till("450").tapped(Button::Invoice, NOW);
+        assert!(matches!(request, Some(Request::Invoice { amount, .. }) if amount == typed));
+        let (receive, _) = till("450").tapped(Button::Address, NOW);
+        assert!(matches!(
+            receive.phase,
+            Phase::Running {
+                screen: Screen::Receive { amount, .. },
+                ..
+            } if amount == Some(typed)
+        ));
+    }
+
+    #[test]
+    fn a_tap_that_beats_the_tick_cannot_use_an_expired_rate() {
+        for button in [Button::Invoice, Button::Address] {
+            let (refused, request) = till("450").tapped(button, after(3_601));
+            assert_eq!(request, None, "{button:?}");
+            assert!(
+                matches!(
+                    entry(&refused),
+                    Some(Entry::Fiat {
+                        freshness: RateFreshness::Unavailable,
+                        minor: 450,
+                        ..
+                    })
+                ),
+                "{button:?}"
+            );
+        }
+        let (amountless, request) = till("").tapped(Button::Address, after(3_601));
+        assert_eq!(request, Some(Request::Address));
+        assert!(matches!(
+            amountless.phase,
+            Phase::Running {
+                screen: Screen::Receive { amount: None, .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_rate_ageing_redraws_the_amount_screen() {
+        let fresh = till("450");
+        let stale = fresh.clone().ticked(after(900));
+        let expired = fresh.clone().ticked(after(3_601));
+        assert!(fresh.same_shown(&fresh.clone().ticked(after(899))));
+        assert!(!fresh.same_shown(&stale));
+        assert!(!stale.same_shown(&expired));
+        assert_ne!(rendered(&fresh), rendered(&stale));
+        assert_ne!(rendered(&stale), rendered(&expired));
+    }
+
+    #[test]
+    fn newer_rates_do_not_move_under_an_open_amount_screen() {
+        let mut typed = till("450");
+        let opened = entry(&typed);
+        typed.set_rates(crate::fake::sample_rates(after(600)));
+        assert_eq!(entry(&typed.ticked(NOW)), opened);
+    }
+
+    #[test]
+    fn the_unit_toggle_clears_the_amount_and_comes_back_to_the_same_rate() {
+        let (sat, _) = till("450").tapped(Target::Unit, NOW);
+        assert_eq!(entry(&sat), Some(Entry::Sats(None)));
+        let (fiat, _) = targets(sat, keyed("5"));
+        let (fiat, _) = fiat.tapped(Target::Unit, NOW);
+        assert_eq!(entry(&fiat), entry(&till("")));
     }
 }

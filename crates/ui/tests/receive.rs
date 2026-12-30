@@ -7,10 +7,10 @@ use std::error::Error;
 use bech32::segwit::{self, VERSION_1};
 use embedded_graphics::pixelcolor::RgbColor;
 use tender_fw_ui::{
-    Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, InvoiceText, Invoicing, Kept, Model,
-    Msat, Network, NoAddress, NoInvoice, Paid, ParseAddressError, PaymentHash, Pending, Phase,
-    PinStatus, Readings, Receive, Report, Request, Sats, Screen, Step, Synced, Ticket, Time, Typed,
-    WIDTH, draw,
+    Address, Button, Entry, Frame, HEIGHT, INVOICE_MAX, Invoice, InvoiceText, Invoicing, Kept,
+    LocalRate, Model, Msat, Network, NoAddress, NoInvoice, Paid, ParseAddressError, PaymentHash,
+    Pending, Phase, PinStatus, Readings, Receive, Report, Request, Sats, Screen, Step, Synced,
+    Ticket, Time, Typed, WIDTH, draw,
 };
 
 /// Every QR code a decoder finds in the frame's green channel: its version, its error
@@ -205,7 +205,8 @@ fn an_invoice_asked_for_draws_no_qr_code() -> Result<(), Box<dyn Error>> {
     let mut typed = receiving(Receive::Unanswered, None);
     if let Phase::Running { screen, .. } = &mut typed.phase {
         *screen = Screen::Amount {
-            amount: Some(Typed::try_from(Sats(20_000))?),
+            entry: Entry::Sats(Some(Typed::try_from(Sats(20_000))?)),
+            local: LocalRate::Unwanted,
             kept: Kept::Nothing,
         };
     }

@@ -155,6 +155,7 @@ fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
     let reporter = backer.reporter();
     let mut last: Option<Report> = None;
     let mut pin = None;
+    let mut rates = None;
     while let Ok(request) = backer.request(FAKE_POLL) {
         let elapsed = started.elapsed();
         if let Some(request) = request {
@@ -165,6 +166,11 @@ fn fake_node(mut fake: Fake, backer: &Backer, started: Instant) {
         if pin != Some(fake.pin_status()) {
             reporter.pin_status(fake.pin_status());
             pin = Some(fake.pin_status());
+        }
+        let quoted = fake.rates(elapsed);
+        if rates != Some(quoted) {
+            reporter.rates(quoted);
+            rates = Some(quoted);
         }
         if last.as_ref() != Some(&report) {
             reporter.report(report.clone());
