@@ -19,7 +19,7 @@ use emlit_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
     NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus, PollFailure,
     PowerPoll, PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time, Unsent,
-    chain, render,
+    battery_asleep, chain, render,
 };
 
 use crate::camera::{self, CameraHandle};
@@ -552,6 +552,21 @@ fn take_report(
     model
 }
 
+/// Cleared on drop, so a stopped UI never leaves main in modem sleep.
+struct BatteryAsleep(Arc<AtomicBool>);
+
+impl BatteryAsleep {
+    fn publish(&self, asleep: bool) {
+        self.0.store(asleep, Ordering::Release);
+    }
+}
+
+impl Drop for BatteryAsleep {
+    fn drop(&mut self) {
+        self.publish(false);
+    }
+}
+
 // Kept out of `run_observed`, as `take_report` is (`just frames`).
 #[inline(never)]
 fn apply_power(
@@ -561,6 +576,7 @@ fn apply_power(
     shown: &mut Option<Model>,
     model: &mut Option<Model>,
     set_sleep_irq: impl FnOnce(bool),
+    published: &BatteryAsleep,
 ) -> Result<(), display::Error> {
     match transition {
         PowerTransition::Slept => {
@@ -574,6 +590,8 @@ fn apply_power(
         }
         PowerTransition::Unchanged => {}
         PowerTransition::Woke => {
+            // Before `panel.wake()`'s 120 ms block, or main leaves modem sleep that much later.
+            published.publish(false);
             set_sleep_irq(false);
             panel.wake()?;
             frames.invalidate();
@@ -635,6 +653,14 @@ fn poll_pmic(
     }
 }
 
+fn tick_model(model: &mut Option<Model>, now: Time, at: Duration) {
+    if let Some(current) = model.take() {
+        let mut current = current.ticked(now);
+        current.tick_mono(at);
+        *model = Some(current);
+    }
+}
+
 /// Nothing shows before the first report. Calls `first_shown` once, after the first frame, and
 /// `on_redraw` after each redraw.
 pub fn run_observed(
@@ -642,6 +668,7 @@ pub fn run_observed(
     devices: I2cDevices,
     ui: &Ui,
     network: Network,
+    asleep_on_battery: Arc<AtomicBool>,
     first_shown: impl FnOnce(),
     mut on_redraw: impl FnMut(Redraw),
 ) -> Result<Infallible, display::Error> {
@@ -652,6 +679,7 @@ pub fn run_observed(
     // Declared after `finger`/`hands` so an early panel error stops the camera before touch drops.
     let mut camera = Box::new(CameraState::new(devices.bus));
     let mut pmic = devices.pmic.map(|pmic| (pmic, PowerPoll::default()));
+    let published = BatteryAsleep(asleep_on_battery);
     let mut first_shown = Some(first_shown);
     let mut frames = Frames::default();
     let mut model: Option<Model> = None;
@@ -677,11 +705,7 @@ pub fn run_observed(
             });
         #[cfg(feature = "remote")]
         let input = step_hands(ui, &mut hands, &mut model, &mut power, now, at);
-        if let Some(current) = model.take() {
-            let mut current = current.ticked(now);
-            current.tick_mono(at);
-            model = Some(current);
-        }
+        tick_model(&mut model, now, at);
         sync_camera(ui, &mut camera, &mut model, now, at);
         poll_pmic(&mut pmic, &mut model, power.is_asleep(), at);
         let Some(current) = &model else {
@@ -706,7 +730,10 @@ pub fn run_observed(
                 #[cfg(feature = "remote")]
                 hands.set_sleep_irq(arm);
             },
+            &published,
         )?;
+        let vbus_good = pmic.as_ref().and_then(|(_, poll)| poll.vbus_good());
+        published.publish(battery_asleep(vbus_good, power.is_asleep()));
         let Some(current) = &model else {
             continue;
         };

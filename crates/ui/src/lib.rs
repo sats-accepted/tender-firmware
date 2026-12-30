@@ -49,7 +49,7 @@ pub use amount::{Msat, PositiveSats, Sats};
 pub use amount_entry::{Typed, Untypable};
 pub use battery::{
     Axp2101Regs, Battery, BatteryPercent, ChargeState, PercentOverFull, PollFailure, PowerPoll,
-    PowerReading,
+    PowerReading, battery_asleep,
 };
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoActivity, NoAddress,

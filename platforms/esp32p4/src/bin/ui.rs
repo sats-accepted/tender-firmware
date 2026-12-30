@@ -2,6 +2,8 @@
 
 use core::time::Duration;
 use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use emlit_board::display::{self, Panel};
@@ -102,6 +104,7 @@ fn main() -> Result<(), Error> {
                         devices,
                         &ui,
                         Network::Mutinynet,
+                        Arc::new(AtomicBool::new(false)),
                         trial::pass,
                         log_redraw,
                     );

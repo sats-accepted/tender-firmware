@@ -18,6 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_boot::node::ProbeLimit;
 use emlit_boot::outbox::{Outbox, Sent};
+use emlit_boot::power::{WifiPower, WifiPowerSync, wifi_power};
 use emlit_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use emlit_pin::PinGate;
@@ -38,7 +39,9 @@ use esp_idf_svc::hal::reset::{self, ResetReason};
 use esp_idf_svc::hal::spi::SPI2;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
-use esp_idf_svc::sys::{EspError, esp, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_NONE};
+use esp_idf_svc::sys::{
+    EspError, esp, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_MIN_MODEM, wifi_ps_type_t_WIFI_PS_NONE,
+};
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_board::nvs::{self, NAMESPACE};
@@ -335,6 +338,7 @@ fn main() -> Result<Infallible, Error> {
         peripherals.pins,
         ui,
         first_shown,
+        Arc::clone(&boot.battery_asleep),
     );
     heap::log();
     let mut outboxes = Outboxes::default();
@@ -370,6 +374,8 @@ struct Boot {
     fail_stop: node::FailStopCell,
     /// The start of the monotonic clock the PIN's lockout runs on.
     began: Instant,
+    /// Written by the UI's thread alone.
+    battery_asleep: Arc<AtomicBool>,
 }
 
 impl Boot {
@@ -383,6 +389,7 @@ impl Boot {
             count: OnceLock::new(),
             fail_stop,
             began: Instant::now(),
+            battery_asleep: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -514,6 +521,7 @@ struct Link {
     reason: Arc<Mutex<Option<u16>>>,
     _reasons: EspSubscription<'static, System>,
     wifi: EspWifi<'static>,
+    power_save: WifiPowerSync,
 }
 
 impl Link {
@@ -535,6 +543,7 @@ impl Link {
             reason,
             _reasons: reasons,
             wifi,
+            power_save: WifiPowerSync::new(false),
         })
     }
 }
@@ -553,6 +562,7 @@ fn start_ui(
     pins: Pins,
     ui: Ui,
     first_shown: SyncSender<()>,
+    battery_asleep: Arc<AtomicBool>,
 ) -> Taps {
     let pins = emlit_board::Pins::from(pins);
     let (panel, controller, bus) =
@@ -588,6 +598,7 @@ fn start_ui(
                 devices,
                 &ui,
                 node::SCREEN_NETWORK,
+                battery_asleep,
                 first_shown,
                 measured,
             );
@@ -674,11 +685,12 @@ fn join(
     stored: Option<&Stored>,
     gate: &mut PinGate,
     reason: &Mutex<Option<u16>>,
+    power_save: &mut WifiPowerSync,
 ) -> Result<(), Error> {
     let joining = match Station::from(stored) {
         Station::Join(joining) => joining,
         Station::Setup(asked) => {
-            begin(wifi, setup.boot, ClientConfiguration::default())?;
+            begin(wifi, setup.boot, ClientConfiguration::default(), power_save)?;
             let filled = asked.map(|credentials| Filled {
                 credentials: credentials.clone(),
                 reason: None,
@@ -686,7 +698,7 @@ fn join(
             return Err(setup.open(wifi, filled.as_ref(), stored, gate));
         }
     };
-    begin(wifi, setup.boot, station(&joining.credentials)?)?;
+    begin(wifi, setup.boot, station(&joining.credentials)?, power_save)?;
     if cfg!(feature = "remote") {
         log::info!("joining the stored network");
     } else {
@@ -721,10 +733,13 @@ fn begin(
     wifi: &mut EspWifi<'static>,
     boot: &Boot,
     station: ClientConfiguration,
+    power_save: &mut WifiPowerSync,
 ) -> Result<(), Error> {
     wifi.set_configuration(&Configuration::Client(station))
         .map_err(Error::WifiConfigure)?;
-    start(wifi).map_err(|error| boot.fail(error))
+    let power_save_off = start(wifi).map_err(|error| boot.fail(error))?;
+    power_save.reset_after_start(power_save_off);
+    Ok(())
 }
 
 /// The namespace, the PIN's gate and the credentials read from it, then marked proven when that
@@ -845,7 +860,12 @@ fn run(
     taps: Taps,
     outboxes: &mut Outboxes,
 ) -> Result<Infallible, Error> {
-    let Link { reason, wifi, .. } = link;
+    let Link {
+        reason,
+        wifi,
+        power_save,
+        ..
+    } = link;
     let setup = Waiting {
         boot,
         backer,
@@ -853,7 +873,14 @@ fn run(
         taps,
     };
 
-    join(wifi, &setup, held.stored.as_ref(), &mut held.gate, reason)?;
+    join(
+        wifi,
+        &setup,
+        held.stored.as_ref(),
+        &mut held.gate,
+        reason,
+        power_save,
+    )?;
     prove(&held.namespace, &mut held.stored);
     let ip = wifi.sta_netif().get_ip_info().map_err(Error::IpInfo)?;
     log::info!("joined, address {}", ip.ip);
@@ -925,6 +952,7 @@ fn run(
             keep_up(wifi, lost, &mut probe, begun.elapsed());
             checked = Instant::now();
         }
+        sync_power_save(power_save, update_stop, boot, &offline, begun);
         let mut update = UpdateControl {
             begun,
             flag: &stop_flag,
@@ -1477,24 +1505,65 @@ fn probe_c6(wifi: &EspWifi<'static>) {
     }
 }
 
-#[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
-fn disable_power_save() {
-    // SAFETY: takes a plain enum value and no pointers; the driver has been started.
-    match esp!(unsafe { esp_wifi_set_ps(wifi_ps_type_t_WIFI_PS_NONE) }) {
-        Ok(()) => log::info!("Wi-Fi power save off (WIFI_PS_NONE)"),
-        Err(error) => log::warn!("turning Wi-Fi power save off: {error}"),
+/// Asks the C6 for the power save the node should have, if it is due.
+#[inline(never)]
+fn sync_power_save(
+    power_save: &mut WifiPowerSync,
+    update_stop: UpdateStop,
+    boot: &Boot,
+    offline: &AtomicBool,
+    begun: Instant,
+) {
+    // A change can hold main 5 s, which the update stop's budget has no room for.
+    if update_stop != UpdateStop::Idle {
+        return;
+    }
+    let desired = wifi_power(
+        boot.battery_asleep.load(Ordering::Acquire),
+        offline.load(Ordering::Relaxed),
+    );
+    if let Some(target) = power_save.due(desired, begun.elapsed()) {
+        let ok = set_power_save(target);
+        // Read again, as a call that fails can take 5 s.
+        power_save.record(target, ok, begun.elapsed());
     }
 }
 
-fn start(wifi: &mut EspWifi<'static>) -> Result<(), Error> {
+/// Whether the C6 accepted `mode`.
+#[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
+fn set_power_save(mode: WifiPower) -> bool {
+    let (kind, name) = match mode {
+        WifiPower::Active => (wifi_ps_type_t_WIFI_PS_NONE, "WIFI_PS_NONE"),
+        WifiPower::ModemSleep => (wifi_ps_type_t_WIFI_PS_MIN_MODEM, "WIFI_PS_MIN_MODEM"),
+    };
+    // SAFETY: takes a plain enum value and no pointers; the driver has been started.
+    match esp!(unsafe { esp_wifi_set_ps(kind) }) {
+        Ok(()) => {
+            log::info!("Wi-Fi power save set to {name}");
+            true
+        }
+        Err(error) => {
+            log::warn!("setting Wi-Fi power save to {name}: {error}");
+            false
+        }
+    }
+}
+
+fn disable_power_save() -> bool {
+    set_power_save(WifiPower::Active)
+}
+
+/// Whether the C6 accepted power save off.
+fn start(wifi: &mut EspWifi<'static>) -> Result<bool, Error> {
     wifi.start().map_err(Error::WifiStart)?;
-    disable_power_save();
+    let power_save_off = disable_power_save();
     let driver = wifi.driver();
     poll(
         START_TIMEOUT,
         || driver.is_sta_started().map_err(Error::WifiStarted),
         |waited| Error::WifiUnstarted { waited },
-    )
+    )?;
+    Ok(power_save_off)
 }
 
 fn connect(wifi: &mut EspWifi<'static>) -> Result<(), Error> {

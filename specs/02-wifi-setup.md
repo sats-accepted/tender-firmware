@@ -98,6 +98,19 @@ cannot enter any of these well.
 - Right after the station starts, its power save is set to none
   (`WIFI_PS_NONE`), so the radio does not sleep between beacons. If the call
   is refused, the refusal is logged and the boot goes on.
+- While the node runs, the station takes minimum modem sleep
+  (`WIFI_PS_MIN_MODEM`) only when the screen is asleep, the AXP2101 reports no
+  good USB power and the node is not offline. Otherwise it has none: on USB,
+  awake, offline, before the AXP2101's first reading, while its reads fail, or
+  once the UI has stopped.
+- Main makes the change on its next pass, about 100 ms after a wake or after
+  the node goes offline, unless a request or a call to the C6 is holding it.
+  Reconnected USB power is seen at the UI's next AXP2101 read, within 10 s
+  while the screen sleeps.
+- A refused or unanswered change is logged and retried after 10 s, then every
+  60 s until one succeeds. Until then main takes neither mode as applied.
+- While the node is stopping for an update, main changes nothing. A rejoin
+  does not set the mode again.
 - The running node counts as offline while the LSP is disconnected and the
   last sync, as the status screen ages it, is at least 300 s old. A node that
   has never synced counts the time it has run instead.
@@ -221,6 +234,9 @@ cannot enter any of these well.
   of restarting. The next boot that joins marks them again.
 - **A WPA3-only network with a password under 8 characters:** the password
   cannot be entered, and the network cannot be joined.
+- **A power-save change fails:** the C6 may hold either mode. The retry's wait
+  applies to leaving modem sleep too, so a woken or offline node can stay in it
+  for 10 s, or 60 s after repeated failures.
 - **The link reports up but carries nothing:** the node runs offline and the
   probe logs whether the C6 still answers. Nothing recovers the link by
   itself.
@@ -290,7 +306,8 @@ Constraints:
   off before it scans, so this bound is what keeps a C6 that stops answering
   from holding the boot there.
 - The offline probe is one such call on main, so it can hold the UI's requests
-  for 5 s once a minute.
+  for 5 s once a minute. A power-save change is another: unanswered, it holds
+  them for 5 s, at most once per retry.
 
 ## External evidence
 

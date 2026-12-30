@@ -93,6 +93,12 @@ const POLL_FAILING: Duration = Duration::from_secs(30);
 /// Consecutive failed reads after which the last battery shown is dropped.
 const LOST_AFTER: u8 = 3;
 
+/// Whether the screen sleeps on battery; an unknown supply counts as USB power.
+#[must_use]
+pub const fn battery_asleep(vbus_good: Option<bool>, screen_asleep: bool) -> bool {
+    matches!((vbus_good, screen_asleep), (Some(false), true))
+}
+
 /// What a failed read means for what is shown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PollFailure {
@@ -122,6 +128,16 @@ impl PowerPoll {
         };
         self.last
             .is_none_or(|last| at.saturating_sub(last) >= interval)
+    }
+
+    /// Whether USB power is good, `None` before the first reading and while reads fail.
+    #[must_use]
+    pub const fn vbus_good(&self) -> Option<bool> {
+        if self.failures == 0 {
+            self.vbus_good
+        } else {
+            None
+        }
     }
 
     /// Returns whether USB power is good if that differs from the last reading, or is the first.
@@ -254,5 +270,38 @@ mod tests {
         let heard = [true, true, false, false, true]
             .map(|vbus| poll.succeeded(Duration::ZERO, reading(vbus)));
         assert_eq!(heard, [Some(true), None, Some(false), None, Some(true)]);
+    }
+
+    #[test]
+    fn usb_power_is_unknown_before_a_reading_and_while_reads_fail() {
+        let mut poll = PowerPoll::default();
+        assert_eq!(poll.vbus_good(), None);
+        poll.succeeded(secs(1), reading(false));
+        assert_eq!(poll.vbus_good(), Some(false));
+        poll.failed(secs(2));
+        assert_eq!(poll.vbus_good(), None);
+        poll.failed(secs(3));
+        assert_eq!(poll.vbus_good(), None);
+        poll.succeeded(secs(4), reading(true));
+        assert_eq!(poll.vbus_good(), Some(true));
+    }
+
+    #[test]
+    fn only_a_sleeping_screen_known_to_be_on_battery_is_battery_asleep() {
+        let cases = [
+            (None, false, false),
+            (None, true, false),
+            (Some(false), false, false),
+            (Some(false), true, true),
+            (Some(true), false, false),
+            (Some(true), true, false),
+        ];
+        for (vbus_good, screen_asleep, expected) in cases {
+            assert_eq!(
+                battery_asleep(vbus_good, screen_asleep),
+                expected,
+                "{vbus_good:?} {screen_asleep}"
+            );
+        }
     }
 }
