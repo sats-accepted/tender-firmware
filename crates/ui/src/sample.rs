@@ -714,6 +714,14 @@ pub fn samples() -> Vec<Sample> {
             .0
             .ticked(Time(NOW.0 + CONFIRM_GUARD)),
     );
+    push("welcome", model(Phase::Welcome(None)));
+    push(
+        "welcome-not-saved",
+        model(Phase::Welcome(Some(NoSave::Write {
+            reason: "writing 1 to NVS key \"tender\"/\"mode\": ESP_ERR_NVS_NOT_ENOUGH_SPACE"
+                .to_owned(),
+        }))),
+    );
     push("seed-start", restoring(&[], &[]));
     push("seed-create-count", restoring(&[Button::Create], &[]));
     push(

@@ -92,6 +92,8 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         Request::Acknowledge(_)
         | Request::Activity { .. }
         | Request::Address
+        | Request::BackToWelcome
+        | Request::ChooseMode(_)
         | Request::Create(_)
         | Request::Import(_)
         | Request::Invoice { .. }
@@ -152,6 +154,8 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         Request::Acknowledge(_)
         | Request::Activity { .. }
         | Request::Address
+        | Request::BackToWelcome
+        | Request::ChooseMode(_)
         | Request::Create(_)
         | Request::Import(_)
         | Request::Invoice { .. }

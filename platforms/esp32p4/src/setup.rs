@@ -155,6 +155,12 @@ pub(crate) fn wait(
                 ticket,
             },
             Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
+            Request::BackToWelcome
+            | Request::ChooseMode(_)
+            | Request::SetCurrency { .. }
+            | Request::SetMode { .. } => {
+                Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup)))
+            }
             Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup))),
             Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
                 estimate: FeeEstimate::Unavailable,
@@ -181,9 +187,6 @@ pub(crate) fn wait(
                 outcome: Err(NoSend::NotServing),
                 ticket,
             },
-            Request::SetCurrency { .. } | Request::SetMode { .. } => {
-                Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup)))
-            }
             Request::SetPin { ticket, .. } => Answer::PinSet {
                 outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
                 ticket,

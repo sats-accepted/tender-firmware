@@ -34,6 +34,8 @@ fn tapped(model: Model, at: Point) -> Model {
                 | Some(
                     Request::Acknowledge(_)
                     | Request::Activity { .. }
+                    | Request::BackToWelcome
+                    | Request::ChooseMode(_)
                     | Request::Create(_)
                     | Request::EstimateFee { .. }
                     | Request::Import(_)

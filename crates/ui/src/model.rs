@@ -12,7 +12,8 @@ use crate::amount::PositiveSats;
 use crate::amount_entry::{self, Typed};
 use crate::battery::Battery;
 use crate::boundary::{
-    Answer, Halt, NoAddress, NoInvoice, NoPayment, Paid, Readings, Reason, Report, Request, Ticket,
+    Answer, Halt, NoAddress, NoInvoice, NoPayment, NoSave, Paid, Readings, Reason, Report, Request,
+    Ticket,
 };
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
@@ -28,7 +29,7 @@ use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
 use crate::target::Target;
 use crate::time_zone::{TzOffset, preview};
-use crate::{receive, status};
+use crate::{receive, status, welcome};
 
 /// How long the receive screen waits for an address before giving up on it.
 pub const ANSWER_WITHIN: Duration = Duration::from_secs(15);
@@ -121,7 +122,7 @@ impl Model {
                     | Screen::Setup { .. }
                     | Screen::Update { .. }
             ),
-            Phase::Seed(_) | Phase::Starting { .. } => false,
+            Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => false,
             Phase::Setup(_) | Phase::SetupLocked(_) => true,
         };
         if !(self.session.guards() && (self.session.unlocked || gated)) {
@@ -139,7 +140,7 @@ impl Model {
                     screen.show_status();
                 }
             }
-            Phase::Seed(_) | Phase::Starting { .. } => {}
+            Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {}
             phase @ (Phase::Setup(_) | Phase::SetupLocked(_)) => {
                 *phase = Phase::SetupLocked(Box::new(SetupGate::new(&self.session)));
             }
@@ -161,7 +162,8 @@ impl Model {
             | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::Setup(_)
-            | Phase::Starting { .. } => {}
+            | Phase::Starting { .. }
+            | Phase::Welcome(_) => {}
         }
     }
 
@@ -170,7 +172,7 @@ impl Model {
         match &self.phase {
             Phase::Halted { restart, .. } => restart.asking() || restart.checking(),
             Phase::Running { screen, .. } => screen.in_flight(),
-            Phase::Seed(_) | Phase::Starting { .. } => false,
+            Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => false,
             Phase::Setup(setup) => setup.in_flight(),
             Phase::SetupLocked(gate) => gate.waiting(),
         }
@@ -199,71 +201,8 @@ impl Model {
         } = self;
         let showed_status = phase.shows_status();
         let mut time_zone = time_zone;
-        let (phase, mut request) = match (target.into(), phase) {
-            (Target::Button(Button::Update), Phase::Halted { error, restart })
-                if !restart.asking() && !restart.prompting() =>
-            {
-                let restart = Restart::Update {
-                    update: Updating::asked(now),
-                    wifi: restart.wifi(),
-                };
-                let request = Request::Update {
-                    epoch: PinEpoch::default(),
-                };
-                (Phase::Halted { error, restart }, Some(request))
-            }
-            (Target::Button(Button::Wifi), Phase::Halted { error, restart })
-                if !restart.asking() && !restart.prompting() && restart.wifi() == Wifi::Offered =>
-            {
-                let (restart, request) = Restart::wifi_tapped(now, &session);
-                (Phase::Halted { error, restart }, request)
-            }
-            (
-                target,
-                Phase::Halted {
-                    error,
-                    restart: Restart::PinUnlock(unlock),
-                },
-            ) => {
-                let (restart, request) =
-                    halted_prompt_tapped(unlock, target, now, tickets, &mut session);
-                (Phase::Halted { error, restart }, request)
-            }
-            (
-                target,
-                Phase::Running {
-                    age,
-                    readings,
-                    screen,
-                },
-            ) => {
-                let (screen, request) = match target {
-                    Target::Button(button @ (Button::Save | Button::TimeZone)) => {
-                        screen.zone_tapped(button, now, &mut time_zone)
-                    }
-                    target => screen.tapped(target, now, tickets, &mut session),
-                };
-                let phase = Phase::Running {
-                    age,
-                    readings,
-                    screen,
-                };
-                (phase, request)
-            }
-            (target, Phase::Seed(seed)) => {
-                let (seed, request) = seed.tapped(target, now);
-                (Phase::Seed(seed), request)
-            }
-            (target, Phase::Setup(setup)) => {
-                let (setup, request) = setup.tapped(target, now);
-                (Phase::Setup(setup), request)
-            }
-            (Target::Key(key), Phase::SetupLocked(mut gate)) => {
-                let request = gate.pressed(key, &session, now, tickets);
-                (Phase::SetupLocked(gate), request)
-            }
-            (_, phase) => (phase, None),
-        };
+        let (phase, mut request) =
+            phase.tapped(target.into(), now, tickets, &mut time_zone, &mut session);
         if !showed_status && phase.shows_status() {
             session.relock();
         }
@@ -549,6 +488,7 @@ impl Model {
             }
             (answer, Phase::Seed(seed)) => Phase::Seed(seed.took(answer, now)),
             (answer, Phase::Setup(setup)) => Phase::Setup(setup.took(answer, now)),
+            (Answer::Saved(Err(error)), Phase::Welcome(_)) => Phase::Welcome(Some(error)),
             (_, phase) => phase,
         };
         if let Some(request) = &mut request {
@@ -591,12 +531,14 @@ impl Model {
                 Phase::Setup(setup)
             }
             (Phase::SetupLocked(gate), Report::SetupLocked) => Phase::SetupLocked(gate),
+            (Phase::Welcome(error), Report::Welcome) => Phase::Welcome(error),
             (
                 Phase::Halted { .. }
                 | Phase::Seed(_)
                 | Phase::Setup(_)
                 | Phase::SetupLocked(_)
-                | Phase::Starting { .. },
+                | Phase::Starting { .. }
+                | Phase::Welcome(_),
                 report,
             ) => Phase::after(report, now, None, session),
         };
@@ -666,6 +608,7 @@ impl Model {
                 spinner: Spinner::at(now),
                 step,
             },
+            welcome @ Phase::Welcome(_) => welcome,
         };
         Self { phase, ..self }
     }
@@ -742,7 +685,8 @@ impl Model {
             | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::SetupLocked(_)
-            | Phase::Starting { .. } => false,
+            | Phase::Starting { .. }
+            | Phase::Welcome(_) => false,
         }
     }
 
@@ -800,6 +744,7 @@ impl Model {
             Phase::Setup(setup) => setup.spinner_mut(),
             Phase::SetupLocked(gate) => gate.spinner_mut(),
             Phase::Starting { spinner, .. } => Some((status::SPINNER, spinner)),
+            Phase::Welcome(_) => None,
         }
     }
 }
@@ -862,6 +807,9 @@ pub enum Phase {
     SetupLocked(Box<SetupGate>),
     /// The boot step under way, and the spinner while it is.
     Starting { spinner: Spinner, step: Step },
+    /// The boot waits for a mode to be chosen (spec 03), and why the last choice was not stored,
+    /// if it was not.
+    Welcome(Option<NoSave>),
 }
 
 /// The halted screen's last request, for setup at the next boot or for the updater, and how it
@@ -888,6 +836,40 @@ impl Restart {
                 update,
                 wifi: Wifi::from(on),
             },
+        }
+    }
+
+    /// The halted screen after a tap on `target`, and the request it makes, if any.
+    #[inline(never)]
+    fn tapped(
+        self,
+        target: Target,
+        now: Time,
+        ticket: Ticket,
+        session: &mut PinSession,
+    ) -> (Self, Option<Request>) {
+        match (target, self) {
+            (Target::Button(Button::Update), restart)
+                if !restart.asking() && !restart.prompting() =>
+            {
+                let restart = Self::Update {
+                    update: Updating::asked(now),
+                    wifi: restart.wifi(),
+                };
+                let request = Request::Update {
+                    epoch: PinEpoch::default(),
+                };
+                (restart, Some(request))
+            }
+            (Target::Button(Button::Wifi), restart)
+                if !restart.asking() && !restart.prompting() && restart.wifi() == Wifi::Offered =>
+            {
+                Self::wifi_tapped(now, session)
+            }
+            (target, Self::PinUnlock(unlock)) => {
+                halted_prompt_tapped(unlock, target, now, ticket, session)
+            }
+            (_, restart) => (restart, None),
         }
     }
 
@@ -963,7 +945,7 @@ impl Phase {
         match self {
             Self::Halted { restart, .. } => restart.prompting(),
             Self::Running { screen, .. } => matches!(screen, Screen::Pin { .. }),
-            Self::Seed(_) | Self::Setup(_) | Self::Starting { .. } => false,
+            Self::Seed(_) | Self::Setup(_) | Self::Starting { .. } | Self::Welcome(_) => false,
             Self::SetupLocked(_) => true,
         }
     }
@@ -977,6 +959,7 @@ impl Phase {
             Self::Setup(_) => None,
             Self::SetupLocked(_) => Some(Locking::SetupLocked),
             Self::Starting { .. } => Some(Locking::Starting),
+            Self::Welcome(_) => Some(Locking::Welcome),
         }
     }
 
@@ -1012,6 +995,64 @@ impl Phase {
                 spinner: Spinner::at(now),
                 step,
             },
+            Report::Welcome => Self::Welcome(None),
+        }
+    }
+
+    /// The phase after a tap on `target`, and the request it makes, if any. Each phase's handling
+    /// is a function of its own, so that none of their locals share a frame (`just frames`).
+    #[inline(never)]
+    fn tapped(
+        self,
+        target: Target,
+        now: Time,
+        tickets: Ticket,
+        time_zone: &mut TzOffset,
+        session: &mut PinSession,
+    ) -> (Self, Option<Request>) {
+        match self {
+            Self::Halted { error, restart } => {
+                let (restart, request) = restart.tapped(target, now, tickets, session);
+                (Self::Halted { error, restart }, request)
+            }
+            Self::Running {
+                age,
+                readings,
+                screen,
+            } => {
+                let (screen, request) = match target {
+                    Target::Button(button @ (Button::Save | Button::TimeZone)) => {
+                        screen.zone_tapped(button, now, time_zone)
+                    }
+                    target => screen.tapped(target, now, tickets, session),
+                };
+                let phase = Self::Running {
+                    age,
+                    readings,
+                    screen,
+                };
+                (phase, request)
+            }
+            Self::Seed(seed) => {
+                let (seed, request) = seed.tapped(target, now);
+                (Self::Seed(seed), request)
+            }
+            Self::Setup(setup) => {
+                let (setup, request) = setup.tapped(target, now);
+                (Self::Setup(setup), request)
+            }
+            Self::SetupLocked(mut gate) => {
+                let request = match target {
+                    Target::Key(key) => gate.pressed(key, session, now, tickets),
+                    _ => None,
+                };
+                (Self::SetupLocked(gate), request)
+            }
+            starting @ Self::Starting { .. } => (starting, None),
+            Self::Welcome(error) => {
+                let (error, request) = welcome::tapped(error, target);
+                (Self::Welcome(error), request)
+            }
         }
     }
 }
@@ -1023,6 +1064,7 @@ enum Locking {
     SetupLocked,
     Starting,
     Status,
+    Welcome,
 }
 
 /// A tap on the halted screen's PIN prompt, Back leaving it, which locks.
@@ -2583,7 +2625,8 @@ mod tests {
             | Phase::Seed(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
-            | Phase::Starting { .. } => None,
+            | Phase::Starting { .. }
+            | Phase::Welcome(_) => None,
         };
         assert!(matches!(
             restart(Halt::Other),
@@ -2625,6 +2668,24 @@ mod tests {
     }
 
     #[test]
+    fn welcome_gives_way_to_seed_setup_and_returns_from_it() {
+        let welcome = sample("welcome").unwrap();
+        let seed = welcome.clone().reported(Report::Seed { backup: None }, NOW);
+        assert_eq!(seed.phase, Phase::Seed(Seed::Start(None)));
+        assert_eq!(seed.reported(Report::Welcome, NOW), welcome);
+    }
+
+    #[test]
+    fn a_refused_mode_shows_why_and_outlasts_another_welcome_report() {
+        let welcome = sample("welcome").unwrap();
+        let refused = welcome
+            .answered(Answer::Saved(Err(NoSave::Locked)), NOW)
+            .0
+            .reported(Report::Welcome, NOW);
+        assert_eq!(refused.phase, Phase::Welcome(Some(NoSave::Locked)));
+    }
+
+    #[test]
     fn a_node_that_starts_running_shows_the_status_screen() {
         let starting = sample("status-starting").unwrap();
         let reported = starting.reported(Report::Running(readings(None)), NOW);
@@ -2647,7 +2708,8 @@ mod tests {
             | Phase::Seed(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
-            | Phase::Starting { .. } => None,
+            | Phase::Starting { .. }
+            | Phase::Welcome(_) => None,
         };
         assert_eq!(
             error.map(|error| receive.reported(
@@ -2735,7 +2797,8 @@ mod tests {
                     | Screen::Status(_)
                     | Screen::Why { .. },
                 ..
-            } => false,
+            }
+            | Phase::Welcome(_) => false,
             Phase::Running {
                 screen: Screen::Choosing { choosing, .. },
                 ..

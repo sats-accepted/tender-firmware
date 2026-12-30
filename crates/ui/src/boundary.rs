@@ -44,6 +44,8 @@ pub enum Report {
     /// (spec 07).
     SetupLocked,
     Starting(Step),
+    /// The boot waits for a mode to be chosen, as NVS holds neither a seed nor a mode (spec 03).
+    Welcome,
 }
 
 /// What the boot halted on.
@@ -104,6 +106,10 @@ pub enum Request {
     },
     /// A new address to receive to.
     Address,
+    /// Leave seed setup for the welcome screen (spec 03); refused once a seed is stored.
+    BackToWelcome,
+    /// Store the mode picked on the welcome screen (spec 03); answered only if it cannot.
+    ChooseMode(DeviceMode),
     /// Draw a seed of this many words, store it with its backup shown, and answer with it
     /// (spec 03).
     Create(Count),
@@ -189,6 +195,8 @@ impl Request {
             Self::Acknowledge(_)
             | Self::Activity { .. }
             | Self::Address
+            | Self::BackToWelcome
+            | Self::ChooseMode(_)
             | Self::Create(_)
             | Self::Import(_)
             | Self::Invoice { .. }
@@ -215,6 +223,8 @@ impl Request {
         match self {
             Self::Acknowledge(_)
             | Self::Address
+            | Self::BackToWelcome
+            | Self::ChooseMode(_)
             | Self::Create(_)
             | Self::Import(_)
             | Self::Join { .. }

@@ -40,6 +40,7 @@ mod time_zone;
 mod touch;
 mod update;
 mod updater;
+mod welcome;
 
 pub use activity::{
     ACTIVITY_PAGE_CAP, ActivityCursor, ActivityItem, ActivityPage, ActivityScreen, ActivityStatus,
@@ -209,5 +210,6 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             screen: Screen::Status(_),
         } => status::running(readings, *age, frame),
         Phase::Starting { spinner, step } => status::starting(*step, *spinner, frame),
+        Phase::Welcome(error) => welcome::draw(error.as_ref(), body, frame),
     }
 }

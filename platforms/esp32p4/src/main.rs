@@ -289,15 +289,16 @@ fn prove(namespace: &EspNvs<NvsDefault>, kept: &mut Option<Stored>) {
     }
 }
 
-/// Shows seed setup, on the backup screen of `backup` if any; an import or an acknowledgement
-/// restarts the board, so it returns only why setup could not show or went on no longer
-/// (spec 03).
+/// Shows seed setup, on the backup screen of `backup` if any, and before it the welcome screen
+/// while NVS holds neither a seed nor a mode; an import or an acknowledgement restarts the board,
+/// so it returns only why setup could not show or went on no longer (spec 03).
+#[inline(never)]
 fn set_up_seed(
     boot: &Boot,
     backer: &Backer,
     namespace: &EspNvs<NvsDefault>,
     taps: Taps,
-    backup: Option<Entropy>,
+    mut backup: Option<Entropy>,
 ) -> Error {
     if backup.is_some() {
         log::info!("seed: backup shown, opening the backup screen");
@@ -310,8 +311,19 @@ fn set_up_seed(
     if let Err(error) = boot.wait() {
         return error;
     }
-    boot.reporter.report(Report::Seed { backup });
-    Error::SeedStopped(seed::wait(backer, namespace, || boot.zero()))
+    let mut welcoming = backup.is_none() && mode::read_stored(namespace).is_none();
+    loop {
+        if welcoming && let Err(stopped) = mode::welcome(backer, &boot.reporter, namespace) {
+            return Error::SeedStopped(stopped);
+        }
+        boot.reporter.report(Report::Seed {
+            backup: backup.take(),
+        });
+        match seed::wait(backer, namespace, || boot.zero()) {
+            seed::Left::Back => welcoming = true,
+            seed::Left::Stopped(stopped) => return Error::SeedStopped(stopped),
+        }
+    }
 }
 
 fn main() -> Result<Infallible, Error> {
@@ -1150,6 +1162,9 @@ fn serve(
             .ask(node::NodeAsk::Address)
             .err()
             .map(|error| Answer::Address(Err(NoAddress::Unsent(error)))),
+        Request::BackToWelcome | Request::ChooseMode(_) => {
+            Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Running))))
+        }
         Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running)))),
         Request::EstimateFee {
             amount,
@@ -1340,6 +1355,10 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             ticket: *ticket,
         },
         Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
+        Request::BackToWelcome
+        | Request::ChooseMode(_)
+        | Request::SetCurrency { .. }
+        | Request::SetMode { .. } => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
@@ -1370,9 +1389,6 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             outcome: Err(NoSend::NotServing),
             ticket: *ticket,
         },
-        Request::SetCurrency { .. } | Request::SetMode { .. } => {
-            Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))
-        }
         Request::SetPin { ticket, .. } => Answer::PinSet {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,

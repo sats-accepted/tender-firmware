@@ -225,7 +225,7 @@ impl Bar {
             } => setup.bar(Opened::Hand),
             Phase::Setup(setup) => setup.bar(Opened::Boot),
             Phase::Seed(seed) => seed.bar(),
-            Phase::SetupLocked(_) | Phase::Starting { .. } => Self::Empty,
+            Phase::SetupLocked(_) | Phase::Starting { .. } | Phase::Welcome(_) => Self::Empty,
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
@@ -315,7 +315,7 @@ impl Button {
         );
     }
 
-    fn label(self) -> Cow<'static, str> {
+    pub(crate) fn label(self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
             Self::Activity => "Activity",
             Self::Address => "Address",
@@ -525,7 +525,12 @@ mod tests {
                     "pin-remove-confirm",
                     Bar::two(Button::Cancel, Button::Remove)
                 ),
-                ("seed-start", Bar::two(Button::Create, Button::Restore)),
+                ("welcome", Bar::Empty),
+                ("welcome-not-saved", Bar::Empty),
+                (
+                    "seed-start",
+                    Bar::three(Button::Back, Button::Create, Button::Restore)
+                ),
                 (
                     "seed-create-count",
                     Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back)
@@ -533,7 +538,7 @@ mod tests {
                 ("seed-creating", Bar::Empty),
                 (
                     "seed-create-refused",
-                    Bar::two(Button::Create, Button::Restore)
+                    Bar::three(Button::Back, Button::Create, Button::Restore)
                 ),
                 (
                     "seed-count",

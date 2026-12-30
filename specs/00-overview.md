@@ -121,7 +121,9 @@ would save nothing and make desktop and device measurements incomparable.
   each one byte, chosen on screen (spec 01). Main alone reads and writes them.
   A key that is absent, unreadable or holds no known choice reads as Personal
   or as sats, the console saying why if it did not read, so a damaged setting
-  never halts the boot.
+  never halts the boot. A board with a seed therefore runs as Personal until
+  someone chooses otherwise, and is never asked. A board with neither a seed
+  nor a readable mode opens the welcome screen (spec 03).
 - The firmware runs on chip revision v1.x; v3.x requires a separate build.
 - The node starts and syncs the graph only once the wall clock is set. LDK's
   `KeysManager` keys its random stream for handshake keys and signing nonces

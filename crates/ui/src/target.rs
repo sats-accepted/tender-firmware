@@ -13,6 +13,7 @@ use crate::receive;
 use crate::settings;
 use crate::status;
 use crate::time_zone;
+use crate::welcome;
 
 /// What a tap on the model's screen acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +125,7 @@ impl Target {
                 } => status::at(point).map(Self::Button),
                 Phase::Seed(seed) => seed.at(point),
                 Phase::SetupLocked(gate) => gate.at(point),
+                Phase::Welcome(_) => welcome::at(point).map(Self::Button),
                 Phase::Halted { .. } | Phase::Running { .. } | Phase::Starting { .. } => None,
             })
     }

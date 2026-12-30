@@ -1,12 +1,18 @@
-//! Specs 00 and 01: the NVS keys that keep the device's mode and currency.
+//! Specs 00, 01 and 03: the NVS keys that keep the device's mode and currency, and the boot's side
+//! of the welcome screen.
 
 use core::ffi::CStr;
 
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
-use tender_fw_ui::{NoSave, Preference, Preferences, UnknownCode, chain};
+use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
+use tender_fw_ui::{
+    Answer, DeviceMode, NoSave, Preference, Preferences, Report, Request, UnknownCode, chain,
+};
 
 use tender_fw_board::nvs::{self, NAMESPACE};
+
+use crate::seed;
 
 const CURRENCY_KEY: &CStr = c"currency";
 const MODE_KEY: &CStr = c"mode";
@@ -50,16 +56,21 @@ fn choice<T: TryFrom<u8, Error = UnknownCode>>(
         .transpose()
 }
 
-/// The choice under `key`, or the default, the console saying why if it did not read.
-fn chosen<T: Default + TryFrom<u8, Error = UnknownCode>>(
+/// The choice under `key`, `None` if it holds none or none that reads, the console saying why for
+/// the latter.
+fn stored<T: TryFrom<u8, Error = UnknownCode>>(
     namespace: &EspNvs<NvsDefault>,
     key: &'static CStr,
-) -> T {
+) -> Option<T> {
     choice(namespace, key)
-        .inspect_err(|error| log::warn!("using the default: {}", chain(error)))
+        .inspect_err(|error| log::warn!("treating the setting as unset: {}", chain(error)))
         .ok()
         .flatten()
-        .unwrap_or_default()
+}
+
+/// The mode NVS holds, if it holds one that reads.
+pub fn read_stored(namespace: &EspNvs<NvsDefault>) -> Option<DeviceMode> {
+    stored(namespace, MODE_KEY)
 }
 
 /// The settings NVS holds, the default for each it does not, so that no damaged setting halts a
@@ -67,8 +78,8 @@ fn chosen<T: Default + TryFrom<u8, Error = UnknownCode>>(
 #[inline(never)]
 pub fn read(namespace: &EspNvs<NvsDefault>) -> Preferences {
     Preferences {
-        currency: chosen(namespace, CURRENCY_KEY),
-        mode: chosen(namespace, MODE_KEY),
+        currency: stored(namespace, CURRENCY_KEY).unwrap_or_default(),
+        mode: read_stored(namespace).unwrap_or_default(),
     }
 }
 
@@ -85,4 +96,32 @@ pub fn save(namespace: &EspNvs<NvsDefault>, preference: Preference) -> Result<Pr
         NoSave::Write { reason }
     })?;
     Ok(preference)
+}
+
+/// Shows the welcome screen until the mode picked on it is stored, which `reporter` then gives
+/// the UI.
+#[inline(never)]
+pub fn welcome(
+    backer: &Backer,
+    reporter: &Reporter,
+    namespace: &EspNvs<NvsDefault>,
+) -> Result<(), Stopped> {
+    reporter.report(Report::Welcome);
+    loop {
+        let answer = match backer.request(crate::POLL)? {
+            // `BackToWelcome` is a second tap of Back, already here.
+            None | Some(Request::BackToWelcome) => continue,
+            Some(Request::ChooseMode(mode)) => match save(namespace, Preference::Mode(mode)) {
+                Ok(_) => {
+                    reporter.preferences(read(namespace));
+                    return Ok(());
+                }
+                Err(error) => Answer::Saved(Err(error)),
+            },
+            Some(other) => seed::elsewhere(&other),
+        };
+        if let Err(error) = backer.answer(answer) {
+            log::warn!("answering the UI: {error}");
+        }
+    }
 }

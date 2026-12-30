@@ -238,7 +238,7 @@ fn allows_sleep(model: &Model) -> bool {
                 Updating::Failed { .. } | Updating::Unanswered => true,
             },
         },
-        Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } => false,
+        Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } | Phase::Welcome(_) => false,
         Phase::SetupLocked(gate) => !gate.waiting(),
     }
 }
@@ -612,6 +612,8 @@ mod tests {
         "setup-by-hand",
         "status-halted-restarting",
         "status-halted-updating",
+        "welcome",
+        "welcome-not-saved",
         "seed-start",
         "seed-create-count",
         "seed-creating",

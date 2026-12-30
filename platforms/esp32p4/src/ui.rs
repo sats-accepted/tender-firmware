@@ -210,6 +210,10 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             ticket: *ticket,
         },
         Request::Address => Answer::Address(Err(NoAddress::Unsent(error))),
+        Request::BackToWelcome
+        | Request::ChooseMode(_)
+        | Request::SetCurrency { .. }
+        | Request::SetMode { .. } => Answer::Saved(Err(NoSave::Unsent(error))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(error))),
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
@@ -235,9 +239,6 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             outcome: Err(NoSend::Unsent(error)),
             ticket: *ticket,
         },
-        Request::SetCurrency { .. } | Request::SetMode { .. } => {
-            Answer::Saved(Err(NoSave::Unsent(error)))
-        }
         Request::SetPin { ticket, .. } => Answer::PinSet {
             outcome: Err(NoPin::Unsent(error)),
             ticket: *ticket,

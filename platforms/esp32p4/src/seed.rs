@@ -50,16 +50,23 @@ pub fn read(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Unread> {
         .map_err(Unread::Unreadable)
 }
 
-/// Answers the seed screens; an import or an acknowledgement restarts the board, so it returns
-/// only why the UI stopped.
+/// Why seed setup ended without a restart.
+pub enum Left {
+    /// Back to the welcome screen, with no seed stored.
+    Back,
+    Stopped(Stopped),
+}
+
+/// Answers the seed screens until one goes back to the welcome screen; an import or an
+/// acknowledgement restarts the board.
 pub fn wait(
     backer: &Backer,
     namespace: &EspNvs<NvsDefault>,
     zero: impl Fn() -> Result<(), EspError>,
-) -> Stopped {
+) -> Left {
     loop {
         let request = match backer.request(crate::POLL) {
-            Err(stopped) => return stopped,
+            Err(stopped) => return Left::Stopped(stopped),
             Ok(None) => continue,
             Ok(Some(request)) => request,
         };
@@ -67,60 +74,85 @@ pub fn wait(
             Request::Acknowledge(entropy) => {
                 Answer::Acknowledge(store(namespace, &Store::Acknowledge(entropy), &zero))
             }
-            Request::Activity { ticket, .. } => Answer::Activity {
-                page: Err(NoActivity::Elsewhere(Elsewhere::SeedSetup)),
-                ticket,
+            // A Create given up on may have stored a seed, which only its backup screen may leave.
+            Request::BackToWelcome => match read(namespace) {
+                Ok(None) => return Left::Back,
+                Ok(Some(_)) => {
+                    log::warn!("refusing to leave seed setup: a seed is stored");
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!("refusing to leave seed setup: {}", chain(&error));
+                    continue;
+                }
             },
-            Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::SeedSetup))),
             Request::Create(count) => Answer::Create(create(namespace, count)),
-            Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
-                estimate: FeeEstimate::Unavailable,
-                ticket,
-            },
             Request::Import(entropy) => {
                 Answer::Import(store(namespace, &Store::Import(entropy), &zero))
             }
-            Request::Invoice { ticket, .. } => Answer::Invoice {
-                ticket,
-                invoice: Err(NoInvoice::Elsewhere(Elsewhere::SeedSetup)),
-            },
-            Request::Join { .. } => Answer::Join(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
-            Request::ParseInvoice { ticket, .. } => Answer::Parsed {
-                parsed: Err(NoParse::NotServing),
-                ticket,
-            },
-            Request::RemovePin { ticket, .. } => Answer::PinRemoved {
-                outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
-                ticket,
-            },
             // Only the running node's screens ask for it.
             Request::SaveTimeZone { .. } => continue,
-            Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
-            Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
-                outcome: Err(NoSend::NotServing),
-                ticket,
-            },
-            Request::SetCurrency { .. } | Request::SetMode { .. } => {
-                Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::SeedSetup)))
-            }
-            Request::SetPin { ticket, .. } => Answer::PinSet {
-                outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
-                ticket,
-            },
-            Request::Setup { .. } => Answer::Setup(NoJoin::Elsewhere(Elsewhere::SeedSetup)),
-            Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
-                outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
-                ticket,
-            },
-            Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(Elsewhere::SeedSetup)),
-            Request::VerifyPin { ticket, .. } => Answer::PinVerified {
-                outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::SeedSetup)),
-                ticket,
-            },
+            other => elsewhere(&other),
         };
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");
         }
+    }
+}
+
+/// The refusal of a request while the boot waits on seed setup or the welcome screen.
+pub fn elsewhere(request: &Request) -> Answer {
+    let here = Elsewhere::SeedSetup;
+    match request {
+        Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(here)),
+        Request::Activity { ticket, .. } => Answer::Activity {
+            page: Err(NoActivity::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::Address => Answer::Address(Err(NoAddress::Elsewhere(here))),
+        Request::BackToWelcome
+        | Request::ChooseMode(_)
+        | Request::SetCurrency { .. }
+        | Request::SetMode { .. } => Answer::Saved(Err(NoSave::Elsewhere(here))),
+        Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(here))),
+        Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket: *ticket,
+        },
+        Request::Import(_) => Answer::Import(NoStore::Elsewhere(here)),
+        Request::Invoice { ticket, .. } => Answer::Invoice {
+            ticket: *ticket,
+            invoice: Err(NoInvoice::Elsewhere(here)),
+        },
+        Request::Join { .. } => Answer::Join(NoJoin::Elsewhere(here)),
+        Request::ParseInvoice { ticket, .. } => Answer::Parsed {
+            parsed: Err(NoParse::NotServing),
+            ticket: *ticket,
+        },
+        Request::RemovePin { ticket, .. } => Answer::PinRemoved {
+            outcome: Err(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::SaveTimeZone { .. } => Answer::Saved(Err(NoSave::Elsewhere(here))),
+        Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(here))),
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
+            outcome: Err(NoSend::NotServing),
+            ticket: *ticket,
+        },
+        Request::SetPin { ticket, .. } => Answer::PinSet {
+            outcome: Err(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::Setup { .. } => Answer::Setup(NoJoin::Elsewhere(here)),
+        Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
+            outcome: Err(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(here)),
+        Request::VerifyPin { ticket, .. } => Answer::PinVerified {
+            outcome: PinOutcome::Refused(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
     }
 }
 

@@ -31,7 +31,7 @@ impl Model {
                 ..
             } => on_network(self.network),
             Phase::Running { screen, .. } => capture_running(self.network, screen),
-            Phase::Seed(_) | Phase::SetupLocked(_) => on_regtest(self.network),
+            Phase::Seed(_) | Phase::SetupLocked(_) | Phase::Welcome(_) => on_regtest(self.network),
             Phase::Setup(Setup { networks: _, view }) => setup_view(self.network, view),
             Phase::Starting { .. } => Permission::Withheld,
         }
@@ -71,7 +71,8 @@ impl Model {
             | Phase::Seed(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
-            | Phase::Starting { .. } => Permission::Withheld,
+            | Phase::Starting { .. }
+            | Phase::Welcome(_) => Permission::Withheld,
         }
     }
 
@@ -84,7 +85,7 @@ impl Model {
                     .map_or(Permission::Open, |target| on(self.network, screen, target)),
                 Permission::Withheld => Permission::Withheld,
             },
-            Phase::Seed(_) | Phase::Setup(_) | Phase::SetupLocked(_) => {
+            Phase::Seed(_) | Phase::Setup(_) | Phase::SetupLocked(_) | Phase::Welcome(_) => {
                 match on_regtest(self.network) {
                     Permission::Open => {
                         Target::at(self, point).map_or(Permission::Open, onboarding)
@@ -420,7 +421,7 @@ const fn setup_view(network: Option<Network>, view: &View) -> Permission {
     }
 }
 
-/// The targets of setup and seed setup, which a regtest script may tap.
+/// The targets of the welcome screen, setup and seed setup, which a regtest script may tap.
 const fn onboarding(target: Target) -> Permission {
     match target {
         Target::Button(
@@ -431,6 +432,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::More
             | Button::Networks
             | Button::Next
+            | Button::PickMode(_)
             | Button::Restore
             | Button::Scan
             | Button::ScanAgain
@@ -463,7 +465,6 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Pay
             | Button::PayRate(_)
             | Button::PickCurrency(_)
-            | Button::PickMode(_)
             | Button::Pin
             | Button::Prev
             | Button::Receive
@@ -788,6 +789,8 @@ mod tests {
             ("pin-manage", Open, "Back ChangePin RemovePin blank"),
             ("pin-set", Open, "Back blank key"),
             ("pin-remove-confirm", Open, "Cancel Remove blank"),
+            ("welcome", Withheld, ""),
+            ("welcome-not-saved", Withheld, ""),
             ("seed-start", Withheld, ""),
             ("seed-create-count", Withheld, ""),
             ("seed-creating", Withheld, ""),
@@ -844,6 +847,8 @@ mod tests {
             Request::Acknowledge(_) => "acknowledge",
             Request::Activity { .. } => "activity",
             Request::Address => "address",
+            Request::BackToWelcome => "back-to-welcome",
+            Request::ChooseMode(_) => "choose-mode",
             Request::Create(_) => "create",
             Request::EstimateFee { .. } => "estimate",
             Request::Import(_) => "import",
@@ -1105,7 +1110,12 @@ mod tests {
         };
         samples()
             .into_iter()
-            .filter(|sample| matches!(sample.model.phase, Phase::Seed(_) | Phase::Setup(_)))
+            .filter(|sample| {
+                matches!(
+                    sample.model.phase,
+                    Phase::Seed(_) | Phase::Setup(_) | Phase::Welcome(_)
+                )
+            })
             .map(|sample| (sample.name, sample.model))
             .chain(opened_by_hand())
             .chain([
@@ -1176,6 +1186,8 @@ mod tests {
             "Networks",
             "Next",
             "Other",
+            "PickMode(Merchant)",
+            "PickMode(Personal)",
             "Restore",
             "Scan",
             "ScanAgain",

@@ -312,7 +312,7 @@ impl Seed {
                     Bar::One(import)
                 }
             }
-            Self::Start(_) => Bar::two(Button::Create, Button::Restore),
+            Self::Start(_) => Bar::three(Button::Back, Button::Create, Button::Restore),
             Self::Storing(_) | Self::Word(_) => Bar::one(Button::Back),
         }
     }
@@ -340,6 +340,9 @@ impl Seed {
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
         let seed = match (target, self) {
             (Target::Button(Button::Back), Self::Count(_)) => Self::Start(None),
+            (Target::Button(Button::Back), seed @ Self::Start(_)) => {
+                return (seed, Some(Request::BackToWelcome));
+            }
             (Target::Button(Button::Back), Self::Storing(Storing { before, state }))
                 if !matches!(state, Stored::Asking { .. }) =>
             {
@@ -1008,7 +1011,17 @@ mod tests {
         };
         let refused = creating.took(Answer::Create(Err(off.clone())), NOW);
         assert_eq!(refused, Seed::Start(Some(Uncreated::Refused(off))));
-        assert_eq!(refused.bar(), Bar::two(Button::Create, Button::Restore));
+        assert_eq!(
+            refused.bar(),
+            Bar::three(Button::Back, Button::Create, Button::Restore)
+        );
+    }
+
+    #[test]
+    fn back_from_the_start_screen_asks_for_welcome_and_waits_for_the_board() {
+        let (start, request) = Seed::Start(None).tapped(Button::Back.into(), NOW);
+        assert_eq!(start, Seed::Start(None));
+        assert_eq!(request, Some(Request::BackToWelcome));
     }
 
     #[test]

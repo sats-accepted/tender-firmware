@@ -291,6 +291,8 @@ pub struct Fake {
     pin_asked: Option<(Ticket, PinAsk)>,
     /// The setting not yet answered as saved.
     saving: Option<Preference>,
+    /// Whether seed setup was left for the welcome screen.
+    welcoming: bool,
 }
 
 impl Fake {
@@ -320,6 +322,7 @@ impl Fake {
             send_busy: None,
             sending: None,
             spent: 0,
+            welcoming: false,
         }
     }
 
@@ -362,6 +365,15 @@ impl Fake {
                 pending: self
                     .pending
                     .or(matches!(report, Report::Running(_)).then_some(elapsed)),
+                ..self
+            },
+            Request::BackToWelcome => Self {
+                welcoming: seed,
+                ..self
+            },
+            Request::ChooseMode(mode) => Self {
+                saving: Some(Preference::Mode(*mode)),
+                welcoming: false,
                 ..self
             },
             Request::Create(count) => Self {
@@ -899,7 +911,9 @@ impl Fake {
 
     fn report(&self, elapsed: Duration) -> Report {
         let node = WIFI + CLOCK;
-        if self.scenario == Scenario::Seed {
+        if self.welcoming {
+            Report::Welcome
+        } else if self.scenario == Scenario::Seed {
             Report::Seed { backup: None }
         } else if self.scenario == Scenario::Setup {
             if elapsed < SCANNED {
@@ -1011,7 +1025,8 @@ mod tests {
             | Report::Seed { .. }
             | Report::Setup { .. }
             | Report::SetupLocked
-            | Report::Starting(_) => None,
+            | Report::Starting(_)
+            | Report::Welcome => None,
         }
     }
 

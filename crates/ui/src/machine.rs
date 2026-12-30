@@ -410,6 +410,7 @@ fn report() -> BoxedStrategy<Report> {
             .prop_map(|(filled, scan)| Report::Setup { filled, scan }),
         Just(Report::SetupLocked),
         step.prop_map(Report::Starting),
+        Just(Report::Welcome),
     ]
     .boxed()
 }
@@ -572,6 +573,8 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
+        Request::BackToWelcome => matches!(phase, Phase::Seed(Seed::Start(_))),
+        Request::ChooseMode(_) => matches!(phase, Phase::Welcome(_)),
         Request::EstimateFee { .. } => matches!(
             phase,
             Phase::Running {
@@ -811,7 +814,8 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             },
             _,
         ) => followed(model) == Some((*ticket, *payment_hash)),
-        (
+        (Answer::Saved(Err(_)), Phase::Welcome(_))
+        | (
             Answer::Setup(_),
             Phase::Halted {
                 restart: Restart::Setup(Joining::Asking { .. }),
@@ -1125,6 +1129,8 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 }
                 Request::Acknowledge(_)
                 | Request::Activity { .. }
+                | Request::BackToWelcome
+                | Request::ChooseMode(_)
                 | Request::Create(_)
                 | Request::EstimateFee { .. }
                 | Request::Import(_)

@@ -11,7 +11,8 @@ because nobody would know it: the board could not show it, so losing the board
 would lose the funds and the VSS data with it. The board now has a screen and
 a keyboard (specs 01, 02).
 
-The mechanism is a setup the boot opens when NVS holds no seed. It either
+The mechanism is a setup the boot opens when NVS holds no seed. It first asks,
+once, whether the device is a shop's till or a personal wallet. It then either
 generates a seed on the device and shows its words once, or takes an existing
 phrase typed on the touchscreen. Either way the seed goes to one NVS entry,
 the board restarts, and the boot builds the node from that entry. Only the
@@ -111,13 +112,22 @@ to the typed path and cannot replace it.
 ### Where setup sits in the boot
 
 - The boot reads the seed after opening the namespace and before starting
-  Wi-Fi. With no seed stored, it shows the seed screen; with a seed whose
-  backup is shown, it shows the backup screen with the same words; with an
-  acknowledged seed, it goes on to Wi-Fi.
-- While the boot waits on a seed screen it is in setup's phase (spec 02): the
-  480 s deadline does not run in it, and only Acknowledge and Import change
-  the restart count. The phase ends in their restart, or in a halt if the UI
-  stops.
+  Wi-Fi. With no seed stored, it shows the welcome screen if NVS holds no mode
+  either (spec 00), else the seed screen; with a seed whose backup is shown, it
+  shows the backup screen with the same words; with an acknowledged seed, it
+  goes on to Wi-Fi. A stored seed never leads to the welcome screen, so a board
+  set up before there was a mode is not asked for one.
+- The welcome screen (spec 01) picks Shop Till or Personal Wallet. Main stores
+  the mode and then shows the seed screen, with no restart. Both modes go
+  through the same seed setup.
+- Back on the seed screen returns to the welcome screen, so that a mistaken
+  pick can be changed. Main refuses it once a seed is stored, as after a Create
+  whose answer the screen gave up on, and where the stored seed cannot be read.
+  The backup screen has no Back.
+- While the boot waits on the welcome screen or a seed screen it is in setup's
+  phase (spec 02): the 480 s deadline does not run in it, and only Acknowledge
+  and Import change the restart count. The phase ends in their restart, or in a
+  halt if the UI stops.
 - Seed setup needs the screen and the touch controller. If either did not come
   up, the boot halts with that reason.
 - Acknowledge and Import set the restart count to zero, then store the seed,
@@ -211,7 +221,7 @@ to the typed path and cannot replace it.
 
 - Every seed screen keeps the header naming the network the node runs on
   (spec 01, Screens). A tap is as spec 01 defines it.
-- **Seed.** States that the node has no seed, with Create and Restore. A
+- **Seed.** States that the node has no seed, with Back, Create and Restore. A
   refused Create's reason, or a 15 s timeout, shows under the text.
 - **Backup.** Numbered words, twelve per page in two columns of six (24 words
   page with More), a line saying they are shown only this once, and "Written
@@ -231,6 +241,10 @@ to the typed path and cannot replace it.
 
 ## Failure modes
 
+- **Storing the mode fails:** the welcome screen says why and stays. Nothing
+  else was written.
+- **A reset after the mode is stored:** the next boot opens the seed screen,
+  whose Back returns to the welcome screen.
 - **No screen or touch at seed setup:** the boot halts with the reason,
   because nothing can enter or show a seed.
 - **The ADC source reads off at Create:** generation is refused and says why.
