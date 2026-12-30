@@ -578,7 +578,8 @@ halts with both errors.
 - **Flash & build optimisation:** 16 MiB SPI NOR flash (too small for two ~9 MB
   node slots). `secp256k1` builds with `lowmemory`, saving ~1 MB flash and 1 MB
   PSRAM (costing ~64 ms per received payment in PSRAM, measured under `-Os`).
-  The firmware builds with `opt-level = "z"`, except `chacha20-poly1305`,
+  The firmware builds with `opt-level = "z"`, except `emlit-ui` at
+  `opt-level = "s"` for drawing, `chacha20-poly1305`,
   `bitcoin_hashes`, and `bitcoin-io` at `opt-level = 3` (~50 ms faster received
   payment for ~8 KB; building the whole image at 3 overflows the flash slot),
   `secp256k1-sys` at `opt-level = 3` (+~65 KB code, inlining `fe_storage_cmov`

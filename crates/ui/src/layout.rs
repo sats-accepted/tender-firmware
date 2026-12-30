@@ -1,11 +1,11 @@
 //! Spec 01, Screens: what every screen shares, its skeleton, margins and text.
 
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::{MonoFont, MonoTextStyle};
+use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{DrawTarget, Point, Primitive};
 use embedded_graphics::primitives::{Line, PrimitiveStyle};
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use embedded_graphics::text::{Alignment, Baseline};
 
 use crate::button::{self, Bar};
 use crate::frame::{Frame, HEIGHT, WIDTH};
@@ -51,20 +51,21 @@ pub fn screen(right: &str, bar: Bar, frame: &mut Frame) -> Body {
 
 /// The app's name, `right`, and a rule under them.
 fn header(right: &str, frame: &mut Frame) {
-    let style = MonoTextStyle::new(HEADING_FONT, TEXT);
-    let Ok(_) =
-        Text::with_baseline("emlit", Point::new(MARGIN, MARGIN), style, Baseline::Top).draw(frame);
-    let aligned = TextStyleBuilder::new()
-        .alignment(Alignment::Right)
-        .baseline(Baseline::Top)
-        .build();
-    let Ok(_) = Text::with_text_style(
+    text_at(
+        "emlit",
+        HEADING_FONT,
+        TEXT,
+        Point::new(MARGIN, MARGIN),
+        frame,
+    );
+    frame.draw_text(
         right,
+        HEADING_FONT,
+        ACCENT,
         Point::new(RIGHT, MARGIN),
-        MonoTextStyle::new(HEADING_FONT, ACCENT),
-        aligned,
-    )
-    .draw(frame);
+        Alignment::Right,
+        Baseline::Top,
+    );
     let Ok(()) = Line::new(
         Point::new(0, RULE),
         Point::new(WIDTH.cast_signed() - 1, RULE),
@@ -122,19 +123,13 @@ pub fn text(line: &str, font: &MonoFont<'_>, color: Rgb565, y: i32, frame: &mut 
 
 /// One line of text, its top left at `at`.
 pub fn text_at(line: &str, font: &MonoFont<'_>, color: Rgb565, at: Point, frame: &mut Frame) {
-    let style = MonoTextStyle::new(font, color);
-    let Ok(_) = Text::with_baseline(line, at, style, Baseline::Top).draw(frame);
+    frame.draw_text(line, font, color, at, Alignment::Left, Baseline::Top);
 }
 
 /// One line of text in the middle of the screen, its top at `y`.
 pub fn centred(line: &str, font: &MonoFont<'_>, color: Rgb565, y: i32, frame: &mut Frame) {
-    let aligned = TextStyleBuilder::new()
-        .alignment(Alignment::Center)
-        .baseline(Baseline::Top)
-        .build();
     let at = Point::new(WIDTH.cast_signed() / 2, y);
-    let style = MonoTextStyle::new(font, color);
-    let Ok(_) = Text::with_text_style(line, at, style, aligned).draw(frame);
+    frame.draw_text(line, font, color, at, Alignment::Center, Baseline::Top);
 }
 
 #[cfg(test)]

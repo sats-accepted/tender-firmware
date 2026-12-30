@@ -10,13 +10,12 @@ use crate::model::{Model, Phase, Restart, Screen, Wifi};
 use crate::setup::Opened;
 use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED};
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use embedded_graphics::text::{Alignment, Baseline};
 
 /// A button, named by what a tap on it does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,23 +262,20 @@ impl Button {
         let Ok(()) = RoundedRectangle::with_equal_corners(area, Size::new_equal(6))
             .into_styled(outline)
             .draw(frame);
-        let centred = TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Middle)
-            .build();
         let label = self.label();
         let font = if label.len() > HEADING_LABEL_MAX {
             BODY_FONT
         } else {
             HEADING_FONT
         };
-        let Ok(_) = Text::with_text_style(
+        frame.draw_text(
             &label,
+            font,
+            color,
             area.center(),
-            MonoTextStyle::new(font, color),
-            centred,
-        )
-        .draw(frame);
+            Alignment::Center,
+            Baseline::Middle,
+        );
     }
 
     fn label(self) -> Cow<'static, str> {

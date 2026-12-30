@@ -3,11 +3,10 @@
 use core::fmt::{self, Write};
 
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{Line, PrimitiveStyle, Rectangle};
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use embedded_graphics::text::{Alignment, Baseline};
 
 use crate::amount::{Msat, Sats};
 use crate::boundary::{NoActivity, Request, Ticket};
@@ -913,12 +912,14 @@ fn toggle(time: TimeFormat, frame: &mut Frame) {
         TimeFormat::Age => "UTC",
         TimeFormat::Utc => "Age",
     };
-    let centred = TextStyleBuilder::new()
-        .alignment(Alignment::Center)
-        .baseline(Baseline::Middle)
-        .build();
-    let style = MonoTextStyle::new(BODY_FONT, MUTED);
-    let Ok(_) = Text::with_text_style(label, TOGGLE.center(), style, centred).draw(frame);
+    frame.draw_text(
+        label,
+        BODY_FONT,
+        MUTED,
+        TOGGLE.center(),
+        Alignment::Center,
+        Baseline::Middle,
+    );
 }
 
 fn row(item: &ActivityItem, time: Option<&str>, area: Rectangle, frame: &mut Frame) {

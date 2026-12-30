@@ -3,12 +3,11 @@
 use core::fmt;
 
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use embedded_graphics::text::{Alignment, Baseline};
 
 use crate::button;
 use crate::frame::Frame;
@@ -228,17 +227,14 @@ pub fn draw(layer: Layer, show: Option<bool>, frame: &mut Frame) {
             Key::Show => (if show == Some(true) { "hide" } else { "show" }, BODY_FONT),
             Key::Space => ("space", BODY_FONT),
         };
-        let centred = TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Middle)
-            .build();
-        let Ok(_) = Text::with_text_style(
+        frame.draw_text(
             label,
+            font,
+            if lit { ACCENT } else { TEXT },
             area.center(),
-            MonoTextStyle::new(font, if lit { ACCENT } else { TEXT }),
-            centred,
-        )
-        .draw(frame);
+            Alignment::Center,
+            Baseline::Middle,
+        );
     });
 }
 

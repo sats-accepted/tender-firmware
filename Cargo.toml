@@ -84,6 +84,10 @@ opt-level = 3
 [profile.firmware.package.chacha20-poly1305]
 opt-level = 3
 
+# Framebuffer drawing and pixel packing (spec 00).
+[profile.firmware.package.emlit-ui]
+opt-level = "s"
+
 # Update header/image checks and SLH-DSA verification (spec 04).
 [profile.firmware.package.emlit-update]
 opt-level = 3

@@ -2,13 +2,12 @@
 //! typed on the touchscreen.
 
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use embedded_graphics::text::{Alignment, Baseline};
 use emlit_seed::Entropy;
 use emlit_seed::words::{
     At, Count, Leading, Letter, Letters, Live, OFFERED, Offer, Partial, Phrase, Pool, Progress,
@@ -622,20 +621,17 @@ fn draw_word(typing: &Typing, frame: &mut Frame) {
     draw_field(typing.letters.as_str(), frame);
     let offer = typing.offer();
     if let Offer::Count(matching) = offer {
-        let right = TextStyleBuilder::new()
-            .alignment(Alignment::Right)
-            .baseline(Baseline::Middle)
-            .build();
-        let Ok(_) = Text::with_text_style(
+        frame.draw_text(
             &format!("{matching} match"),
+            BODY_FONT,
+            MUTED,
             Point::new(
                 WIDTH.cast_signed() - MARGIN - FIELD_PAD,
                 FIELD_TOP + FIELD_HEIGHT / 2,
             ),
-            MonoTextStyle::new(BODY_FONT, MUTED),
-            right,
-        )
-        .draw(frame);
+            Alignment::Right,
+            Baseline::Middle,
+        );
     }
     if at == count - 1 {
         text(
@@ -742,26 +738,23 @@ fn draw_words(shown: impl Iterator<Item = (usize, Word)>, frame: &mut Frame) {
     shown.for_each(|(at, word)| {
         let area = word_area(at % PER_PAGE);
         let middle = area.center().y;
-        let style = |color| MonoTextStyle::new(KEY_FONT, color);
-        let right = TextStyleBuilder::new()
-            .alignment(Alignment::Right)
-            .baseline(Baseline::Middle)
-            .build();
         let number = area.top_left.x + KEY_FONT.character_size.width.cast_signed() * 2;
-        let Ok(_) = Text::with_text_style(
+        frame.draw_text(
             &(at + 1).to_string(),
+            KEY_FONT,
+            MUTED,
             Point::new(number, middle),
-            style(MUTED),
-            right,
-        )
-        .draw(frame);
-        let Ok(_) = Text::with_baseline(
-            word.text(),
-            Point::new(number + 8, middle),
-            style(TEXT),
+            Alignment::Right,
             Baseline::Middle,
-        )
-        .draw(frame);
+        );
+        frame.draw_text(
+            word.text(),
+            KEY_FONT,
+            TEXT,
+            Point::new(number + 8, middle),
+            Alignment::Left,
+            Baseline::Middle,
+        );
     });
 }
 
@@ -783,12 +776,14 @@ fn centred(
     color: Rgb565,
     frame: &mut Frame,
 ) {
-    let style = TextStyleBuilder::new()
-        .alignment(Alignment::Center)
-        .baseline(Baseline::Middle)
-        .build();
-    let Ok(_) = Text::with_text_style(label, area.center(), MonoTextStyle::new(font, color), style)
-        .draw(frame);
+    frame.draw_text(
+        label,
+        font,
+        color,
+        area.center(),
+        Alignment::Center,
+        Baseline::Middle,
+    );
 }
 
 #[cfg(test)]

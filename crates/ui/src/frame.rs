@@ -3,12 +3,18 @@
 use core::convert::Infallible;
 use core::fmt;
 use core::ops::ControlFlow;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use embedded_graphics::geometry::Dimensions;
+use embedded_graphics::image::ImageDrawable;
+use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::pixelcolor::raw::{RawData, RawU16};
-use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
+use embedded_graphics::pixelcolor::{BinaryColor, Rgb565, RgbColor};
 use embedded_graphics::prelude::{DrawTarget, OriginDimensions, Pixel, Point, Size};
 use embedded_graphics::primitives::Rectangle;
+use embedded_graphics::text::{Alignment, Baseline};
+
+use crate::style::{AMOUNT_FONT, BODY_FONT, FIGURE_FONTS, HEADING_FONT, SMALL_FONT, SYMBOL_FONT};
 
 pub const WIDTH: u32 = 320;
 pub const HEIGHT: u32 = 480;
@@ -290,6 +296,79 @@ impl Frame {
         BePacker::new(&self.pixels, region)
     }
 
+    /// Draws text as `embedded-graphics`'s `Text` with a transparent `MonoTextStyle` does.
+    pub(crate) fn draw_text(
+        &mut self,
+        text: &str,
+        font: &MonoFont<'_>,
+        color: Rgb565,
+        at: Point,
+        alignment: Alignment,
+        baseline: Baseline,
+    ) {
+        let size = font.character_size;
+        if size.width == 0 || size.height == 0 || font.image.size().width < size.width {
+            return;
+        }
+        let advance = size.width + font.character_spacing;
+        let baseline_offset = match baseline {
+            Baseline::Alphabetic => font.baseline,
+            Baseline::Bottom => size.height - 1,
+            Baseline::Middle => (size.height - 1) / 2,
+            Baseline::Top => 0,
+        };
+        let mut pen = Pen::new(font, raw(color));
+        let tops = (at.y - baseline_offset.cast_signed()..).step_by(size.height as usize);
+        for (line, top) in text.split('\n').zip(tops) {
+            if top >= HEIGHT.cast_signed() || top + size.height.cast_signed() <= 0 {
+                continue;
+            }
+            // A trailing '\r' is not drawn but does count towards the aligned width.
+            let chars = u32::try_from(line.chars().count()).unwrap_or(u32::MAX);
+            let width = chars
+                .saturating_mul(advance)
+                .saturating_sub(font.character_spacing)
+                .cast_signed();
+            let left = match alignment {
+                Alignment::Center => at.x - (width - 1) / 2,
+                Alignment::Left => at.x,
+                Alignment::Right => at.x - (width - 1),
+            };
+            line.strip_suffix('\r')
+                .unwrap_or(line)
+                .chars()
+                .zip((left..).step_by(advance as usize))
+                .take_while(|&(_, x)| x < WIDTH.cast_signed())
+                .filter(|&(_, x)| x + size.width.cast_signed() > 0)
+                .for_each(|(ch, x)| pen.draw(self, ch, Point::new(x, top)));
+        }
+    }
+
+    /// Sets the pixels `rows` has bits for, bit 0 being the column at `at`.
+    fn blit_mask(&mut self, rows: &[u16], width: u32, at: Point, color: u16) {
+        let height = u32::try_from(rows.len()).unwrap_or(u32::MAX);
+        let Some(clipped) = self.clip(&Rectangle::new(at, Size::new(width, height))) else {
+            return;
+        };
+        let columns = clipped.x..clipped.x.saturating_add(clipped.width);
+        self.rows_mut()
+            .skip(clipped.y)
+            .zip(rows.iter().skip(clipped.skip_top))
+            .for_each(|(row, &bits)| {
+                let Some(span) = row.get_mut(columns.clone()) else {
+                    return;
+                };
+                let mut mask = bits >> clipped.skip_left;
+                while mask != 0 {
+                    let Some(slot) = span.get_mut(mask.trailing_zeros() as usize) else {
+                        break;
+                    };
+                    *slot = color;
+                    mask &= mask - 1;
+                }
+            });
+    }
+
     fn rows(&self) -> impl Iterator<Item = &[u16; WIDTH as usize]> {
         self.pixels.as_chunks().0.iter()
     }
@@ -383,6 +462,207 @@ impl<'a> BePacker<'a> {
             }
         }
         written_pixels * 2
+    }
+}
+
+/// The fonts `style.rs` names, each once.
+const CACHED_FONTS: [&MonoFont<'static>; 6] = [
+    SMALL_FONT,
+    BODY_FONT,
+    HEADING_FONT,
+    AMOUNT_FONT,
+    FIGURE_FONTS[0],
+    SYMBOL_FONT,
+];
+/// Glyph indices cached per font: `ProFont`'s whole mapping.
+const CACHED_GLYPHS: usize = 96;
+// A cached row is a u16 and a font's populated bits a u128.
+const _: () = {
+    assert!(CACHED_GLYPHS <= u128::BITS as usize);
+    let mut fonts: &[&MonoFont<'_>] = &CACHED_FONTS;
+    while let [font, rest @ ..] = fonts {
+        assert!(font.character_size.width <= u16::BITS);
+        fonts = rest;
+    }
+};
+
+/// The cached fonts' glyphs as one bit per pixel, filled as each is first drawn.
+struct FontAtlas {
+    populated: [u128; CACHED_FONTS.len()],
+    /// Over ESP-IDF's 16 KiB internal-RAM malloc threshold, so it lands in PSRAM.
+    slab: Box<[u16]>,
+}
+
+impl FontAtlas {
+    fn lock() -> MutexGuard<'static, Self> {
+        static ATLAS: OnceLock<Mutex<FontAtlas>> = OnceLock::new();
+        ATLAS
+            .get_or_init(|| Mutex::new(Self::new()))
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn new() -> Self {
+        let rows: usize = CACHED_FONTS.iter().map(|font| glyph_height(font)).sum();
+        Self {
+            populated: [0; CACHED_FONTS.len()],
+            slab: vec![0; rows * CACHED_GLYPHS].into_boxed_slice(),
+        }
+    }
+
+    /// The rows of glyph `index` of `CACHED_FONTS[font]`, if it is one the slab holds.
+    fn glyph(&mut self, font: usize, index: usize) -> Option<&[u16]> {
+        if index >= CACHED_GLYPHS {
+            return None;
+        }
+        let face = CACHED_FONTS.get(font)?;
+        let before: usize = CACHED_FONTS
+            .iter()
+            .take(font)
+            .map(|f| glyph_height(f))
+            .sum();
+        let height = glyph_height(face);
+        let start = before * CACHED_GLYPHS + index * height;
+        let rows = self.slab.get_mut(start..start + height)?;
+        let populated = self.populated.get_mut(font)?;
+        if *populated & (1 << index) == 0 {
+            rows.fill(0);
+            let mut mask = GlyphMask {
+                rows,
+                size: face.character_size,
+            };
+            let Ok(()) = face
+                .image
+                .draw_sub_image(&mut mask, &glyph_area(face, index));
+            // Only a whole glyph is marked: a poisoned lock is reused.
+            *populated |= 1 << index;
+        }
+        self.slab.get(start..start + height)
+    }
+}
+
+fn glyph_height(font: &MonoFont<'_>) -> usize {
+    font.character_size.height as usize
+}
+
+/// Where glyph `index` lies in `font`'s image, which is at least one glyph wide.
+fn glyph_area(font: &MonoFont<'_>, index: usize) -> Rectangle {
+    let size = font.character_size;
+    let per_row = font.image.size().width / size.width;
+    let index = u32::try_from(index).unwrap_or(0);
+    let at = Point::new(
+        (index % per_row * size.width).cast_signed(),
+        (index / per_row * size.height).cast_signed(),
+    );
+    Rectangle::new(at, size)
+}
+
+/// One `draw_text` call's font and colour, holding the atlas if the font is cached.
+struct Pen<'a, 'f> {
+    cached: Option<(usize, MutexGuard<'static, FontAtlas>)>,
+    color: u16,
+    font: &'a MonoFont<'f>,
+}
+
+impl<'a, 'f> Pen<'a, 'f> {
+    fn new(font: &'a MonoFont<'f>, color: u16) -> Self {
+        // The slab holds only image pixels, so the image and glyph size identify a font.
+        let cached = CACHED_FONTS
+            .iter()
+            .position(|known| {
+                known.character_size == font.character_size && known.image == font.image
+            })
+            .map(|index| (index, FontAtlas::lock()));
+        Self {
+            cached,
+            color,
+            font,
+        }
+    }
+
+    fn draw(&mut self, frame: &mut Frame, ch: char, at: Point) {
+        let index = self.font.glyph_mapping.index(ch);
+        let cached = self
+            .cached
+            .as_mut()
+            .and_then(|(font, atlas)| atlas.glyph(*font, index));
+        if let Some(rows) = cached {
+            frame.blit_mask(rows, self.font.character_size.width, at, self.color);
+        } else {
+            let mut blitter = GlyphBlitter {
+                color: self.color,
+                frame,
+                origin: at,
+            };
+            let Ok(()) = self
+                .font
+                .image
+                .draw_sub_image(&mut blitter, &glyph_area(self.font, index));
+        }
+    }
+}
+
+struct GlyphMask<'a> {
+    rows: &'a mut [u16],
+    size: Size,
+}
+
+impl OriginDimensions for GlyphMask<'_> {
+    fn size(&self) -> Size {
+        self.size
+    }
+}
+
+impl DrawTarget for GlyphMask<'_> {
+    type Color = BinaryColor;
+    type Error = Infallible;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        for Pixel(point, bit) in pixels {
+            if bit.is_on()
+                && let Ok(y) = usize::try_from(point.y)
+                && let Some(row) = self.rows.get_mut(y)
+                && let Ok(x) = u32::try_from(point.x)
+            {
+                *row |= 1_u16.checked_shl(x).unwrap_or(0);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Draws a glyph the atlas does not hold straight into the frame.
+struct GlyphBlitter<'a> {
+    color: u16,
+    frame: &'a mut Frame,
+    origin: Point,
+}
+
+impl OriginDimensions for GlyphBlitter<'_> {
+    fn size(&self) -> Size {
+        Size::new(WIDTH, HEIGHT)
+    }
+}
+
+impl DrawTarget for GlyphBlitter<'_> {
+    type Color = BinaryColor;
+    type Error = Infallible;
+
+    fn draw_iter<I>(&mut self, pixels: I) -> Result<(), Self::Error>
+    where
+        I: IntoIterator<Item = Pixel<Self::Color>>,
+    {
+        let color = pixel(self.color);
+        let origin = self.origin;
+        self.frame.draw_iter(
+            pixels
+                .into_iter()
+                .filter(|Pixel(_, bit)| bit.is_on())
+                .map(|Pixel(point, _)| Pixel(origin + point, color)),
+        )
     }
 }
 
@@ -625,6 +905,68 @@ mod tests {
             frame.pixels().position(|pixel| pixel == Rgb565::WHITE),
             Some(322)
         );
+    }
+
+    #[test]
+    fn draw_text_matches_embedded_graphics() {
+        use embedded_graphics::Drawable;
+        use embedded_graphics::mono_font::MonoTextStyle;
+        use embedded_graphics::mono_font::ascii::FONT_6X9;
+        use embedded_graphics::text::{Text, TextStyleBuilder};
+
+        // The six cached fonts and one that is not.
+        let fonts = CACHED_FONTS.into_iter().chain([&FONT_6X9]);
+        let texts = [
+            "",
+            "emlit 1,234 sat ?%",
+            "\u{7f}",
+            "a\u{a0}b",
+            "\u{2603}",
+            "café-guest",
+            "A\nBC",
+            "A\r\nBC\r\n",
+        ];
+        let points = [
+            Point::new(12, 30),
+            Point::new(160, 240),
+            Point::new(-5, -3),
+            Point::new(315, 475),
+        ];
+        for font in fonts {
+            for alignment in [Alignment::Left, Alignment::Center, Alignment::Right] {
+                for baseline in [
+                    Baseline::Alphabetic,
+                    Baseline::Bottom,
+                    Baseline::Middle,
+                    Baseline::Top,
+                ] {
+                    for (at, text) in points.iter().flat_map(|&at| texts.map(|text| (at, text))) {
+                        let mut fast = Frame::new();
+                        let mut reference = Frame::new();
+                        fast.draw_text(text, font, Rgb565::RED, at, alignment, baseline);
+                        let style = TextStyleBuilder::new()
+                            .alignment(alignment)
+                            .baseline(baseline)
+                            .build();
+                        let character = MonoTextStyle::new(font, Rgb565::RED);
+                        let Ok(_) =
+                            Text::with_text_style(text, at, character, style).draw(&mut reference);
+                        assert_eq!(
+                            fast, reference,
+                            "{text:?} {:?} {alignment:?} {baseline:?} {at:?}",
+                            font.character_size
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_font_atlas_is_large_enough_to_land_in_psram() {
+        let bytes = size_of_val(&*FontAtlas::new().slab);
+        assert_eq!(bytes, 21_888);
+        assert!(bytes > 16 * 1024);
     }
 
     #[test]

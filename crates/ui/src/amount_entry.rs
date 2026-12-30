@@ -3,12 +3,11 @@
 use core::num::{NonZeroU32, NonZeroU64};
 
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
-use embedded_graphics::text::{Alignment, Baseline, Text, TextStyleBuilder};
+use embedded_graphics::text::{Alignment, Baseline};
 
 use crate::amount::{Msat, PositiveSats, Sats};
 use crate::button;
@@ -163,10 +162,6 @@ pub(crate) fn draw_keys(live: impl Fn(Key) -> bool, frame: &mut Frame) {
         .stroke_width(1)
         .stroke_alignment(StrokeAlignment::Inside)
         .build();
-    let centred = TextStyleBuilder::new()
-        .alignment(Alignment::Center)
-        .baseline(Baseline::Middle)
-        .build();
     keys().for_each(|(key, area)| {
         let Ok(()) = RoundedRectangle::with_equal_corners(area, Size::new_equal(4))
             .into_styled(outline)
@@ -177,13 +172,14 @@ pub(crate) fn draw_keys(live: impl Fn(Key) -> bool, frame: &mut Frame) {
             Key::Char(digit) => (&*digit.encode_utf8(&mut glyph), KEY_FONT),
         };
         let color = if live(key) { TEXT } else { MUTED };
-        let Ok(_) = Text::with_text_style(
+        frame.draw_text(
             label,
+            font,
+            color,
             area.center(),
-            MonoTextStyle::new(font, color),
-            centred,
-        )
-        .draw(frame);
+            Alignment::Center,
+            Baseline::Middle,
+        );
     });
 }
 

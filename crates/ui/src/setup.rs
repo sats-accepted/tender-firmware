@@ -1,12 +1,10 @@
 //! Spec 02, Screens: the setup screens, from the networks a scan found.
 
 use embedded_graphics::Drawable;
-use embedded_graphics::mono_font::MonoTextStyle;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, StrokeAlignment,
 };
-use embedded_graphics::text::{Baseline, Text};
 use emlit_wifi::{
     AccessPoint, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password, SSID_MAX, Scan,
     Ssid,
@@ -17,7 +15,7 @@ use crate::button::{self, Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::keyboard::{self, Key, Typing};
-use crate::layout::{Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, title};
+use crate::layout::{Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, text_at, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
@@ -598,13 +596,8 @@ pub(crate) fn draw_field(drawn: &str, frame: &mut Frame) {
         .chain(['_'])
         .collect();
     let glyph = BODY_FONT.character_size.height.cast_signed();
-    let Ok(_) = Text::with_baseline(
-        &tail,
-        Point::new(MARGIN + FIELD_PAD, FIELD_TOP + (FIELD_HEIGHT - glyph) / 2),
-        MonoTextStyle::new(BODY_FONT, TEXT),
-        Baseline::Top,
-    )
-    .draw(frame);
+    let at = Point::new(MARGIN + FIELD_PAD, FIELD_TOP + (FIELD_HEIGHT - glyph) / 2);
+    text_at(&tail, BODY_FONT, TEXT, at, frame);
 }
 
 /// The line under a field stating its bounds, green once they hold.
