@@ -1,6 +1,5 @@
 //! Specs 01 and 04: 64-byte-aligned internal DMA-capable byte buffers.
 
-use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
@@ -27,6 +26,11 @@ pub struct DmaBuf {
     ptr: NonNull<u8>,
 }
 
+// SAFETY: `DmaBuf` exclusively owns its `heap_caps_aligned_alloc` allocation (like `Box<[u8]>`),
+// and `heap_caps_free` is thread-safe in ESP-IDF (`heap_caps.c`).
+#[expect(unsafe_code, reason = "DmaBuf owns a heap allocation like Box<[u8]>")]
+unsafe impl Send for DmaBuf {}
+
 impl DmaBuf {
     pub fn zeroed(len: usize) -> Result<Self, Error> {
         if len == 0 {
@@ -48,19 +52,6 @@ impl DmaBuf {
             ptr.as_ptr().write_bytes(0, len);
         }
         Ok(Self { len, ptr })
-    }
-
-    pub(crate) fn leak(self) -> &'static mut [u8] {
-        let this = ManuallyDrop::new(self);
-        // SAFETY: `this` is never dropped, `this.ptr` owns `this.len` (<= `isize::MAX`)
-        // initialised bytes, and no other reference aliases it.
-        #[expect(
-            unsafe_code,
-            reason = "exposing a leaked heap_caps_aligned_alloc slice"
-        )]
-        unsafe {
-            core::slice::from_raw_parts_mut(this.ptr.as_ptr(), this.len)
-        }
     }
 }
 

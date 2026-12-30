@@ -58,7 +58,7 @@ pub use camera::{
 pub use causes::chain;
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
-pub use frame::{Frame, HEIGHT, PIXELS, Region, WIDTH};
+pub use frame::{BePacker, Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use onchain::{
@@ -81,7 +81,7 @@ pub use sleep::{PowerTransition, ScreenPower, TouchStep};
 pub use spinner::Spinner;
 pub use target::Target;
 pub use touch::Touch;
-pub use update::{Frames, Update};
+pub use update::{Frames, Slot, TransferQueue, Update, stream_double_buffered};
 pub use updater::{
     CONFIRM_WITHIN, Choice, Confirm, Found, Installing, Read, Stage, Updater, draw as draw_updater,
     samples as updater_samples, update as update_updater,

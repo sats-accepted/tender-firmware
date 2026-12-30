@@ -270,6 +270,7 @@ impl Frame {
     }
 
     /// The pixels inside `region`, row by row from its top left.
+    #[cfg(test)]
     pub(crate) fn pixels_in(&self, region: Region) -> impl Iterator<Item = Rgb565> + '_ {
         let columns = usize::from(region.left)..=usize::from(region.right);
         self.rows()
@@ -282,6 +283,11 @@ impl Frame {
                     .copied()
                     .map(pixel)
             })
+    }
+
+    /// Streams `region`'s RGB565 pixels into caller-provided big-endian byte buffers.
+    pub(crate) fn be_packer(&self, region: Region) -> BePacker<'_> {
+        BePacker::new(&self.pixels, region)
     }
 
     fn rows(&self) -> impl Iterator<Item = &[u16; WIDTH as usize]> {
@@ -311,6 +317,72 @@ impl Frame {
         let x = u32::try_from(point.x).ok().filter(|x| *x < WIDTH)?;
         let y = u32::try_from(point.y).ok().filter(|y| *y < HEIGHT)?;
         usize::try_from(y * WIDTH + x).ok()
+    }
+}
+
+/// Cursor that packs a [`Region`]'s raw RGB565 pixels into big-endian byte chunks for SPI DMA.
+#[derive(Clone, Debug)]
+pub struct BePacker<'a> {
+    col: usize,
+    pixels: &'a [u16],
+    remaining_rows: usize,
+    row_start: usize,
+    row_width: usize,
+}
+
+impl<'a> BePacker<'a> {
+    fn new(pixels: &'a [u16], region: Region) -> Self {
+        let width = usize::from(region.width());
+        let height = usize::from(region.height());
+        let left = usize::from(region.left);
+        let top = usize::from(region.top);
+        let stride = WIDTH as usize;
+        if width == stride {
+            Self {
+                col: 0,
+                pixels,
+                remaining_rows: 1,
+                row_start: top * stride,
+                row_width: height * stride,
+            }
+        } else {
+            Self {
+                col: 0,
+                pixels,
+                remaining_rows: height,
+                row_start: top * stride + left,
+                row_width: width,
+            }
+        }
+    }
+
+    /// Packs as many whole pixels as fit into `dst` (at least 2 bytes), returning bytes written.
+    /// Returns `0` once all pixels in the region have been packed.
+    pub fn fill(&mut self, dst: &mut [u8]) -> usize {
+        let (mut dst_pairs, _) = dst.as_chunks_mut::<2>();
+        let mut written_pixels = 0;
+        while self.remaining_rows > 0 && !dst_pairs.is_empty() {
+            let row_left = self.row_width - self.col;
+            let count = row_left.min(dst_pairs.len());
+            let start = self.row_start + self.col;
+            let Some(src) = self.pixels.get(start..start + count) else {
+                self.remaining_rows = 0;
+                break;
+            };
+            let (out, rest) = dst_pairs.split_at_mut(count);
+            for (slot, &px) in out.iter_mut().zip(src) {
+                *slot = px.to_be_bytes();
+            }
+            dst_pairs = rest;
+            written_pixels += count;
+            self.col += count;
+            if self.col == self.row_width {
+                self.col = 0;
+                self.row_start += WIDTH as usize;
+                self.remaining_rows -= 1;
+            }
+        }
+        written_pixels * 2
     }
 }
 
