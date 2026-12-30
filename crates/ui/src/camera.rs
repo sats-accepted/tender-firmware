@@ -9,6 +9,13 @@ pub const PREVIEW_TOP: usize = 64;
 pub const PREVIEW_PIXELS: usize = PREVIEW_WIDTH * PREVIEW_HEIGHT;
 pub const ROI_SIZE: usize = 512;
 
+const FAST_WIDTH: usize = 800;
+const FAST_HEIGHT: usize = 640;
+const FAST_ROW_BYTES: usize = FAST_WIDTH * 2;
+const FAST_FRAME_BYTES: usize = FAST_ROW_BYTES * FAST_HEIGHT;
+const _: () = assert!(ROI_SIZE.is_multiple_of(4));
+const _: () = assert!(PREVIEW_WIDTH == 320 && PREVIEW_HEIGHT == 256);
+
 /// Packs an 8-bit luma sample into a grayscale RGB565 pixel.
 #[must_use]
 pub const fn luma_to_rgb565(y: u8) -> u16 {
@@ -49,19 +56,59 @@ pub fn copy_center_roi_y(yuv422: &[u8], width: usize, height: usize, dst: &mut [
         ) else {
             return false;
         };
-        let (pairs, _) = src_row.as_chunks::<2>();
-        pairs
-            .iter()
-            .zip(dst_row.iter_mut())
-            .for_each(|(&[_chroma, y], out)| {
-                *out = y;
-            });
+        let (src_quads, _) = src_row.as_chunks::<8>();
+        let (dst_quads, _) = dst_row.as_chunks_mut::<4>();
+        src_quads.iter().zip(dst_quads.iter_mut()).for_each(
+            |(&[_, y0, _, y1, _, y2, _, y3], out)| {
+                *out = [y0, y1, y2, y3];
+            },
+        );
     }
     true
 }
 
 /// Nearest-neighbor downscales UYVY luma (`width x height`) into `PREVIEW_WIDTH x PREVIEW_HEIGHT`.
 pub fn downscale_preview_y(yuv422: &[u8], width: usize, height: usize, dst: &mut [u8]) {
+    if width == FAST_WIDTH
+        && height == FAST_HEIGHT
+        && let (Some(src), Some(out)) = (
+            yuv422.get(..FAST_FRAME_BYTES),
+            dst.get_mut(..PREVIEW_PIXELS),
+        )
+    {
+        downscale_preview_y_800x640(src, out);
+        return;
+    }
+    downscale_preview_y_fallback(yuv422, width, height, dst);
+}
+
+#[inline]
+fn downscale_row_800(src_row: &[u8; FAST_ROW_BYTES], dst_row: &mut [u8; PREVIEW_WIDTH]) {
+    let (src_groups, _) = src_row.as_chunks::<20>();
+    let (dst_quads, _) = dst_row.as_chunks_mut::<4>();
+    src_groups
+        .iter()
+        .zip(dst_quads.iter_mut())
+        .for_each(|(g, out)| {
+            *out = [g[1], g[5], g[11], g[15]];
+        });
+}
+
+fn downscale_preview_y_800x640(yuv422: &[u8], dst: &mut [u8]) {
+    let (src_rows, _) = yuv422.as_chunks::<FAST_ROW_BYTES>();
+    let (src_groups, _) = src_rows.as_chunks::<5>();
+    let (dst_rows, _) = dst.as_chunks_mut::<PREVIEW_WIDTH>();
+    let (dst_pairs, _) = dst_rows.as_chunks_mut::<2>();
+    src_groups
+        .iter()
+        .zip(dst_pairs.iter_mut())
+        .for_each(|(sg, [d0, d1])| {
+            downscale_row_800(&sg[0], d0);
+            downscale_row_800(&sg[2], d1);
+        });
+}
+
+fn downscale_preview_y_fallback(yuv422: &[u8], width: usize, height: usize, dst: &mut [u8]) {
     if width == 0 || height == 0 {
         return;
     }
@@ -241,5 +288,68 @@ mod tests {
         let mut oob_frame = Frame::new();
         oob_frame.blit_luma_rows(HEIGHT as usize, &oversized);
         assert!(oob_frame.raw_pixels().iter().all(|&p| p == 0));
+    }
+
+    #[test]
+    fn downscale_preview_y_fast_path_matches_fallback_and_handles_short_buffers() {
+        let uyvy = synthetic_uyvy(FAST_WIDTH, FAST_HEIGHT);
+
+        let mut fast = vec![0x55_u8; PREVIEW_PIXELS];
+        let mut reference = vec![0x55_u8; PREVIEW_PIXELS];
+        downscale_preview_y(&uyvy, FAST_WIDTH, FAST_HEIGHT, &mut fast);
+        downscale_preview_y_fallback(&uyvy, FAST_WIDTH, FAST_HEIGHT, &mut reference);
+        assert_eq!(fast, reference);
+
+        let mut over_src = uyvy.clone();
+        over_src.extend_from_slice(&[0x77; 4096]);
+        let mut over_fast = vec![0xCC_u8; PREVIEW_PIXELS + 640];
+        let mut over_ref = vec![0xCC_u8; PREVIEW_PIXELS + 640];
+        downscale_preview_y(&over_src, FAST_WIDTH, FAST_HEIGHT, &mut over_fast);
+        downscale_preview_y_fallback(&over_src, FAST_WIDTH, FAST_HEIGHT, &mut over_ref);
+        assert_eq!(over_fast, over_ref);
+        assert!(over_fast[PREVIEW_PIXELS..].iter().all(|&b| b == 0xCC));
+
+        let mut trunc_fast = vec![0x55_u8; PREVIEW_PIXELS];
+        let mut trunc_ref = vec![0x55_u8; PREVIEW_PIXELS];
+        downscale_preview_y(
+            &uyvy[..uyvy.len() - 1],
+            FAST_WIDTH,
+            FAST_HEIGHT,
+            &mut trunc_fast,
+        );
+        downscale_preview_y_fallback(
+            &uyvy[..uyvy.len() - 1],
+            FAST_WIDTH,
+            FAST_HEIGHT,
+            &mut trunc_ref,
+        );
+        assert_eq!(trunc_fast, trunc_ref);
+
+        let mut short_fast = vec![0x55_u8; PREVIEW_PIXELS - 17];
+        let mut short_ref = vec![0x55_u8; PREVIEW_PIXELS - 17];
+        downscale_preview_y(&uyvy, FAST_WIDTH, FAST_HEIGHT, &mut short_fast);
+        downscale_preview_y_fallback(&uyvy, FAST_WIDTH, FAST_HEIGHT, &mut short_ref);
+        assert_eq!(short_fast, short_ref);
+    }
+
+    #[test]
+    fn copy_center_roi_y_is_bit_exact_across_dimensions_and_preserves_dst_tail() {
+        for (width, height) in [(512, 512), (513, 517), (800, 640)] {
+            let uyvy = synthetic_uyvy(width, height);
+            let mut roi = vec![0xDD_u8; ROI_SIZE * ROI_SIZE + 19];
+            assert!(copy_center_roi_y(&uyvy, width, height, &mut roi));
+            let roi_x = (width - ROI_SIZE) / 2;
+            let roi_y = (height - ROI_SIZE) / 2;
+            for row in 0..ROI_SIZE {
+                for col in 0..ROI_SIZE {
+                    let expected =
+                        u8::try_from(((roi_x + col) * 3 + (roi_y + row) * 7) & 0xFF).unwrap();
+                    assert_eq!(roi[row * ROI_SIZE + col], expected);
+                }
+            }
+            assert!(roi[ROI_SIZE * ROI_SIZE..].iter().all(|&b| b == 0xDD));
+        }
+        let mut roi = vec![0_u8; ROI_SIZE * ROI_SIZE];
+        assert!(!copy_center_roi_y(&[], usize::MAX, 2, &mut roi));
     }
 }
