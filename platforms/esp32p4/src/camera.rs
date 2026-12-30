@@ -21,11 +21,12 @@ use esp_idf_svc::sys::{
     color_raw_element_order_t_COLOR_RAW_ELEMENT_ORDER_BGGR,
     color_raw_element_order_t_COLOR_RAW_ELEMENT_ORDER_GBRG,
     color_raw_element_order_t_COLOR_RAW_ELEMENT_ORDER_GRBG,
-    color_raw_element_order_t_COLOR_RAW_ELEMENT_ORDER_RGGB, esp, esp_cam_ctlr_csi_config_t,
-    esp_cam_ctlr_csi_config_t__bindgen_ty_1, esp_cam_ctlr_del, esp_cam_ctlr_disable,
-    esp_cam_ctlr_enable, esp_cam_ctlr_error_event_data_t, esp_cam_ctlr_evt_cbs_t,
-    esp_cam_ctlr_handle_t, esp_cam_ctlr_receive, esp_cam_ctlr_register_event_callbacks,
-    esp_cam_ctlr_start, esp_cam_ctlr_stop, esp_cam_ctlr_trans_t, esp_cam_new_csi_ctlr,
+    color_raw_element_order_t_COLOR_RAW_ELEMENT_ORDER_RGGB, configTICK_RATE_HZ, esp,
+    esp_cam_ctlr_csi_config_t, esp_cam_ctlr_csi_config_t__bindgen_ty_1, esp_cam_ctlr_del,
+    esp_cam_ctlr_disable, esp_cam_ctlr_enable, esp_cam_ctlr_error_event_data_t,
+    esp_cam_ctlr_evt_cbs_t, esp_cam_ctlr_handle_t, esp_cam_ctlr_receive,
+    esp_cam_ctlr_register_event_callbacks, esp_cam_ctlr_start, esp_cam_ctlr_stop,
+    esp_cam_ctlr_trans_t, esp_cam_new_csi_ctlr,
     esp_cam_sensor_bayer_pattern_t_ESP_CAM_SENSOR_BAYER_BGGR,
     esp_cam_sensor_bayer_pattern_t_ESP_CAM_SENSOR_BAYER_GBRG,
     esp_cam_sensor_bayer_pattern_t_ESP_CAM_SENSOR_BAYER_GRBG,
@@ -62,7 +63,8 @@ const FRAME_ALIGN: usize = 64;
 const RECEIVE_TIMEOUT_MS: u32 = 1_000;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
 /// Sleeps under 1 ms busy-spin (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
-const POLL_WAIT: Duration = Duration::from_millis(10);
+const POLL_WAIT: Duration = Duration::from_millis(1);
+const _: () = assert!(configTICK_RATE_HZ >= 1_000);
 const AE_TARGETS: [c_int; 3] = [20, 45, 80];
 const FRAMES_PER_AE: u32 = 2;
 
