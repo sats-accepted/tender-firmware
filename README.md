@@ -1,0 +1,91 @@
+# Tender Firmware
+
+Firmware for a standalone Bitcoin Lightning node running on an ESP32-P4, written in Rust (`std` on ESP-IDF) and backed by [Tender](https://github.com/sats-accepted/tender) and LDK.
+
+> **Pre-mainnet software.** This firmware currently targets **signet (mutinynet)** and **regtest** only. Do not use it with mainnet funds. Secure boot and flash encryption eFuses are not enabled in development images, so NVS flash (including the seed) is readable over USB.
+
+## Screenshots
+
+| Status | Receive (BOLT 11) | Activity | Owner PIN |
+| :---: | :---: | :---: | :---: |
+| ![Status](crates/ui-png/tests/golden/status-battery-charging.png) | ![Receive](crates/ui-png/tests/golden/invoice-jit.png) | ![Activity](crates/ui-png/tests/golden/activity-list.png) | ![PIN](crates/ui-png/tests/golden/pin-enter.png) |
+
+## Hardware
+
+Targets the **Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5** (ESP32-P4 chip revision v1.3, 16 MB QIO flash, 32 MB PSRAM):
+
+- **Display:** 320x480 portrait ST7796 over 80 MHz SPI2 (double-buffered DMA)
+- **Touch:** FT6336 / FT6236U over shared I2C0 with GPIO 50 sleep-wake interrupt
+- **Wi-Fi:** onboard ESP32-C6 coprocessor over ESP-Hosted SDIO
+- **Camera:** OV5647 MIPI-CSI module for scanning BOLT 11 invoices and BIP 321 URIs
+- **Power:** read-only AXP2101 PMIC telemetry over shared I2C0 (battery level, charging state, VBUS-aware sleep power-save)
+- **Storage:** microSD slot (SDMMC) for signed offline updates (`TENDER/UPDATE.BIN`; requires `TENDER_FW_UPDATE_KEY` at updater build time, otherwise the updater embeds an empty key and refuses updates)
+
+## Quickstart
+
+The development shell is NixOS-native (`flake.nix` pins the nightly Rust toolchain, ESP-IDF v5.5.6, `espflash`, `just`, and OpenSSL 3.5+):
+
+```sh
+nix develop
+just --list
+```
+
+1. **Run verification checks (no hardware required):**
+
+   ```sh
+   just pre-commit
+   just check
+   ```
+
+   `just pre-commit` runs offline guards, formatting, host tests, and firmware cross-lints; `just check` adds dev-shell flake evaluation and a network `cargo-deny` audit.
+
+2. **Configure your node environment** in a gitignored `.env.local` (single-quote all values so `$` is not expanded; the node halts on boot if any of the five variables are missing):
+
+   ```sh
+   TENDER_FW_VSS_URL='https://...'
+   TENDER_FW_ESPLORA_URL='https://...'
+   TENDER_FW_RGS_URL='https://...'
+   TENDER_FW_LSP_NODE_ID='02...'
+   TENDER_FW_LSP_ADDRESS='host:9735'
+   ```
+
+3. **Build and flash the updater and node images:**
+
+   ```sh
+   just build-updater
+   just build
+   just flash-updater /dev/ttyACM0
+   just flash /dev/ttyACM0
+   just monitor /dev/ttyACM0
+   ```
+
+On first boot with a blank `tender` NVS namespace, the board guides you through 12- or 24-word BIP 39 seed creation or restore, restarts, then guides you through Wi-Fi setup and restarts into the node.
+
+## Workspace layout
+
+- `crates/boot`: pure node lifecycle, balance and activity projection, send and follow state machines, Wi-Fi power-save policy
+- `crates/frames`: stack-frame budget checker run against the built RISC-V ELF images
+- `crates/pin`: salted PBKDF2-HMAC-SHA256 owner PIN hashing, constant-time verification, and lockout schedule
+- `crates/remote` / `crates/remote-host`: gated serial remote-control protocol and host runner for hardware tests
+- `crates/seed`: BIP 39 entropy, mnemonic generation and import, and NVS encoding
+- `crates/ui` / `crates/ui-png`: pure view model, RGB565 renderer, screen-sleep state machine, and host golden PNG runner
+- `crates/update`: signed update container (`TENDERUP`), SLH-DSA-SHA2-128s verification, and version-floor checks
+- `crates/wifi`: Wi-Fi credential validation and NVS encoding
+- `platforms/esp32p4`: ESP32-P4 node firmware shell, board support crate (`board/`), and standalone signed updater (`updater/`)
+
+## Design specifications
+
+Mechanism specifications live in [`specs/`](specs/00-overview.md):
+
+- [00-overview.md](specs/00-overview.md): architecture, memory and stack budgets, durability invariants
+- [01-ui.md](specs/01-ui.md): screens, touch input, screen sleep, battery indicator, display DMA
+- [02-wifi-setup.md](specs/02-wifi-setup.md): Wi-Fi provisioning, link recovery, battery power-save
+- [03-seed-setup.md](specs/03-seed-setup.md): seed generation, backup, import, and NVS storage
+- [04-updates.md](specs/04-updates.md): signed microSD updates (`TENDER/UPDATE.BIN`) and rollback floor
+- [05-remote.md](specs/05-remote.md): gated serial remote control for automated hardware testing
+- [06-camera.md](specs/06-camera.md): transient OV5647 MIPI-CSI camera and `quirc` QR scanner
+- [07-pin.md](specs/07-pin.md): optional 6-digit owner PIN gate and persistent lockout
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
