@@ -1053,7 +1053,7 @@ fn drain_parse(
     drained
 }
 
-/// Waits up to `within` before aborting the activity page read under way, logging no store key.
+/// Waits up to `within` before aborting the activity page read under way.
 // Kept out of `stop_wallet` so `stop_wallet` stays under its 2048 B frame limit (`just frames`).
 #[inline(never)]
 fn drain_activity(runtime: &Runtime, activity: Option<Listing>, within: Duration) -> Drained {
@@ -1066,11 +1066,17 @@ fn drain_activity(runtime: &Runtime, activity: Option<Listing>, within: Duration
             "abandoned activity read for ticket {} after {HALT_DRAIN:?}",
             ticket.0
         ),
-        (Err(_), Drained::Clear) => log::warn!(
-            "activity read for ticket {} ended without result while stopping",
-            ticket.0
+        (Err(error), Drained::Clear) => log::warn!(
+            "activity read for ticket {} ended without result while stopping: {}",
+            ticket.0,
+            chain(&error)
         ),
-        (Ok(_), _) => log::info!(
+        (Ok(Err(error)), _) => log::warn!(
+            "activity read for ticket {} failed while stopping: {}",
+            ticket.0,
+            chain(&error)
+        ),
+        (Ok(Ok(_)), _) => log::info!(
             "activity read for ticket {} finished while stopping",
             ticket.0
         ),
@@ -1078,7 +1084,7 @@ fn drain_activity(runtime: &Runtime, activity: Option<Listing>, within: Duration
     drained
 }
 
-/// Waits up to `within` before aborting the fee estimate under way, logging no payment hash.
+/// Waits up to `within` before aborting the fee estimate under way.
 // Kept out of `stop_wallet` so `stop_wallet` stays under its 2048 B frame limit (`just frames`).
 #[inline(never)]
 fn drain_estimate(
@@ -2069,20 +2075,46 @@ fn finish_activity(
         flight,
         &mut (&mut tasks.activity, &mut *pages),
         |(task, _)| take_ended(task, |listing| &mut listing.handle, waker),
-        |_| fail_stop.check(),
+        |(Listing { ticket, .. }, joined)| {
+            let halt = fail_stop.check()?;
+            let cause = match joined {
+                Err(error) => Some(chain(error)),
+                Ok(Err(error)) => Some(chain(error)),
+                Ok(Ok(_)) => None,
+            };
+            if let Some(cause) = cause {
+                log::warn!(
+                    "activity for ticket {}: halting on the fail-stop, not on: {cause}",
+                    ticket.0
+                );
+            }
+            Some(halt)
+        },
         |(task, _), next| **task = Some(spawn_activity(runtime, wallet, next)),
         |(_, pages), (Listing { ticket, .. }, joined)| {
-            // The causes are dropped unlogged: a store key can carry a payment hash.
-            let raw = match joined {
-                Err(_) => Err(RawPageError::Shutdown),
-                Ok(Err(error)) => Err(raw_page_error(&error)),
-                Ok(Ok(page)) => Ok(raw_page(page)),
+            let (raw, cause) = match joined {
+                Err(error) => (Err(RawPageError::Shutdown), Some(chain(&error))),
+                Ok(Err(error)) => (Err(raw_page_error(&error)), Some(chain(&error))),
+                Ok(Ok(page)) => (Ok(raw_page(page)), None),
             };
             match classify_page(raw, fail_stop.is_set()) {
-                PageOutcome::Halt => return Err(fail_stop_cause(fail_stop, None)),
+                PageOutcome::Halt => {
+                    if let Some(cause) = cause {
+                        log::warn!(
+                            "activity for ticket {}: halting on the fail-stop, not on: {cause}",
+                            ticket.0
+                        );
+                    }
+                    return Err(fail_stop_cause(fail_stop, None));
+                }
                 PageOutcome::Shown(page) => {
                     match &page {
-                        Err(error) => log::warn!("activity for ticket {}: {error}", ticket.0),
+                        Err(error) => match cause {
+                            Some(cause) => {
+                                log::warn!("activity for ticket {}: {error}: {cause}", ticket.0);
+                            }
+                            None => log::warn!("activity for ticket {}: {error}", ticket.0),
+                        },
                         Ok(page) => log::info!(
                             "activity page of {} entries for ticket {}",
                             page.items().len(),
