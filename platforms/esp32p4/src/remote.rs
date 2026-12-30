@@ -39,6 +39,14 @@ pub struct Desk {
     asks: Receiver<Ask>,
 }
 
+/// Slow touch health-check interval while asleep with GPIO 50 INT armed (spec 01, Failure modes).
+const SLEEP_HEALTH_POLL: Duration = Duration::from_secs(1);
+
+enum SleepIrq {
+    Armed { last_health_read: Option<Instant> },
+    Disarmed,
+}
+
 /// The finger and the script, on one panel; with no `desk`, the finger alone.
 pub(crate) struct Hands<'a> {
     controller: Option<Controller>,
@@ -46,6 +54,7 @@ pub(crate) struct Hands<'a> {
     failed: bool,
     /// The last read succeeded, so touch can wake a sleeping screen.
     healthy: bool,
+    irq: SleepIrq,
     script: Script,
     /// The finger last read is on the panel as part of a wake gesture.
     waking: bool,
@@ -70,8 +79,30 @@ impl<'a> Hands<'a> {
             desk,
             failed: false,
             healthy: true,
+            irq: SleepIrq::Disarmed,
             script: Script::default(),
             waking: false,
+        }
+    }
+
+    pub(crate) fn set_sleep_irq(&mut self, arm: bool) {
+        if arm {
+            self.irq = if self
+                .controller
+                .as_mut()
+                .is_some_and(Controller::arm_sleep_irq)
+            {
+                SleepIrq::Armed {
+                    last_health_read: None,
+                }
+            } else {
+                SleepIrq::Disarmed
+            };
+        } else {
+            if let Some(controller) = &mut self.controller {
+                controller.disarm_sleep_irq();
+            }
+            self.irq = SleepIrq::Disarmed;
         }
     }
 
@@ -104,14 +135,44 @@ impl<'a> Hands<'a> {
         now: Time,
         at: Duration,
     ) -> (Model, Option<Request>, PowerTransition) {
-        let finger = self.finger();
-        self.healthy = finger.is_ok();
+        let mut irq_woke = false;
+        let mut wake = PowerTransition::Unchanged;
+        let poll_finger = if power.is_asleep()
+            && let SleepIrq::Armed { last_health_read } = self.irq
+        {
+            if self
+                .controller
+                .as_ref()
+                .is_some_and(Controller::take_sleep_irq)
+            {
+                wake = power.note_activity(at);
+                model.note_activity(at);
+                irq_woke = true;
+                true
+            } else {
+                last_health_read.is_none_or(|last| last.elapsed() >= SLEEP_HEALTH_POLL)
+            }
+        } else {
+            true
+        };
+        let finger = if poll_finger {
+            let sample = self.finger();
+            self.healthy = sample.is_ok();
+            if power.is_asleep()
+                && let SleepIrq::Armed { last_health_read } = &mut self.irq
+            {
+                *last_health_read = Some(Instant::now());
+            }
+            sample
+        } else {
+            Ok(None)
+        };
         let (swallowed, touched) = match finger {
-            Err(Unread) => (self.waking, PowerTransition::Unchanged),
+            Err(Unread) => (self.waking || irq_woke, wake),
             Ok(sample) => {
                 let step = power.touch_input(sample, at);
                 self.waking = step.swallowed && sample.is_some();
-                (step.swallowed, step.transition)
+                (step.swallowed || irq_woke, wake.then(step.transition))
             }
         };
         let panel = if swallowed {

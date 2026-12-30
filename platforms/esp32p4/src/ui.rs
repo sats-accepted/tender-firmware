@@ -28,8 +28,11 @@ use crate::remote::{Desk, Hands};
 pub const STACK: usize = 16 * 1024;
 /// Between reads of the slot, the answers and the finger.
 const POLL: Duration = Duration::from_millis(20);
-/// As [`POLL`], while the screen sleeps; a tap shorter than this can fall between reads (spec 01).
+/// UI loop cadence while sleeping; in the polling fallback, taps shorter than this can be missed (spec 01).
 const SLEEP_POLL: Duration = Duration::from_millis(50);
+/// Slow touch health-check interval while asleep with GPIO 50 INT armed (spec 01, Failure modes).
+#[cfg(not(feature = "remote"))]
+const SLEEP_HEALTH_POLL: Duration = Duration::from_secs(1);
 /// Caps viewfinder panel blits at 4 fps to avoid interfering with C6 Wi-Fi (spec 06, Behaviour).
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -234,16 +237,48 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
 }
 
 #[cfg(not(feature = "remote"))]
+enum SleepIrq {
+    Armed { last_health_read: Option<Instant> },
+    Disarmed,
+}
+
+#[cfg(not(feature = "remote"))]
 struct Finger {
     controller: Controller,
     failed: bool,
     /// The last read succeeded, so touch can wake a sleeping screen.
     healthy: bool,
+    irq: SleepIrq,
     touch: Touch,
 }
 
 #[cfg(not(feature = "remote"))]
 impl Finger {
+    const fn new(controller: Controller) -> Self {
+        Self {
+            controller,
+            failed: false,
+            healthy: true,
+            irq: SleepIrq::Disarmed,
+            touch: Touch::Up,
+        }
+    }
+
+    fn set_sleep_irq(&mut self, arm: bool) {
+        if arm {
+            self.irq = if self.controller.arm_sleep_irq() {
+                SleepIrq::Armed {
+                    last_health_read: None,
+                }
+            } else {
+                SleepIrq::Disarmed
+            };
+        } else {
+            self.controller.disarm_sleep_irq();
+            self.irq = SleepIrq::Disarmed;
+        }
+    }
+
     fn read(
         &mut self,
         mut model: Model,
@@ -251,9 +286,25 @@ impl Finger {
         now: Time,
         at: Duration,
     ) -> (Model, Option<Request>, PowerTransition) {
+        let mut wake = PowerTransition::Unchanged;
+        if power.is_asleep()
+            && let SleepIrq::Armed { last_health_read } = self.irq
+        {
+            if self.controller.take_sleep_irq() {
+                wake = power.note_activity(at);
+                model.note_activity(at);
+            } else if last_health_read.is_some_and(|last| last.elapsed() < SLEEP_HEALTH_POLL) {
+                return (model, None, PowerTransition::Unchanged);
+            }
+        }
         match self.controller.finger() {
             Err(error) => {
                 self.healthy = false;
+                if power.is_asleep()
+                    && let SleepIrq::Armed { last_health_read } = &mut self.irq
+                {
+                    *last_health_read = Some(Instant::now());
+                }
                 if !self.failed {
                     log::warn!(
                         "skipping touch reads that fail, the first: {}",
@@ -261,10 +312,15 @@ impl Finger {
                     );
                     self.failed = true;
                 }
-                (model, None, PowerTransition::Unchanged)
+                (model, None, wake)
             }
             Ok(sample) => {
                 self.healthy = true;
+                if power.is_asleep()
+                    && let SleepIrq::Armed { last_health_read } = &mut self.irq
+                {
+                    *last_health_read = Some(Instant::now());
+                }
                 if sample.is_some() {
                     model.note_activity(at);
                 }
@@ -275,7 +331,7 @@ impl Finger {
                     None => (model, None),
                     Some(target) => model.tapped(target, now),
                 };
-                (model, request, step.transition)
+                (model, request, wake.then(step.transition))
             }
         }
     }
@@ -502,9 +558,12 @@ fn apply_power(
     frames: &mut Frames,
     shown: &mut Option<Model>,
     model: &mut Option<Model>,
+    set_sleep_irq: impl FnOnce(bool),
 ) -> Result<(), display::Error> {
     match transition {
         PowerTransition::Slept => {
+            // Arm GPIO 50 before `panel.sleep()`'s 120 ms block so presses during entry are latched.
+            set_sleep_irq(true);
             panel.sleep()?;
             log::info!("screen asleep");
             if let Some(model) = model {
@@ -513,6 +572,7 @@ fn apply_power(
         }
         PowerTransition::Unchanged => {}
         PowerTransition::Woke => {
+            set_sleep_irq(false);
             panel.wake()?;
             frames.invalidate();
             *shown = None;
@@ -547,12 +607,7 @@ pub fn run_observed(
     mut on_redraw: impl FnMut(Redraw),
 ) -> Result<Infallible, display::Error> {
     #[cfg(not(feature = "remote"))]
-    let mut finger = controller.map(|controller| Finger {
-        controller,
-        failed: false,
-        healthy: true,
-        touch: Touch::Up,
-    });
+    let mut finger = controller.map(Finger::new);
     #[cfg(feature = "remote")]
     let mut hands = Hands::new(controller, ui.desk.as_ref());
     // Declared after `finger`/`hands` so an early panel error stops the camera before touch drops.
@@ -596,7 +651,21 @@ pub fn run_observed(
         #[cfg(feature = "remote")]
         let can_sleep = hands.can_sleep();
         let transition = input.then(power.observe(current, can_sleep, at));
-        apply_power(transition, &mut panel, &mut frames, &mut shown, &mut model)?;
+        apply_power(
+            transition,
+            &mut panel,
+            &mut frames,
+            &mut shown,
+            &mut model,
+            |arm| {
+                #[cfg(not(feature = "remote"))]
+                if let Some(finger) = &mut finger {
+                    finger.set_sleep_irq(arm);
+                }
+                #[cfg(feature = "remote")]
+                hands.set_sleep_irq(arm);
+            },
+        )?;
         let Some(current) = &model else {
             continue;
         };

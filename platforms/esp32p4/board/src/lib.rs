@@ -50,6 +50,7 @@ impl From<gpio::Pins> for Pins {
                 sclk: pins.gpio21,
             },
             touch: touch::Pins {
+                int: pins.gpio50,
                 reset: pins.gpio29,
                 scl: pins.gpio8,
                 sda: pins.gpio7,
@@ -85,7 +86,7 @@ pub fn devices_with_bus(
     });
     let panel = Panel::new(spi, display)?;
     let controller = bus.as_ref().zip(resetting).and_then(|(bus, resetting)| {
-        Controller::attach(bus, resetting)
+        Controller::attach(bus, resetting, touch.int)
             .inspect_err(|error| log::warn!("no taps: {}", chain(error)))
             .ok()
     });
