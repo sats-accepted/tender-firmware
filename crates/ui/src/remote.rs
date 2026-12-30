@@ -7,7 +7,7 @@ use crate::keyboard::Key;
 use crate::model::{Model, Network, Phase, Restart, Screen};
 use crate::onchain::Onchain;
 use crate::pay::PayScreen;
-use crate::pin::{GatedAction, PinDone, PinScreen, SetStep};
+use crate::pin::{GatedAction, PinDone, PinScreen};
 use crate::setup::{Networks, Setup, View};
 use crate::target::Target;
 
@@ -31,8 +31,14 @@ impl Model {
                 ..
             } => on_network(self.network),
             Phase::Running { screen, .. } => capture_running(self.network, screen),
-            Phase::Seed(_) | Phase::SetupLocked(_) | Phase::Welcome(_) => on_regtest(self.network),
-            Phase::Setup(Setup { networks: _, view }) => setup_view(self.network, view),
+            Phase::Onboarding(_) | Phase::Seed(_) | Phase::SetupLocked(_) | Phase::Welcome(_) => {
+                on_regtest(self.network)
+            }
+            Phase::Setup(Setup {
+                back: _,
+                networks: _,
+                view,
+            }) => setup_view(self.network, view),
             Phase::Starting { .. } => Permission::Withheld,
         }
     }
@@ -55,6 +61,7 @@ impl Model {
                     Screen::Setup {
                         setup:
                             Setup {
+                                back: _,
                                 networks: _,
                                 view: View::Camera,
                             },
@@ -63,10 +70,12 @@ impl Model {
                 ..
             }
             | Phase::Setup(Setup {
+                back: _,
                 networks: _,
                 view: View::Camera,
             }) => on_regtest(self.network),
             Phase::Halted { .. }
+            | Phase::Onboarding(_)
             | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::Setup(_)
@@ -85,14 +94,14 @@ impl Model {
                     .map_or(Permission::Open, |target| on(self.network, screen, target)),
                 Permission::Withheld => Permission::Withheld,
             },
-            Phase::Seed(_) | Phase::Setup(_) | Phase::SetupLocked(_) | Phase::Welcome(_) => {
-                match on_regtest(self.network) {
-                    Permission::Open => {
-                        Target::at(self, point).map_or(Permission::Open, onboarding)
-                    }
-                    Permission::Withheld => Permission::Withheld,
-                }
-            }
+            Phase::Onboarding(_)
+            | Phase::Seed(_)
+            | Phase::Setup(_)
+            | Phase::SetupLocked(_)
+            | Phase::Welcome(_) => match on_regtest(self.network) {
+                Permission::Open => Target::at(self, point).map_or(Permission::Open, onboarding),
+                Permission::Withheld => Permission::Withheld,
+            },
             Phase::Halted { .. } | Phase::Starting { .. } => Permission::Withheld,
         }
     }
@@ -116,6 +125,7 @@ const fn on_regtest(network: Option<Network>) -> Permission {
 }
 
 /// Every field is named, so that a new one has to be decided here.
+#[expect(clippy::too_many_lines, reason = "every screen and field named")]
 const fn capture_running(network: Option<Network>, screen: &Screen) -> Permission {
     match screen {
         Screen::Activity {
@@ -207,7 +217,12 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
         Screen::Setup {
-            setup: Setup { networks, view },
+            setup:
+                Setup {
+                    back: _,
+                    networks,
+                    view,
+                },
             kept: _,
         } => match view {
             View::Networks => network_list(networks),
@@ -220,6 +235,7 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "every screen and field named")]
 const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
     match screen {
         Screen::Activity {
@@ -310,7 +326,12 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
         Screen::Setup {
-            setup: Setup { networks, view },
+            setup:
+                Setup {
+                    back: _,
+                    networks,
+                    view,
+                },
             kept: _,
         } => match view {
             View::Networks => network_list(networks),
@@ -340,18 +361,7 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
             spinner: _,
             ticket: _,
         }
-        | PinScreen::Set {
-            entry: _,
-            mismatched: _,
-            step:
-                SetStep::Confirm { first: _ }
-                | SetStep::EnterNew
-                | SetStep::Saving {
-                    since: _,
-                    spinner: _,
-                    ticket: _,
-                },
-        }
+        | PinScreen::Set(_)
         | PinScreen::Unlock {
             action:
                 GatedAction::Currency
@@ -380,11 +390,7 @@ const fn pin_keys(pin: &PinScreen) -> Permission {
             spinner: _,
             ticket: _,
         }
-        | PinScreen::Set {
-            entry: _,
-            mismatched: _,
-            step: _,
-        } => Permission::Open,
+        | PinScreen::Set(_) => Permission::Open,
         PinScreen::Unlock { action, unlock: _ } => match action {
             GatedAction::Currency
             | GatedAction::ManagePin
@@ -421,7 +427,8 @@ const fn setup_view(network: Option<Network>, view: &View) -> Permission {
     }
 }
 
-/// The targets of the welcome screen, setup and seed setup, which a regtest script may tap.
+/// The targets of the welcome screen, onboarding, setup and seed setup, which a regtest script
+/// may tap.
 const fn onboarding(target: Target) -> Permission {
     match target {
         Target::Button(
@@ -432,11 +439,14 @@ const fn onboarding(target: Target) -> Permission {
             | Button::More
             | Button::Networks
             | Button::Next
+            | Button::PickCurrency(_)
             | Button::PickMode(_)
             | Button::Restore
             | Button::Scan
             | Button::ScanAgain
             | Button::ScanQr
+            | Button::SetPin
+            | Button::SkipPin
             | Button::TwelveWords
             | Button::TwentyFourWords
             | Button::Written,
@@ -464,7 +474,6 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Mode(_)
             | Button::Pay
             | Button::PayRate(_)
-            | Button::PickCurrency(_)
             | Button::Pin
             | Button::Prev
             | Button::Receive
@@ -596,7 +605,9 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Send
                 | Button::SendAll
                 | Button::SendAnyway
+                | Button::SetPin
                 | Button::Settings
+                | Button::SkipPin
                 | Button::TimeZone
                 | Button::TryAgain
                 | Button::TwelveWords
@@ -791,6 +802,14 @@ mod tests {
             ("pin-remove-confirm", Open, "Cancel Remove blank"),
             ("welcome", Withheld, ""),
             ("welcome-not-saved", Withheld, ""),
+            ("onboarding-currency", Withheld, ""),
+            ("onboarding-currency-not-saved", Withheld, ""),
+            ("onboarding-pin-prompt", Withheld, ""),
+            ("onboarding-pin-set", Withheld, ""),
+            ("onboarding-pin-mismatch", Withheld, ""),
+            ("onboarding-pin-storing", Withheld, ""),
+            ("onboarding-pin-failed", Withheld, ""),
+            ("setup-onboarding", Withheld, ""),
             ("seed-start", Withheld, ""),
             ("seed-create-count", Withheld, ""),
             ("seed-creating", Withheld, ""),
@@ -837,6 +856,7 @@ mod tests {
             ("setup-join-failed", Withheld, ""),
             ("setup-restarting", Withheld, ""),
             ("setup-not-stored", Withheld, ""),
+            ("setup-onboarding", Open, "Back More Scan blank"),
         ]
         .map(|(name, capture, open)| (name, capture, open.to_owned()));
         assert_eq!(found, expected);
@@ -847,7 +867,9 @@ mod tests {
             Request::Acknowledge(_) => "acknowledge",
             Request::Activity { .. } => "activity",
             Request::Address => "address",
+            Request::BackToCurrency => "back-to-currency",
             Request::BackToWelcome => "back-to-welcome",
+            Request::ChooseCurrency(_) => "choose-currency",
             Request::ChooseMode(_) => "choose-mode",
             Request::Create(_) => "create",
             Request::EstimateFee { .. } => "estimate",
@@ -864,6 +886,7 @@ mod tests {
             Request::SetMode { .. } => "set-mode",
             Request::SetPin { .. } => "set-pin",
             Request::Setup { .. } => "setup",
+            Request::SkipPin => "skip-pin",
             Request::UnlockSetup { .. } => "unlock-setup",
             Request::Update { .. } => "update",
             Request::VerifyPin { .. } => "verify-pin",
@@ -1095,8 +1118,8 @@ mod tests {
         assert!(points().all(|point| model.act(point) == Withheld));
     }
 
-    /// Every onboarding screen: seed setup, setup at boot and behind the PIN, and setup opened
-    /// by hand.
+    /// Every onboarding screen: welcome, a shop till's steps, seed setup, setup at boot and
+    /// behind the PIN, and setup opened by hand.
     fn onboarding_screens(network: Option<Network>) -> Vec<(&'static str, Model)> {
         let locked = |name, buttons: &str| {
             let mut model = sample("status-running");
@@ -1113,7 +1136,7 @@ mod tests {
             .filter(|sample| {
                 matches!(
                     sample.model.phase,
-                    Phase::Seed(_) | Phase::Setup(_) | Phase::Welcome(_)
+                    Phase::Onboarding(_) | Phase::Seed(_) | Phase::Setup(_) | Phase::Welcome(_)
                 )
             })
             .map(|sample| (sample.name, sample.model))
@@ -1186,12 +1209,22 @@ mod tests {
             "Networks",
             "Next",
             "Other",
+            "PickCurrency(Aud)",
+            "PickCurrency(Cad)",
+            "PickCurrency(Eur)",
+            "PickCurrency(Gbp)",
+            "PickCurrency(Jpy)",
+            "PickCurrency(Krw)",
+            "PickCurrency(Sats)",
+            "PickCurrency(Usd)",
             "PickMode(Merchant)",
             "PickMode(Personal)",
             "Restore",
             "Scan",
             "ScanAgain",
             "ScanQr",
+            "SetPin",
+            "SkipPin",
             "TwelveWords",
             "TwentyFourWords",
             "Written",

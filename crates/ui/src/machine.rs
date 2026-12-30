@@ -34,9 +34,9 @@ use crate::update::Frames;
 use crate::{
     Answer, Button, Currency, DeviceMode, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept,
     Model, Msat, Network, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoSave,
-    NoScan, NoStore, NoUpdate, Paid, Pending, Phase, Point, Preference, Readings, Receive, Report,
-    Request, Sats, Scenario, Screen, Step, Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw,
-    sample_address,
+    NoScan, NoStore, NoUpdate, Onboarding, OnboardingStep, Paid, Pending, Phase, PinSetting, Point,
+    Preference, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time,
+    Touch, Txid, Typed, Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -404,10 +404,13 @@ fn report() -> BoxedStrategy<Report> {
         readings.prop_map(Report::Running),
         prop::option::of(entropy()).prop_map(|backup| Report::Seed { backup }),
         (
+            any::<bool>(),
             prop::option::of(filled),
             prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)]
         )
-            .prop_map(|(filled, scan)| Report::Setup { filled, scan }),
+            .prop_map(|(back, filled, scan)| Report::Setup { back, filled, scan }),
+        prop::sample::select(vec![OnboardingStep::Currency, OnboardingStep::Pin])
+            .prop_map(Report::Onboarding),
         Just(Report::SetupLocked),
         step.prop_map(Report::Starting),
         Just(Report::Welcome),
@@ -573,7 +576,22 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
-        Request::BackToWelcome => matches!(phase, Phase::Seed(Seed::Start(_))),
+        Request::BackToCurrency | Request::SkipPin => matches!(
+            phase,
+            Phase::Onboarding(screen) if matches!(**screen, Onboarding::PinPrompt)
+        ),
+        Request::BackToWelcome => {
+            matches!(phase, Phase::Seed(Seed::Start(_)))
+                || matches!(
+                    phase,
+                    Phase::Onboarding(screen) if matches!(**screen, Onboarding::Currency(_))
+                )
+                || matches!(phase, Phase::Setup(setup) if setup.back)
+        }
+        Request::ChooseCurrency(_) => matches!(
+            phase,
+            Phase::Onboarding(screen) if matches!(**screen, Onboarding::Currency(_))
+        ),
         Request::ChooseMode(_) => matches!(phase, Phase::Welcome(_)),
         Request::EstimateFee { .. } => matches!(
             phase,
@@ -663,13 +681,19 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 OnchainStage::Confirm { .. } | OnchainStage::Failed { .. }
             )
         ),
-        Request::SetPin { .. } => matches!(
-            phase,
-            Phase::Running {
-                screen: Screen::Pin { pin, .. },
-                ..
-            } if matches!(**pin, PinScreen::Set { step: SetStep::Confirm { .. }, .. })
-        ),
+        Request::SetPin { .. } => {
+            let confirming = |setting: &PinSetting| matches!(setting.step, SetStep::Confirm { .. });
+            match phase {
+                Phase::Onboarding(screen) => {
+                    matches!(&**screen, Onboarding::PinSet(setting) if confirming(setting))
+                }
+                Phase::Running {
+                    screen: Screen::Pin { pin, .. },
+                    ..
+                } => matches!(&**pin, PinScreen::Set(setting) if confirming(setting)),
+                _ => false,
+            }
+        }
         Request::Setup { .. } => matches!(
             phase,
             Phase::Halted {
@@ -814,6 +838,18 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             },
             _,
         ) => followed(model) == Some((*ticket, *payment_hash)),
+        (Answer::PinSet { ticket, outcome }, Phase::Onboarding(screen)) => {
+            outcome.is_err()
+                && matches!(
+                    &**screen,
+                    Onboarding::PinSet(setting)
+                        if matches!(setting.step, SetStep::Saving { ticket: asked, .. }
+                            if asked == *ticket)
+                )
+        }
+        (Answer::Saved(Err(error)), Phase::Onboarding(screen)) => {
+            matches!(&**screen, Onboarding::Currency(shown) if shown.as_ref() != Some(error))
+        }
         (Answer::Saved(Err(_)), Phase::Welcome(_))
         | (
             Answer::Setup(_),
@@ -1129,7 +1165,9 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 }
                 Request::Acknowledge(_)
                 | Request::Activity { .. }
+                | Request::BackToCurrency
                 | Request::BackToWelcome
+                | Request::ChooseCurrency(_)
                 | Request::ChooseMode(_)
                 | Request::Create(_)
                 | Request::EstimateFee { .. }
@@ -1144,6 +1182,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::SetCurrency { .. }
                 | Request::SetMode { .. }
                 | Request::SetPin { .. }
+                | Request::SkipPin
                 | Request::UnlockSetup { .. }
                 | Request::VerifyPin { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
             }
@@ -1357,7 +1396,7 @@ fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
         .update
         .is_some_and(|since| !restart_given_up(since, ui.now));
     prop_assert_eq!(updating, restarting);
-    if let Phase::Setup(_) = model.phase {
+    if let Phase::Setup(Setup { back: false, .. }) = model.phase {
         // Spec 02, When setup opens: setup opened by the boot has no Back.
         let back = model.clone().tapped(Button::Back, ui.now);
         prop_assert_eq!(back, (model.clone(), None));

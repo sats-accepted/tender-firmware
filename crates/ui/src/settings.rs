@@ -59,7 +59,7 @@ const fn half(index: i32, column: i32) -> Rectangle {
     )
 }
 
-fn options(pick: Pick) -> impl Iterator<Item = (Button, Rectangle)> {
+pub(crate) fn options(pick: Pick) -> impl Iterator<Item = (Button, Rectangle)> {
     let (modes, currencies): (&[DeviceMode], &[Currency]) = match pick {
         Pick::Currency => (&[], &CURRENCIES),
         Pick::Mode => (&[DeviceMode::Merchant, DeviceMode::Personal], &[]),

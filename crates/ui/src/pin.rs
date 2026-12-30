@@ -603,12 +603,7 @@ pub enum PinScreen {
         ticket: Ticket,
     },
     /// A new PIN, typed twice.
-    Set {
-        entry: PinEntry,
-        /// The two typed last differed.
-        mismatched: bool,
-        step: SetStep,
-    },
+    Set(PinSetting),
     Unlock {
         action: GatedAction,
         unlock: PinUnlock,
@@ -626,6 +621,146 @@ pub enum SetStep {
         spinner: Spinner,
         ticket: Ticket,
     },
+}
+
+/// A new PIN as it is typed, typed again and stored.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinSetting {
+    entry: PinEntry,
+    /// The two typed last differed.
+    mismatched: bool,
+    pub step: SetStep,
+}
+
+impl PinSetting {
+    pub(crate) fn new() -> Self {
+        Self::restarted(false)
+    }
+
+    fn restarted(mismatched: bool) -> Self {
+        Self {
+            entry: PinEntry::new(),
+            mismatched,
+            step: SetStep::EnterNew,
+        }
+    }
+
+    pub(crate) const fn saving(&self) -> bool {
+        matches!(self.step, SetStep::Saving { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saving_for_test(since: Time, ticket: Ticket) -> Self {
+        Self {
+            step: SetStep::Saving {
+                since,
+                spinner: Spinner::at(since),
+                ticket,
+            },
+            ..Self::new()
+        }
+    }
+
+    /// Whether it waits at `now` for the answer carrying `answered`.
+    pub(crate) fn awaits(&self, answered: Ticket, now: Time) -> bool {
+        matches!(
+            self.step,
+            SetStep::Saving { since, ticket, .. } if ticket == answered && waiting(since, now)
+        )
+    }
+
+    /// The setting after a tap on `key`, the confirming sixth digit asking with `ticket`.
+    pub(crate) fn pressed(
+        mut self,
+        key: Key,
+        now: Time,
+        epoch: PinEpoch,
+        ticket: Ticket,
+    ) -> (Self, Option<Request>) {
+        if self.saving() {
+            return (self, None);
+        }
+        match (typed(&mut self.entry, key), self.step) {
+            (Some(second), SetStep::Confirm { first }) if first == second => {
+                let request = Request::SetPin {
+                    epoch,
+                    pin: second,
+                    ticket,
+                };
+                let setting = Self {
+                    entry: self.entry,
+                    mismatched: false,
+                    step: SetStep::Saving {
+                        since: now,
+                        spinner: Spinner::at(now),
+                        ticket,
+                    },
+                };
+                (setting, Some(request))
+            }
+            (Some(_), SetStep::Confirm { .. }) => (Self::restarted(true), None),
+            (Some(first), SetStep::EnterNew) => {
+                let setting = Self {
+                    entry: self.entry,
+                    mismatched: false,
+                    step: SetStep::Confirm { first },
+                };
+                (setting, None)
+            }
+            (None, step) | (Some(_), step @ SetStep::Saving { .. }) => {
+                let setting = Self {
+                    mismatched: self.mismatched && self.entry.is_empty(),
+                    entry: self.entry,
+                    step,
+                };
+                (setting, None)
+            }
+        }
+    }
+
+    /// The spinner moved on to `now`; false once the wait is given up on.
+    pub(crate) fn ticked(&mut self, now: Time) -> bool {
+        match &mut self.step {
+            SetStep::Confirm { .. } | SetStep::EnterNew => true,
+            SetStep::Saving { since, spinner, .. } => {
+                let live = waiting(*since, now);
+                if live {
+                    *spinner = Spinner::at(now);
+                }
+                live
+            }
+        }
+    }
+
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match &mut self.step {
+            SetStep::Confirm { .. } | SetStep::EnterNew => None,
+            SetStep::Saving { spinner, .. } => Some((SPINNER, spinner)),
+        }
+    }
+
+    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+        (!self.saving())
+            .then(|| key_at(&self.entry, point))
+            .flatten()
+    }
+
+    pub(crate) fn draw(&self, frame: &mut Frame) {
+        match &self.step {
+            SetStep::Confirm { .. } => self.draw_entry("Repeat PIN", frame),
+            SetStep::EnterNew => self.draw_entry("New PIN", frame),
+            SetStep::Saving { spinner, .. } => {
+                title("Storing", WAIT, frame);
+                spinner.draw(SPINNER, frame);
+            }
+        }
+    }
+
+    fn draw_entry(&self, heading: &str, frame: &mut Frame) {
+        title(heading, TEXT, frame);
+        let notice = self.mismatched.then_some("PINs did not match");
+        entry(&self.entry, notice, frame);
+    }
 }
 
 /// How a change of the PIN ended.
@@ -658,15 +793,7 @@ pub(crate) fn manage(kept: Kept, session: &mut PinSession) -> Screen {
         session.relock();
         prompt(GatedAction::ManagePin, kept, session)
     } else {
-        screen(enter_new(false), kept)
-    }
-}
-
-fn enter_new(mismatched: bool) -> PinScreen {
-    PinScreen::Set {
-        entry: PinEntry::new(),
-        mismatched,
-        step: SetStep::EnterNew,
+        screen(PinScreen::Set(PinSetting::new()), kept)
     }
 }
 
@@ -686,13 +813,7 @@ pub(crate) fn tapped(
         (Target::Button(Button::Back), PinScreen::Done { .. } | PinScreen::Manage) => {
             return (Screen::Settings(kept), None);
         }
-        (
-            Target::Button(Button::Back),
-            PinScreen::Set {
-                step: SetStep::Confirm { .. } | SetStep::EnterNew,
-                ..
-            },
-        ) => {
+        (Target::Button(Button::Back), PinScreen::Set(setting)) if !setting.saving() => {
             session.relock();
             return (Screen::Settings(kept), None);
         }
@@ -701,7 +822,7 @@ pub(crate) fn tapped(
             return (action.left(kept), None);
         }
         (Target::Button(Button::Cancel), PinScreen::RemoveConfirm { .. }) => PinScreen::Manage,
-        (Target::Button(Button::ChangePin), PinScreen::Manage) => enter_new(false),
+        (Target::Button(Button::ChangePin), PinScreen::Manage) => PinScreen::Set(PinSetting::new()),
         (Target::Button(Button::Remove), PinScreen::RemoveConfirm { entered_at, ready }) => {
             if ready && guard_elapsed(entered_at, now) {
                 request = Some(Request::RemovePin {
@@ -721,42 +842,11 @@ pub(crate) fn tapped(
             entered_at: now,
             ready: false,
         },
-        (
-            Target::Key(key),
-            PinScreen::Set {
-                mut entry,
-                mismatched,
-                step: step @ (SetStep::Confirm { .. } | SetStep::EnterNew),
-            },
-        ) => match (typed(&mut entry, key), step) {
-            (Some(second), SetStep::Confirm { first }) if first == second => {
-                request = Some(Request::SetPin {
-                    epoch: session.epoch,
-                    pin: second,
-                    ticket,
-                });
-                PinScreen::Set {
-                    entry,
-                    mismatched: false,
-                    step: SetStep::Saving {
-                        since: now,
-                        spinner: Spinner::at(now),
-                        ticket,
-                    },
-                }
-            }
-            (Some(_), SetStep::Confirm { .. }) => enter_new(true),
-            (Some(first), SetStep::EnterNew) => PinScreen::Set {
-                entry,
-                mismatched: false,
-                step: SetStep::Confirm { first },
-            },
-            (_, step) => PinScreen::Set {
-                mismatched: mismatched && entry.is_empty(),
-                entry,
-                step,
-            },
-        },
+        (Target::Key(key), PinScreen::Set(setting)) => {
+            let (setting, asked) = setting.pressed(key, now, session.epoch, ticket);
+            request = asked;
+            PinScreen::Set(setting)
+        }
         (Target::Key(key), PinScreen::Unlock { action, mut unlock }) => {
             request = unlock.pressed(key, session, now, ticket);
             PinScreen::Unlock { action, unlock }
@@ -797,11 +887,8 @@ pub(crate) fn answered(
                 outcome,
                 ticket: answered,
             },
-            PinScreen::Set {
-                step: SetStep::Saving { since, ticket, .. },
-                ..
-            },
-        ) if ticket == answered && waiting(since, now) => {
+            PinScreen::Set(setting),
+        ) if setting.awaits(answered, now) => {
             if let Err(error) = outcome {
                 done(PinDone::Failed(error))
             } else {
@@ -826,18 +913,9 @@ pub(crate) fn answered(
 impl PinScreen {
     pub(crate) const fn waiting(&self) -> bool {
         match self {
-            Self::Done { .. }
-            | Self::Manage
-            | Self::RemoveConfirm { .. }
-            | Self::Set {
-                step: SetStep::Confirm { .. } | SetStep::EnterNew,
-                ..
-            } => false,
-            Self::Removing { .. }
-            | Self::Set {
-                step: SetStep::Saving { .. },
-                ..
-            } => true,
+            Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => false,
+            Self::Removing { .. } => true,
+            Self::Set(setting) => setting.saving(),
             Self::Unlock { unlock, .. } => unlock.checking(),
         }
     }
@@ -850,21 +928,19 @@ impl PinScreen {
 
     pub(crate) fn ticked(&mut self, now: Time, session: &mut PinSession) {
         match self {
-            Self::Done { .. }
-            | Self::Manage
-            | Self::Set {
-                step: SetStep::Confirm { .. } | SetStep::EnterNew,
-                ..
-            } => {}
+            Self::Done { .. } | Self::Manage => {}
             Self::RemoveConfirm { entered_at, ready } => *ready |= guard_elapsed(*entered_at, now),
-            Self::Removing { since, spinner, .. }
-            | Self::Set {
-                step: SetStep::Saving { since, spinner, .. },
-                ..
-            } => {
+            Self::Removing { since, spinner, .. } => {
                 if waiting(*since, now) {
                     *spinner = Spinner::at(now);
                 } else {
+                    *self = Self::Done {
+                        kind: PinDone::OutcomeUnknown,
+                    };
+                }
+            }
+            Self::Set(setting) => {
+                if !setting.ticked(now) {
                     *self = Self::Done {
                         kind: PinDone::OutcomeUnknown,
                     };
@@ -876,39 +952,27 @@ impl PinScreen {
 
     pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
         match self {
-            Self::Done { .. }
-            | Self::Manage
-            | Self::RemoveConfirm { .. }
-            | Self::Set {
-                step: SetStep::Confirm { .. } | SetStep::EnterNew,
-                ..
-            } => None,
-            Self::Removing { spinner, .. }
-            | Self::Set {
-                step: SetStep::Saving { spinner, .. },
-                ..
-            } => Some((SPINNER, spinner)),
+            Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => None,
+            Self::Removing { spinner, .. } => Some((SPINNER, spinner)),
+            Self::Set(setting) => setting.spinner_mut(),
             Self::Unlock { unlock, .. } => unlock.spinner_mut(),
         }
     }
 
     pub(crate) fn bar(&self) -> Bar {
         match self {
-            Self::Done { .. }
-            | Self::Manage
-            | Self::Set {
-                step: SetStep::Confirm { .. } | SetStep::EnterNew,
-                ..
-            }
-            | Self::Unlock { .. } => Bar::one(Button::Back),
+            Self::Done { .. } | Self::Manage | Self::Unlock { .. } => Bar::one(Button::Back),
             Self::RemoveConfirm { ready, .. } => {
                 Bar::Two(Shown::Live(Button::Cancel), live_if(*ready, Button::Remove))
             }
-            Self::Removing { .. }
-            | Self::Set {
-                step: SetStep::Saving { .. },
-                ..
-            } => Bar::Empty,
+            Self::Removing { .. } => Bar::Empty,
+            Self::Set(setting) => {
+                if setting.saving() {
+                    Bar::Empty
+                } else {
+                    Bar::one(Button::Back)
+                }
+            }
         }
     }
 
@@ -918,16 +982,9 @@ impl PinScreen {
                 .into_iter()
                 .find(|(_, area)| area.contains(point))
                 .map(|(button, _)| Target::Button(button)),
-            Self::Set {
-                entry,
-                step: SetStep::Confirm { .. } | SetStep::EnterNew,
-                ..
-            } => key_at(entry, point),
+            Self::Set(setting) => setting.at(point),
             Self::Unlock { unlock, .. } => unlock.at(point),
-            Self::Done { .. }
-            | Self::RemoveConfirm { .. }
-            | Self::Removing { .. }
-            | Self::Set { .. } => None,
+            Self::Done { .. } | Self::RemoveConfirm { .. } | Self::Removing { .. } => None,
         }
     }
 
@@ -950,27 +1007,11 @@ impl PinScreen {
                     frame,
                 );
             }
-            Self::Removing { spinner, .. }
-            | Self::Set {
-                step: SetStep::Saving { spinner, .. },
-                ..
-            } => {
+            Self::Removing { spinner, .. } => {
                 title("Storing", WAIT, frame);
                 spinner.draw(SPINNER, frame);
             }
-            Self::Set {
-                entry: typed,
-                mismatched,
-                step,
-            } => {
-                let heading = match step {
-                    SetStep::Confirm { .. } => "Repeat PIN",
-                    SetStep::EnterNew | SetStep::Saving { .. } => "New PIN",
-                };
-                title(heading, TEXT, frame);
-                let notice = mismatched.then_some("PINs did not match");
-                entry(typed, notice, frame);
-            }
+            Self::Set(setting) => setting.draw(frame),
             Self::Unlock { unlock, .. } => unlock.draw(body, frame),
         }
     }
@@ -1404,11 +1445,8 @@ mod tests {
         });
         let shown = |model: &Model| match screen_of(model) {
             Screen::Pin { pin, .. } => matches!(
-                **pin,
-                PinScreen::Set {
-                    mismatched: true,
-                    ..
-                }
+                &**pin,
+                PinScreen::Set(setting) if setting.mismatched
             ),
             _ => false,
         };

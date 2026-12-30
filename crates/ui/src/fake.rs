@@ -396,7 +396,11 @@ impl Fake {
                     },
                 }
             }
-            Request::Invoice { .. } | Request::SaveTimeZone { .. } => self,
+            // The fake runs no onboarding, so has no step to go back to or past.
+            Request::BackToCurrency
+            | Request::Invoice { .. }
+            | Request::SaveTimeZone { .. }
+            | Request::SkipPin => self,
             Request::Join { .. } => self.restarting(setup, elapsed, Scenario::Boot),
             Request::ParseInvoice { raw, ticket, .. } => match self.parsing {
                 None => Self {
@@ -448,7 +452,7 @@ impl Fake {
             Request::SendOnchain { ticket, .. } => {
                 self.sends(elapsed, *ticket, PendingSend::Refuse(NoSend::Stale))
             }
-            Request::SetCurrency { currency, .. } => Self {
+            Request::ChooseCurrency(currency) | Request::SetCurrency { currency, .. } => Self {
                 saving: Some(Preference::Currency(*currency)),
                 ..self
             },
@@ -922,6 +926,7 @@ impl Fake {
                 Report::SetupLocked
             } else {
                 Report::Setup {
+                    back: false,
                     filled: self.filled(),
                     scan: Ok(sample::access_points()),
                 }
@@ -1022,6 +1027,7 @@ mod tests {
         match fake.clone().at(elapsed).1 {
             Report::Running(readings) => Some(readings),
             Report::Halted { .. }
+            | Report::Onboarding(_)
             | Report::Seed { .. }
             | Report::Setup { .. }
             | Report::SetupLocked
@@ -1376,6 +1382,7 @@ mod tests {
         assert_eq!(
             report(Scenario::Setup, SCANNED),
             Report::Setup {
+                back: false,
                 filled: None,
                 scan: Ok(sample::access_points())
             }

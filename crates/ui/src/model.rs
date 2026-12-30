@@ -18,6 +18,7 @@ use crate::boundary::{
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
 use crate::mode::Preferences;
+use crate::onboarding::Onboarding;
 use crate::onchain::OnchainStage;
 use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
 use crate::pin::{
@@ -122,7 +123,9 @@ impl Model {
                     | Screen::Setup { .. }
                     | Screen::Update { .. }
             ),
-            Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => false,
+            Phase::Onboarding(_) | Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {
+                false
+            }
             Phase::Setup(_) | Phase::SetupLocked(_) => true,
         };
         if !(self.session.guards() && (self.session.unlocked || gated)) {
@@ -140,7 +143,7 @@ impl Model {
                     screen.show_status();
                 }
             }
-            Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {}
+            Phase::Onboarding(_) | Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {}
             phase @ (Phase::Setup(_) | Phase::SetupLocked(_)) => {
                 *phase = Phase::SetupLocked(Box::new(SetupGate::new(&self.session)));
             }
@@ -159,6 +162,7 @@ impl Model {
             } => pin.followed(&self.session),
             Phase::SetupLocked(gate) => **gate = (**gate).clone().followed(&self.session),
             Phase::Halted { .. }
+            | Phase::Onboarding(_)
             | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::Setup(_)
@@ -171,6 +175,7 @@ impl Model {
     fn in_flight(&self) -> bool {
         match &self.phase {
             Phase::Halted { restart, .. } => restart.asking() || restart.checking(),
+            Phase::Onboarding(onboarding) => onboarding.saving(),
             Phase::Running { screen, .. } => screen.in_flight(),
             Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => false,
             Phase::Setup(setup) => setup.in_flight(),
@@ -470,6 +475,9 @@ impl Model {
                     wifi,
                 },
             },
+            (answer, Phase::Onboarding(onboarding)) => {
+                Phase::Onboarding(Box::new(onboarding.answered(answer, now)))
+            }
             (
                 answer,
                 Phase::Running {
@@ -522,6 +530,11 @@ impl Model {
                 error,
                 restart: restart.after(on),
             },
+            (Phase::Onboarding(onboarding), Report::Onboarding(step))
+                if onboarding.step() == step =>
+            {
+                Phase::Onboarding(onboarding)
+            }
             (Phase::Running { screen, .. }, report) => {
                 Phase::after(report, now, Some(screen), session)
             }
@@ -534,6 +547,7 @@ impl Model {
             (Phase::Welcome(error), Report::Welcome) => Phase::Welcome(error),
             (
                 Phase::Halted { .. }
+                | Phase::Onboarding(_)
                 | Phase::Seed(_)
                 | Phase::Setup(_)
                 | Phase::SetupLocked(_)
@@ -591,6 +605,7 @@ impl Model {
                 },
             },
             halted @ Phase::Halted { .. } => halted,
+            Phase::Onboarding(onboarding) => Phase::Onboarding(Box::new(onboarding.ticked(now))),
             Phase::Running {
                 readings, screen, ..
             } => Phase::Running {
@@ -682,6 +697,7 @@ impl Model {
             }
             | Phase::Setup(setup) => setup.is_camera_open(),
             Phase::Halted { .. }
+            | Phase::Onboarding(_)
             | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::SetupLocked(_)
@@ -712,6 +728,7 @@ impl Model {
                 Restart::Setup(Joining::Asking { spinner, .. }) => Some((status::SPINNER, spinner)),
                 Restart::Update { update, .. } => update.spinner_mut(),
             },
+            Phase::Onboarding(onboarding) => onboarding.spinner_mut(),
             Phase::Running { screen, .. } => match screen {
                 Screen::Activity { activity, .. } => activity.spinner_mut(),
                 Screen::Amount { .. }
@@ -793,6 +810,8 @@ pub enum Phase {
     /// The node returned this error and stopped, and the halted screen's last request and how it
     /// went.
     Halted { error: String, restart: Restart },
+    /// The boot waits on a step of a shop till's onboarding.
+    Onboarding(Box<Onboarding>),
     Running {
         /// How long ago the wallet synced, at the last tick or report.
         age: Synced,
@@ -945,7 +964,11 @@ impl Phase {
         match self {
             Self::Halted { restart, .. } => restart.prompting(),
             Self::Running { screen, .. } => matches!(screen, Screen::Pin { .. }),
-            Self::Seed(_) | Self::Setup(_) | Self::Starting { .. } | Self::Welcome(_) => false,
+            Self::Onboarding(_)
+            | Self::Seed(_)
+            | Self::Setup(_)
+            | Self::Starting { .. }
+            | Self::Welcome(_) => false,
             Self::SetupLocked(_) => true,
         }
     }
@@ -954,6 +977,7 @@ impl Phase {
     fn locks_on_entry(&self) -> Option<Locking> {
         match self {
             Self::Halted { .. } => Some(Locking::Halted),
+            Self::Onboarding(_) => Some(Locking::Onboarding),
             Self::Running { .. } => self.shows_status().then_some(Locking::Status),
             Self::Seed(_) => Some(Locking::Seed),
             Self::Setup(_) => None,
@@ -981,6 +1005,7 @@ impl Phase {
                 error,
                 restart: Restart::Idle(Wifi::from(on)),
             },
+            Report::Onboarding(step) => Self::Onboarding(Box::new(step.into())),
             Report::Running(readings) => Self::Running {
                 age: Synced::at(readings.synced, now),
                 readings,
@@ -989,7 +1014,10 @@ impl Phase {
             Report::Seed { backup } => Self::Seed(backup.map_or(Seed::Start(None), |entropy| {
                 Seed::Backup(Backup::new(entropy))
             })),
-            Report::Setup { filled, scan } => Self::Setup(Setup::opened(scan, filled)),
+            Report::Setup { back, filled, scan } => Self::Setup(Setup {
+                back,
+                ..Setup::opened(scan, filled)
+            }),
             Report::SetupLocked => Self::SetupLocked(Box::new(SetupGate::new(session))),
             Report::Starting(step) => Self::Starting {
                 spinner: Spinner::at(now),
@@ -1014,6 +1042,10 @@ impl Phase {
             Self::Halted { error, restart } => {
                 let (restart, request) = restart.tapped(target, now, tickets, session);
                 (Self::Halted { error, restart }, request)
+            }
+            Self::Onboarding(onboarding) => {
+                let (onboarding, request) = onboarding.tapped(target, now, tickets);
+                (Self::Onboarding(Box::new(onboarding)), request)
             }
             Self::Running {
                 age,
@@ -1060,6 +1092,7 @@ impl Phase {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Locking {
     Halted,
+    Onboarding,
     Seed,
     SetupLocked,
     Starting,
@@ -2621,7 +2654,8 @@ mod tests {
             .phase
         {
             Phase::Halted { restart, .. } => Some(restart),
-            Phase::Running { .. }
+            Phase::Onboarding(_)
+            | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
@@ -2646,6 +2680,7 @@ mod tests {
     fn a_setup_report_keeps_the_setup_screen() {
         let failed = sample("setup-join-failed");
         let report = Report::Setup {
+            back: false,
             filled: None,
             scan: Ok(Scan::default()),
         };
@@ -2704,7 +2739,8 @@ mod tests {
         let receive = sample("receive").unwrap();
         let error = match &halted.phase {
             Phase::Halted { error, .. } => Some(error.clone()),
-            Phase::Running { .. }
+            Phase::Onboarding(_)
+            | Phase::Running { .. }
             | Phase::Seed(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
@@ -2799,6 +2835,7 @@ mod tests {
                 ..
             }
             | Phase::Welcome(_) => false,
+            Phase::Onboarding(screen) => screen.saving(),
             Phase::Running {
                 screen: Screen::Choosing { choosing, .. },
                 ..

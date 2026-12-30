@@ -57,9 +57,14 @@ node, on a halted one and when boot opens setup; an update from a running node;
 changing the device's mode or currency (spec 01); and every change under Menu,
 then PIN.
 
-Status, receiving, past activity, an update from a halted screen and seed setup
-(spec 03) do not need it. With no PIN set, nothing does, and anyone at the
-screen can set one.
+Status, receiving, past activity, an update from a halted screen, seed setup
+and a shop till's onboarding (spec 03) do not need it. With no PIN set, nothing
+does, and anyone at the screen can set one.
+
+A shop till's onboarding offers a PIN before its seed is set up, typed twice,
+with `Skip for now` beside it. A PIN already set skips the offer. At that step
+onboarding halts on a damaged PIN, rather than set up a till whose gated actions
+can never open.
 
 ### Unlocking and locking
 

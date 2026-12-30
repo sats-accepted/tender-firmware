@@ -41,11 +41,11 @@ use tender_fw_pin::PinGate;
 use tender_fw_seed::Entropy;
 use tender_fw_seed::slot::Found;
 use tender_fw_ui::{
-    Answer, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, PinOutcome,
-    PinStatus, Preference, Report, Request, Step, Ticket, chain,
+    Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate,
+    NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder,
+    PinOutcome, PinStatus, Preference, Report, Request, Step, Ticket, chain,
 };
-use tender_fw_wifi::{Credentials, Stored, Unreadable};
+use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
 
 use tender_fw_board::nvs::{self, NAMESPACE};
 use tender_fw_board::partition::Otadata;
@@ -130,8 +130,12 @@ enum Error {
     PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("onboarding cannot go on: the owner PIN's storage is damaged")]
+    PinDamaged,
     #[error("provisioning the node from its seed and configuration")]
     Provision(#[source] node::ProvisionError),
+    #[error("the modem was taken and Wi-Fi never came up on it")]
+    RadioLost,
     #[cfg(feature = "remote")]
     #[error("starting the console's remote control")]
     Remote(#[source] remote::Error),
@@ -158,6 +162,8 @@ enum Error {
     SeedStopped(#[source] ui::Stopped),
     #[error("no screen or touch controller to set up a seed on")]
     SeedUntappable,
+    #[error("setup was left for the welcome screen")]
+    SetupLeft,
     #[error("the screen stopped while setup waited for Wi-Fi credentials")]
     SetupStopped(#[source] ui::Stopped),
     #[error("no screen or touch controller to enter Wi-Fi credentials on")]
@@ -289,39 +295,128 @@ fn prove(namespace: &EspNvs<NvsDefault>, kept: &mut Option<Stored>) {
     }
 }
 
-/// Shows seed setup, on the backup screen of `backup` if any, and before it the welcome screen
-/// while NVS holds neither a seed nor a mode; an import or an acknowledgement restarts the board,
-/// so it returns only why setup could not show or went on no longer (spec 03).
+/// Takes a board whose seed is not yet backed up, or absent, to seed setup, on the backup screen
+/// of `backup` if any. With neither a seed nor a mode the welcome screen comes first, and a shop
+/// till is onboarded before its seed. Each way out of seed setup restarts the board, so it returns
+/// only why setup could not show or went on no longer (specs 02, 03 and 07).
 #[inline(never)]
-fn set_up_seed(
+fn set_up_board(
+    modem: Modem<'static>,
     boot: &Boot,
     backer: &Backer,
-    namespace: &EspNvs<NvsDefault>,
+    held: &mut Held,
+    link: &mut Option<Link>,
     taps: Taps,
     mut backup: Option<Entropy>,
-) -> Error {
+) -> Result<Infallible, Error> {
     if backup.is_some() {
         log::info!("seed: backup shown, opening the backup screen");
     } else {
         log::info!("seed: none in NVS, opening seed setup");
     }
     if taps == Taps::Unread {
-        return Error::SeedUntappable;
+        return Err(Error::SeedUntappable);
     }
-    if let Err(error) = boot.wait() {
-        return error;
-    }
-    let mut welcoming = backup.is_none() && mode::read_stored(namespace).is_none();
+    let mut modem = Some(modem);
+    let mut welcoming = backup.is_none() && mode::read_stored(&held.namespace).is_none();
     loop {
-        if welcoming && let Err(stopped) = mode::welcome(backer, &boot.reporter, namespace) {
-            return Error::SeedStopped(stopped);
+        if welcoming {
+            boot.wait()?;
+            mode::welcome(backer, &boot.reporter, &held.namespace).map_err(Error::SeedStopped)?;
         }
+        if backup.is_none() && mode::read_stored(&held.namespace) == Some(DeviceMode::Merchant) {
+            let onboarded = merchant_onboarding(boot, backer, held, &mut modem, link, taps)?;
+            if onboarded == mode::Step::Back {
+                welcoming = true;
+                continue;
+            }
+        }
+        boot.wait()?;
         boot.reporter.report(Report::Seed {
             backup: backup.take(),
         });
-        match seed::wait(backer, namespace, || boot.zero()) {
+        match seed::wait(backer, &held.namespace, || boot.zero()) {
             seed::Left::Back => welcoming = true,
-            seed::Left::Stopped(stopped) => return Error::SeedStopped(stopped),
+            seed::Left::Stopped(stopped) => return Err(Error::SeedStopped(stopped)),
+        }
+    }
+}
+
+/// A shop till's steps before its seed: Wi-Fi until the stored credentials have joined, the local
+/// currency and the owner PIN, each skipped once NVS holds it, so that a reset resumes. A Join
+/// restarts the board, and the next boot's join proves the credentials (specs 02 and 07).
+#[inline(never)]
+fn merchant_onboarding(
+    boot: &Boot,
+    backer: &Backer,
+    held: &mut Held,
+    modem: &mut Option<Modem<'static>>,
+    link: &mut Option<Link>,
+    taps: Taps,
+) -> Result<mode::Step, Error> {
+    let proven = matches!(
+        Station::from(held.stored.as_ref()),
+        Station::Join(stored) if stored.proof == Proof::Proven
+    );
+    if !proven {
+        if let Some(modem) = modem.take() {
+            *link = Some(Link::up(modem)?);
+        }
+        let Link {
+            reason,
+            wifi,
+            power_save,
+            ..
+        } = link.as_mut().ok_or(Error::RadioLost)?;
+        boot.step(Step::Wifi)?;
+        let setup = Waiting {
+            back: true,
+            boot,
+            backer,
+            namespace: &held.namespace,
+            taps,
+        };
+        match join(
+            wifi,
+            &setup,
+            held.stored.as_ref(),
+            &mut held.gate,
+            reason,
+            power_save,
+        ) {
+            Ok(()) => prove(&held.namespace, &mut held.stored),
+            Err(Error::SetupLeft) => return Ok(mode::Step::Back),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut revisiting = false;
+    loop {
+        if revisiting || mode::read_stored_currency(&held.namespace).is_none() {
+            boot.wait()?;
+            let chosen = mode::choose_currency(backer, &boot.reporter, &held.namespace)
+                .map_err(Error::SeedStopped)?;
+            if chosen == mode::Step::Back {
+                return Ok(mode::Step::Back);
+            }
+        }
+        match held.gate.status(boot.mono()) {
+            PinStatus::Damaged => return Err(Error::PinDamaged),
+            PinStatus::Set { .. } => return Ok(mode::Step::Done),
+            PinStatus::Unknown | PinStatus::Unset => {
+                boot.wait()?;
+                let offered = pin::offer(
+                    backer,
+                    &boot.reporter,
+                    &held.namespace,
+                    &mut held.gate,
+                    boot,
+                )
+                .map_err(Error::SeedStopped)?;
+                match offered {
+                    mode::Step::Back => revisiting = true,
+                    mode::Step::Done => return Ok(mode::Step::Done),
+                }
+            }
         }
     }
 }
@@ -674,6 +769,8 @@ const fn failure(error: &Error) -> tender_fw_boot::Failure {
 }
 
 struct Waiting<'a> {
+    /// Whether Back leaves setup for the welcome screen, as during onboarding.
+    back: bool,
     boot: &'a Boot,
     backer: &'a Backer,
     namespace: &'a EspNvs<NvsDefault>,
@@ -682,7 +779,7 @@ struct Waiting<'a> {
 
 impl Waiting<'_> {
     /// Shows setup, on `filled` if any, on a started station; Join restarts the board, so it
-    /// returns only why setup could not show or went on no longer.
+    /// returns only why setup could not show, was left or went on no longer.
     fn open(
         &self,
         wifi: &mut EspWifi<'static>,
@@ -703,10 +800,16 @@ impl Waiting<'_> {
             PinStatus::Unset => {
                 let scan = setup::scan(wifi);
                 let filled = filled.cloned();
-                self.boot.reporter.report(Report::Setup { filled, scan });
+                let back = self.back;
+                self.boot
+                    .reporter
+                    .report(Report::Setup { back, filled, scan });
             }
         }
-        Error::SetupStopped(setup::wait(wifi, self, stored, filled, gate))
+        match setup::wait(wifi, self, stored, filled, gate) {
+            seed::Left::Back => Error::SetupLeft,
+            seed::Left::Stopped(stopped) => Error::SetupStopped(stopped),
+        }
     }
 }
 
@@ -819,9 +922,19 @@ fn bring_up(
     loaded_config: Result<Box<LoadedConfig>, LoadError>,
     outboxes: &mut Outboxes,
 ) -> HaltOutcome {
-    let (mut held, provision) = match read(boot, backer, taps, shown, loaded_config) {
+    let (mut held, found) = match read(boot, shown, loaded_config) {
         Ok(read) => read,
         Err(error) => return HaltOutcome::Unheld(error),
+    };
+    let (provision, backup) = match found {
+        Found::Absent => (None, None),
+        Found::Acknowledged(provision) => (Some(provision), None),
+        Found::Shown(entropy) => (None, Some(entropy)),
+    };
+    let Some(provision) = provision else {
+        let mut link = None;
+        let Err(error) = set_up_board(modem, boot, backer, &mut held, &mut link, taps, backup);
+        return HaltOutcome::Held { error, held, link };
     };
     let mut link = match Link::up(modem) {
         Ok(link) => link,
@@ -845,11 +958,9 @@ fn bring_up(
 
 fn read(
     boot: &Boot,
-    backer: &Backer,
-    taps: Taps,
     shown: &Receiver<()>,
     loaded_config: Result<Box<LoadedConfig>, LoadError>,
-) -> Result<(Box<Held>, node::Provision), Error> {
+) -> Result<(Box<Held>, Found<node::Provision>), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
@@ -879,14 +990,6 @@ fn read(
             None
         }
     };
-    let provision = match found {
-        Found::Absent => return Err(set_up_seed(boot, backer, &namespace, taps, None)),
-        Found::Acknowledged(provision) => provision,
-        Found::Shown(entropy) => {
-            return Err(set_up_seed(boot, backer, &namespace, taps, Some(entropy)));
-        }
-    };
-
     boot.step(Step::Wifi)?;
     let stored = stored(&namespace)?;
     let held = Held {
@@ -894,7 +997,7 @@ fn read(
         namespace,
         stored,
     };
-    Ok((Box::new(held), provision))
+    Ok((Box::new(held), found))
 }
 
 fn run(
@@ -913,6 +1016,7 @@ fn run(
         ..
     } = link;
     let setup = Waiting {
+        back: false,
         boot,
         backer,
         namespace: &held.namespace,
@@ -1162,9 +1266,11 @@ fn serve(
             .ask(node::NodeAsk::Address)
             .err()
             .map(|error| Answer::Address(Err(NoAddress::Unsent(error)))),
-        Request::BackToWelcome | Request::ChooseMode(_) => {
-            Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Running))))
-        }
+        Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
+        | Request::ChooseMode(_)
+        | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Running)))),
         Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running)))),
         Request::EstimateFee {
             amount,
@@ -1355,10 +1461,13 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             ticket: *ticket,
         },
         Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::Halted))),
-        Request::BackToWelcome
+        Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SetCurrency { .. }
-        | Request::SetMode { .. } => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),
+        | Request::SetMode { .. }
+        | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,

@@ -182,7 +182,12 @@ cannot enter any of these well.
   a scan does, and the halted screen says so.
 - The starting screen has no Wi-Fi button: the boot is joining.
 - Setup opened by the boot has no Back, because the boot has no network to
-  return to.
+  return to. The exception is a shop till's onboarding (spec 03), whose
+  networks screen has Back to the welcome screen with nothing stored. Behind
+  the PIN prompt it has none.
+- A shop till's onboarding joins only until the stored credentials are proven.
+  Once they are, it neither starts the station nor opens setup, so a reset
+  resumes at the next step.
 - The network name, password and camera screens have a Networks button, as
   does a camera failure. However setup was opened, it returns to the networks screen with the scan that screen
   showed, and stores nothing.

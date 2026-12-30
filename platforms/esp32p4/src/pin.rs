@@ -1,4 +1,5 @@
-//! Spec 07: the board's side of the owner PIN, its two NVS keys and the gate's effects.
+//! Spec 07: the board's side of the owner PIN, its two NVS keys, the gate's effects and
+//! onboarding's PIN screen.
 
 use core::ffi::CStr;
 use core::time::Duration;
@@ -6,18 +7,20 @@ use std::time::Instant;
 
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
+use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
 use tender_fw_pin::{
     FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
     Unreadable, VerifyStep,
 };
 use tender_fw_ui::{
-    Answer, FeeEstimate, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoUpdate, Pin, PinEpoch,
-    PinOutcome, PinStatus, Request, chain,
+    Answer, FeeEstimate, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoUpdate, OnboardingStep,
+    Pin, PinEpoch, PinOutcome, PinStatus, Report, Request, chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
 
-use crate::{entropy, seed};
+use crate::mode::Step;
+use crate::{Boot, entropy, seed};
 
 const KEY: &CStr = c"pin";
 const MARKER_KEY: &CStr = c"pin_on";
@@ -92,12 +95,15 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         Request::Acknowledge(_)
         | Request::Activity { .. }
         | Request::Address
+        | Request::BackToCurrency
         | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::Create(_)
         | Request::Import(_)
         | Request::Invoice { .. }
-        | Request::SaveTimeZone { .. } => None,
+        | Request::SaveTimeZone { .. }
+        | Request::SkipPin => None,
         Request::EstimateFee { epoch, .. }
         | Request::Join { epoch, .. }
         | Request::ParseInvoice { epoch, .. }
@@ -154,7 +160,9 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         Request::Acknowledge(_)
         | Request::Activity { .. }
         | Request::Address
+        | Request::BackToCurrency
         | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::Create(_)
         | Request::Import(_)
@@ -162,6 +170,7 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::RemovePin { .. }
         | Request::SaveTimeZone { .. }
         | Request::SetPin { .. }
+        | Request::SkipPin
         | Request::VerifyPin { .. } => None,
         Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
@@ -331,4 +340,41 @@ pub fn remove(
     gate.apply_pin_erased();
     log::info!("pin removed");
     Ok(())
+}
+
+/// Shows onboarding's PIN screen until a PIN is stored or skipped, or Back is tapped.
+#[inline(never)]
+pub(crate) fn offer(
+    backer: &Backer,
+    reporter: &Reporter,
+    namespace: &EspNvs<NvsDefault>,
+    gate: &mut PinGate,
+    boot: &Boot,
+) -> Result<Step, Stopped> {
+    reporter.report(Report::Onboarding(OnboardingStep::Pin));
+    loop {
+        let Some(request) = backer.request(crate::POLL)? else {
+            continue;
+        };
+        heard(gate, &request);
+        let (answer, ended) = match request {
+            Request::BackToCurrency => return Ok(Step::Back),
+            // Second taps on the screens before this one.
+            Request::ChooseCurrency(_) | Request::ChooseMode(_) => continue,
+            Request::SetPin { epoch, pin, ticket } => {
+                let outcome = set(namespace, gate, epoch, &pin);
+                boot.publish_pin(gate);
+                let ended = outcome.is_ok();
+                (Answer::PinSet { outcome, ticket }, ended)
+            }
+            Request::SkipPin => return Ok(Step::Done),
+            other => (seed::elsewhere(&other), false),
+        };
+        if let Err(error) = backer.answer(answer) {
+            log::warn!("answering the UI: {error}");
+        }
+        if ended {
+            return Ok(Step::Done);
+        }
+    }
 }

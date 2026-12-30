@@ -118,9 +118,7 @@ mod tests {
     use crate::model::{Kept, Phase, Restart, Screen, Time, Wifi};
     use crate::onchain::OnchainStage;
     use crate::pay::{CONFIRM_GUARD, PayScreen};
-    use crate::pin::{
-        GatedAction, PinEntry, PinScreen, PinUnlock, SetStep, SetupGate, UnlockStage,
-    };
+    use crate::pin::{GatedAction, PinScreen, PinSetting, PinUnlock, SetupGate, UnlockStage};
     use crate::sample::{NOW, samples};
     use crate::spinner::{STEP, Spinner};
     use crate::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, Ticket};
@@ -246,15 +244,7 @@ mod tests {
             ),
             (
                 "pin saving",
-                pin(PinScreen::Set {
-                    entry: PinEntry::new(),
-                    mismatched: false,
-                    step: SetStep::Saving {
-                        since: NOW,
-                        spinner: Spinner::at(NOW),
-                        ticket: Ticket(1),
-                    },
-                }),
+                pin(PinScreen::Set(PinSetting::saving_for_test(NOW, Ticket(1)))),
             ),
             (
                 "pin unlock check",
@@ -296,6 +286,7 @@ mod tests {
             "status-halted-updating",
             "status-starting",
             "update-restarting",
+            "onboarding-pin-storing",
         ];
         sampled
             .into_iter()

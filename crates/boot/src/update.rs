@@ -115,10 +115,13 @@ fn refuse(request: &Request) -> Option<Answer> {
         Request::Address => Some(Answer::Address(Err(NoAddress::Elsewhere(
             Elsewhere::Halted,
         )))),
-        Request::BackToWelcome
+        Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SetCurrency { .. }
-        | Request::SetMode { .. } => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))),
+        | Request::SetMode { .. }
+        | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))),
         Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted)))),
         Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,

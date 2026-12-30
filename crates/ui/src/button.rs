@@ -86,9 +86,13 @@ pub enum Button {
     SendAll,
     /// Repeats an on-chain send beside an identical one still in flight.
     SendAnyway,
+    /// Starts onboarding's new owner PIN.
+    SetPin,
     /// Opens the menu screen.
     Settings,
-    /// Opens the time zone screen from the menu screen.
+    /// Goes on with no owner PIN.
+    SkipPin,
+    /// Opens the time zone screen from the menu's second page.
     TimeZone,
     /// Retries a retryable definitive send failure.
     TryAgain,
@@ -223,7 +227,12 @@ impl Bar {
                 screen: Screen::Setup { setup, .. },
                 ..
             } => setup.bar(Opened::Hand),
-            Phase::Setup(setup) => setup.bar(Opened::Boot),
+            Phase::Setup(setup) => setup.bar(if setup.back {
+                Opened::Hand
+            } else {
+                Opened::Boot
+            }),
+            Phase::Onboarding(onboarding) => onboarding.bar(),
             Phase::Seed(seed) => seed.bar(),
             Phase::SetupLocked(_) | Phase::Starting { .. } | Phase::Welcome(_) => Self::Empty,
             Phase::Running {
@@ -354,7 +363,9 @@ impl Button {
             Self::Send => "Send",
             Self::SendAll => "Send all",
             Self::SendAnyway => "Send anyway",
+            Self::SetPin => "Set PIN",
             Self::Settings => "Settings",
+            Self::SkipPin => "Skip for now",
             Self::TimeZone => "Time zone",
             Self::TryAgain => "Try again",
             Self::TwelveWords => "12 words",
@@ -527,6 +538,17 @@ mod tests {
                 ),
                 ("welcome", Bar::Empty),
                 ("welcome-not-saved", Bar::Empty),
+                ("onboarding-currency", back),
+                ("onboarding-currency-not-saved", back),
+                ("onboarding-pin-prompt", back),
+                ("onboarding-pin-set", back),
+                ("onboarding-pin-mismatch", back),
+                ("onboarding-pin-storing", Bar::Empty),
+                ("onboarding-pin-failed", back),
+                (
+                    "setup-onboarding",
+                    Bar::three(Button::Back, Button::More, Button::Scan)
+                ),
                 (
                     "seed-start",
                     Bar::three(Button::Back, Button::Create, Button::Restore)

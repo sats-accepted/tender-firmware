@@ -16,7 +16,6 @@ use esp_idf_svc::sys::{
 use esp_idf_svc::wifi::EspWifi;
 use esp_idf_svc::wifi::config::ScanConfig;
 use tender_fw_boot::stacks::Thread;
-use tender_fw_esp32p4::ui::Stopped;
 use tender_fw_pin::PinGate;
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
@@ -26,6 +25,7 @@ use tender_fw_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 
 use tender_fw_board::nvs;
 
+use crate::seed::Left;
 use crate::{Outboxes, Waiting, pin, stacks};
 
 /// The NVS key, in namespace `tender`, the credentials are stored under.
@@ -115,8 +115,9 @@ const fn auth(mode: wifi_auth_mode_t) -> Auth {
     }
 }
 
-/// Answers the UI until Join restarts the board, returning only if the UI stops (spec 02).
-/// `filled` is what setup opens on once the PIN is entered (spec 07).
+/// Answers the UI until Join restarts the board, returning only if the UI stops or, where
+/// `setup` has Back, it is tapped (spec 02). `filled` is what setup opens on once the PIN is
+/// entered (spec 07).
 #[inline(never)]
 pub(crate) fn wait(
     wifi: &mut EspWifi<'static>,
@@ -124,8 +125,9 @@ pub(crate) fn wait(
     stored: Option<&Stored>,
     filled: Option<&Filled>,
     gate: &mut PinGate,
-) -> Stopped {
+) -> Left {
     let &Waiting {
+        back,
         backer,
         boot,
         namespace: nvs,
@@ -137,7 +139,7 @@ pub(crate) fn wait(
         // No node runs during setup, so nothing can have fail-stopped.
         outboxes.flush(backer, false);
         let request = match backer.request(crate::POLL) {
-            Err(stopped) => return stopped,
+            Err(stopped) => return Left::Stopped(stopped),
             Ok(None) => continue,
             Ok(Some(request)) => request,
         };
@@ -155,12 +157,14 @@ pub(crate) fn wait(
                 ticket,
             },
             Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
-            Request::BackToWelcome
+            Request::BackToWelcome if back => return Left::Back,
+            Request::BackToCurrency
+            | Request::BackToWelcome
+            | Request::ChooseCurrency(_)
             | Request::ChooseMode(_)
             | Request::SetCurrency { .. }
-            | Request::SetMode { .. } => {
-                Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup)))
-            }
+            | Request::SetMode { .. }
+            | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),
             Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup))),
             Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
                 estimate: FeeEstimate::Unavailable,

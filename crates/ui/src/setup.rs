@@ -29,12 +29,14 @@ use crate::text::{columns, cut};
 /// Setup's screens and what they hold.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Setup {
+    /// Whether the boot's setup has Back, as onboarding's does.
+    pub back: bool,
     /// The last scan, kept while a later screen shows.
     pub networks: Networks,
     pub view: View,
 }
 
-/// Who opened setup: the boot's is [`crate::Phase::Setup`], a person's [`crate::Screen::Setup`].
+/// Whose bar setup shows: a person's has Back, the boot's has none unless onboarding opened it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Opened {
     Boot,
@@ -241,6 +243,7 @@ impl Setup {
     /// Setup showing `scan`, or the password screen of `filled` when there is one.
     pub(crate) fn opened(scan: Result<Scan, NoScan>, filled: Option<Filled>) -> Self {
         Self {
+            back: false,
             networks: scan.into(),
             view: filled.map_or(View::Networks, |filled| {
                 View::Password(Entry::filled(filled))
@@ -251,6 +254,7 @@ impl Setup {
     /// Setup a person opened at `now`, waiting for the scan it asks for.
     pub(crate) fn by_hand(now: Time) -> Self {
         Self {
+            back: false,
             networks: Networks::Asking {
                 since: now,
                 spinner: Spinner::at(now),
@@ -328,8 +332,15 @@ impl Setup {
     /// screen, a key types, Next takes the name to the password screen, Scan QR and Scan again
     /// open the camera, Networks goes back to the networks screen, and Join asks to join.
     pub(crate) fn tapped(self, target: Target, now: Time) -> (Self, Option<Request>) {
-        let Self { networks, view } = self;
+        let Self {
+            back,
+            networks,
+            view,
+        } = self;
         let (networks, view, request) = match (target, view) {
+            (Target::Button(Button::Back), View::Networks) if back => {
+                (networks, View::Networks, Some(Request::BackToWelcome))
+            }
             (Target::Button(Button::Join), View::Password(entry)) => {
                 match entry.typing.field.as_str().parse() {
                     Ok(password) => {
@@ -399,7 +410,14 @@ impl Setup {
             }
             (_, view) => (networks, view, None),
         };
-        (Self { networks, view }, request)
+        (
+            Self {
+                back,
+                networks,
+                view,
+            },
+            request,
+        )
     }
 
     pub(crate) const fn is_camera_open(&self) -> bool {
@@ -499,7 +517,11 @@ impl Setup {
             View::Joining(Joining::Asking { .. }) => View::Joining(Joining::Unanswered),
             view => view,
         };
-        Self { networks, view }
+        Self {
+            back: self.back,
+            networks,
+            view,
+        }
     }
 }
 
@@ -1094,6 +1116,7 @@ mod tests {
             })),
             found(1),
             Setup {
+                back: false,
                 networks: Networks::Unanswered,
                 view: View::Networks,
             },

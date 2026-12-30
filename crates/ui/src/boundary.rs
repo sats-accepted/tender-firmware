@@ -13,6 +13,7 @@ use crate::amount_entry::Typed;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::mode::{Currency, DeviceMode, Preference};
 use crate::model::{Network, Step, Time};
+use crate::onboarding::OnboardingStep;
 use crate::onchain::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice};
 use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
 use crate::pin::{NoPin, Pin, PinEpoch, PinOutcome, Unlocked};
@@ -27,6 +28,8 @@ pub enum Report {
         error: String,
         on: Halt,
     },
+    /// The boot waits on a step of a shop till's onboarding.
+    Onboarding(OnboardingStep),
     Running(Readings),
     /// The boot waits on seed setup, as NVS holds no seed, or holds one whose backup is shown
     /// (spec 03).
@@ -37,6 +40,8 @@ pub enum Report {
     /// The boot waits on setup (spec 02), with the scan it made first, and the stored
     /// credentials it opens on, if any.
     Setup {
+        /// Whether Back leaves setup for the welcome screen, as during onboarding.
+        back: bool,
         filled: Option<Filled>,
         scan: Result<Scan, NoScan>,
     },
@@ -106,8 +111,13 @@ pub enum Request {
     },
     /// A new address to receive to.
     Address,
-    /// Leave seed setup for the welcome screen (spec 03); refused once a seed is stored.
+    /// Return from onboarding's owner PIN to its currency screen.
+    BackToCurrency,
+    /// Leave onboarding, its setup or seed setup for the welcome screen (spec 03); refused once
+    /// a seed is stored.
     BackToWelcome,
+    /// Store the currency picked in onboarding; answered only if it cannot.
+    ChooseCurrency(Currency),
     /// Store the mode picked on the welcome screen (spec 03); answered only if it cannot.
     ChooseMode(DeviceMode),
     /// Draw a seed of this many words, store it with its backup shown, and answer with it
@@ -174,6 +184,8 @@ pub enum Request {
     /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
     /// it cannot.
     Setup { epoch: PinEpoch },
+    /// Go on from onboarding's owner PIN without one (spec 07).
+    SkipPin,
     /// The scan and stored credentials boot setup opens on, once the PIN is entered, answered
     /// with `ticket` (spec 07).
     UnlockSetup { epoch: PinEpoch, ticket: Ticket },
@@ -195,12 +207,15 @@ impl Request {
             Self::Acknowledge(_)
             | Self::Activity { .. }
             | Self::Address
+            | Self::BackToCurrency
             | Self::BackToWelcome
+            | Self::ChooseCurrency(_)
             | Self::ChooseMode(_)
             | Self::Create(_)
             | Self::Import(_)
             | Self::Invoice { .. }
-            | Self::SaveTimeZone { .. } => {}
+            | Self::SaveTimeZone { .. }
+            | Self::SkipPin => {}
             Self::EstimateFee { epoch, .. }
             | Self::Join { epoch, .. }
             | Self::ParseInvoice { epoch, .. }
@@ -223,7 +238,9 @@ impl Request {
         match self {
             Self::Acknowledge(_)
             | Self::Address
+            | Self::BackToCurrency
             | Self::BackToWelcome
+            | Self::ChooseCurrency(_)
             | Self::ChooseMode(_)
             | Self::Create(_)
             | Self::Import(_)
@@ -233,6 +250,7 @@ impl Request {
             | Self::SetCurrency { .. }
             | Self::SetMode { .. }
             | Self::Setup { .. }
+            | Self::SkipPin
             | Self::Update { .. } => false,
             Self::Activity { .. }
             | Self::EstimateFee { .. }

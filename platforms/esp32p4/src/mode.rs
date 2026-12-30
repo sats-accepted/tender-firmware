@@ -1,5 +1,5 @@
 //! Specs 00, 01 and 03: the NVS keys that keep the device's mode and currency, and the boot's side
-//! of the welcome screen.
+//! of the welcome screen and of onboarding's currency screen.
 
 use core::ffi::CStr;
 
@@ -7,7 +7,8 @@ use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
 use tender_fw_ui::{
-    Answer, DeviceMode, NoSave, Preference, Preferences, Report, Request, UnknownCode, chain,
+    Answer, Currency, DeviceMode, NoSave, OnboardingStep, Preference, Preferences, Report, Request,
+    UnknownCode, chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
@@ -16,6 +17,13 @@ use crate::seed;
 
 const CURRENCY_KEY: &CStr = c"currency";
 const MODE_KEY: &CStr = c"mode";
+
+/// How a step of onboarding ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Back,
+    Done,
+}
 
 /// Why a setting's key could not be read; never its absence.
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +81,11 @@ pub fn read_stored(namespace: &EspNvs<NvsDefault>) -> Option<DeviceMode> {
     stored(namespace, MODE_KEY)
 }
 
+/// The currency NVS holds, if it holds one that reads.
+pub fn read_stored_currency(namespace: &EspNvs<NvsDefault>) -> Option<Currency> {
+    stored(namespace, CURRENCY_KEY)
+}
+
 /// The settings NVS holds, the default for each it does not, so that no damaged setting halts a
 /// board.
 #[inline(never)]
@@ -118,6 +131,39 @@ pub fn welcome(
                 }
                 Err(error) => Answer::Saved(Err(error)),
             },
+            Some(other) => seed::elsewhere(&other),
+        };
+        if let Err(error) = backer.answer(answer) {
+            log::warn!("answering the UI: {error}");
+        }
+    }
+}
+
+/// Shows onboarding's currency screen until a choice is stored, which `reporter` then gives the
+/// UI, or Back is tapped.
+#[inline(never)]
+pub fn choose_currency(
+    backer: &Backer,
+    reporter: &Reporter,
+    namespace: &EspNvs<NvsDefault>,
+) -> Result<Step, Stopped> {
+    reporter.report(Report::Onboarding(OnboardingStep::Currency));
+    loop {
+        let answer = match backer.request(crate::POLL)? {
+            // The others are second taps on the screens before and after this one.
+            None | Some(Request::BackToCurrency | Request::ChooseMode(_) | Request::SkipPin) => {
+                continue;
+            }
+            Some(Request::BackToWelcome) => return Ok(Step::Back),
+            Some(Request::ChooseCurrency(currency)) => {
+                match save(namespace, Preference::Currency(currency)) {
+                    Ok(_) => {
+                        reporter.preferences(read(namespace));
+                        return Ok(Step::Done);
+                    }
+                    Err(error) => Answer::Saved(Err(error)),
+                }
+            }
             Some(other) => seed::elsewhere(&other),
         };
         if let Err(error) = backer.answer(answer) {

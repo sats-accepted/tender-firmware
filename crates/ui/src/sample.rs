@@ -28,6 +28,7 @@ use crate::mode::Preferences;
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
 };
+use crate::onboarding::OnboardingStep;
 use crate::onchain::{
     Onchain, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, OnchainStage,
     ParsedOnchain,
@@ -36,7 +37,7 @@ use crate::pay::{
     CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
     SendFailReason, SendFee, default_routing_fee,
 };
-use crate::pin::{PinOutcome, PinSession, PinStatus};
+use crate::pin::{NoPin, PinOutcome, PinSession, PinStatus};
 use crate::seed::Seed;
 use crate::settings::{Choosing, Pick, Updating};
 use crate::setup::{Found, Networks, Setup, View};
@@ -96,6 +97,7 @@ pub fn samples() -> Vec<Sample> {
     };
     let setup = |networks| {
         model(Phase::Setup(Setup {
+            back: false,
             networks,
             view: View::Networks,
         }))
@@ -722,6 +724,52 @@ pub fn samples() -> Vec<Sample> {
                 .to_owned(),
         }))),
     );
+    push("onboarding-currency", onboarding(OnboardingStep::Currency));
+    push(
+        "onboarding-currency-not-saved",
+        onboarding(OnboardingStep::Currency)
+            .answered(
+                Answer::Saved(Err(NoSave::Write {
+                    reason: "writing 1 to NVS key \"tender\"/\"currency\": \
+                             ESP_ERR_NVS_NOT_ENOUGH_SPACE"
+                        .to_owned(),
+                })),
+                NOW,
+            )
+            .0,
+    );
+    push("onboarding-pin-prompt", onboarding(OnboardingStep::Pin));
+    push("onboarding-pin-set", digits(setting_pin(), "12"));
+    push(
+        "onboarding-pin-mismatch",
+        digits(setting_pin(), "123456654321"),
+    );
+    push(
+        "onboarding-pin-storing",
+        digits(setting_pin(), "123456123456"),
+    );
+    push(
+        "onboarding-pin-failed",
+        digits(setting_pin(), "123456123456")
+            .answered(
+                Answer::PinSet {
+                    outcome: Err(NoPin::Write {
+                        reason: "writing NVS key \"tender\"/\"pin\": ESP_ERR_NVS_NOT_ENOUGH_SPACE"
+                            .to_owned(),
+                    }),
+                    ticket: Ticket::default(),
+                },
+                NOW,
+            )
+            .0,
+    );
+    push(
+        "setup-onboarding",
+        model(Phase::Setup(Setup {
+            back: true,
+            ..Setup::scanned(Ok(access_points()))
+        })),
+    );
     push("seed-start", restoring(&[], &[]));
     push("seed-create-count", restoring(&[Button::Create], &[]));
     push(
@@ -807,6 +855,20 @@ pub fn samples() -> Vec<Sample> {
         },
     );
     list
+}
+
+/// Onboarding's screen for `step`, on a board with no PIN.
+fn onboarding(step: OnboardingStep) -> Model {
+    let mut model = Model::new(Some(NETWORK), Report::Onboarding(step), NOW);
+    model.pin_status(PinStatus::Unset, Duration::ZERO);
+    model
+}
+
+/// Onboarding's new PIN, after Set PIN.
+fn setting_pin() -> Model {
+    onboarding(OnboardingStep::Pin)
+        .tapped(Button::SetPin, NOW)
+        .0
 }
 
 /// The status sample with the gate at `status`, after taps on `buttons`.

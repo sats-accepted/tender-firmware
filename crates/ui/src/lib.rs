@@ -20,6 +20,7 @@ mod layout;
 mod machine;
 mod mode;
 mod model;
+mod onboarding;
 mod onchain;
 mod pay;
 mod pin;
@@ -71,6 +72,7 @@ pub use frame::{BePacker, Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
 pub use mode::{Currency, DeviceMode, Preference, Preferences, UnknownCode};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
+pub use onboarding::{Onboarding, OnboardingStep};
 pub use onchain::{
     Onchain, OnchainAmount, OnchainDuplicate, OnchainFailReason, OnchainFeeChoice, OnchainOrder,
     OnchainStage, ParsedOnchain,
@@ -82,8 +84,8 @@ pub use pay::{
 };
 pub use pin::{
     GatedAction, IDLE_LOCK_TIMEOUT, NoPin, Pin, PinDone, PinEntry, PinEpoch, PinOutcome, PinScreen,
-    PinStatus, PinUnlock, SETUP_UNLOCK_WITHIN, SetStep, SetupGate, UnlockNotice, UnlockStage,
-    Unlocked,
+    PinSetting, PinStatus, PinUnlock, SETUP_UNLOCK_WITHIN, SetStep, SetupGate, UnlockNotice,
+    UnlockStage, Unlocked,
 };
 pub use remote::Permission;
 pub use render::{Rendered, render};
@@ -186,6 +188,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             ..
         }
         | Phase::Setup(setup) => setup::draw(setup, body, frame),
+        Phase::Onboarding(onboarding) => onboarding.draw(body, frame),
         Phase::Seed(seed) => seed::draw(seed, body, frame),
         Phase::SetupLocked(gate) => gate.draw(body, frame),
         Phase::Running {

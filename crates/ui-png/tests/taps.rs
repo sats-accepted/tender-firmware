@@ -34,7 +34,9 @@ fn tapped(model: Model, at: Point) -> Model {
                 | Some(
                     Request::Acknowledge(_)
                     | Request::Activity { .. }
+                    | Request::BackToCurrency
                     | Request::BackToWelcome
+                    | Request::ChooseCurrency(_)
                     | Request::ChooseMode(_)
                     | Request::Create(_)
                     | Request::EstimateFee { .. }
@@ -51,6 +53,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::SetMode { .. }
                     | Request::SetPin { .. }
                     | Request::Setup { .. }
+                    | Request::SkipPin
                     | Request::UnlockSetup { .. }
                     | Request::Update { .. }
                     | Request::VerifyPin { .. },

@@ -238,7 +238,11 @@ fn allows_sleep(model: &Model) -> bool {
                 Updating::Failed { .. } | Updating::Unanswered => true,
             },
         },
-        Phase::Seed(_) | Phase::Setup(_) | Phase::Starting { .. } | Phase::Welcome(_) => false,
+        Phase::Onboarding(_)
+        | Phase::Seed(_)
+        | Phase::Setup(_)
+        | Phase::Starting { .. }
+        | Phase::Welcome(_) => false,
         Phase::SetupLocked(gate) => !gate.waiting(),
     }
 }
@@ -614,6 +618,14 @@ mod tests {
         "status-halted-updating",
         "welcome",
         "welcome-not-saved",
+        "onboarding-currency",
+        "onboarding-currency-not-saved",
+        "onboarding-pin-prompt",
+        "onboarding-pin-set",
+        "onboarding-pin-mismatch",
+        "onboarding-pin-storing",
+        "onboarding-pin-failed",
+        "setup-onboarding",
         "seed-start",
         "seed-create-count",
         "seed-creating",

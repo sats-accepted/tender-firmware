@@ -118,8 +118,9 @@ node, and `espflash` locks that node already (External evidence).
     `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
     mutinynet and regtest
   - a halt
-  - on regtest alone, the welcome screen, seed setup, the PIN prompt the boot
-    shows before setup, and every setup screen but the camera
+  - on regtest alone, the welcome screen, a shop till's onboarding, seed setup,
+    the PIN prompt the boot shows before setup, and every setup screen but the
+    camera
 
   Both camera screens, the send flow's `Camera` and setup's, are withheld from
   capture, so a shot never dumps a live viewfinder over UART.
@@ -149,8 +150,9 @@ node, and `espflash` locks that node already (External evidence).
     `SendAll`, `SendAnyway`, `TryAgain`, and the amount keypad keys
     (`Key::Char(_)` and `Key::Backspace`)
 
-  - on regtest alone, on the welcome screen, on seed setup, on setup opened by
-    the boot or from the menu screen, and on the boot's PIN prompt: every card,
+  - on regtest alone, on the welcome screen, on onboarding, on seed setup, on
+    setup opened by the boot or from the menu screen, and on the boot's PIN
+    prompt: every card,
     button, key, letter, offered word, network row, Other network and review
     word they show, including `Scan QR` and the camera screens' buttons
 
@@ -174,6 +176,7 @@ node, and `espflash` locks that node already (External evidence).
   - off regtest, the name and password screens, and what follows Join
   - off regtest, setup opened by the boot (can start on the password screen with
     the stored password filled in), and its PIN prompt
+  - off regtest, onboarding (stores a currency and a PIN)
   - off regtest, the welcome screen and all of seed setup (shows seed words and
     can store a seed)
   - a boot step

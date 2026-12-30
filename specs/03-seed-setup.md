@@ -118,16 +118,26 @@ to the typed path and cannot replace it.
   goes on to Wi-Fi. A stored seed never leads to the welcome screen, so a board
   set up before there was a mode is not asked for one.
 - The welcome screen (spec 01) picks Shop Till or Personal Wallet. Main stores
-  the mode and then shows the seed screen, with no restart. Both modes go
-  through the same seed setup.
+  the mode and goes on with no restart. A personal wallet shows the seed
+  screen. A shop till first takes three steps: Wi-Fi (spec 02), so that a
+  café connects once at the start; the local currency (spec 01); and the owner
+  PIN (spec 07), which can be skipped. Then it shows the same seed screen.
+- Each of those steps is skipped once NVS holds it: credentials that have
+  joined, a currency that reads, a PIN that is set. A skipped PIN is offered
+  again after a reset. A Wi-Fi Join restarts the board, and the next boot
+  joins and goes on from the currency.
+- A personal wallet still creates its seed offline, before Wi-Fi. A shop till's
+  seed is drawn and stored after Wi-Fi is up, though neither step uses the
+  network.
 - Back on the seed screen returns to the welcome screen, so that a mistaken
   pick can be changed. Main refuses it once a seed is stored, as after a Create
   whose answer the screen gave up on, and where the stored seed cannot be read.
   The backup screen has no Back.
-- While the boot waits on the welcome screen or a seed screen it is in setup's
-  phase (spec 02): the 480 s deadline does not run in it, and only Acknowledge
-  and Import change the restart count. The phase ends in their restart, or in a
-  halt if the UI stops.
+- While the boot waits on the welcome screen, an onboarding screen or a seed
+  screen it is in setup's phase (spec 02): the 480 s deadline does not run in
+  it, and only Join, Acknowledge and Import change the restart count. The phase
+  ends in their restart, or in a halt if the UI stops. A shop till's first join
+  runs before that phase, under the deadline, unless a screen came first.
 - Seed setup needs the screen and the touch controller. If either did not come
   up, the boot halts with that reason.
 - Acknowledge and Import set the restart count to zero, then store the seed,

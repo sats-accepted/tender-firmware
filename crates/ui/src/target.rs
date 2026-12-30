@@ -123,6 +123,7 @@ impl Target {
                     screen: Screen::Status(_),
                     ..
                 } => status::at(point).map(Self::Button),
+                Phase::Onboarding(onboarding) => onboarding.at(point),
                 Phase::Seed(seed) => seed.at(point),
                 Phase::SetupLocked(gate) => gate.at(point),
                 Phase::Welcome(_) => welcome::at(point).map(Self::Button),

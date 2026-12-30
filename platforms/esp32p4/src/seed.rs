@@ -100,7 +100,8 @@ pub fn wait(
     }
 }
 
-/// The refusal of a request while the boot waits on seed setup or the welcome screen.
+/// The refusal of a request while the boot waits on seed setup, the welcome screen or
+/// onboarding.
 pub fn elsewhere(request: &Request) -> Answer {
     let here = Elsewhere::SeedSetup;
     match request {
@@ -110,10 +111,13 @@ pub fn elsewhere(request: &Request) -> Answer {
             ticket: *ticket,
         },
         Request::Address => Answer::Address(Err(NoAddress::Elsewhere(here))),
-        Request::BackToWelcome
+        Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SetCurrency { .. }
-        | Request::SetMode { .. } => Answer::Saved(Err(NoSave::Elsewhere(here))),
+        | Request::SetMode { .. }
+        | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
         Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(here))),
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
