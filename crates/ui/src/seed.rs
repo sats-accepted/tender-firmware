@@ -249,7 +249,7 @@ impl From<Before> for Seed {
     }
 }
 
-fn asking(now: Time) -> Stored {
+pub(crate) fn asking(now: Time) -> Stored {
     Stored::Asking {
         since: now,
         spinner: Spinner::at(now),
@@ -493,7 +493,7 @@ impl Seed {
 
 pub fn draw(seed: &Seed, body: Body, frame: &mut Frame) {
     match seed {
-        Seed::Backup(backup) => draw_backup(backup, frame),
+        Seed::Backup(backup) => draw_backup(backup, "Shown only this once.", frame),
         Seed::Count(Goal::Create) => {
             title("Create", ACCENT, frame);
             body.paragraph(
@@ -726,20 +726,22 @@ fn draw_review(review: &Review, frame: &mut Frame) {
     text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
     draw_words(review.shown(), frame);
     if !review.valid {
-        let below = WORDS_TOP + WORD_ROW * i32::try_from(COLUMN).unwrap_or(0) + 8;
         text(
             "A word is wrong: the checksum fails",
             BODY_FONT,
             BAD,
-            below,
+            BELOW_WORDS,
             frame,
         );
     }
 }
 
-fn draw_backup(backup: &Backup, frame: &mut Frame) {
+/// The row under a page of words.
+pub(crate) const BELOW_WORDS: i32 = WORDS_TOP + WORD_ROW * 6 + 8;
+
+pub(crate) fn draw_backup(backup: &Backup, lead: &str, frame: &mut Frame) {
     title("Backup", ACCENT, frame);
-    let line = paged("Shown only this once.", backup.page, backup.entropy.words());
+    let line = paged(lead, backup.page, backup.entropy.words());
     text(&line, BODY_FONT, MUTED, SUBTITLE, frame);
     draw_words(backup.shown().into_iter(), frame);
 }

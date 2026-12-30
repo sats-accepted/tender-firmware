@@ -93,7 +93,8 @@ impl Target {
                 Phase::Halted {
                     restart: Restart::PinUnlock(unlock),
                     ..
-                } => unlock.at(point),
+                }
+                | Phase::SeedLocked(unlock) => unlock.at(point),
                 Phase::Running {
                     screen: Screen::Pin { pin, .. },
                     ..

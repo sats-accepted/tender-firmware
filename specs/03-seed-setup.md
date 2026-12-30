@@ -65,6 +65,12 @@ one, generation does not share the boot with a station that ESP-Hosted may
 restart (spec 00, External evidence), and a board without a seed fails at
 once, not after the join and the clock wait.
 
+**Rejected: a shop till that cannot open before its backup.** A café owner
+setting up at the counter may have nowhere to write twelve words, and a forced
+backup invites a photograph. A shop till may therefore put the backup off and
+take payments first (Failure modes, Device lost before the backup). A personal
+wallet may not.
+
 **Rejected: building the node in the boot that set up the seed.** A restart
 costs a few seconds and leaves one way to the node: from the seed read back
 from NVS, which is then known to be on flash.
@@ -87,6 +93,10 @@ to the typed path and cannot replace it.
 - The firmware never replaces or erases a stored seed. The only change a
   stored seed takes is its backup going from shown to acknowledged, with the
   same entropy.
+- A second key, `seed_bak`, holds one byte, 1, while a shop till's backup is
+  put off. It is written before the seed it marks, so no reset leaves such a
+  seed without it, and erased only after the backup is acknowledged. A value
+  that is not that byte, or cannot be read, does not count as the marker.
 - The firmware initialises NVS without ever erasing it. If ESP-IDF finds a
   partition with no free page, or of a newer format, the boot halts as a halt
   on the seed and names ESP-IDF's code. `esp-idf-svc`'s default would instead
@@ -109,19 +119,31 @@ to the typed path and cannot replace it.
 - The node is built only from a seed this boot read from NVS, never from one
   setup holds in memory.
 
+### What a boot opens
+
+| Seed | `seed_bak` | Boot |
+|---|---|---|
+| Acknowledged | any | starts the node, and erases a marker left behind |
+| Shown | the marker | starts the node, the backup still put off |
+| Shown | absent or unreadable | the backup screen, behind the PIN (below) |
+| None | any | the welcome screen or the steps after it |
+
+In the third row, with no PIN set the words show at once. With one set, the
+boot shows the PIN prompt and sends the words to the screen only once main has
+matched the PIN; until then it serves nothing else. With PIN storage damaged the
+boot halts, as a halt on the seed, without showing the words.
+
 ### Where setup sits in the boot
 
-- The boot reads the seed after opening the namespace and before starting
-  Wi-Fi. With no seed stored, it shows the welcome screen if NVS holds no mode
-  either (spec 00), else the seed screen; with a seed whose backup is shown, it
-  shows the backup screen with the same words; with an acknowledged seed, it
-  goes on to Wi-Fi. A stored seed never leads to the welcome screen, so a board
-  set up before there was a mode is not asked for one.
+- The boot reads the PIN, the seed and its marker after opening the namespace
+  and before starting Wi-Fi, and goes as What a boot opens says. A stored seed
+  never leads to the welcome screen, so a board set up before there was a mode
+  is not asked for one.
 - The welcome screen (spec 01) picks Shop Till or Personal Wallet. Main stores
   the mode and goes on with no restart. A personal wallet shows the seed
-  screen. A shop till first takes three steps: Wi-Fi (spec 02), so that a
-  café connects once at the start; the local currency (spec 01); and the owner
-  PIN (spec 07), which can be skipped. Then it shows the same seed screen.
+  screen. A shop till takes four steps instead: Wi-Fi (spec 02), so that a
+  café connects once at the start; the local currency (spec 01); the owner
+  PIN (spec 07), which can be skipped; and its wallet (A shop till's wallet).
 - Each of those steps is skipped once NVS holds it: credentials that have
   joined, a currency that reads, a PIN that is set. A skipped PIN is offered
   again after a reset. A Wi-Fi Join restarts the board, and the next boot
@@ -129,27 +151,33 @@ to the typed path and cannot replace it.
 - A personal wallet still creates its seed offline, before Wi-Fi. A shop till's
   seed is drawn and stored after Wi-Fi is up, though neither step uses the
   network.
+- Back on the wallet screen returns to the PIN offer where the PIN was skipped,
+  else to the currency screen. Main refuses it once a seed is stored.
 - Back on the seed screen returns to the welcome screen, so that a mistaken
   pick can be changed. Main refuses it once a seed is stored, as after a Create
   whose answer the screen gave up on, and where the stored seed cannot be read.
   The backup screen has no Back.
 - While the boot waits on the welcome screen, an onboarding screen or a seed
   screen it is in setup's phase (spec 02): the 480 s deadline does not run in
-  it, and only Join, Acknowledge and Import change the restart count. The phase
-  ends in their restart, or in a halt if the UI stops. A shop till's first join
+  it, and only Join, Acknowledge, Import and a shop till's wallet requests
+  change the restart count. The phase ends in a restart, or in a halt if the UI
+  stops. A shop till's first join
   runs before that phase, under the deadline, unless a screen came first.
 - Seed setup needs the screen and the touch controller. If either did not come
   up, the boot halts with that reason.
 - Acknowledge and Import set the restart count to zero, then store the seed,
-  then restart the board, as Join does (spec 02). A reset between the two
-  writes leaves the old value with a count of zero.
+  then erase the marker, then restart the board, as Join does (spec 02). A
+  reset between the first two writes leaves the old value with a count of zero;
+  one after the seed's write leaves an acknowledged seed, whose marker the next
+  boot erases.
 - A request to store finds the slot as setup left it, or as an earlier request
   that setup gave up on left it:
   - Acknowledge of the shown seed, or Import of entropy the slot already holds
     acknowledged, stores nothing more and restarts as if it had stored.
   - Create that finds a seed with its backup shown draws nothing and answers
-    with that seed, whatever count it asked for, because the next boot would
-    show its words anyway.
+    with that seed, whatever count it asked for. A personal wallet's Create
+    erases the marker first, here and before it draws, and fails if it cannot,
+    so that the next boot shows the words again.
   - Any other request that finds a different value is refused and stores
     nothing, because a seed is never replaced.
 - A halt on the seed shows the halted screen without its Wi-Fi button
@@ -161,6 +189,25 @@ to the typed path and cannot replace it.
   partition).
 - A board with neither a seed nor Wi-Fi credentials sets up the seed,
   restarts, opens Wi-Fi setup, and restarts again into the join.
+
+### A shop till's wallet
+
+- The wallet screen offers Create wallet and Restore from words. Nothing is
+  drawn or stored until one is tapped, so a board whose seed NVS has dropped
+  does not gain another by being switched on.
+- Create wallet sets the restart count to zero, checks the source as under
+  Generating, draws 16 bytes, writes the marker, then stores the seed with its
+  backup shown, and answers with it. A slot already holding a shown seed
+  answers with that one. Main takes this request only on the wallet screen.
+- Wallet ready then offers Back up later and Back up now.
+  - **Back up now** shows the words. "Written down" stores the backup as
+    acknowledged, erases the marker and restarts.
+  - **Back up later** drops the words from the screen and asks main to restart.
+    Main does so only if the slot holds a shown seed with its marker.
+- Restore from words is Importing, its Back on the word count returning to the
+  wallet screen.
+- Every way out draws "Starting your till..." at the tap, before main answers,
+  and ends in a restart. A refusal, or no restart within 15 s, offers Back.
 
 ### Generating
 
@@ -179,8 +226,8 @@ to the typed path and cannot replace it.
 - The backup screen shows the words, then "Written down". Its tap stores the
   backup as acknowledged and restarts. No screen shows the words after that.
 - A reset before the tap leaves the backup shown, so the next boot shows the
-  same words again. The node never starts on a seed whose backup is shown, so
-  no address is handed out for it (spec 01).
+  same words again. The node starts on a seed whose backup is shown only where
+  the marker says a shop till put the backup off.
 
 ### Importing
 
@@ -224,6 +271,9 @@ to the typed path and cannot replace it.
   console (spec 05).
 - Only the backup, word and review screens draw words (spec 01). Samples,
   goldens and the fake use a published BIP 39 test vector.
+- The entropy, a phrase and the words typed for one are overwritten when
+  dropped. This is best effort: copies the compiler or the screen's drawing
+  made may remain (spec 07, External evidence, on `zeroize`).
 - The console logs whether a seed is stored, its backup state, and the word
   count, never more.
 
@@ -233,6 +283,12 @@ to the typed path and cannot replace it.
   (spec 01, Screens). A tap is as spec 01 defines it.
 - **Seed.** States that the node has no seed, with Back, Create and Restore. A
   refused Create's reason, or a 15 s timeout, shows under the text.
+- **Wallet.** "Create wallet", what a recovery phrase is for, Create wallet,
+  Restore from words, and Back.
+- **Wallet ready.** "Write on paper. Do not photograph.", that losing the
+  device before the words are written down loses the funds, and Back up later
+  beside Back up now. A shop till's backup screen repeats the warning under the
+  words.
 - **Backup.** Numbered words, twelve per page in two columns of six (24 words
   page with More), a line saying they are shown only this once, and "Written
   down" across the bottom (beside More with 24 words).
@@ -263,7 +319,19 @@ to the typed path and cannot replace it.
   word was shown. The next boot opens the seed screen.
 - **A reset during the backup screen:** the backup stays shown, and the next
   boot shows the same words. The node has not run on the seed, so no funds can
-  be on it.
+  be on it. A shop till's marker is still there, so its boot starts the node
+  instead and the backup stays put off.
+- **Device lost before the backup:** while a shop till's backup is put off, the
+  seed on the board is the only copy. Losing or breaking the board, erasing
+  NVS, or NVS dropping a damaged `seed0` loses every satoshi received, on chain
+  and in channels. The VSS store does not help, as its keys derive from the
+  same seed. No screen of the running node shows the words yet (Open questions,
+  Backing up later).
+- **A reset during a shop till's Create:** between the marker's write and the
+  seed's, the slot is empty and the wallet screen opens again. After the seed's
+  write the next boot starts the node with the backup put off.
+- **The marker is lost or damaged:** the next boot shows the backup screen, so
+  the loss fails towards a forced backup.
 - **A reset between the acknowledgement's write and the restart:** the next
   boot finds the backup acknowledged and starts the node.
 - **Storing fails:** the restarting screen says why and returns to the backup
@@ -301,8 +369,8 @@ Does not own: the RNG's entropy source (spec 00 turns it on at boot), the
 restart count and the 480 s deadline (spec 00), Wi-Fi (spec 02), or the panel,
 touch and rendering (spec 01).
 
-The UI asks main, not the node, to create a seed, to acknowledge its backup
-and to import a phrase, as requests across spec 01's boundary. A create is
+The UI asks main, not the node, to create a seed, to acknowledge its backup,
+to put it off and to import a phrase, as requests across spec 01's boundary. A create is
 answered by the words to back up, or by why there are none. Acknowledge and
 import are answered by the restart, or by why the seed could not be stored.
 NVS writes run on main, whose stack is in internal RAM (spec 02, Boundaries &
@@ -505,6 +573,9 @@ Constraints:
 
 ## Open questions
 
+- **Backing up later:** the running node has no screen that shows a put-off
+  backup's words or says one is owed. Settled before a shop till is used with
+  funds.
 - **Backup check on mainnet:** whether a node holding real funds asks for some
   words back before it starts. Settled before mainnet.
 - **15, 18 and 21 words:** import takes 12 or 24. Settled when someone needs

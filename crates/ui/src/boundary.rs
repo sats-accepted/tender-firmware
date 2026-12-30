@@ -37,6 +37,9 @@ pub enum Report {
         /// Some only for a seed stored with its backup shown.
         backup: Option<Entropy>,
     },
+    /// The boot waits on the owner PIN before it gives the words of a seed whose backup is owed
+    /// (spec 03).
+    SeedLocked,
     /// The boot waits on setup (spec 02), with the scan it made first, and the stored
     /// credentials it opens on, if any.
     Setup {
@@ -111,7 +114,7 @@ pub enum Request {
     },
     /// A new address to receive to.
     Address,
-    /// Return from onboarding's owner PIN to its currency screen.
+    /// Step back from onboarding's owner PIN or wallet screen.
     BackToCurrency,
     /// Leave onboarding, its setup or seed setup for the welcome screen (spec 03); refused once
     /// a seed is stored.
@@ -120,9 +123,15 @@ pub enum Request {
     ChooseCurrency(Currency),
     /// Store the mode picked on the welcome screen (spec 03); answered only if it cannot.
     ChooseMode(DeviceMode),
+    /// The words of this seed, a shop till's, are written down: acknowledge it and restart the
+    /// board (spec 03); answered only if it cannot.
+    ConfirmSeedBackup(Entropy),
     /// Draw a seed of this many words, store it with its backup shown, and answer with it
     /// (spec 03).
     Create(Count),
+    /// Draw a shop till's 12-word seed, store it with its backup put off, and answer with it
+    /// (spec 03).
+    CreateMerchantSeed,
     /// Estimate the routing fee of a send for the parsed invoice bound to `parse_ticket`,
     /// answered with `ticket`.
     EstimateFee {
@@ -132,6 +141,8 @@ pub enum Request {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    /// Restart into the node with the backup put off (spec 03); answered only if it cannot.
+    FinishOnboarding,
     /// Store this seed, its backup acknowledged, and restart the board (spec 03); answered only
     /// if it cannot.
     Import(Entropy),
@@ -211,7 +222,10 @@ impl Request {
             | Self::BackToWelcome
             | Self::ChooseCurrency(_)
             | Self::ChooseMode(_)
+            | Self::ConfirmSeedBackup(_)
             | Self::Create(_)
+            | Self::CreateMerchantSeed
+            | Self::FinishOnboarding
             | Self::Import(_)
             | Self::Invoice { .. }
             | Self::SaveTimeZone { .. }
@@ -242,7 +256,10 @@ impl Request {
             | Self::BackToWelcome
             | Self::ChooseCurrency(_)
             | Self::ChooseMode(_)
+            | Self::ConfirmSeedBackup(_)
             | Self::Create(_)
+            | Self::CreateMerchantSeed
+            | Self::FinishOnboarding
             | Self::Import(_)
             | Self::Join { .. }
             | Self::SaveTimeZone { .. }
@@ -550,6 +567,9 @@ fn amount_of(invoice: Option<&Msat>) -> String {
 /// Why Create drew or stored no seed.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoCreate {
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
+    #[error("clearing the count of boot restarts: {reason}")]
+    Count { reason: String },
     #[error("the board does not take it now")]
     Elsewhere(#[source] Elsewhere),
     /// The firmware's reading of the RNG's source, as text (spec 03, Boundaries & constraints).
@@ -599,6 +619,8 @@ pub enum NoStore {
     Differs,
     #[error("the board does not take it now")]
     Elsewhere(#[source] Elsewhere),
+    #[error("the seed's backup is not recorded as put off")]
+    NotDeferred,
     /// The firmware's reason, as its text.
     #[error("reading the seed's slot: {reason}")]
     Read { reason: String },

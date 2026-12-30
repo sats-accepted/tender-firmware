@@ -204,7 +204,9 @@ pub fn now() -> Time {
 /// None for a request that takes no answer.
 const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
     Some(match request {
-        Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(error)),
+        Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
+            Answer::Acknowledge(NoStore::Unsent(error))
+        }
         Request::Activity { ticket, .. } => Answer::Activity {
             page: Err(NoActivity::Unsent(error)),
             ticket: *ticket,
@@ -217,7 +219,9 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Unsent(error))),
-        Request::Create(_) => Answer::Create(Err(NoCreate::Unsent(error))),
+        Request::Create(_) | Request::CreateMerchantSeed => {
+            Answer::Create(Err(NoCreate::Unsent(error)))
+        }
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,

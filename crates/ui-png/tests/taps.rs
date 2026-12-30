@@ -38,8 +38,11 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::BackToWelcome
                     | Request::ChooseCurrency(_)
                     | Request::ChooseMode(_)
+                    | Request::ConfirmSeedBackup(_)
                     | Request::Create(_)
+                    | Request::CreateMerchantSeed
                     | Request::EstimateFee { .. }
+                    | Request::FinishOnboarding
                     | Request::Import(_)
                     | Request::Invoice { .. }
                     | Request::Join { .. }

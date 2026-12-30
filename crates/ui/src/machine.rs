@@ -409,8 +409,13 @@ fn report() -> BoxedStrategy<Report> {
             prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)]
         )
             .prop_map(|(back, filled, scan)| Report::Setup { back, filled, scan }),
-        prop::sample::select(vec![OnboardingStep::Currency, OnboardingStep::Pin])
-            .prop_map(Report::Onboarding),
+        prop::sample::select(vec![
+            OnboardingStep::Currency,
+            OnboardingStep::Pin,
+            OnboardingStep::Wallet
+        ])
+        .prop_map(Report::Onboarding),
+        Just(Report::SeedLocked),
         Just(Report::SetupLocked),
         step.prop_map(Report::Starting),
         Just(Report::Welcome),
@@ -559,9 +564,7 @@ fn saved() -> impl Strategy<Value = Result<Preference, NoSave>> {
 #[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn asks_from(request: &Request, phase: &Phase) -> bool {
     match request {
-        Request::Acknowledge(_) | Request::Create(_) | Request::Import(_) => {
-            matches!(phase, Phase::Seed(_))
-        }
+        Request::Acknowledge(_) | Request::Create(_) => matches!(phase, Phase::Seed(_)),
         Request::Activity { .. } => matches!(
             phase,
             Phase::Running {
@@ -576,9 +579,10 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
-        Request::BackToCurrency | Request::SkipPin => matches!(
+        Request::BackToCurrency => matches!(
             phase,
-            Phase::Onboarding(screen) if matches!(**screen, Onboarding::PinPrompt)
+            Phase::Onboarding(screen)
+                if matches!(**screen, Onboarding::PinPrompt | Onboarding::Wallet(_))
         ),
         Request::BackToWelcome => {
             matches!(phase, Phase::Seed(Seed::Start(_)))
@@ -593,6 +597,12 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             Phase::Onboarding(screen) if matches!(**screen, Onboarding::Currency(_))
         ),
         Request::ChooseMode(_) => matches!(phase, Phase::Welcome(_)),
+        Request::ConfirmSeedBackup(_) | Request::CreateMerchantSeed | Request::FinishOnboarding => {
+            matches!(
+                phase,
+                Phase::Onboarding(screen) if screen.step() == OnboardingStep::Wallet
+            )
+        }
         Request::EstimateFee { .. } => matches!(
             phase,
             Phase::Running {
@@ -603,6 +613,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
+        Request::Import(_) => {
+            matches!(phase, Phase::Seed(_))
+                || matches!(
+                    phase,
+                    Phase::Onboarding(screen) if screen.step() == OnboardingStep::Wallet
+                )
+        }
         Request::Invoice { .. } => matches!(
             phase,
             Phase::Running {
@@ -644,13 +661,6 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
-        Request::SetCurrency { .. } | Request::SetMode { .. } => matches!(
-            phase,
-            Phase::Running {
-                screen: Screen::Choosing { .. },
-                ..
-            }
-        ),
         Request::Scan { .. } => matches!(
             phase,
             Phase::Running {
@@ -681,6 +691,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 OnchainStage::Confirm { .. } | OnchainStage::Failed { .. }
             )
         ),
+        Request::SetCurrency { .. } | Request::SetMode { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Choosing { .. },
+                ..
+            }
+        ),
         Request::SetPin { .. } => {
             let confirming = |setting: &PinSetting| matches!(setting.step, SetStep::Confirm { .. });
             match phase {
@@ -707,6 +724,10 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
+        Request::SkipPin => matches!(
+            phase,
+            Phase::Onboarding(screen) if matches!(**screen, Onboarding::PinPrompt)
+        ),
         Request::UnlockSetup { .. } => matches!(phase, Phase::SetupLocked(_)),
         Request::Update { .. } => matches!(
             phase,
@@ -729,7 +750,8 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 Phase::Halted {
                     restart: Restart::PinUnlock(_),
                     ..
-                } | Phase::SetupLocked(_)
+                } | Phase::SeedLocked(_)
+                    | Phase::SetupLocked(_)
             ) || matches!(
                 phase,
                 Phase::Running {
@@ -886,6 +908,18 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             | Phase::Setup(setup),
         ) => setup_takes(answer, setup),
         (answer, Phase::Seed(seed)) => seed_takes(answer, seed),
+        (Answer::Acknowledge(_) | Answer::Import(_), Phase::Onboarding(screen)) => matches!(
+            &**screen,
+            Onboarding::Starting {
+                state: Stored::Asking { .. },
+                ..
+            }
+        ),
+        (Answer::Create(_), Phase::Onboarding(screen)) => matches!(
+            &**screen,
+            Onboarding::Creating { .. } | Onboarding::Wallet(Some(Uncreated::Unanswered))
+        ),
+        (Answer::PinVerified { .. }, Phase::SeedLocked(unlock)) => unlock.checking(),
         (
             Answer::PinRemoved { .. } | Answer::PinSet { .. } | Answer::PinVerified { .. },
             Phase::Running {
@@ -1169,8 +1203,11 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::BackToWelcome
                 | Request::ChooseCurrency(_)
                 | Request::ChooseMode(_)
+                | Request::ConfirmSeedBackup(_)
                 | Request::Create(_)
+                | Request::CreateMerchantSeed
                 | Request::EstimateFee { .. }
+                | Request::FinishOnboarding
                 | Request::Import(_)
                 | Request::Join { .. }
                 | Request::ParseInvoice { .. }

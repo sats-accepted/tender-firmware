@@ -31,9 +31,11 @@ impl Model {
                 ..
             } => on_network(self.network),
             Phase::Running { screen, .. } => capture_running(self.network, screen),
-            Phase::Onboarding(_) | Phase::Seed(_) | Phase::SetupLocked(_) | Phase::Welcome(_) => {
-                on_regtest(self.network)
-            }
+            Phase::Onboarding(_)
+            | Phase::Seed(_)
+            | Phase::SeedLocked(_)
+            | Phase::SetupLocked(_)
+            | Phase::Welcome(_) => on_regtest(self.network),
             Phase::Setup(Setup {
                 back: _,
                 networks: _,
@@ -78,6 +80,7 @@ impl Model {
             | Phase::Onboarding(_)
             | Phase::Running { .. }
             | Phase::Seed(_)
+            | Phase::SeedLocked(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
             | Phase::Starting { .. }
@@ -96,6 +99,7 @@ impl Model {
             },
             Phase::Onboarding(_)
             | Phase::Seed(_)
+            | Phase::SeedLocked(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
             | Phase::Welcome(_) => match on_regtest(self.network) {
@@ -433,7 +437,10 @@ const fn onboarding(target: Target) -> Permission {
     match target {
         Target::Button(
             Button::Back
+            | Button::BackUpLater
+            | Button::BackUpNow
             | Button::Create
+            | Button::CreateWallet
             | Button::Import
             | Button::Join
             | Button::More
@@ -442,6 +449,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::PickCurrency(_)
             | Button::PickMode(_)
             | Button::Restore
+            | Button::RestoreWallet
             | Button::Scan
             | Button::ScanAgain
             | Button::ScanQr
@@ -578,9 +586,12 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             Target::ActivityRow(_)
             | Target::Button(
                 Button::Activity
+                | Button::BackUpLater
+                | Button::BackUpNow
                 | Button::Cancel
                 | Button::ChangePin
                 | Button::Create
+                | Button::CreateWallet
                 | Button::Currency(_)
                 | Button::Earlier
                 | Button::Import
@@ -599,6 +610,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Remove
                 | Button::RemovePin
                 | Button::Restore
+                | Button::RestoreWallet
                 | Button::Save
                 | Button::ScanAgain
                 | Button::ScanQr
@@ -810,6 +822,15 @@ mod tests {
             ("onboarding-pin-storing", Withheld, ""),
             ("onboarding-pin-failed", Withheld, ""),
             ("setup-onboarding", Withheld, ""),
+            ("onboarding-wallet", Withheld, ""),
+            ("onboarding-wallet-not-created", Withheld, ""),
+            ("onboarding-creating", Withheld, ""),
+            ("onboarding-wallet-ready", Withheld, ""),
+            ("onboarding-backup", Withheld, ""),
+            ("onboarding-restore-count", Withheld, ""),
+            ("onboarding-starting", Withheld, ""),
+            ("onboarding-not-started", Withheld, ""),
+            ("seed-backup-locked", Withheld, ""),
             ("seed-start", Withheld, ""),
             ("seed-create-count", Withheld, ""),
             ("seed-creating", Withheld, ""),
@@ -871,8 +892,11 @@ mod tests {
             Request::BackToWelcome => "back-to-welcome",
             Request::ChooseCurrency(_) => "choose-currency",
             Request::ChooseMode(_) => "choose-mode",
+            Request::ConfirmSeedBackup(_) => "confirm-seed-backup",
             Request::Create(_) => "create",
+            Request::CreateMerchantSeed => "create-merchant-seed",
             Request::EstimateFee { .. } => "estimate",
+            Request::FinishOnboarding => "finish-onboarding",
             Request::Import(_) => "import",
             Request::Invoice { .. } => "invoice",
             Request::Join { .. } => "join",
@@ -1136,7 +1160,11 @@ mod tests {
             .filter(|sample| {
                 matches!(
                     sample.model.phase,
-                    Phase::Onboarding(_) | Phase::Seed(_) | Phase::Setup(_) | Phase::Welcome(_)
+                    Phase::Onboarding(_)
+                        | Phase::Seed(_)
+                        | Phase::SeedLocked(_)
+                        | Phase::Setup(_)
+                        | Phase::Welcome(_)
                 )
             })
             .map(|sample| (sample.name, sample.model))
@@ -1202,7 +1230,10 @@ mod tests {
             .collect();
         let expected = [
             "Back",
+            "BackUpLater",
+            "BackUpNow",
             "Create",
+            "CreateWallet",
             "Import",
             "Join",
             "More",
@@ -1220,6 +1251,7 @@ mod tests {
             "PickMode(Merchant)",
             "PickMode(Personal)",
             "Restore",
+            "RestoreWallet",
             "Scan",
             "ScanAgain",
             "ScanQr",

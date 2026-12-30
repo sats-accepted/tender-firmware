@@ -11,6 +11,7 @@ pub mod asks;
 pub mod follow;
 pub mod locks;
 pub mod node;
+pub mod opening;
 pub mod outbox;
 pub mod pending;
 pub mod power;

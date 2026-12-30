@@ -130,7 +130,7 @@ pub fn samples() -> Vec<Sample> {
     };
 
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(107);
+    let mut list = Vec::with_capacity(116);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -770,6 +770,53 @@ pub fn samples() -> Vec<Sample> {
             ..Setup::scanned(Ok(access_points()))
         })),
     );
+    let wallet = || onboarding(OnboardingStep::Wallet);
+    let creating = || wallet().tapped(Button::CreateWallet, NOW).0;
+    let ready = || {
+        creating()
+            .answered(Answer::Create(Ok(Entropy::Twelve([0; 16]))), NOW)
+            .0
+    };
+    push("onboarding-wallet", wallet());
+    push(
+        "onboarding-wallet-not-created",
+        creating()
+            .answered(
+                Answer::Create(Err(NoCreate::Write {
+                    reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+                })),
+                NOW,
+            )
+            .0,
+    );
+    push("onboarding-creating", creating());
+    push("onboarding-wallet-ready", ready());
+    push(
+        "onboarding-backup",
+        ready().tapped(Button::BackUpNow, NOW).0,
+    );
+    push(
+        "onboarding-restore-count",
+        wallet().tapped(Button::RestoreWallet, NOW).0,
+    );
+    push(
+        "onboarding-starting",
+        ready().tapped(Button::BackUpLater, NOW).0,
+    );
+    push(
+        "onboarding-not-started",
+        ready()
+            .tapped(Button::BackUpLater, NOW)
+            .0
+            .answered(
+                Answer::Acknowledge(NoStore::Count {
+                    reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+                }),
+                NOW,
+            )
+            .0,
+    );
+    push("seed-backup-locked", locked_backup());
     push("seed-start", restoring(&[], &[]));
     push("seed-create-count", restoring(&[Button::Create], &[]));
     push(
@@ -861,6 +908,18 @@ pub fn samples() -> Vec<Sample> {
 fn onboarding(step: OnboardingStep) -> Model {
     let mut model = Model::new(Some(NETWORK), Report::Onboarding(step), NOW);
     model.pin_status(PinStatus::Unset, Duration::ZERO);
+    model
+}
+
+/// The PIN prompt before the words of a backup owed, on a board with one set.
+fn locked_backup() -> Model {
+    let mut model = Model::new(Some(NETWORK), Report::SeedLocked, NOW);
+    model.pin_status(
+        PinStatus::Set {
+            locked_for: Duration::ZERO,
+        },
+        Duration::ZERO,
+    );
     model
 }
 

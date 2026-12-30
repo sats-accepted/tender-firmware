@@ -126,7 +126,7 @@ impl Model {
             Phase::Onboarding(_) | Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {
                 false
             }
-            Phase::Setup(_) | Phase::SetupLocked(_) => true,
+            Phase::SeedLocked(_) | Phase::Setup(_) | Phase::SetupLocked(_) => true,
         };
         if !(self.session.guards() && (self.session.unlocked || gated)) {
             return;
@@ -144,6 +144,7 @@ impl Model {
                 }
             }
             Phase::Onboarding(_) | Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {}
+            Phase::SeedLocked(unlock) => **unlock = PinUnlock::new(&self.session),
             phase @ (Phase::Setup(_) | Phase::SetupLocked(_)) => {
                 *phase = Phase::SetupLocked(Box::new(SetupGate::new(&self.session)));
             }
@@ -155,7 +156,8 @@ impl Model {
             Phase::Halted {
                 restart: Restart::PinUnlock(unlock),
                 ..
-            } => **unlock = (**unlock).clone().followed(&self.session),
+            }
+            | Phase::SeedLocked(unlock) => **unlock = (**unlock).clone().followed(&self.session),
             Phase::Running {
                 screen: Screen::Pin { pin, .. },
                 ..
@@ -178,6 +180,7 @@ impl Model {
             Phase::Onboarding(onboarding) => onboarding.saving(),
             Phase::Running { screen, .. } => screen.in_flight(),
             Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => false,
+            Phase::SeedLocked(unlock) => unlock.checking(),
             Phase::Setup(setup) => setup.in_flight(),
             Phase::SetupLocked(gate) => gate.waiting(),
         }
@@ -442,6 +445,11 @@ impl Model {
                     restart,
                 }
             }
+            // A match waits on its spinner for the report that carries the words.
+            (Answer::PinVerified { outcome, ticket }, Phase::SeedLocked(mut unlock)) => {
+                unlock.answered(outcome, ticket, now, &mut session);
+                Phase::SeedLocked(unlock)
+            }
             (Answer::PinVerified { outcome, ticket }, Phase::SetupLocked(mut gate)) => {
                 request = gate.verified(outcome, ticket, now, &mut session, tickets);
                 Phase::SetupLocked(gate)
@@ -539,6 +547,7 @@ impl Model {
                 Phase::after(report, now, Some(screen), session)
             }
             (Phase::Seed(seed), Report::Seed { .. }) => Phase::Seed(seed),
+            (Phase::SeedLocked(unlock), Report::SeedLocked) => Phase::SeedLocked(unlock),
             // Setup entered through the PIN is still what the boot waits on.
             (Phase::Setup(setup), Report::Setup { .. } | Report::SetupLocked) => {
                 Phase::Setup(setup)
@@ -549,6 +558,7 @@ impl Model {
                 Phase::Halted { .. }
                 | Phase::Onboarding(_)
                 | Phase::Seed(_)
+                | Phase::SeedLocked(_)
                 | Phase::Setup(_)
                 | Phase::SetupLocked(_)
                 | Phase::Starting { .. }
@@ -614,6 +624,10 @@ impl Model {
                 screen: screen.ticked(now, session),
             },
             Phase::Seed(seed) => Phase::Seed(seed.ticked(now)),
+            Phase::SeedLocked(mut unlock) => {
+                unlock.ticked(now, session);
+                Phase::SeedLocked(unlock)
+            }
             Phase::Setup(setup) => Phase::Setup(setup.ticked(now)),
             Phase::SetupLocked(mut gate) => {
                 gate.ticked(now, session);
@@ -700,6 +714,7 @@ impl Model {
             | Phase::Onboarding(_)
             | Phase::Running { .. }
             | Phase::Seed(_)
+            | Phase::SeedLocked(_)
             | Phase::SetupLocked(_)
             | Phase::Starting { .. }
             | Phase::Welcome(_) => false,
@@ -758,6 +773,7 @@ impl Model {
                 Screen::Update { update, .. } => update.spinner_mut(),
             },
             Phase::Seed(seed) => seed.spinner_mut(),
+            Phase::SeedLocked(unlock) => unlock.spinner_mut(),
             Phase::Setup(setup) => setup.spinner_mut(),
             Phase::SetupLocked(gate) => gate.spinner_mut(),
             Phase::Starting { spinner, .. } => Some((status::SPINNER, spinner)),
@@ -820,6 +836,9 @@ pub enum Phase {
     },
     /// The boot waits on seed setup (spec 03).
     Seed(Seed),
+    /// The boot waits on the owner PIN before the words of a seed whose backup is owed
+    /// (spec 03).
+    SeedLocked(Box<PinUnlock>),
     /// The boot waits on setup (spec 02).
     Setup(Setup),
     /// The boot waits on setup behind the owner PIN (spec 07).
@@ -969,7 +988,7 @@ impl Phase {
             | Self::Setup(_)
             | Self::Starting { .. }
             | Self::Welcome(_) => false,
-            Self::SetupLocked(_) => true,
+            Self::SeedLocked(_) | Self::SetupLocked(_) => true,
         }
     }
 
@@ -980,6 +999,7 @@ impl Phase {
             Self::Onboarding(_) => Some(Locking::Onboarding),
             Self::Running { .. } => self.shows_status().then_some(Locking::Status),
             Self::Seed(_) => Some(Locking::Seed),
+            Self::SeedLocked(_) => Some(Locking::SeedLocked),
             Self::Setup(_) => None,
             Self::SetupLocked(_) => Some(Locking::SetupLocked),
             Self::Starting { .. } => Some(Locking::Starting),
@@ -1014,6 +1034,7 @@ impl Phase {
             Report::Seed { backup } => Self::Seed(backup.map_or(Seed::Start(None), |entropy| {
                 Seed::Backup(Backup::new(entropy))
             })),
+            Report::SeedLocked => Self::SeedLocked(Box::new(PinUnlock::new(session))),
             Report::Setup { back, filled, scan } => Self::Setup(Setup {
                 back,
                 ..Setup::opened(scan, filled)
@@ -1069,6 +1090,13 @@ impl Phase {
                 let (seed, request) = seed.tapped(target, now);
                 (Self::Seed(seed), request)
             }
+            Self::SeedLocked(mut unlock) => {
+                let request = match target {
+                    Target::Key(key) => unlock.pressed(key, session, now, tickets),
+                    _ => None,
+                };
+                (Self::SeedLocked(unlock), request)
+            }
             Self::Setup(setup) => {
                 let (setup, request) = setup.tapped(target, now);
                 (Self::Setup(setup), request)
@@ -1094,6 +1122,7 @@ enum Locking {
     Halted,
     Onboarding,
     Seed,
+    SeedLocked,
     SetupLocked,
     Starting,
     Status,
@@ -2657,6 +2686,7 @@ mod tests {
             Phase::Onboarding(_)
             | Phase::Running { .. }
             | Phase::Seed(_)
+            | Phase::SeedLocked(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
             | Phase::Starting { .. }
@@ -2742,6 +2772,7 @@ mod tests {
             Phase::Onboarding(_)
             | Phase::Running { .. }
             | Phase::Seed(_)
+            | Phase::SeedLocked(_)
             | Phase::Setup(_)
             | Phase::SetupLocked(_)
             | Phase::Starting { .. }
@@ -2848,6 +2879,7 @@ mod tests {
                 screen: Screen::Pin { pin, .. },
                 ..
             } => pin.waiting(),
+            Phase::SeedLocked(unlock) => unlock.checking(),
             Phase::SetupLocked(gate) => gate.waiting(),
             Phase::Seed(seed) => matches!(
                 seed,

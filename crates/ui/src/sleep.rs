@@ -243,6 +243,7 @@ fn allows_sleep(model: &Model) -> bool {
         | Phase::Setup(_)
         | Phase::Starting { .. }
         | Phase::Welcome(_) => false,
+        Phase::SeedLocked(unlock) => !unlock.checking(),
         Phase::SetupLocked(gate) => !gate.waiting(),
     }
 }
@@ -626,6 +627,14 @@ mod tests {
         "onboarding-pin-storing",
         "onboarding-pin-failed",
         "setup-onboarding",
+        "onboarding-wallet",
+        "onboarding-wallet-not-created",
+        "onboarding-creating",
+        "onboarding-wallet-ready",
+        "onboarding-backup",
+        "onboarding-restore-count",
+        "onboarding-starting",
+        "onboarding-not-started",
         "seed-start",
         "seed-create-count",
         "seed-creating",

@@ -99,7 +99,10 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::BackToWelcome
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
+        | Request::ConfirmSeedBackup(_)
         | Request::Create(_)
+        | Request::CreateMerchantSeed
+        | Request::FinishOnboarding
         | Request::Import(_)
         | Request::Invoice { .. }
         | Request::SaveTimeZone { .. }
@@ -164,7 +167,10 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::BackToWelcome
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
+        | Request::ConfirmSeedBackup(_)
         | Request::Create(_)
+        | Request::CreateMerchantSeed
+        | Request::FinishOnboarding
         | Request::Import(_)
         | Request::Invoice { .. }
         | Request::RemovePin { .. }

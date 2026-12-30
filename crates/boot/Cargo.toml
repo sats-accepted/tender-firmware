@@ -11,11 +11,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+tender-fw-seed = { path = "../seed" }
 tender-fw-ui = { path = "../ui" }
 tender-fw-wifi = { path = "../wifi" }
 thiserror = "2"
 
 [dev-dependencies]
-tender-fw-seed = { path = "../seed" }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "sync"] }

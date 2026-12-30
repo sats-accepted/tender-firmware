@@ -5,6 +5,8 @@ pub mod words;
 
 use core::fmt;
 
+use zeroize::ZeroizeOnDrop;
+
 pub const VERSION: u8 = 1;
 /// In bytes, the entropy of 12 words: 128 bits (spec 03, External evidence).
 pub const TWELVE: usize = 16;
@@ -17,7 +19,7 @@ const SHOWN: u8 = 0;
 const ACKNOWLEDGED: u8 = 1;
 
 /// A seed's BIP 39 entropy. `Debug` shows its word count only, and it has no `Display`.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, ZeroizeOnDrop)]
 pub enum Entropy {
     Twelve([u8; TWELVE]),
     TwentyFour([u8; TWENTY_FOUR]),

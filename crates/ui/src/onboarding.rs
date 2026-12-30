@@ -1,18 +1,22 @@
-//! Specs 01 and 07: a shop till's first boot after Wi-Fi, its local currency and owner PIN.
+//! Specs 01, 03 and 07: a shop till's first boot after Wi-Fi, its local currency, owner PIN and
+//! wallet.
 
 use embedded_graphics::prelude::Point;
 use embedded_graphics::primitives::Rectangle;
+use tender_fw_seed::Entropy;
 
 use crate::boundary::{Answer, NoSave, Request, Ticket};
 use crate::button::{Bar, Button};
 use crate::causes::chain;
 use crate::frame::Frame;
-use crate::layout::{Body, LINE_HEIGHT, SUBTITLE, title};
-use crate::model::{ANSWER_WITHIN, Time};
+use crate::layout::{Body, LINE_HEIGHT, SUBTITLE, text, title};
+use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::pin::{NoPin, PinEpoch, PinSetting};
+use crate::seed::{self, BELOW_WORDS, Backup, Goal, Seed, Stored, Uncreated};
 use crate::settings::{self, Pick};
 use crate::spinner::Spinner;
-use crate::style::{ACCENT, BAD, MUTED, TEXT};
+use crate::status::SPINNER;
+use crate::style::{ACCENT, BAD, BODY_FONT, MUTED, TEXT, WAIT};
 use crate::target::Target;
 
 /// The step the boot waits on, as main reports it.
@@ -20,11 +24,17 @@ use crate::target::Target;
 pub enum OnboardingStep {
     Currency,
     Pin,
+    Wallet,
 }
 
 /// Onboarding's screens.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Onboarding {
+    /// After Create wallet, until the seed comes or the wait is given up.
+    Creating {
+        since: Time,
+        spinner: Spinner,
+    },
     /// The currencies, and why the last choice was not stored, if it was not.
     Currency(Option<NoSave>),
     PinFailed(NoPin),
@@ -32,6 +42,18 @@ pub enum Onboarding {
     PinSet(PinSetting),
     /// No answer to the new PIN within [`ANSWER_WITHIN`].
     PinUnanswered,
+    /// The words of the new seed, or the steps that restore one from its words.
+    Seed(Seed),
+    /// After a backup confirmed or put off, or an import, until the board restarts; `before`
+    /// is where Back goes if it does not.
+    Starting {
+        before: Box<Onboarding>,
+        state: Stored,
+    },
+    /// Create a wallet or restore one, and why the last Create made none, if it did not.
+    Wallet(Option<Uncreated>),
+    /// The new seed, its backup not yet chosen.
+    WalletReady(Entropy),
 }
 
 /// How far below the menu's rows the currencies sit, to clear the line under the title.
@@ -40,6 +62,11 @@ const BELOW: Point = Point::new(0, 2 * LINE_HEIGHT);
 const PIN_BUTTONS: [(Button, Rectangle); 2] = [
     (Button::SetPin, settings::row(2)),
     (Button::SkipPin, settings::row(3)),
+];
+
+const WALLET_BUTTONS: [(Button, Rectangle); 2] = [
+    (Button::CreateWallet, settings::row(2)),
+    (Button::RestoreWallet, settings::row(3)),
 ];
 
 fn currencies() -> impl Iterator<Item = (Button, Rectangle)> {
@@ -52,6 +79,7 @@ impl From<OnboardingStep> for Onboarding {
         match step {
             OnboardingStep::Currency => Self::Currency(None),
             OnboardingStep::Pin => Self::PinPrompt,
+            OnboardingStep::Wallet => Self::Wallet(None),
         }
     }
 }
@@ -60,6 +88,11 @@ impl Onboarding {
     /// The step of main's that shows this screen.
     pub(crate) const fn step(&self) -> OnboardingStep {
         match self {
+            Self::Creating { .. }
+            | Self::Seed(_)
+            | Self::Starting { .. }
+            | Self::Wallet(_)
+            | Self::WalletReady(_) => OnboardingStep::Wallet,
             Self::Currency(_) => OnboardingStep::Currency,
             Self::PinFailed(_) | Self::PinPrompt | Self::PinSet(_) | Self::PinUnanswered => {
                 OnboardingStep::Pin
@@ -69,7 +102,19 @@ impl Onboarding {
 
     pub(crate) const fn saving(&self) -> bool {
         match self {
-            Self::Currency(_) | Self::PinFailed(_) | Self::PinPrompt | Self::PinUnanswered => false,
+            Self::Creating { .. }
+            | Self::Starting {
+                state: Stored::Asking { .. },
+                ..
+            } => true,
+            Self::Currency(_)
+            | Self::PinFailed(_)
+            | Self::PinPrompt
+            | Self::PinUnanswered
+            | Self::Seed(_)
+            | Self::Starting { .. }
+            | Self::Wallet(_)
+            | Self::WalletReady(_) => false,
             Self::PinSet(setting) => setting.saving(),
         }
     }
@@ -87,14 +132,45 @@ impl Onboarding {
             (Target::Button(Button::Back), Self::Currency(error)) => {
                 (Self::Currency(error), Some(Request::BackToWelcome))
             }
+            (Target::Button(Button::Back), screen @ (Self::PinFailed(_) | Self::PinSet(_)))
+                if !screen.saving() =>
+            {
+                (Self::PinPrompt, None)
+            }
             (Target::Button(Button::Back), Self::PinPrompt) => {
                 (Self::PinPrompt, Some(Request::BackToCurrency))
             }
-            (Target::Button(Button::Back), screen) if !screen.saving() => (Self::PinPrompt, None),
+            (Target::Button(Button::Back), Self::PinUnanswered) => (Self::PinPrompt, None),
+            (target, Self::Seed(seed)) => seed_tapped(seed, target, now),
+            (Target::Button(Button::Back), Self::Starting { before, state })
+                if !matches!(state, Stored::Asking { .. }) =>
+            {
+                (*before, None)
+            }
+            (Target::Button(Button::Back), Self::Wallet(uncreated)) => {
+                (Self::Wallet(uncreated), Some(Request::BackToCurrency))
+            }
+            (Target::Button(Button::BackUpLater), Self::WalletReady(_)) => (
+                starting(Self::Wallet(None), now),
+                Some(Request::FinishOnboarding),
+            ),
+            (Target::Button(Button::BackUpNow), Self::WalletReady(entropy)) => {
+                (Self::Seed(Seed::Backup(Backup::new(entropy))), None)
+            }
+            (Target::Button(Button::CreateWallet), Self::Wallet(_)) => {
+                let creating = Self::Creating {
+                    since: now,
+                    spinner: Spinner::at(now),
+                };
+                (creating, Some(Request::CreateMerchantSeed))
+            }
             (Target::Button(Button::PickCurrency(currency)), Self::Currency(_)) => (
                 Self::Currency(None),
                 Some(Request::ChooseCurrency(currency)),
             ),
+            (Target::Button(Button::RestoreWallet), Self::Wallet(_)) => {
+                (Self::Seed(Seed::Count(Goal::Restore)), None)
+            }
             (Target::Button(Button::SetPin), Self::PinPrompt) => {
                 (Self::PinSet(PinSetting::new()), None)
             }
@@ -114,6 +190,24 @@ impl Onboarding {
     pub(crate) fn answered(self, answer: Answer, now: Time) -> Self {
         match (answer, self) {
             (
+                Answer::Acknowledge(error) | Answer::Import(error),
+                Self::Starting {
+                    before,
+                    state: Stored::Asking { since, .. },
+                },
+            ) if waiting(since, now) => Self::Starting {
+                before,
+                state: Stored::Failed { error },
+            },
+            (
+                Answer::Create(Ok(entropy)),
+                Self::Creating { .. } | Self::Wallet(Some(Uncreated::Unanswered)),
+            ) => Self::WalletReady(entropy),
+            (
+                Answer::Create(Err(error)),
+                Self::Creating { .. } | Self::Wallet(Some(Uncreated::Unanswered)),
+            ) => Self::Wallet(Some(Uncreated::Refused(error))),
+            (
                 Answer::PinSet {
                     outcome: Err(error),
                     ticket,
@@ -127,10 +221,22 @@ impl Onboarding {
 
     pub(crate) fn ticked(self, now: Time) -> Self {
         match self {
+            Self::Creating { since, .. } if waiting(since, now) => Self::Creating {
+                since,
+                spinner: Spinner::at(now),
+            },
+            Self::Creating { .. } => Self::Wallet(Some(Uncreated::Unanswered)),
             screen @ (Self::Currency(_)
             | Self::PinFailed(_)
             | Self::PinPrompt
-            | Self::PinUnanswered) => screen,
+            | Self::PinUnanswered
+            | Self::Seed(_)
+            | Self::Starting {
+                state: Stored::Failed { .. } | Stored::Unanswered,
+                ..
+            }
+            | Self::Wallet(_)
+            | Self::WalletReady(_)) => screen,
             Self::PinSet(mut setting) => {
                 if setting.ticked(now) {
                     Self::PinSet(setting)
@@ -138,21 +244,48 @@ impl Onboarding {
                     Self::PinUnanswered
                 }
             }
+            Self::Starting {
+                before,
+                state: Stored::Asking { since, .. },
+            } => Self::Starting {
+                before,
+                state: if waiting(since, now) {
+                    Stored::Asking {
+                        since,
+                        spinner: Spinner::at(now),
+                    }
+                } else {
+                    Stored::Unanswered
+                },
+            },
         }
     }
 
     pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
         match self {
-            Self::Currency(_) | Self::PinFailed(_) | Self::PinPrompt | Self::PinUnanswered => None,
+            Self::Creating { spinner, .. }
+            | Self::Starting {
+                state: Stored::Asking { spinner, .. },
+                ..
+            } => Some((SPINNER, spinner)),
+            Self::Currency(_)
+            | Self::PinFailed(_)
+            | Self::PinPrompt
+            | Self::PinUnanswered
+            | Self::Seed(_)
+            | Self::Starting { .. }
+            | Self::Wallet(_)
+            | Self::WalletReady(_) => None,
             Self::PinSet(setting) => setting.spinner_mut(),
         }
     }
 
-    pub(crate) const fn bar(&self) -> Bar {
-        if self.saving() {
-            Bar::Empty
-        } else {
-            Bar::one(Button::Back)
+    pub(crate) fn bar(&self) -> Bar {
+        match self {
+            Self::Seed(seed) => seed.bar(),
+            Self::WalletReady(_) => Bar::two(Button::BackUpLater, Button::BackUpNow),
+            screen if screen.saving() => Bar::Empty,
+            _ => Bar::one(Button::Back),
         }
     }
 
@@ -162,16 +295,27 @@ impl Onboarding {
             area.contains(point).then_some(Target::Button(button))
         };
         match self {
+            Self::Creating { .. }
+            | Self::PinFailed(_)
+            | Self::PinUnanswered
+            | Self::Starting { .. }
+            | Self::WalletReady(_) => None,
             Self::Currency(_) => currencies().find_map(hit),
-            Self::PinFailed(_) | Self::PinUnanswered => None,
             Self::PinPrompt => PIN_BUTTONS.into_iter().find_map(hit),
             Self::PinSet(setting) => setting.at(point),
+            Self::Seed(seed) => seed.at(point),
+            Self::Wallet(_) => WALLET_BUTTONS.into_iter().find_map(hit),
         }
     }
 
     #[inline(never)]
     pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
         match self {
+            Self::Creating { spinner, .. } => {
+                title("Creating wallet", WAIT, frame);
+                text("storing a new seed", BODY_FONT, MUTED, SUBTITLE, frame);
+                spinner.draw(SPINNER, frame);
+            }
             Self::Currency(error) => {
                 title("Local currency", TEXT, frame);
                 body.paragraph("Choose your till currency", MUTED, SUBTITLE, frame);
@@ -194,15 +338,7 @@ impl Onboarding {
                     SUBTITLE,
                     frame,
                 );
-                for (button, area) in PIN_BUTTONS {
-                    // Not muted, which is how a disabled button draws.
-                    let colour = if button == Button::SetPin {
-                        ACCENT
-                    } else {
-                        TEXT
-                    };
-                    button.draw(area, colour, frame);
-                }
+                draw_choices(PIN_BUTTONS, frame);
             }
             Self::PinSet(setting) => setting.draw(frame),
             Self::PinUnanswered => body.failure(
@@ -213,13 +349,103 @@ impl Onboarding {
                 ),
                 frame,
             ),
+            Self::Seed(Seed::Backup(backup)) => {
+                seed::draw_backup(backup, "Your recovery phrase.", frame);
+                body.paragraph(
+                    "Write on paper. Do not photograph.",
+                    WAIT,
+                    BELOW_WORDS,
+                    frame,
+                );
+            }
+            Self::Seed(seed) => seed::draw(seed, body, frame),
+            Self::Starting { state, .. } => match state {
+                Stored::Asking { spinner, .. } => {
+                    title("Starting your till...", WAIT, frame);
+                    spinner.draw(SPINNER, frame);
+                }
+                Stored::Failed { error } => body.failure("Not started", &chain(error), frame),
+                Stored::Unanswered => body.failure(
+                    "No restart",
+                    &format!("no answer from the board in {} s", ANSWER_WITHIN.as_secs()),
+                    frame,
+                ),
+            },
+            Self::Wallet(uncreated) => draw_wallet(uncreated.as_ref(), body, frame),
+            Self::WalletReady(_) => {
+                title("Wallet ready", TEXT, frame);
+                body.paragraph("Write on paper. Do not photograph.", WAIT, SUBTITLE, frame);
+                body.paragraph(
+                    "Until your 12 words are written down, losing this device loses your funds.",
+                    TEXT,
+                    SUBTITLE + 3 * LINE_HEIGHT,
+                    frame,
+                );
+            }
         }
+    }
+}
+
+/// The row's two choices, the first in amber.
+fn draw_choices(buttons: [(Button, Rectangle); 2], frame: &mut Frame) {
+    let [(first, above), (second, below)] = buttons;
+    first.draw(above, ACCENT, frame);
+    // Not muted, which is how a disabled button draws.
+    second.draw(below, TEXT, frame);
+}
+
+fn draw_wallet(uncreated: Option<&Uncreated>, body: Body, frame: &mut Frame) {
+    title("Create wallet", TEXT, frame);
+    body.paragraph(
+        "Your wallet is a 12-word recovery phrase. It is the only way back to your funds if \
+         this device is lost.",
+        TEXT,
+        SUBTITLE,
+        frame,
+    );
+    draw_choices(WALLET_BUTTONS, frame);
+    let why = uncreated.map(|uncreated| match uncreated {
+        Uncreated::Refused(error) => chain(error),
+        Uncreated::Unanswered => {
+            format!("no answer from the board in {} s", ANSWER_WITHIN.as_secs())
+        }
+    });
+    if let Some(why) = why {
+        let [_, (_, last)] = WALLET_BUTTONS;
+        let below = last.top_left.y + last.size.height.cast_signed() + LINE_HEIGHT;
+        body.paragraph(&why, BAD, below, frame);
+    }
+}
+
+fn starting(before: Onboarding, now: Time) -> Onboarding {
+    Onboarding::Starting {
+        before: Box::new(before),
+        state: seed::asking(now),
+    }
+}
+
+/// A tap on the seed screens inside onboarding: a backup confirmed or an import starts the till,
+/// and Back from the word count returns to the wallet.
+#[inline(never)]
+fn seed_tapped(seed: Seed, target: Target, now: Time) -> (Onboarding, Option<Request>) {
+    let before = seed.clone();
+    match seed.tapped(target, now) {
+        (_, Some(Request::Acknowledge(entropy))) => (
+            starting(Onboarding::Seed(before), now),
+            Some(Request::ConfirmSeedBackup(entropy)),
+        ),
+        (_, request @ Some(Request::Import(_))) => {
+            (starting(Onboarding::Seed(before), now), request)
+        }
+        (Seed::Start(_), _) => (Onboarding::Wallet(None), None),
+        (seed, request) => (Onboarding::Seed(seed), request),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::boundary::{NoCreate, NoStore};
     use crate::button::AREA;
     use crate::keyboard::Key;
     use crate::mode::Currency;
@@ -320,11 +546,102 @@ mod tests {
         assert_eq!(saving().answered(stored, NOW), saving());
     }
 
+    const ZEROS: Entropy = Entropy::Twelve([0; 16]);
+
+    fn wallet_ready() -> Onboarding {
+        tap(Onboarding::Wallet(None), Button::CreateWallet)
+            .0
+            .answered(Answer::Create(Ok(ZEROS)), NOW)
+    }
+
+    fn before_of(screen: Onboarding) -> Option<Onboarding> {
+        match screen {
+            Onboarding::Starting { before, .. } => Some(*before),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_wallet_is_created_only_on_a_tap() {
+        let entered = Onboarding::from(OnboardingStep::Wallet);
+        assert_eq!(entered, Onboarding::Wallet(None));
+        assert_eq!(entered.clone().ticked(NOW), entered);
+        let (creating, request) = tap(entered, Button::CreateWallet);
+        assert_eq!(request, Some(Request::CreateMerchantSeed));
+        assert_eq!(creating.bar(), Bar::Empty);
+    }
+
+    #[test]
+    fn a_create_refused_or_unanswered_shows_why_and_a_late_seed_is_taken() {
+        let (creating, _) = tap(Onboarding::Wallet(None), Button::CreateWallet);
+        let refused = NoCreate::Stored;
+        assert_eq!(
+            creating
+                .clone()
+                .answered(Answer::Create(Err(refused.clone())), NOW),
+            Onboarding::Wallet(Some(Uncreated::Refused(refused)))
+        );
+        let unanswered = creating.ticked(Time(NOW.0 + ANSWER_WITHIN));
+        assert_eq!(unanswered, Onboarding::Wallet(Some(Uncreated::Unanswered)));
+        assert_eq!(
+            unanswered.answered(Answer::Create(Ok(ZEROS)), NOW),
+            Onboarding::WalletReady(ZEROS)
+        );
+    }
+
+    #[test]
+    fn a_put_off_backup_drops_the_seed_and_starts_the_till() {
+        let (screen, request) = tap(wallet_ready(), Button::BackUpLater);
+        assert_eq!(request, Some(Request::FinishOnboarding));
+        assert_eq!(before_of(screen), Some(Onboarding::Wallet(None)));
+    }
+
+    #[test]
+    fn a_backup_now_shows_the_words_and_their_tap_confirms_them() {
+        let (words, request) = tap(wallet_ready(), Button::BackUpNow);
+        assert_eq!(request, None);
+        assert_eq!(words.bar(), Bar::one(Button::Written));
+        let (screen, request) = tap(words.clone(), Button::Written);
+        assert_eq!(request, Some(Request::ConfirmSeedBackup(ZEROS)));
+        let failed = screen.answered(Answer::Acknowledge(NoStore::Differs), NOW);
+        assert_eq!(failed.bar(), Bar::one(Button::Back));
+        assert_eq!(tap(failed, Button::Back), (words, None));
+    }
+
+    #[test]
+    fn a_start_unanswered_for_too_long_offers_back() {
+        let (screen, _) = tap(wallet_ready(), Button::BackUpLater);
+        let late = screen.ticked(Time(NOW.0 + ANSWER_WITHIN));
+        assert_eq!(late.bar(), Bar::one(Button::Back));
+        assert_eq!(tap(late, Button::Back), (Onboarding::Wallet(None), None));
+    }
+
+    #[test]
+    fn restore_returns_to_the_wallet_from_the_word_count() {
+        let (count, request) = tap(Onboarding::Wallet(None), Button::RestoreWallet);
+        assert_eq!(request, None);
+        assert_eq!(count, Onboarding::Seed(Seed::Count(Goal::Restore)));
+        assert_eq!(tap(count, Button::Back), (Onboarding::Wallet(None), None));
+    }
+
+    #[test]
+    fn back_from_the_wallet_asks_main_to_step_back() {
+        assert_eq!(
+            tap(Onboarding::Wallet(None), Button::Back).1,
+            Some(Request::BackToCurrency)
+        );
+    }
+
     #[test]
     fn each_button_is_its_own_above_the_bar() {
-        for screen in [Onboarding::Currency(None), Onboarding::PinPrompt] {
+        for screen in [
+            Onboarding::Currency(None),
+            Onboarding::PinPrompt,
+            Onboarding::Wallet(None),
+        ] {
             let buttons: Vec<_> = match screen {
                 Onboarding::Currency(_) => currencies().collect(),
+                Onboarding::Wallet(_) => WALLET_BUTTONS.to_vec(),
                 _ => PIN_BUTTONS.to_vec(),
             };
             for (button, area) in buttons {

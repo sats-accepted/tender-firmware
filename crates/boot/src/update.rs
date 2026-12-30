@@ -107,7 +107,9 @@ impl UpdateStop {
 
 fn refuse(request: &Request) -> Option<Answer> {
     match request {
-        Request::Acknowledge(_) => Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted))),
+        Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
+            Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)))
+        }
         Request::Activity { ticket, .. } => Some(Answer::Activity {
             page: Err(NoActivity::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
@@ -122,7 +124,9 @@ fn refuse(request: &Request) -> Option<Answer> {
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))),
-        Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted)))),
+        Request::Create(_) | Request::CreateMerchantSeed => {
+            Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))))
+        }
         Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
@@ -191,7 +195,10 @@ mod tests {
         vec![
             Request::Acknowledge(entropy.clone()),
             Request::Address,
+            Request::ConfirmSeedBackup(entropy.clone()),
             Request::Create(Count::Twelve),
+            Request::CreateMerchantSeed,
+            Request::FinishOnboarding,
             Request::Import(entropy),
             Request::Invoice {
                 ticket: Ticket(3),

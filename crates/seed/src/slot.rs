@@ -1,42 +1,7 @@
-//! Spec 03, Where setup sits in the boot: what the boot does with the seed's slot as it finds
-//! it, and what Create, Acknowledge and Import do to it.
+//! Spec 03, Where setup sits in the boot: what Create, Acknowledge and Import do to the seed's
+//! slot.
 
 use crate::{Backup, Entropy, Stored};
-
-/// What the boot found in the seed's slot, `A` for a seed whose backup is acknowledged.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Found<A = Entropy> {
-    Absent,
-    Acknowledged(A),
-    Shown(Entropy),
-}
-
-impl From<Option<Stored>> for Found {
-    fn from(slot: Option<Stored>) -> Self {
-        match slot {
-            None => Self::Absent,
-            Some(Stored {
-                backup: Backup::Acknowledged,
-                entropy,
-            }) => Self::Acknowledged(entropy),
-            Some(Stored {
-                backup: Backup::Shown,
-                entropy,
-            }) => Self::Shown(entropy),
-        }
-    }
-}
-
-impl<A> Found<A> {
-    /// The same slot with an acknowledged seed's `A` replaced by `f`'s, or `f`'s error.
-    pub fn try_map<B, E>(self, f: impl FnOnce(A) -> Result<B, E>) -> Result<Found<B>, E> {
-        Ok(match self {
-            Self::Absent => Found::Absent,
-            Self::Acknowledged(acknowledged) => Found::Acknowledged(f(acknowledged)?),
-            Self::Shown(entropy) => Found::Shown(entropy),
-        })
-    }
-}
 
 /// What Create does with the slot it finds.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -141,31 +106,6 @@ mod tests {
             backup: Backup::Acknowledged,
             entropy,
         }
-    }
-
-    #[test]
-    fn the_boot_finds_an_empty_slot_absent_and_a_seed_by_its_backup() {
-        assert_eq!(Found::from(None), Found::Absent);
-        assert_eq!(Found::from(Some(shown(ZEROS))), Found::Shown(ZEROS));
-        assert_eq!(
-            Found::from(Some(acknowledged(SEVENS))),
-            Found::Acknowledged(SEVENS)
-        );
-    }
-
-    #[test]
-    fn try_map_maps_only_an_acknowledged_seed() {
-        let words = |entropy: Entropy| Ok::<_, ()>(entropy.words());
-        assert_eq!(Found::Absent.try_map(words), Ok(Found::Absent));
-        assert_eq!(Found::Shown(ZEROS).try_map(words), Ok(Found::Shown(ZEROS)));
-        assert_eq!(
-            Found::Acknowledged(SEVENS).try_map(words),
-            Ok(Found::Acknowledged(24))
-        );
-        assert_eq!(
-            Found::Acknowledged(SEVENS).try_map(|_| Err::<(), _>("refused")),
-            Err("refused")
-        );
     }
 
     #[test]

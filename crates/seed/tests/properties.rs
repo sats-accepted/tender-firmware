@@ -4,7 +4,7 @@
 
 use bip39::{Language, Mnemonic};
 use proptest::prelude::*;
-use tender_fw_seed::slot::{self, Create, Found, Refusal, Store, Storing};
+use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing};
 use tender_fw_seed::words::{LONGEST, Letter, Letters, OFFERED, Offer, Phrase, Pool, Word};
 use tender_fw_seed::{
     Backup, Entropy, STORED_MAX, Stored, TWELVE, TWENTY_FOUR, Unreadable, VERSION,
@@ -358,16 +358,4 @@ proptest! {
         }
     }
 
-    #[test]
-    fn the_boot_finds_each_slot_by_its_backup(slot in slot()) {
-        let found = Found::from(slot.clone());
-        match (found, slot) {
-            (Found::Absent, None) => {}
-            (Found::Acknowledged(found), Some(Stored { backup: Backup::Acknowledged, entropy }))
-            | (Found::Shown(found), Some(Stored { backup: Backup::Shown, entropy })) => {
-                prop_assert_eq!(found, entropy);
-            }
-            (found, slot) => prop_assert!(false, "{found:?} from {slot:?}"),
-        }
-    }
 }

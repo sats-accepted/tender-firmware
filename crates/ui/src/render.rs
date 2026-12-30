@@ -287,6 +287,8 @@ mod tests {
             "status-starting",
             "update-restarting",
             "onboarding-pin-storing",
+            "onboarding-creating",
+            "onboarding-starting",
         ];
         sampled
             .into_iter()

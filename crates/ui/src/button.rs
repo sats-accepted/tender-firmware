@@ -26,6 +26,10 @@ pub enum Button {
     /// Shows the receive screen, with the amount typed.
     Address,
     Back,
+    /// Starts the till with the new seed's backup put off (spec 03).
+    BackUpLater,
+    /// Shows the new seed's words to write down (spec 03).
+    BackUpNow,
     /// Goes back to the node without installing (spec 04).
     Cancel,
     /// Starts changing the owner PIN (spec 07).
@@ -34,6 +38,8 @@ pub enum Button {
     Code,
     /// Draws a new seed (spec 03).
     Create,
+    /// Draws a shop till's new seed (spec 03).
+    CreateWallet,
     /// Opens the currency screen, naming the currency chosen.
     Currency(Currency),
     /// Moves the time zone offset half an hour west.
@@ -73,6 +79,8 @@ pub enum Button {
     RemovePin,
     /// Restores a seed from its words (spec 03).
     Restore,
+    /// Restores a shop till's seed from its words (spec 03).
+    RestoreWallet,
     /// Keeps the time zone offset shown.
     Save,
     Scan,
@@ -234,7 +242,10 @@ impl Bar {
             }),
             Phase::Onboarding(onboarding) => onboarding.bar(),
             Phase::Seed(seed) => seed.bar(),
-            Phase::SetupLocked(_) | Phase::Starting { .. } | Phase::Welcome(_) => Self::Empty,
+            Phase::SeedLocked(_)
+            | Phase::SetupLocked(_)
+            | Phase::Starting { .. }
+            | Phase::Welcome(_) => Self::Empty,
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
@@ -329,10 +340,13 @@ impl Button {
             Self::Activity => "Activity",
             Self::Address => "Address",
             Self::Back => "Back",
+            Self::BackUpLater => "Back up later",
+            Self::BackUpNow => "Back up now",
             Self::Cancel => "Cancel",
             Self::ChangePin => "Change PIN",
             Self::Code => "Back to code",
             Self::Create => "Create",
+            Self::CreateWallet => "Create wallet",
             Self::Currency(currency) => return Cow::Owned(format!("Currency: {currency}")),
             Self::Earlier => "-30 min",
             Self::Import => "Import",
@@ -356,6 +370,7 @@ impl Button {
             Self::Remove => "Remove",
             Self::RemovePin => "Remove PIN",
             Self::Restore => "Restore",
+            Self::RestoreWallet => "Restore from words",
             Self::Save => "Save",
             Self::Scan => "Scan",
             Self::ScanAgain => "Scan again",
@@ -549,6 +564,21 @@ mod tests {
                     "setup-onboarding",
                     Bar::three(Button::Back, Button::More, Button::Scan)
                 ),
+                ("onboarding-wallet", back),
+                ("onboarding-wallet-not-created", back),
+                ("onboarding-creating", Bar::Empty),
+                (
+                    "onboarding-wallet-ready",
+                    Bar::two(Button::BackUpLater, Button::BackUpNow)
+                ),
+                ("onboarding-backup", Bar::one(Button::Written)),
+                (
+                    "onboarding-restore-count",
+                    Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back)
+                ),
+                ("onboarding-starting", Bar::Empty),
+                ("onboarding-not-started", back),
+                ("seed-backup-locked", Bar::Empty),
                 (
                     "seed-start",
                     Bar::three(Button::Back, Button::Create, Button::Restore)

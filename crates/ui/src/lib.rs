@@ -119,7 +119,8 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Halted {
             restart: Restart::PinUnlock(unlock),
             ..
-        } => unlock.draw(body, frame),
+        }
+        | Phase::SeedLocked(unlock) => unlock.draw(body, frame),
         Phase::Halted {
             restart: Restart::Setup(restart @ Joining::Asking { .. }),
             ..

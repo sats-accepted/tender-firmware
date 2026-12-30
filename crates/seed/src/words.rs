@@ -5,6 +5,7 @@ use core::fmt;
 
 use bip39::Language;
 use bitcoin_hashes::{Hash, sha256};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{Entropy, TWELVE, TWENTY_FOUR};
 
@@ -22,7 +23,7 @@ fn list() -> &'static [&'static str; LIST] {
 }
 
 /// A word of BIP 39's English list, by its position there. `Debug` hides which.
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd, Zeroize)]
 pub struct Word(u16);
 
 impl Word {
@@ -360,8 +361,9 @@ impl fmt::Debug for Pool {
 }
 
 /// The words of a phrase typed so far, fewer than all but its last.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, ZeroizeOnDrop)]
 pub struct Partial {
+    #[zeroize(skip)]
     count: Count,
     words: Vec<Word>,
 }
@@ -393,9 +395,10 @@ impl Partial {
     pub fn push(mut self, word: Word) -> Progress {
         let count = self.count;
         self.words.push(word);
+        let words = core::mem::take(&mut self.words);
         match count {
-            Count::Twelve => <[Word; 11]>::try_from(self.words).map(Leading::Twelve),
-            Count::TwentyFour => <[Word; 23]>::try_from(self.words).map(Leading::TwentyFour),
+            Count::Twelve => <[Word; 11]>::try_from(words).map(Leading::Twelve),
+            Count::TwentyFour => <[Word; 23]>::try_from(words).map(Leading::TwentyFour),
         }
         .map_or_else(
             |words| Progress::Partial(Self { count, words }),
@@ -410,7 +413,7 @@ impl Partial {
 }
 
 /// Every word of a phrase but its last.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, ZeroizeOnDrop)]
 pub enum Leading {
     Twelve([Word; 11]),
     TwentyFour([Word; 23]),
@@ -452,7 +455,7 @@ impl Leading {
 }
 
 /// Every word of a phrase, whether or not its checksum holds.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, ZeroizeOnDrop)]
 pub enum Phrase {
     Twelve([Word; 12]),
     TwentyFour([Word; 24]),

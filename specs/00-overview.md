@@ -125,8 +125,11 @@ would save nothing and make desktop and device measurements incomparable.
   someone chooses otherwise, and is never asked. A board with neither a seed
   nor a readable mode opens the welcome screen (spec 03). A shop till with no
   seed connects to Wi-Fi, chooses its currency and is offered an owner PIN
-  before its seed is set up (spec 03). A currency that is absent or does not
-  read is asked for again there.
+  before it creates or restores its wallet (spec 03). A currency that is absent
+  or does not read is asked for again there.
+- A shop till may put off writing down its words. Until it does, the board
+  holds the only copy of the seed, so losing the board loses the funds (spec
+  03, Failure modes).
 - The firmware runs on chip revision v1.x; v3.x requires a separate build.
 - The node starts and syncs the graph only once the wall clock is set. LDK's
   `KeysManager` keys its random stream for handshake keys and signing nonces

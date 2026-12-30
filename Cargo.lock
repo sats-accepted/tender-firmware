@@ -3089,6 +3089,7 @@ dependencies = [
  "bitcoin_hashes",
  "proptest",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

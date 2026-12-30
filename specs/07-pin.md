@@ -57,8 +57,12 @@ node, on a halted one and when boot opens setup; an update from a running node;
 changing the device's mode or currency (spec 01); and every change under Menu,
 then PIN.
 
+The boot also asks for it before it shows the words of a seed whose backup is
+owed and not put off, and halts without showing them where PIN storage is
+damaged (spec 03).
+
 Status, receiving, past activity, an update from a halted screen, seed setup
-and a shop till's onboarding (spec 03) do not need it. With no PIN set, nothing
+and a shop till's onboarding (spec 03) otherwise do not need it. With no PIN set, nothing
 does, and anyone at the screen can set one.
 
 A shop till's onboarding offers a PIN before its seed is set up, typed twice,

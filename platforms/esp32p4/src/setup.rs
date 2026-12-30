@@ -149,7 +149,7 @@ pub(crate) fn wait(
             continue;
         }
         let answer = match request {
-            Request::Acknowledge(_) => {
+            Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
                 Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::WifiSetup))
             }
             Request::Activity { ticket, .. } => Answer::Activity {
@@ -165,7 +165,9 @@ pub(crate) fn wait(
             | Request::SetCurrency { .. }
             | Request::SetMode { .. }
             | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),
-            Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup))),
+            Request::Create(_) | Request::CreateMerchantSeed => {
+                Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup)))
+            }
             Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
                 estimate: FeeEstimate::Unavailable,
                 ticket,

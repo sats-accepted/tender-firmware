@@ -33,13 +33,12 @@ use esp_idf_svc::sys::{
 };
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 use tender_fw_boot::node::{LinkAction, LinkWatch};
+use tender_fw_boot::opening::{self, Opening, Setup};
 use tender_fw_boot::outbox::{Outbox, Sent};
 use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use tender_fw_pin::PinGate;
-use tender_fw_seed::Entropy;
-use tender_fw_seed::slot::Found;
 use tender_fw_ui::{
     Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate,
     NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder,
@@ -99,6 +98,8 @@ const WAIT_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
+    #[error("not showing the seed's words: the owner PIN's storage is damaged")]
+    BackupWithheld,
     #[error("the boot did not reach a running node within {waited:?}")]
     BootLate { waited: Duration },
     #[error(
@@ -267,11 +268,20 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     }))
 }
 
-/// The seed NVS holds, the node provisioned from it once its backup is acknowledged (spec 03).
+/// Where the boot goes once it has read the seed, its node provisioned.
+enum Start {
+    Node(Box<node::Provision>),
+    Setup(Setup),
+    Withheld,
+}
+
+/// Reads the seed and its backup's marker, and what they and the PIN open (spec 03).
+#[inline(never)]
 fn found(
     namespace: &EspNvs<NvsDefault>,
     config: &LoadedConfig,
-) -> Result<Found<node::Provision>, Error> {
+    pin: PinStatus,
+) -> Result<Start, Error> {
     let seed = seed::read(namespace).map_err(Error::Seed)?;
     if let Some(seed) = &seed {
         log::info!(
@@ -280,9 +290,21 @@ fn found(
             seed.backup
         );
     }
-    Found::from(seed)
-        .try_map(|entropy| node::Provision::new(&entropy, config))
-        .map_err(Error::Provision)
+    Ok(match opening::opening(seed, seed::marker(namespace), pin) {
+        Opening::Node {
+            entropy,
+            stale_marker,
+        } => {
+            if stale_marker {
+                // The console has why; an acknowledged seed reads the same with it.
+                seed::erase_marker(namespace).ok();
+            }
+            let provision = node::Provision::new(&entropy, config).map_err(Error::Provision)?;
+            Start::Node(Box::new(provision))
+        }
+        Opening::Setup(setup) => Start::Setup(setup),
+        Opening::Withheld => Start::Withheld,
+    })
 }
 
 /// Marks `kept` as joined in NVS, and in memory once stored, if it was not (spec 02).
@@ -295,8 +317,8 @@ fn prove(namespace: &EspNvs<NvsDefault>, kept: &mut Option<Stored>) {
     }
 }
 
-/// Takes a board whose seed is not yet backed up, or absent, to seed setup, on the backup screen
-/// of `backup` if any. With neither a seed nor a mode the welcome screen comes first, and a shop
+/// Takes a board whose seed's backup is owed, or that has no seed, to seed setup, as `opens`
+/// says. With neither a seed nor a mode the welcome screen comes first, and a shop
 /// till is onboarded before its seed. Each way out of seed setup restarts the board, so it returns
 /// only why setup could not show or went on no longer (specs 02, 03 and 07).
 #[inline(never)]
@@ -307,44 +329,58 @@ fn set_up_board(
     held: &mut Held,
     link: &mut Option<Link>,
     taps: Taps,
-    mut backup: Option<Entropy>,
+    opens: Setup,
 ) -> Result<Infallible, Error> {
-    if backup.is_some() {
-        log::info!("seed: backup shown, opening the backup screen");
-    } else {
-        log::info!("seed: none in NVS, opening seed setup");
-    }
+    let (mut backup, mut locked) = match opens {
+        Setup::Backup(entropy) => {
+            log::info!("seed: backup shown, opening the backup screen");
+            (Some(entropy), None)
+        }
+        Setup::Locked(entropy) => {
+            log::info!("seed: backup shown, asking for the owner PIN");
+            (None, Some(entropy))
+        }
+        Setup::Onboard => {
+            log::info!("seed: none in NVS, opening seed setup");
+            (None, None)
+        }
+    };
     if taps == Taps::Unread {
         return Err(Error::SeedUntappable);
     }
     let mut modem = Some(modem);
-    let mut welcoming = backup.is_none() && mode::read_stored(&held.namespace).is_none();
+    let fresh = backup.is_none() && locked.is_none();
+    let mut welcoming = fresh && mode::read_stored(&held.namespace).is_none();
     loop {
         if welcoming {
             boot.wait()?;
             mode::welcome(backer, &boot.reporter, &held.namespace).map_err(Error::SeedStopped)?;
         }
-        if backup.is_none() && mode::read_stored(&held.namespace) == Some(DeviceMode::Merchant) {
-            let onboarded = merchant_onboarding(boot, backer, held, &mut modem, link, taps)?;
-            if onboarded == mode::Step::Back {
-                welcoming = true;
-                continue;
-            }
+        if fresh && mode::read_stored(&held.namespace) == Some(DeviceMode::Merchant) {
+            merchant_onboarding(boot, backer, held, &mut modem, link, taps)?;
+            welcoming = true;
+            continue;
         }
         boot.wait()?;
-        boot.reporter.report(Report::Seed {
-            backup: backup.take(),
+        boot.reporter.report(if locked.is_some() {
+            Report::SeedLocked
+        } else {
+            Report::Seed {
+                backup: backup.take(),
+            }
         });
-        match seed::wait(backer, &held.namespace, || boot.zero()) {
+        match seed::wait(backer, &held.namespace, &mut held.gate, locked.take(), boot) {
             seed::Left::Back => welcoming = true,
             seed::Left::Stopped(stopped) => return Err(Error::SeedStopped(stopped)),
         }
     }
 }
 
-/// A shop till's steps before its seed: Wi-Fi until the stored credentials have joined, the local
-/// currency and the owner PIN, each skipped once NVS holds it, so that a reset resumes. A Join
-/// restarts the board, and the next boot's join proves the credentials (specs 02 and 07).
+/// A shop till's onboarding: Wi-Fi until the stored credentials have joined, the local currency
+/// and the owner PIN, each skipped once NVS holds it, so that a reset resumes, then its wallet. A
+/// Join restarts the board, and the next boot's join proves the credentials; the wallet step
+/// restarts it too, so this returns only where Back leads to the welcome screen (specs 02, 03 and
+/// 07).
 #[inline(never)]
 fn merchant_onboarding(
     boot: &Boot,
@@ -353,7 +389,7 @@ fn merchant_onboarding(
     modem: &mut Option<Modem<'static>>,
     link: &mut Option<Link>,
     taps: Taps,
-) -> Result<mode::Step, Error> {
+) -> Result<(), Error> {
     let proven = matches!(
         Station::from(held.stored.as_ref()),
         Station::Join(stored) if stored.proof == Proof::Proven
@@ -385,7 +421,7 @@ fn merchant_onboarding(
             power_save,
         ) {
             Ok(()) => prove(&held.namespace, &mut held.stored),
-            Err(Error::SetupLeft) => return Ok(mode::Step::Back),
+            Err(Error::SetupLeft) => return Ok(()),
             Err(error) => return Err(error),
         }
     }
@@ -396,12 +432,12 @@ fn merchant_onboarding(
             let chosen = mode::choose_currency(backer, &boot.reporter, &held.namespace)
                 .map_err(Error::SeedStopped)?;
             if chosen == mode::Step::Back {
-                return Ok(mode::Step::Back);
+                return Ok(());
             }
         }
         match held.gate.status(boot.mono()) {
             PinStatus::Damaged => return Err(Error::PinDamaged),
-            PinStatus::Set { .. } => return Ok(mode::Step::Done),
+            PinStatus::Set { .. } => {}
             PinStatus::Unknown | PinStatus::Unset => {
                 boot.wait()?;
                 let offered = pin::offer(
@@ -412,12 +448,17 @@ fn merchant_onboarding(
                     boot,
                 )
                 .map_err(Error::SeedStopped)?;
-                match offered {
-                    mode::Step::Back => revisiting = true,
-                    mode::Step::Done => return Ok(mode::Step::Done),
+                if offered == mode::Step::Back {
+                    revisiting = true;
+                    continue;
                 }
             }
         }
+        boot.wait()?;
+        seed::onboard(backer, &boot.reporter, &held.namespace, || boot.zero())
+            .map_err(Error::SeedStopped)?;
+        // Back from the wallet: the PIN's offer again where it was skipped, else the currency.
+        revisiting = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
     }
 }
 
@@ -750,7 +791,8 @@ const fn halted_on(error: &Error) -> Halt {
     match error {
         Error::Config(_) => Halt::Config,
         Error::Floor(_) => Halt::Floor,
-        Error::Nvs(_)
+        Error::BackupWithheld
+        | Error::Nvs(_)
         | Error::Provision(_)
         | Error::Seed(_)
         | Error::SeedStopped(_)
@@ -922,19 +964,24 @@ fn bring_up(
     loaded_config: Result<Box<LoadedConfig>, LoadError>,
     outboxes: &mut Outboxes,
 ) -> HaltOutcome {
-    let (mut held, found) = match read(boot, shown, loaded_config) {
+    let (mut held, start) = match read(boot, shown, loaded_config) {
         Ok(read) => read,
         Err(error) => return HaltOutcome::Unheld(error),
     };
-    let (provision, backup) = match found {
-        Found::Absent => (None, None),
-        Found::Acknowledged(provision) => (Some(provision), None),
-        Found::Shown(entropy) => (None, Some(entropy)),
-    };
-    let Some(provision) = provision else {
-        let mut link = None;
-        let Err(error) = set_up_board(modem, boot, backer, &mut held, &mut link, taps, backup);
-        return HaltOutcome::Held { error, held, link };
+    let provision = match start {
+        Start::Node(provision) => *provision,
+        Start::Setup(opens) => {
+            let mut link = None;
+            let Err(error) = set_up_board(modem, boot, backer, &mut held, &mut link, taps, opens);
+            return HaltOutcome::Held { error, held, link };
+        }
+        Start::Withheld => {
+            return HaltOutcome::Held {
+                error: Error::BackupWithheld,
+                held,
+                link: None,
+            };
+        }
     };
     let mut link = match Link::up(modem) {
         Ok(link) => link,
@@ -960,7 +1007,7 @@ fn read(
     boot: &Boot,
     shown: &Receiver<()>,
     loaded_config: Result<Box<LoadedConfig>, LoadError>,
-) -> Result<(Box<Held>, Found<node::Provision>), Error> {
+) -> Result<(Box<Held>, Start), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
@@ -979,10 +1026,10 @@ fn read(
         config.vss_url,
         config.lsp,
     );
-    let found = found(&namespace, &config)?;
     boot.reporter.time_zone(time_zone::read(&namespace));
     let gate = pin::read(&namespace, boot.mono());
     boot.publish_pin(&gate);
+    let start = found(&namespace, &config, gate.status(boot.mono()))?;
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
         Err(error) => {
@@ -997,7 +1044,7 @@ fn read(
         namespace,
         stored,
     };
-    Ok((Box::new(held), found))
+    Ok((Box::new(held), start))
 }
 
 fn run(
@@ -1252,7 +1299,7 @@ fn serve(
     let namespace = &held.namespace;
     let stored = held.stored.as_ref();
     let answer = match request {
-        Request::Acknowledge(_) => {
+        Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
             Some(Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Running)))
         }
         Request::Activity { cursor, ticket } => forward
@@ -1271,7 +1318,9 @@ fn serve(
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Running)))),
-        Request::Create(_) => Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running)))),
+        Request::Create(_) | Request::CreateMerchantSeed => {
+            Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running))))
+        }
         Request::EstimateFee {
             amount,
             max_fee,
@@ -1455,7 +1504,9 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         return Some(refused);
     }
     Some(match request {
-        Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
+        Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
+            Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted))
+        }
         Request::Activity { ticket, .. } => Answer::Activity {
             page: Err(NoActivity::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
@@ -1468,7 +1519,9 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),
-        Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))),
+        Request::Create(_) | Request::CreateMerchantSeed => {
+            Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted)))
+        }
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,

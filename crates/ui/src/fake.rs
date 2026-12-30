@@ -354,9 +354,10 @@ impl Fake {
         let halted = matches!(report, Report::Halted { .. });
         let seed = matches!(report, Report::Seed { .. });
         match request {
-            Request::Acknowledge(_) | Request::Import(_) => {
-                self.restarting(seed, elapsed, Scenario::Boot)
-            }
+            Request::Acknowledge(_)
+            | Request::ConfirmSeedBackup(_)
+            | Request::FinishOnboarding
+            | Request::Import(_) => self.restarting(seed, elapsed, Scenario::Boot),
             Request::Activity { ticket, .. } => Self {
                 listing: Some((elapsed, *ticket)),
                 ..self
@@ -398,6 +399,7 @@ impl Fake {
             }
             // The fake runs no onboarding, so has no step to go back to or past.
             Request::BackToCurrency
+            | Request::CreateMerchantSeed
             | Request::Invoice { .. }
             | Request::SaveTimeZone { .. }
             | Request::SkipPin => self,
@@ -1029,6 +1031,7 @@ mod tests {
             Report::Halted { .. }
             | Report::Onboarding(_)
             | Report::Seed { .. }
+            | Report::SeedLocked
             | Report::Setup { .. }
             | Report::SetupLocked
             | Report::Starting(_)

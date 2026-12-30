@@ -6,18 +6,21 @@ use core::ffi::CStr;
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
-use tender_fw_esp32p4::ui::{Backer, Stopped};
+use tender_fw_boot::opening::Marker;
+use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
+use tender_fw_pin::PinGate;
 use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing};
 use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request, chain,
+    NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep, PinOutcome, Report, Request,
+    chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
 
-use crate::entropy;
+use crate::{Boot, entropy, pin};
 
 /// The NVS key of the seed in slot 0.
 pub const KEY: &CStr = c"seed0";
@@ -26,6 +29,14 @@ const NAME: &str = match KEY.to_str() {
     Ok(name) => name,
     Err(_) => panic!("seed::KEY is not UTF-8"),
 };
+
+/// The NVS key that says a shop till put off backing up the seed in slot 0.
+const MARKER_KEY: &CStr = c"seed_bak";
+const MARKER_NAME: &str = match MARKER_KEY.to_str() {
+    Ok(name) => name,
+    Err(_) => panic!("seed::MARKER_KEY is not UTF-8"),
+};
+const PENDING: [u8; 1] = [1];
 
 /// Why the stored seed could not be read; never its absence.
 #[derive(Debug, thiserror::Error)]
@@ -50,6 +61,32 @@ pub fn read(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Unread> {
         .map_err(Unread::Unreadable)
 }
 
+/// The deferred backup's marker, the console saying why where it does not read.
+pub fn marker(namespace: &EspNvs<NvsDefault>) -> Marker {
+    let mut buffer = [0; PENDING.len()];
+    match nvs::blob(namespace, MARKER_NAME, &mut buffer) {
+        Ok(None) => Marker::Absent,
+        Ok(Some(Ok(value))) if value == PENDING => Marker::Pending,
+        Ok(Some(_)) => {
+            log::warn!("NVS key {NAMESPACE:?}/{MARKER_NAME:?} is not the value written");
+            Marker::Unreadable
+        }
+        Err(error) => {
+            log::warn!("reading NVS key {NAMESPACE:?}/{MARKER_NAME:?}: {error}");
+            Marker::Unreadable
+        }
+    }
+}
+
+/// Erases the deferred backup's marker, saying why it could not.
+pub fn erase_marker(namespace: &EspNvs<NvsDefault>) -> Result<(), String> {
+    namespace.remove(MARKER_NAME).map(|_| ()).map_err(|error| {
+        let reason = format!("erasing NVS key {NAMESPACE:?}/{MARKER_NAME:?}: {error}");
+        log::warn!("{reason}");
+        reason
+    })
+}
+
 /// Why seed setup ended without a restart.
 pub enum Left {
     /// Back to the welcome screen, with no seed stored.
@@ -58,21 +95,36 @@ pub enum Left {
 }
 
 /// Answers the seed screens until one goes back to the welcome screen; an import or an
-/// acknowledgement restarts the board.
-pub fn wait(
+/// acknowledgement restarts the board. While `locked` holds the seed whose words the owner PIN
+/// guards, only a PIN check is served, and a match reports the words.
+pub(crate) fn wait(
     backer: &Backer,
     namespace: &EspNvs<NvsDefault>,
-    zero: impl Fn() -> Result<(), EspError>,
+    gate: &mut PinGate,
+    mut locked: Option<Entropy>,
+    boot: &Boot,
 ) -> Left {
+    let zero = || boot.zero();
     loop {
         let request = match backer.request(crate::POLL) {
             Err(stopped) => return Left::Stopped(stopped),
             Ok(None) => continue,
             Ok(Some(request)) => request,
         };
+        pin::heard(gate, &request);
+        let mut unlocked = None;
         let answer = match request {
+            Request::VerifyPin { epoch, pin, ticket } if locked.is_some() => {
+                let outcome = pin::verify(namespace, gate, epoch, &pin, boot.mono());
+                boot.publish_pin(gate);
+                if outcome == PinOutcome::Verified {
+                    unlocked = locked.take();
+                }
+                Answer::PinVerified { outcome, ticket }
+            }
+            other if locked.is_some() => elsewhere(&other),
             Request::Acknowledge(entropy) => {
-                Answer::Acknowledge(store(namespace, &Store::Acknowledge(entropy), &zero))
+                Answer::Acknowledge(store(namespace, &Store::Acknowledge(entropy), zero))
             }
             // A Create given up on may have stored a seed, which only its backup screen may leave.
             Request::BackToWelcome => match read(namespace) {
@@ -88,7 +140,7 @@ pub fn wait(
             },
             Request::Create(count) => Answer::Create(create(namespace, count)),
             Request::Import(entropy) => {
-                Answer::Import(store(namespace, &Store::Import(entropy), &zero))
+                Answer::Import(store(namespace, &Store::Import(entropy), zero))
             }
             // Only the running node's screens ask for it.
             Request::SaveTimeZone { .. } => continue,
@@ -97,6 +149,83 @@ pub fn wait(
         if let Err(error) = backer.answer(answer) {
             log::warn!("answering the UI: {error}");
         }
+        if let Some(entropy) = unlocked {
+            boot.reporter.report(Report::Seed {
+                backup: Some(entropy),
+            });
+        }
+    }
+}
+
+/// Shows onboarding's wallet screens until Back is tapped with no seed stored; a confirmed
+/// backup, a put off one and an import restart the board.
+#[inline(never)]
+pub fn onboard(
+    backer: &Backer,
+    reporter: &Reporter,
+    namespace: &EspNvs<NvsDefault>,
+    zero: impl Fn() -> Result<(), EspError> + Copy,
+) -> Result<(), Stopped> {
+    reporter.report(Report::Onboarding(OnboardingStep::Wallet));
+    loop {
+        let answer = match backer.request(crate::POLL)? {
+            // The others are second taps on the screens before this one.
+            None | Some(Request::ChooseCurrency(_) | Request::ChooseMode(_) | Request::SkipPin) => {
+                continue;
+            }
+            Some(Request::BackToCurrency) => match read(namespace) {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => {
+                    log::warn!("refusing to step back from the wallet: a seed is stored");
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!("refusing to step back from the wallet: {}", chain(&error));
+                    continue;
+                }
+            },
+            Some(Request::ConfirmSeedBackup(entropy)) => {
+                Answer::Acknowledge(store(namespace, &Store::Acknowledge(entropy), zero))
+            }
+            Some(Request::CreateMerchantSeed) => Answer::Create(create_merchant(namespace, zero)),
+            Some(Request::FinishOnboarding) => Answer::Acknowledge(finish(namespace, zero)),
+            Some(Request::Import(entropy)) => {
+                Answer::Import(store(namespace, &Store::Import(entropy), zero))
+            }
+            Some(other) => elsewhere(&other),
+        };
+        if let Err(error) = backer.answer(answer) {
+            log::warn!("answering the UI: {error}");
+        }
+    }
+}
+
+/// Restarts into the node with the backup put off, or says why the seed is not so recorded.
+fn finish(namespace: &EspNvs<NvsDefault>, zero: impl Fn() -> Result<(), EspError>) -> NoStore {
+    let held = match read(namespace) {
+        Ok(held) => held,
+        Err(error) => {
+            return NoStore::Read {
+                reason: chain(&error),
+            };
+        }
+    };
+    match held {
+        None => return NoStore::Absent,
+        Some(Stored {
+            backup: Backup::Shown,
+            ..
+        }) if marker(namespace) == Marker::Pending => {}
+        Some(_) => return NoStore::NotDeferred,
+    }
+    match zero() {
+        Ok(()) => {
+            log::info!("seed backup put off; restarting");
+            reset::restart()
+        }
+        Err(error) => NoStore::Count {
+            reason: error.to_string(),
+        },
     }
 }
 
@@ -105,7 +234,9 @@ pub fn wait(
 pub fn elsewhere(request: &Request) -> Answer {
     let here = Elsewhere::SeedSetup;
     match request {
-        Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(here)),
+        Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
+            Answer::Acknowledge(NoStore::Elsewhere(here))
+        }
         Request::Activity { ticket, .. } => Answer::Activity {
             page: Err(NoActivity::Elsewhere(here)),
             ticket: *ticket,
@@ -118,7 +249,9 @@ pub fn elsewhere(request: &Request) -> Answer {
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
-        Request::Create(_) => Answer::Create(Err(NoCreate::Elsewhere(here))),
+        Request::Create(_) | Request::CreateMerchantSeed => {
+            Answer::Create(Err(NoCreate::Elsewhere(here)))
+        }
         Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
@@ -162,33 +295,80 @@ pub fn elsewhere(request: &Request) -> Answer {
 
 /// Draws a seed of `count` words once the RNG's entropy source reads on, stores it with its
 /// backup shown, and answers with it; a slot already holding a shown seed answers with that one,
-/// whatever `count`, as the next boot would show it.
+/// whatever `count`, as the next boot would show it. A marker a shop till left is erased first,
+/// or the next boot would start the node on a seed whose words this wallet still owes.
 fn create(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCreate> {
-    let held = read(namespace).map_err(|error| NoCreate::Read {
-        reason: chain(&error),
-    })?;
+    let held = held(namespace)?;
     match slot::create(held.as_ref()) {
-        Create::Draw => generate(namespace, count),
+        Create::Draw => {
+            erase_marker(namespace).map_err(|reason| NoCreate::Write { reason })?;
+            generate(namespace, count)
+        }
         Create::Refused => {
             log::warn!("refusing to create a seed over another");
             Err(NoCreate::Stored)
         }
         Create::Show(entropy) => {
+            erase_marker(namespace).map_err(|reason| NoCreate::Write { reason })?;
             log::info!("a seed is already stored with its backup shown; showing it");
             Ok(entropy)
         }
     }
 }
 
+/// As [`create`] for a shop till: 12 words, the restart count zeroed first, and the marker
+/// written before the seed, so that no reset leaves the seed without it.
+fn create_merchant(
+    namespace: &EspNvs<NvsDefault>,
+    zero: impl Fn() -> Result<(), EspError>,
+) -> Result<Entropy, NoCreate> {
+    zero().map_err(|error| NoCreate::Count {
+        reason: error.to_string(),
+    })?;
+    let held = held(namespace)?;
+    match slot::create(held.as_ref()) {
+        Create::Draw => {
+            let entropy = fresh(Count::Twelve)?;
+            nvs::put(namespace, MARKER_KEY, &PENDING).map_err(|error| NoCreate::Write {
+                reason: error.to_string(),
+            })?;
+            keep(namespace, entropy)
+        }
+        Create::Refused => {
+            log::warn!("refusing to create a seed over another");
+            Err(NoCreate::Stored)
+        }
+        Create::Show(entropy) => {
+            log::info!("a seed is already stored with its backup shown; answering with it");
+            Ok(entropy)
+        }
+    }
+}
+
+fn held(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, NoCreate> {
+    read(namespace).map_err(|error| NoCreate::Read {
+        reason: chain(&error),
+    })
+}
+
 /// Draws and stores a seed of `count` words, its backup shown, once the RNG's source reads on.
 fn generate(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCreate> {
+    keep(namespace, fresh(count)?)
+}
+
+/// A seed of `count` words from the RNG, once its source reads on.
+fn fresh(count: Count) -> Result<Entropy, NoCreate> {
     entropy::check().map_err(|off| NoCreate::Off {
         reason: off.to_string(),
     })?;
-    let entropy = match count {
+    Ok(match count {
         Count::Twelve => Entropy::Twelve(draw()),
         Count::TwentyFour => Entropy::TwentyFour(draw()),
-    };
+    })
+}
+
+/// Stores `entropy` in the slot, its backup shown.
+fn keep(namespace: &EspNvs<NvsDefault>, entropy: Entropy) -> Result<Entropy, NoCreate> {
     log::info!(
         "storing a new seed of {} words, backup shown",
         entropy.words()
@@ -216,6 +396,8 @@ pub(crate) fn draw<const N: usize>() -> [u8; N] {
 }
 
 /// Zeroes the restart count, writes what `store` asks of the slot and restarts, or says why not.
+/// The marker goes only once the slot is acknowledged, and a failure to erase it is left to the
+/// next boot.
 fn store(
     namespace: &EspNvs<NvsDefault>,
     store: &Store,
@@ -259,7 +441,10 @@ fn store(
             })
         });
     match written {
-        Ok(()) => reset::restart(),
+        Ok(()) => {
+            erase_marker(namespace).ok();
+            reset::restart()
+        }
         Err(refused) => refused,
     }
 }
