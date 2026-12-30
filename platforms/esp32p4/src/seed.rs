@@ -290,6 +290,7 @@ pub fn elsewhere(request: &Request) -> Answer {
         | Request::BackToWelcome
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
+        | Request::SaveTimeZone { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
@@ -318,7 +319,6 @@ pub fn elsewhere(request: &Request) -> Answer {
             outcome: Err(NoPin::Elsewhere(here)),
             ticket: *ticket,
         },
-        Request::SaveTimeZone { .. } => Answer::Saved(Err(NoSave::Elsewhere(here))),
         Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(here))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::NotServing),

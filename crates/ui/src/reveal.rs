@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn only_regtest_may_tap_back_up_seed_or_written_down() {
-        let row = crate::settings::row(2).center();
+        let row = crate::settings::row(3).center();
         for (network, expected) in [
             (Network::Regtest, Permission::Open),
             (Network::Mutinynet, Permission::Withheld),

@@ -655,6 +655,10 @@ regtest-sleep env_file port="/dev/ttyACM0" log="target/regtest-board.log":
 regtest-suite env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py suite --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
 
+# Regtest board shop till test: first boot and deferred backup; needs blank NVS and REGTEST_WIFI_QR (spec 05)
+regtest-onboarding env_file port="/dev/ttyACM0" log="target/regtest-board.log":
+    python3 scripts/regtest-board.py onboarding --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
 # Format code
 fmt:
     cargo fmt

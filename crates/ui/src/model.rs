@@ -1449,6 +1449,7 @@ impl Screen {
         (screen, None)
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per screen")]
     fn address_answered(self, address: Result<Address, NoAddress>, now: Time) -> Self {
         match self {
             Self::Activity {
@@ -1618,7 +1619,10 @@ impl Screen {
             (target, Self::Choosing { choosing, kept }) => {
                 Self::choosing_tapped(choosing, kept, target, now)
             }
-            (Target::Button(Button::More), Self::Settings(kept)) => (Self::More(kept), None),
+            (Target::Button(Button::More), Self::Settings(kept))
+            | (Target::Button(Button::Back), Self::TimeZone { kept, .. }) => {
+                (Self::More(kept), None)
+            }
             (Target::Button(Button::Pin), Self::Settings(kept)) => {
                 (pin::manage(kept, session), None)
             }
@@ -1645,7 +1649,6 @@ impl Screen {
                 Target::Button(Button::Back),
                 Self::Amount { kept, .. } | Self::Invoice { kept, .. } | Self::Settings(kept),
             ) => (Self::Status(kept), None),
-            (Target::Button(Button::Back), Self::TimeZone { kept, .. }) => (Self::More(kept), None),
             (
                 Target::Button(button @ (Button::Earlier | Button::Later)),
                 Self::TimeZone { offset, kept, .. },
@@ -2276,7 +2279,10 @@ mod tests {
 
     #[test]
     fn save_keeps_the_offset_shown_and_asks_to_store_it_once() {
-        let (zone, _) = taps(status(), &[Button::Settings, Button::More, Button::TimeZone]);
+        let (zone, _) = taps(
+            status(),
+            &[Button::Settings, Button::More, Button::TimeZone],
+        );
         assert_eq!(draft(&zone), Some(TzOffset::UTC));
         let (stepped, requests) = taps(zone, &[Button::Later, Button::Later, Button::Earlier]);
         let half_past = TzOffset::new(30).unwrap();
@@ -2305,7 +2311,10 @@ mod tests {
 
     #[test]
     fn the_time_zone_screen_redraws_when_its_preview_reads_differently() {
-        let (zone, _) = taps(status(), &[Button::Settings, Button::More, Button::TimeZone]);
+        let (zone, _) = taps(
+            status(),
+            &[Button::Settings, Button::More, Button::TimeZone],
+        );
         let after = |secs| zone.clone().ticked(Time(NOW.0 + Duration::from_secs(secs)));
         assert!(zone.same_shown(&after(1)));
         assert!(!zone.same_shown(&after(60)));

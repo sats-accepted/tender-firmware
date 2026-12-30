@@ -588,10 +588,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             )
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
-        | (
-            Screen::Settings(_),
-            Target::Button(Button::Activity | Button::Pin),
-        )
+        | (Screen::Settings(_), Target::Button(Button::Activity | Button::Pin))
         | (Screen::Status(_), Target::Button(Button::Send))
         | (
             Screen::TimeZone { .. },

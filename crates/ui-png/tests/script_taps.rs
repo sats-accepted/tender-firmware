@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::LazyLock;
 
-use tender_fw_ui::{Button, Point, Sample, Target, Touch, samples};
+use tender_fw_ui::{Button, Currency, DeviceMode, Point, Sample, Target, Touch, samples};
 
 static SAMPLES: LazyLock<Vec<Sample>> = LazyLock::new(samples);
 
@@ -26,7 +26,7 @@ const SHARED: [Aim; 6] = [
     ("ADDRESS", "amount-typed", Target::Button(Button::Address)),
 ];
 
-const REGTEST_ONLY: [Aim; 30] = [
+const REGTEST_ONLY: [Aim; 44] = [
     ("ACTIVITY", "settings", Target::Button(Button::Activity)),
     (
         "ACTIVITY_BACK_PAGED",
@@ -101,6 +101,60 @@ const REGTEST_ONLY: [Aim; 30] = [
         "pay-camera-failed",
         Target::Button(Button::ScanAgain),
     ),
+    (
+        "SHOP_TILL",
+        "welcome",
+        Target::Button(Button::PickMode(DeviceMode::Merchant)),
+    ),
+    (
+        "SCAN_QR",
+        "setup-onboarding",
+        Target::Button(Button::ScanQr),
+    ),
+    ("RIGHT", "setup-password", Target::Button(Button::Join)),
+    (
+        "CURRENCY_USD",
+        "onboarding-currency",
+        Target::Button(Button::PickCurrency(Currency::Usd)),
+    ),
+    (
+        "SET_PIN",
+        "onboarding-pin-prompt",
+        Target::Button(Button::SetPin),
+    ),
+    (
+        "CREATE_WALLET",
+        "onboarding-wallet",
+        Target::Button(Button::CreateWallet),
+    ),
+    (
+        "BACK_UP_LATER",
+        "onboarding-wallet-ready",
+        Target::Button(Button::BackUpLater),
+    ),
+    (
+        "MENU_MORE",
+        "settings-backup-needed",
+        Target::Button(Button::More),
+    ),
+    ("MENU_MORE", "settings", Target::Button(Button::More)),
+    (
+        "BACK_UP_SEED",
+        "more-backup-needed",
+        Target::Button(Button::BackUpSeed),
+    ),
+    ("BACK", "more-backup-needed", Target::Button(Button::Back)),
+    ("BACK", "more", Target::Button(Button::Back)),
+    (
+        "BACK",
+        "settings-backup-needed",
+        Target::Button(Button::Back),
+    ),
+    (
+        "WRITTEN_DOWN",
+        "more-backup-words",
+        Target::Button(Button::Written),
+    ),
 ];
 
 #[test]
@@ -116,12 +170,20 @@ fn the_regtest_scripts_points_land_on_their_targets() -> Result<(), Box<dyn Erro
         &aims,
         &[
             "amount-typed",
+            "onboarding-pin-set",
             "pay-amount-typed",
             "pay-onchain-amount",
             "pin-enter",
             "pin-set",
         ],
     )
+}
+
+#[test]
+fn a_backed_up_till_offers_nothing_where_back_up_seed_was() -> Result<(), Box<dyn Error>> {
+    let at = *points(REGTEST)?.get("BACK_UP_SEED").ok_or("BACK_UP_SEED")?;
+    assert_eq!(landed("more", at)?, None);
+    Ok(())
 }
 
 /// Every point `script` defines has an aim and hits it, and each digit's key is that digit on

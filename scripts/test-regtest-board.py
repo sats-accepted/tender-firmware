@@ -1525,5 +1525,276 @@ class TestRunSuite(unittest.TestCase):
             self.assertEqual((args.command, args.shots), (command, "out"))
 
 
+class FakeOnboardingBoard:
+    """A blank board through a shop till's first boot: each screen's taps, the lines it logs, and
+    a shot of each screen that differs from every other."""
+
+    def __init__(
+        self, shots, seed=False, pin="unset", drop=None, dead=(), join_fails=False, starting=2,
+        keeps_backup=False,
+    ):
+        self.shots = shots
+        self.seed = seed
+        self.pin_state = pin
+        self.drop = drop
+        self.dead = dead
+        self.join_fails = join_fails
+        # Shots the starting screen withholds before onboarding's.
+        self.starting = starting
+        self.keeps_backup = keeps_backup
+        self.withheld = 0
+        self.screen = "welcome"
+        self.pin = None
+        self.first = None
+        self.typed = ""
+        self.owed = True
+        self.scanned = None
+        self.lines = []
+        self.steps = []
+        self.sent = 0
+
+    def log(self, line):
+        if self.drop is None or not line.startswith(self.drop):
+            self.lines.append(line)
+
+    def boot(self):
+        self.log("rst:0x1 (POWERON)")
+        self.log(f"owner PIN: {self.pin_state if self.pin is None else 'set'}")
+        if self.screen == "joining":
+            self.log("seed: none in NVS, opening seed setup")
+            self.log("joining the stored network")
+            self.withheld = self.starting
+            self.screen = "currency"
+            if self.join_fails:
+                self.log("timed out; credentials that never joined, so opening setup")
+                self.screen = "networks"
+        elif self.screen == "till":
+            self.screen = "status"
+            self.log(
+                f"node {'03' + 'ab' * 32}: running true, lsp_connected true, graph, "
+                "spendable 0 msat pending 0 msat held 0 sat uncounted false, "
+                "balance synced at Some(1)"
+            )
+        elif not self.seed:
+            self.log("seed: none in NVS, opening seed setup")
+
+    def step(self, line):
+        self.steps.append(line)
+        at = self.sent = len(self.lines)
+        if line.startswith("shot "):
+            if self.withheld:
+                self.withheld -= 1
+                return MOD.Report(False, at, "withheld")
+            screen = self.screen
+            if screen in ("menu", "more"):
+                screen += "-owed" if self.owed else ""
+            pathlib.Path(line.removeprefix("shot ")).write_text(screen)
+        return MOD.Report(True, at, "")
+
+    def done(self, line):
+        report = self.step(line)
+        if line == "reset":
+            self.boot()
+        return report
+
+    def scan_secret(self, text):
+        self.steps.append("scan")
+        at = self.sent = len(self.lines)
+        if self.screen == "camera":
+            self.scanned, self.screen = text, "password"
+        return at
+
+    def tap(self, point):
+        self.steps.append(f"tap {point[0]} {point[1]}")
+        at = self.sent = len(self.lines)
+        if (self.screen, point) in self.dead:
+            return at
+        digits = {MOD.key(digit): digit for digit in "0123456789"}
+        if self.screen in ("new", "repeat", "unlock") and point in digits:
+            self.typed += digits[point]
+            if len(self.typed) == 6:
+                self.entered()
+            return at
+        move = {
+            ("welcome", MOD.SHOP_TILL): "networks",
+            ("networks", MOD.SCAN_QR): "camera",
+            ("currency", MOD.CURRENCY_USD): "pin-prompt",
+            ("pin-prompt", MOD.SET_PIN): "new",
+            ("wallet", MOD.CREATE_WALLET): "ready",
+            ("status", MOD.MENU): "menu",
+            ("menu", MOD.MENU_MORE): "more",
+            ("menu", MOD.BACK): "status",
+            ("more", MOD.BACK): "menu",
+        }
+        before = self.screen
+        if before == "more" and point == MOD.BACK_UP_SEED and self.owed:
+            self.screen = "unlock"
+        elif before == "words" and point == MOD.WRITTEN_DOWN:
+            self.owed, self.screen = self.keeps_backup, "more"
+            self.log("storing the seed's backup as acknowledged")
+        else:
+            self.screen = move.get((before, point), before)
+        if before == "networks" and self.screen == "camera":
+            return at
+        if before == "welcome" and self.screen == "networks":
+            self.log("scan found 3 access points, kept 3")
+        elif before == "password" and point == MOD.RIGHT:
+            self.log("storing the credentials entered, then restarting")
+            self.screen = "joining"
+            self.boot()
+        elif before == "wallet" and self.screen == "ready":
+            self.log("storing a new seed of 12 words, backup shown")
+        elif before == "ready" and point == MOD.BACK_UP_LATER:
+            self.log("seed backup put off; restarting")
+            self.screen = "till"
+            self.boot()
+        return at
+
+    def entered(self):
+        typed, self.typed = self.typed, ""
+        if self.screen == "new":
+            self.first, self.screen = typed, "repeat"
+        elif self.screen == "repeat" and typed == self.first:
+            self.pin, self.screen = typed, "wallet"
+            self.log("pin stored (401 ms)")
+        elif self.screen == "unlock" and typed == self.pin:
+            self.screen = "words"
+            self.log("pin verified (402 ms)")
+
+    def shot(self, name):
+        report = self.step(f"shot {pathlib.Path(self.shots) / name}.png")
+        if not report.ok:
+            raise MOD.CaseFailed(report.rest)
+        return MOD.Codes((), "")
+
+    def find(self, _seconds, since, needle):
+        for index in range(self.sent if since == "-" else since, len(self.lines)):
+            if needle in self.lines[index]:
+                return self.lines[index], index + 1
+        return None
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise MOD.CaseFailed(f"no line holding {needle!r}")
+        return found[0]
+
+
+class TestRunOnboarding(unittest.TestCase):
+    QR = "WIFI:S:regtest;T:WPA;P:hunter2hunter2;;"
+
+    def run_onboarding(self, wifi_qr=QR, **options):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as shots:
+            board = FakeOnboardingBoard(shots, **options)
+            with contextlib.redirect_stdout(out):
+                MOD.run_onboarding(MOD.BoardSession(board), wifi_qr, sleep=lambda _s: None)
+        return board, out.getvalue()
+
+    def test_the_whole_run_passes(self):
+        board, out = self.run_onboarding()
+        self.assertTrue(out.startswith(f"PASS onboarding: node={'03' + 'ab' * 32} "), out)
+        self.assertEqual(board.scanned, self.QR)
+        self.assertEqual((board.screen, board.pin, board.owed), ("status", MOD.TEST_PIN, False))
+        self.assertEqual(board.steps.count("reset"), 1)
+        names = [
+            pathlib.Path(step.removeprefix("shot ")).stem
+            for step in board.steps
+            if step.startswith("shot ")
+        ]
+        self.assertEqual(
+            list(dict.fromkeys(names)),
+            [
+                "onboarding-welcome",
+                "onboarding-currency",
+                "onboarding-pin-prompt",
+                "onboarding-wallet",
+                "onboarding-wallet-ready",
+                "onboarding-menu",
+                "onboarding-more",
+                "onboarding-seed-words",
+                "onboarding-more-backed-up",
+                "onboarding-more-retapped",
+                "onboarding-menu-backed-up",
+            ],
+        )
+
+    def test_a_board_not_blank_is_refused_before_any_tap(self):
+        for options, pattern in (
+            ({"seed": True}, "seed: none in NVS"),
+            ({"pin": "set"}, "the PIN is set, not unset"),
+        ):
+            with self.subTest(pattern=pattern):
+                board = FakeOnboardingBoard("unused", **options)
+                with self.assertRaisesRegex(MOD.CaseFailed, pattern):
+                    MOD.run_onboarding(MOD.BoardSession(board), self.QR, sleep=lambda _s: None)
+                self.assertEqual(board.steps, ["reset"])
+
+    def test_each_broken_step_fails(self):
+        for options, pattern in (
+            ({"dead": (("welcome", MOD.SHOP_TILL),)}, "scan found"),
+            ({"dead": (("password", MOD.RIGHT),)}, "storing the credentials entered"),
+            ({"drop": "joining the stored"}, "joining the stored network"),
+            ({"starting": MOD.JOIN_S}, "still fails after 60 tries: withheld"),
+            ({"join_fails": True}, "did not join"),
+            ({"dead": (("currency", MOD.CURRENCY_USD),)}, "`USD` left the currency screen"),
+            ({"drop": "pin stored"}, "pin stored"),
+            ({"drop": "storing a new seed"}, "storing a new seed"),
+            ({"drop": "seed backup put off"}, "seed backup put off"),
+            ({"drop": "pin verified"}, "pin verified"),
+            ({"drop": "storing the seed's backup"}, "backup as acknowledged"),
+            ({"keeps_backup": True}, "More is unchanged"),
+        ):
+            with self.subTest(pattern=pattern):
+                with self.assertRaisesRegex(MOD.CaseFailed, pattern):
+                    self.run_onboarding(**options)
+
+    def test_an_unusable_wifi_code_is_refused_unquoted_before_the_board_is_touched(self):
+        for wifi_qr, pattern in (
+            (None, "not set"),
+            ("hunter2", "does not start with WIFI:"),
+            ("WIFI:S:a b;P:hunter2;;", "space or a non-ASCII"),
+            ("WIFI:S:caf\u00e9;P:hunter2;;", "space or a non-ASCII"),
+            ("WIFI:P:hunter2" + "a" * MOD.SCAN_TEXT_MAX, "over 2048 bytes"),
+        ):
+            with self.subTest(pattern=pattern):
+                board = FakeOnboardingBoard("unused")
+                with self.assertRaisesRegex(MOD.EnvError, pattern) as raised:
+                    MOD.run_onboarding(MOD.BoardSession(board), wifi_qr)
+                self.assertNotIn("hunter2", str(raised.exception))
+                self.assertEqual(board.steps, [])
+
+    def test_the_wifi_code_is_read_from_the_env_file_and_kept_out_of_repr(self):
+        env = MOD.parse_env_text(valid_env_text(REGTEST_WIFI_QR=f"'{self.QR}'"))
+        self.assertEqual(env.wifi_qr, self.QR)
+        self.assertNotIn("hunter2", repr(env))
+        self.assertIsNone(MOD.parse_env_text(valid_env_text()).wifi_qr)
+
+    def test_a_secret_scan_keeps_its_text_out_of_every_error(self):
+        for answer, error in (
+            ("failed scan at=1 ms=2: withheld\n", MOD.CaseFailed),
+            ("garbage\n", MOD.Stop),
+        ):
+            with self.subTest(answer=answer):
+                board = MOD.Board.__new__(MOD.Board)
+                board.process = mock.Mock()
+                board.process.stdout.readline.return_value = answer
+                with self.assertRaisesRegex(error, "<redacted>") as raised:
+                    board.scan_secret(self.QR)
+                self.assertNotIn("hunter2", str(raised.exception))
+                board.process.stdin.write.assert_called_once_with(f"scan {self.QR}\n")
+        board.process.stdin.write.side_effect = OSError("broken pipe")
+        with self.assertRaisesRegex(MOD.Stop, "<redacted>.*broken pipe") as raised:
+            board.scan_secret(self.QR)
+        self.assertNotIn("hunter2", str(raised.exception))
+
+    def test_parse_args_takes_onboarding_and_its_remote_command(self):
+        args = MOD.parse_args(["onboarding", "--env-file", "e", "--port", "p", "--log", "l"])
+        self.assertEqual(args.command, "onboarding")
+        self.assertEqual(args.remote, ["just", "remote", "p", "l"])
+        args = MOD.parse_args(["onboarding", "--env-file", "e", "--", "host", "x"])
+        self.assertEqual(args.remote, ["host", "x"])
+
+
 if __name__ == "__main__":
     unittest.main()

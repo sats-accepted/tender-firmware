@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 CONNECTED_S = 300
@@ -34,6 +34,13 @@ MIN_ACTIVITY_ENTRIES = 3
 SHOTS = 5
 # Past the 60 s of inactivity after which the screen sleeps (spec 01).
 SLEEP_S = 75
+BOOT_S = 60
+# The radio coming up and its first scan.
+SCAN_S = 60
+# Past the 15 s the station has to associate (spec 02).
+JOIN_S = 60
+# The board's staging buffer (spec 05, Protocol).
+SCAN_TEXT_MAX = 2048
 
 EXPECTED_CLOSE_DELAY = 1440
 JIT_INVOICE_SATS = 2000
@@ -84,6 +91,18 @@ ACTIVITY_BACK_PAGED = (57, 444)
 MENU_PIN = (160, 284)
 CHANGE_PIN = (160, 164)
 REMOVE_PIN = (160, 224)
+# A shop till's first boot: the welcome card, setup's Scan QR, and onboarding's screens. Join
+# is `RIGHT`.
+SHOP_TILL = (160, 164)
+SCAN_QR = (260, 68)
+CURRENCY_USD = (83, 140)
+SET_PIN = (160, 224)
+CREATE_WALLET = (160, 224)
+BACK_UP_LATER = (83, 444)
+# The menu's More button, its second page's Back up seed button, and the seed words' Written down.
+MENU_MORE = (160, 344)
+BACK_UP_SEED = (160, 284)
+WRITTEN_DOWN = (237, 444)
 # The keypad of the amount and PIN screens.
 KEYS = {
     "0": (160, 384),
@@ -205,6 +224,8 @@ class RegtestEnv:
     payer_grpc: str
     payer_tls_cert: str
     payer_macaroon: str
+    # Holds the network's password, so it stays out of `repr` and of every error.
+    wifi_qr: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -405,6 +426,7 @@ def parse_env_text(text, source="<env>"):
         payer_grpc=values["REGTEST_PAYER_GRPC"],
         payer_tls_cert=values["REGTEST_PAYER_TLS_CERT"],
         payer_macaroon=values["REGTEST_PAYER_MACAROON"],
+        wifi_qr=values.get("REGTEST_WIFI_QR") or None,
     )
 
 
@@ -685,6 +707,21 @@ def default_max_fee_msat(amount_msat):
     return amount_msat // 100 + 50_000
 
 
+def check_wifi_qr(payload):
+    """The Wi-Fi code if `scan` can carry it; an error never quotes it."""
+    if payload is None:
+        raise EnvError("REGTEST_WIFI_QR is not set in the env file")
+    if not payload.startswith("WIFI:"):
+        raise EnvError("REGTEST_WIFI_QR does not start with WIFI:")
+    if any(not "!" <= character <= "~" for character in payload):
+        raise EnvError(
+            "REGTEST_WIFI_QR holds a space or a non-ASCII byte, which `scan` cannot carry"
+        )
+    if len(payload) > SCAN_TEXT_MAX:
+        raise EnvError(f"REGTEST_WIFI_QR is over {SCAN_TEXT_MAX} bytes")
+    return payload
+
+
 def amount_points(sats):
     """Where to tap, in order, to type `sats` on the keypad."""
     return [key(digit) for digit in str(sats)]
@@ -937,6 +974,11 @@ def parse_args(argv):
     sub.add_parser(
         "suite", parents=[shared], help="smoke, send, onchain-send, activity, pin, then force-close"
     )
+    sub.add_parser(
+        "onboarding",
+        parents=[shared],
+        help="a shop till's first boot and deferred backup; needs blank NVS and REGTEST_WIFI_QR",
+    )
     args = parser.parse_args(words)
     defaults = {
         "env_file": None,
@@ -969,23 +1011,29 @@ class Board:
             errors="replace",
         )
 
-    def step(self, line):
+    def step(self, line, shown=None):
+        """Runs one step, which errors name as `shown` where `line` holds a secret."""
+        shown = line if shown is None else shown
         try:
             self.process.stdin.write(line + "\n")
             self.process.stdin.flush()
             answer = self.process.stdout.readline()
         except OSError as error:
-            raise Stop(f"the host program, at {line!r}: {error}") from error
+            raise Stop(f"the host program, at {shown!r}: {error}") from error
         report = REPORT_RE.fullmatch(answer.rstrip("\n"))
         if report is None:
-            raise Stop(f"the host program answered {line!r} with {answer!r}")
+            raise Stop(f"the host program answered {shown!r} with {answer!r}")
         return Report(report[1] == "ok", int(report[2]), report[3])
 
-    def done(self, line):
-        report = self.step(line)
+    def done(self, line, shown=None):
+        report = self.step(line, shown)
         if not report.ok:
-            raise CaseFailed(f"{line!r}: {report.rest}")
+            raise CaseFailed(f"{(line if shown is None else shown)!r}: {report.rest}")
         return report
+
+    def scan_secret(self, text):
+        """As a `scan` step, with `text` kept out of every error."""
+        return self.done(f"scan {text}", shown="scan <redacted>").at
 
     def tap(self, point):
         return self.done(f"tap {point[0]} {point[1]}").at
@@ -1048,19 +1096,30 @@ class BoardSession:
             self.booted = found[1]
             raise CaseFailed(f"the board reset unasked: {found[0]!r}")
 
-    def home(self):
-        self.unasked_reset()
-        self.booted = None
-        self.board.done("reset")
-        rom = self.board.find(LOGGED_S, "-", ROM_RESET)
+    def expect_reset(self, since):
+        """Takes the reset logged after `since` as one asked for."""
+        rom = self.board.find(LOGGED_S, since, ROM_RESET)
         if rom is None:
             raise CaseFailed(f"no {ROM_RESET!r} line after the reset")
         self.booted = rom[1]
+
+    def reset(self):
+        self.unasked_reset()
+        self.booted = None
+        self.board.done("reset")
+        self.expect_reset("-")
+
+    def connected(self):
+        """The first status with the LSP connected since the boot, and where the log stood."""
         found = self.board.find(CONNECTED_S, self.booted, ", lsp_connected true, ")
         if found is None:
             raise CaseFailed(f"node did not connect to LSP within {CONNECTED_S} s")
         line, cursor = found
         return parse_status_line(line), cursor
+
+    def home(self):
+        self.reset()
+        return self.connected()
 
     def wait_status(self, since, predicate, label, timeout_s=BALANCE_S):
         cursor = since
@@ -1909,6 +1968,112 @@ def run_pin(session, sleep=time.sleep):
     )
 
 
+def _shot_once_open(board, name, sleep):
+    """Shots until the board allows it: a starting boot withholds its frame (spec 05)."""
+    line = f"shot {os.path.join(board.shots, name)}.png"
+    for _ in range(JOIN_S):
+        report = board.step(line)
+        if report.ok:
+            return
+        sleep(POLL_S)
+    raise CaseFailed(f"{line!r} still fails after {JOIN_S} tries: {report.rest}")
+
+
+def _join_wifi(session, wifi_qr, sleep):
+    """From the welcome screen to onboarding's currency screen, across the Join's restart."""
+    board = session.board
+    since = board.tap(SHOP_TILL)
+    board.wait(SCAN_S, since, "scan found ")
+    sleep(SETTLE_S)
+    board.tap(SCAN_QR)
+    board.scan_secret(wifi_qr)
+    sleep(GUARD_S)
+    session.unasked_reset()
+    since = board.tap(RIGHT)
+    board.wait(LOGGED_S, since, "storing the credentials entered")
+    session.expect_reset(since)
+    board.wait(JOIN_S, session.booted, "joining the stored network")
+    _shot_once_open(board, "onboarding-currency", sleep)
+    # A join that failed opens setup, whose frame a shot takes too.
+    if board.find(0, session.booted, "so opening setup") is not None:
+        raise CaseFailed("the board did not join the network of REGTEST_WIFI_QR")
+
+
+def _create_till(session, sleep):
+    """From the currency screen to the restart into the till, its backup put off."""
+    board = session.board
+    currency = _shot_png(board, "onboarding-currency")
+    board.tap(CURRENCY_USD)
+    sleep(SETTLE_S)
+    if _shot_png(board, "onboarding-pin-prompt") == currency:
+        raise CaseFailed("`USD` left the currency screen unchanged")
+
+    board.tap(SET_PIN)
+    _type_pin(board, TEST_PIN)
+    since = _type_pin(board, TEST_PIN)
+    parse_pin_stored_line(board.wait(LOGGED_S, since, "pin stored"))
+    sleep(SETTLE_S)
+
+    board.shot("onboarding-wallet")
+    since = board.tap(CREATE_WALLET)
+    board.wait(LOGGED_S, since, "storing a new seed of 12 words")
+    sleep(SETTLE_S)
+    board.shot("onboarding-wallet-ready")
+    session.unasked_reset()
+    since = board.tap(BACK_UP_LATER)
+    board.wait(LOGGED_S, since, "seed backup put off; restarting")
+    session.expect_reset(since)
+
+
+def _back_up(session, sleep):
+    """Confirms the owed backup from the status screen, checking its button goes."""
+    board = session.board
+    board.tap(MENU)
+    owing_menu = _shot_png(board, "onboarding-menu")
+    board.tap(MENU_MORE)
+    owing = _shot_png(board, "onboarding-more")
+    board.tap(BACK_UP_SEED)
+    sleep(SETTLE_S)
+    _verify_pin(board, sleep)
+    board.shot("onboarding-seed-words")
+    since = board.tap(WRITTEN_DOWN)
+    board.wait(LOGGED_S, since, "storing the seed's backup as acknowledged")
+    sleep(SETTLE_S)
+    backed_up = _shot_png(board, "onboarding-more-backed-up")
+    if backed_up == owing:
+        raise CaseFailed("More is unchanged by the confirmed backup")
+    board.tap(BACK_UP_SEED)
+    sleep(SETTLE_S)
+    if _shot_png(board, "onboarding-more-retapped") != backed_up:
+        raise CaseFailed("More still offers `Back up seed` after the backup")
+    board.tap(BACK)
+    if _shot_png(board, "onboarding-menu-backed-up") == owing_menu:
+        raise CaseFailed("the menu still notes a backup needed")
+    board.tap(BACK)
+
+
+def run_onboarding(session, wifi_qr, sleep=time.sleep):
+    """A shop till's first boot and deferred backup. It stores a seed, so it needs blank NVS,
+    which the maintainer erases by hand (spec 03), and it is no part of `suite`."""
+    check_wifi_qr(wifi_qr)
+    board = session.board
+    session.reset()
+    board.wait(BOOT_S, session.booted, "seed: none in NVS")
+    state = _pin_state(session)
+    if state != "unset":
+        raise CaseFailed(f"the PIN is {state}, not unset: erase NVS (spec 07)")
+    sleep(SETTLE_S)
+    board.tap(WAKE)
+    board.shot("onboarding-welcome")
+    _join_wifi(session, wifi_qr, sleep)
+    _create_till(session, sleep)
+    till, _ = session.connected()
+    board.tap(WAKE)
+    _back_up(session, sleep)
+    session.unasked_reset()
+    print(f"PASS onboarding: node={till.node_id} shots={board.shots}", flush=True)
+
+
 def run_suite(session, clients, sleep=time.sleep):
     stages = (
         ("smoke", lambda: run_smoke(session, clients)),
@@ -1937,6 +2102,7 @@ def main(argv):
         run = {
             "activity": run_activity,
             "force-close": run_force_close,
+            "onboarding": lambda session, _clients: run_onboarding(session, env.wifi_qr),
             "onchain-send": run_onchain_send,
             "pin": lambda session, _clients: run_pin(session),
             "send": run_send,
