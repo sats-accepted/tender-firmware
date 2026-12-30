@@ -3,6 +3,7 @@
 # Builds
 target/
 result
+result-updater
 
 # Flash dumps of the board, kept local
 backups/

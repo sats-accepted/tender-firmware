@@ -63,6 +63,27 @@ just --list
 
 On first boot with a blank `tender` NVS namespace, the board guides you through 12- or 24-word BIP 39 seed creation or restore, restarts, then guides you through Wi-Fi setup and restarts into the node.
 
+## Reproducible Nix builds
+
+Nix builds both device images from pinned inputs ([04-updates.md](specs/04-updates.md), The Nix build):
+
+```sh
+nix build .#tender-fw-node                        # into result/
+nix build .#tender-fw-updater -o result-updater   # no update key: refuses updates
+sha256sum result/tender-fw-node.bin
+```
+
+To check a published update, build the commit its release is tagged at and compare the hash with the SHA-256 on the updater's confirm screen, which shows it as four lines of four groups of four hex digits. A match on a machine other than the publisher's has not been confirmed yet.
+
+`just flash-prebuilt result /dev/ttyACM0`, run in `nix develop`, flashes the node with its bootloader, partition table and your `.env.local` configuration. It leaves NVS and the updater alone.
+
+Maintainers build an unsigned release bundle, with an updater holding the public key, through `lib.<system>.mkReleaseBundle`. It takes the revision from a clean tree; a dirty one needs `gitRev`.
+
+```sh
+nix build --impure --expr \
+  '(builtins.getFlake (toString ./.)).lib.x86_64-linux.mkReleaseBundle { updateKey = ./path/to/update-key.der; }'
+```
+
 ## Flashing from the browser (Web Serial)
 
 `web/` is a static flasher for Chromium-based browsers, using a vendored copy of [`@espressif/esptool-js`](https://github.com/espressif/esptool-js) 0.8.3 (Apache-2.0). It loads no third-party code, and your seed, Owner PIN and Wi-Fi password are never entered in it.

@@ -131,6 +131,11 @@ leave only USB. The updater changes only by `just flash-updater`.
   the table at `0x8000`, and none erases `nvs` or `otadata` (External
   evidence). The node, remote and regtest flash recipes also write `config`;
   `just flash-config` writes it alone.
+- `just flash-prebuilt <dir>` flashes a node that the Nix build made (The Nix
+  build). From `<dir>` it writes `bootloader.bin`, `partition-table.bin`,
+  `otadata-node.bin` and `tender-fw-node.bin`, and it writes `config.bin`,
+  encoded from `.env.local`. Unlike the recipes above, it writes `otadata`, to
+  select `ota_0` (The release bundle). It does not touch `nvs` or `updater`.
 
 ### Images
 
@@ -187,6 +192,28 @@ leave only USB. The updater changes only by `just flash-updater`.
 - The updater makes a slot bootable only with bytes whose SHA-256 it has
   checked against the signature. An image whose bytes changed between the
   card's reads never becomes bootable (The update).
+
+### The Nix build
+
+- The flake's `tender-fw-node` and `tender-fw-updater` packages build the two
+  device images with crane, with no network access during the build.
+  `lib.<system>.mkReleaseBundle` takes the update key and builds an unsigned
+  release bundle (The release bundle), with an updater that holds that key. A
+  `tender-fw-updater` package built without a key refuses every update.
+- The network is used only to fetch pinned inputs. Cargo's dependencies come
+  from the workspace's `Cargo.lock` and, for `-Zbuild-std`, from `rust-src`'s.
+  The node's ESP-IDF components come from a fixed-output derivation of
+  `components_esp32p4.lock`, and the build fails if the component manager
+  re-solves that file.
+- `CONFIG_APP_REPRODUCIBLE_BUILD` is on, and Rust and C path prefix maps
+  replace the source, vendor and toolchain directories.
+- The build fails if the ELF, the app image or the bootloader holds
+  `/nix/store` or a path under `$NIX_BUILD_TOP`. The ELF is checked as well as
+  the image because the image carries the SHA-256 of the whole ELF, debug info
+  included (External evidence): a path in debug info alone changes the image's
+  bytes.
+- The node's build also fails if its ELF or image holds the remote-control
+  mark (spec 05).
 
 ### Where an image comes from
 
@@ -410,9 +437,11 @@ leave only USB. The updater changes only by `just flash-updater`.
   next boot: a person inserts a card and resets or powers the board.
 - The maintainer recovers any board over USB. `just flash` writes a node at
   or above the floor, and the configuration, and leaves NVS as it is.
-  `just flash-updater` writes the updater. Neither clears `otadata`, so after the bootloader has given up on a
-  node, the maintainer erases that partition too. A board whose updater slot
-  is lost still boots a node that verifies.
+  `just flash-updater` writes the updater. Neither clears `otadata`, so after
+  the bootloader has given up on a node, the maintainer erases that partition
+  too. `just flash-prebuilt` overwrites `otadata` with an entry that selects the
+  node, so it needs no erase. A board whose updater slot is lost still boots a
+  node that verifies.
 
 ## Failure modes
 
@@ -651,7 +680,7 @@ Constraints:
   `build/config.rs:103-133`, `build/native/cargo_driver.rs:408-430`; `embuild`
   0.33.7 `src/cargo.rs:432-457`.
 
-### espflash 4.4.0
+### espflash 4.7.0
 
 - Writes the bootloader at `0x2000` on P4, the partition table at
   `--partition-table-offset` (defaulting to the lowest partition offset less
@@ -672,6 +701,9 @@ Constraints:
   `0x4f` (16 MB, 80 MHz) header byte 3 with `0x40` (40 MHz), changing the
   image's SHA-256. Checked 2026-12-17: `espflash` v4.4.0
   `espflash/src/image_format/idf.rs:361-373`, `:401-408`.
+- When it builds an app image from an ELF, it writes the SHA-256 of the entire
+  ELF file into the app description's `app_elf_sha256`. Checked 2026-12-31:
+  `espflash` v4.7.0 `espflash/src/image_format/idf.rs:583-604`.
 
 ### ESP-Hosted 1.4.7
 
@@ -750,15 +782,12 @@ Constraints:
 - **A panic after the mark:** a node that panics on every boot never halts, so
   it shows no Update button and only USB recovers it. An Update button on the
   starting screen, or counting panics as boot restarts, would settle this.
-- **Reproducible builds:** published images come from the project's Nix build,
-  and whether it produces identical bytes across machines is open. The node
-  image embeds no service endpoint (spec 00, Config partition). The Nix build
-  must fetch the ESP-IDF components from `components_esp32p4.lock` (whose
-  `manifest_hash` must match the generated manifest so the component manager
-  does not re-solve ranges, inferred) and `-Zbuild-std`'s dependencies, and
-  verify that ESP-IDF's build and panic paths do not vary across machines
-  (inferred; the app description's build time, date, and ELF hash are already
-  zeroed).
+- **Reproducible builds:** whether the Nix build produces identical bytes
+  across machines is open until a second, independent machine matches an
+  image's SHA-256. The component registry can also change a published
+  component's `CHECKSUMS.json`. The fixed-output derivation's hash covers it,
+  so a fresh fetch then fails on a hash mismatch instead of building different
+  bytes, and the commit no longer builds without a cached copy.
 - **m-of-n release keys:** one key signs updates, and a signed image runs with
   the seed (spec 03), so a single key holder can take funds on any board that
   installs what it signs. Requiring m-of-n signatures would add 7,856 bytes
