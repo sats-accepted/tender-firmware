@@ -61,6 +61,9 @@ default:
 check:
     @just guard
     nix eval .#devShells.x86_64-linux.default.drvPath
+    nix eval .#packages.x86_64-linux.tender-fw-frames.drvPath
+    nix eval .#packages.x86_64-linux.tender-fw-node.drvPath
+    nix eval .#packages.x86_64-linux.tender-fw-updater.drvPath
     @just check-nix
     cargo fmt --check
     @just lint
@@ -186,6 +189,14 @@ size elf=(out + "/tender-fw-esp32p4") base="":
                         m = substr(p, RSTART, RLENGTH)
                         sub(/^\/registry\/src\/[^/]+\//, "", m)
                         sub(/-[0-9]+\.[0-9]+[^/]*\/$/, "", m)
+                        gsub(/-/, "_", m)
+                        return m
+                    }
+                    # crane puts each source in a hashed directory under the vendor one
+                    if (match(p, /^\/cargo-vendor\/([^/]+\/)?[^/]+-[0-9]+\.[0-9]+[^/]*\//)) {
+                        m = substr(p, RSTART, RLENGTH - 1)
+                        sub(/.*\//, "", m)
+                        sub(/-[0-9]+\.[0-9]+.*$/, "", m)
                         gsub(/-/, "_", m)
                         return m
                     }
@@ -381,6 +392,33 @@ flash-fast port="/dev/ttyACM0" *flags: build-fast
     scripts/remote-mark.sh absent {{out_dev}}/tender-fw-esp32p4
     @just flash-config {{quote(port)}} --after no-reset
     {{flash_node_dev}} {{flags}} --port {{quote(port)}} {{out_dev}}/tender-fw-esp32p4
+
+# Flash a Nix-built node from dir (its result/), with the config partition from .env.local and never nvs
+flash-prebuilt dir port="/dev/ttyACM0":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    dir={{quote(dir)}}
+    for bin in bootloader.bin partition-table.bin otadata-node.bin tender-fw-node.bin; do
+        [ -f "$dir/$bin" ] || { echo "missing $dir/$bin" >&2; exit 1; }
+    done
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    {{port_lock}} {{quote(port)}}
+    {{encode_config}} --network mutinynet --out "$tmp/config.bin"
+    scripts/remote-mark.sh absent "$dir/tender-fw-node.bin"
+    offset() {
+        awk -F ',' -v name="$1" '$1 == name { gsub(/[[:space:]]/, "", $4); print $4; found = 1 } END { exit !found }' {{partitions}} \
+            || { echo "no $1 partition in {{partitions}}" >&2; return 1; }
+    }
+    config=$(offset config)
+    otadata=$(offset otadata)
+    node=$(offset node)
+    write() { {{write_config}} --port {{quote(port)}} "$@"; }
+    write --after no-reset 0x2000 "$dir/bootloader.bin"
+    write --after no-reset 0x8000 "$dir/partition-table.bin"
+    write --after no-reset "$config" "$tmp/config.bin"
+    write --after no-reset "$otadata" "$dir/otadata-node.bin"
+    write "$node" "$dir/tender-fw-node.bin"
 
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)

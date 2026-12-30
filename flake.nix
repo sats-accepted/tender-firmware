@@ -18,10 +18,12 @@
 
   outputs =
     {
+      self,
       nixpkgs,
       fenix,
       flake-utils,
       esp-dev,
+      crane,
       ...
     }:
     flake-utils.lib.eachDefaultSystem (
@@ -88,11 +90,25 @@
           };
           cargoHash = "sha256-8GmfenDXvsoTapCLq3DSGdOKRi0kY/12rpJDTgI8Tzo=";
         };
-      in
-      {
-        packages.esp-idf-components = pkgs.callPackage ./nix/esp-idf-components.nix {
+
+        esp-idf-components = pkgs.callPackage ./nix/esp-idf-components.nix {
           espIdf = esp-idf;
         };
+
+        firmware = pkgs.callPackage ./nix/firmware.nix {
+          inherit self toolchain;
+          craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+          espIdf = esp-idf;
+          espIdfComponents = esp-idf-components;
+        };
+      in
+      {
+        packages = {
+          inherit esp-idf-components;
+          inherit (firmware) tender-fw-frames tender-fw-node tender-fw-updater;
+        };
+
+        lib = { inherit (firmware) mkReleaseBundle; };
 
         devShells.default = pkgs.mkShell {
           packages = [
