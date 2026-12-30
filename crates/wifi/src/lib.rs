@@ -1,7 +1,11 @@
 //! Spec 02, Credentials: a network's name and password, and the one value NVS keeps them in.
 
+pub mod qr;
+
 use core::fmt;
 use core::str::FromStr;
+
+pub use qr::{WifiQrError, parse_wifi_qr};
 
 /// In bytes: ESP-IDF's station SSID field (spec 02, Boundaries & constraints).
 pub const SSID_MAX: usize = 32;

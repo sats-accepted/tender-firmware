@@ -9,7 +9,7 @@ use proptest::prelude::*;
 use tender_fw_wifi::{
     AccessPoint, Auth, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password,
     PasswordError, Proof, SCAN_MAX, SSID_MAX, STORED_MAX, Scan, Setup, Ssid, SsidError, Stored,
-    TooMany, Unreadable,
+    TooMany, Unreadable, parse_wifi_qr,
 };
 
 /// Lengths at and one byte outside each bound: SSID, passphrase and hex key.
@@ -49,6 +49,19 @@ fn ssid() -> impl Strategy<Value = Ssid> {
 fn password() -> impl Strategy<Value = Password> {
     prop_oneof!["[ -~]{8,63}", "[0-9A-Fa-f]{64}"]
         .prop_filter_map("a password within the bounds", |text| text.parse().ok())
+}
+
+/// A value as a WIFI: QR payload carries it.
+fn escaped(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|c| {
+            matches!(c, '"' | ',' | ':' | ';' | '\\')
+                .then_some('\\')
+                .into_iter()
+                .chain([c])
+        })
+        .collect()
 }
 
 fn stored() -> impl Strategy<Value = Stored> {
@@ -320,5 +333,44 @@ proptest! {
             }
             Ok(next)
         })?;
+    }
+
+    #[test]
+    fn a_wifi_qr_payload_reads_back_the_credentials_it_carries(
+        ssid in ssid(),
+        password in password(),
+        auth in prop::sample::select(vec!["WPA", "WPA2", "WPA/WPA2", "SAE", "wpa", "sae"]),
+    ) {
+        let payload = format!(
+            "WIFI:T:{auth};S:{};P:{};;",
+            escaped(ssid.as_str()),
+            escaped(password.reveal()),
+        );
+        prop_assert_eq!(parse_wifi_qr(&payload), Ok(Credentials { ssid, password }));
+    }
+
+    #[test]
+    fn any_wifi_qr_payload_is_parsed_without_an_error_naming_its_password(
+        before in "(WIFI:)?([TSPH]:(WPA|WEP|nopass)?;|\\PC|[;:\\\\]){0,12}",
+        secret in "Zq9~[A-Za-z0-9]{4,70}",
+        after in "([TSPH]:(WPA|WEP|nopass)?;|\\PC|[;:\\\\]){0,12}",
+    ) {
+        for payload in [
+            format!("{before}{secret}{after}"),
+            format!("WIFI:{before};P:{secret};{after}"),
+            format!("WIFI:T:WPA;S:home;P:{secret}{after}"),
+        ] {
+            if let Err(error) = parse_wifi_qr(&payload) {
+                let text = format!("{} {error:?}", chain(&error));
+                prop_assert!(!text.contains(&secret), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn any_text_is_parsed_as_a_wifi_qr_payload_without_a_panic(
+        payload in prop_oneof![any::<String>(), any::<String>().prop_map(|rest| format!("WIFI:{rest}"))],
+    ) {
+        let _parsed = parse_wifi_qr(&payload);
     }
 }
