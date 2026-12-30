@@ -5,7 +5,9 @@ use std::time::Instant;
 use emlit_board::dma;
 use emlit_board::partition::{self, Flash, Otadata};
 use emlit_ui::{Installing, Stage};
-use emlit_update::{HEADER, Miswritten, Refused, SECTOR, Signed, Version, erased, keep, rechecked};
+use emlit_update::{
+    HEADER, Miswritten, Refused, SECTOR, Signed, Version, erased, keep, rechecked, stage_buffered,
+};
 
 use crate::sha256::{self, Sha256};
 use crate::slot::Slot;
@@ -32,8 +34,9 @@ pub enum Error {
     Unfound(#[from] partition::Unfound),
 }
 
-/// The image of `image` bytes, signed as `signed`, to put in `slot` from the mounted card.
+/// The image of `image` bytes, signed as `signed`, to put in `slot` from RAM or the mounted card.
 pub struct Install {
+    buffered: Option<Vec<u8>>,
     image: usize,
     signed: Signed,
     pub version: Version,
@@ -42,6 +45,7 @@ pub struct Install {
 impl From<Update> for Install {
     fn from(update: Update) -> Self {
         Self {
+            buffered: update.buffered,
             image: update.image,
             signed: update.signed,
             version: update.version,
@@ -53,7 +57,7 @@ impl Install {
     /// Rewrites the slot, showing how far it has gone, and leaves it holding the image only if
     /// it is the signed one and passes `may_install` again. Selects nothing.
     pub fn run(
-        &self,
+        mut self,
         slot: &mut Slot,
         may_install: impl FnOnce(Version) -> Result<(), Refused>,
         mut shown: impl FnMut(Installing),
@@ -85,18 +89,30 @@ impl Install {
 
         let write_began = Instant::now();
         let mut kept = Box::new([0xFF; SECTOR]);
-        let mut file = update::open().map_err(Error::Reopen)?;
         show(Stage::Writing, 0, self.image);
-        chunks.read(&mut file, HEADER, self.image, |at, piece| {
-            let (to, rest) = keep(&mut kept, at, piece);
-            if !rest.is_empty() {
-                slot.write(to, rest)?;
-            }
-            show(Stage::Writing, at + piece.len(), self.image);
-            Ok::<_, Error>(())
-        })?;
+        let source = if let Some(bytes) = self.buffered.take() {
+            stage_buffered(
+                &bytes,
+                chunks.buffer(),
+                &mut kept,
+                |to, rest| slot.write(to, rest).map_err(Error::Flash),
+                |done| show(Stage::Writing, done, self.image),
+            )?;
+            "RAM"
+        } else {
+            let mut file = update::open().map_err(Error::Reopen)?;
+            chunks.read(&mut file, HEADER, self.image, |at, piece| {
+                let (to, rest) = keep(&mut kept, at, piece);
+                if !rest.is_empty() {
+                    slot.write(to, rest)?;
+                }
+                show(Stage::Writing, at + piece.len(), self.image);
+                Ok::<_, Error>(())
+            })?;
+            "the card"
+        };
         log::info!(
-            "{} B written after the first sector in {:?}",
+            "{} B written from {source} after the first sector in {:?}",
             self.image.saturating_sub(SECTOR),
             write_began.elapsed()
         );

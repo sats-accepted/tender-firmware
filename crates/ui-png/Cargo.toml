@@ -23,5 +23,6 @@ path = "src/bin/screens.rs"
 [dependencies]
 embedded-graphics = "0.8"
 emlit-ui = { path = "../ui" }
+emlit-update = { path = "../update" }
 png = "0.18"
 thiserror = "2"

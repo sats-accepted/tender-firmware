@@ -7,8 +7,8 @@ use std::time::Instant;
 use emlit_board::card;
 use emlit_board::dma::{self, DmaBuf};
 use emlit_update::{
-    FileError, HEAD, HEADER, ImageError, Key, PREFIX, Refused, SIGNATURE, Signed, Untrusted,
-    Version, check_prefix, image_length, node,
+    FileError, HEAD, HEADER, ImageBuffer, ImageError, Key, PREFIX, Refused, SIGNATURE, Signed,
+    Untrusted, Version, check_prefix, image_length, node,
 };
 
 use crate::sha256::{self, Sha256};
@@ -61,6 +61,8 @@ pub enum Error {
 }
 
 pub struct Update {
+    /// Verified image bytes kept in RAM from the card pass; `None` falls back to re-reading SD.
+    pub buffered: Option<Vec<u8>>,
     /// The image's length in bytes, at most the slot's.
     pub image: usize,
     pub signed: Signed,
@@ -89,21 +91,28 @@ pub fn check(
 
     let read_began = Instant::now();
     let mut hash = Sha256::with_prefix(&head).map_err(Error::Hash)?;
-    Chunks::new().map_err(Error::Buffer)?.read(
-        &mut file,
-        HEADER + HEAD,
-        image - HEAD,
-        |_, piece| hash.update(piece).map_err(Error::Hash),
-    )?;
+    let mut chunks = Chunks::new().map_err(Error::Buffer)?;
+    let mut buffered = ImageBuffer::try_new(image, &head);
+    if !buffered.is_buffered() {
+        log::warn!("cannot buffer {image} B image in RAM; will re-read card during install");
+    }
+    chunks.read(&mut file, HEADER + HEAD, image - HEAD, |_, piece| {
+        buffered.push(piece);
+        hash.update(piece).map_err(Error::Hash)
+    })?;
+    drop(chunks);
+    let buffered = buffered.finish();
     let sha256 = hash.finish().map_err(Error::Hash)?;
     log::info!(
-        "hashed {image} B while reading from the card in {:?}",
-        read_began.elapsed()
+        "hashed {image} B while reading from the card in {:?} (buffered: {})",
+        read_began.elapsed(),
+        buffered.is_some()
     );
     let began = Instant::now();
     let signed = KEY.ok_or(Error::Keyless)?.check(sha256, &signature)?;
     log::info!("the signature checked in {:?}", began.elapsed());
     Ok(Update {
+        buffered,
         image,
         signed,
         version,

@@ -6,7 +6,11 @@ use core::time::Duration;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use emlit_ui::{Frame, Model, Region, Time, chain, draw, samples};
+use emlit_ui::{
+    Frame, Frames, Installing, Model, Region, Stage, Time, Updater, chain, draw, draw_updater,
+    samples, update_updater,
+};
+use emlit_update::Version;
 
 const DEFAULT_RUNS: usize = 200;
 const DEFAULT_WARMUP: usize = 20;
@@ -170,6 +174,47 @@ fn run() -> Result<(), Error> {
     let bytes = usize::from(region.width()) * usize::from(region.height()) * 2;
     let note = format!("{}x{} px ({bytes} B)", region.width(), region.height());
     print_row("changed/spinner-tick", dirty, &note);
+
+    let offered = Version::new(0, 2, 0);
+    let stages = [Stage::Erasing, Stage::Writing, Stage::Checking];
+    let updater_full = measure(config, || {
+        let mut buffers = Frames::default();
+        let mut shown: Option<Updater> = None;
+        for stage in stages {
+            for percent in 0..=100 {
+                let next = Updater::Installing(Installing::new(offered, stage, percent, 100));
+                if shown.as_ref() != Some(&next) {
+                    draw_updater(&next, buffers.drawn());
+                    shown = Some(next);
+                    black_box(buffers.update().map(|u| u.region()));
+                }
+            }
+        }
+    })?;
+    print_row(
+        "updater/300-ticks-full",
+        updater_full,
+        "full draw + 614 KB diff",
+    );
+
+    let updater_fast = measure(config, || {
+        let mut buffers = Frames::default();
+        let mut shown: Option<Updater> = None;
+        for stage in stages {
+            for percent in 0..=100 {
+                let next = Updater::Installing(Installing::new(offered, stage, percent, 100));
+                if let Some(update) = update_updater(shown.as_ref(), &next, &mut buffers) {
+                    black_box(update.region());
+                    shown = Some(next);
+                }
+            }
+        }
+    })?;
+    print_row(
+        "updater/300-ticks-fast",
+        updater_fast,
+        "partial patch in place",
+    );
 
     Ok(())
 }

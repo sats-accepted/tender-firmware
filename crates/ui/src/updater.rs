@@ -4,15 +4,16 @@ use core::ops::ControlFlow;
 use core::time::Duration;
 
 use embedded_graphics::Drawable;
-use embedded_graphics::prelude::{Point, Primitive, Size};
+use embedded_graphics::prelude::{DrawTarget, Point, Primitive, Size};
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 use emlit_update::Version;
 
 use crate::button::{Bar, Button};
-use crate::frame::Frame;
+use crate::frame::{Frame, Region};
 use crate::layout::{self, BODY, Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, text, title};
-use crate::style::{ACCENT, BODY_FONT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
+use crate::style::{ACCENT, BACKGROUND, BODY_FONT, GOOD, HEADING_FONT, MUTED, TEXT, WAIT};
 use crate::touch::Touch;
+use crate::update::{Frames, Update};
 
 /// How long the confirm screen waits for a tap when it has a node to go back to (spec 04, The
 /// update).
@@ -96,31 +97,31 @@ impl Installing {
         }
     }
 
+    fn filled(self) -> u32 {
+        u32::try_from(self.percent).map_or(LINE, |percent| LINE * percent / 100)
+    }
+
+    fn same_stage(self, other: Self) -> bool {
+        self.offered == other.offered && self.stage == other.stage
+    }
+
     fn draw(self, body: Body, frame: &mut Frame) {
         title(&format!("Installing {}", self.offered), WAIT, frame);
         let doing = match self.stage {
             Stage::Checking => "checking the image as written",
             Stage::Clearing => "clearing the boot selection",
             Stage::Erasing => "erasing the node's slot",
-            Stage::Writing => "writing the image from the card",
+            Stage::Writing => "writing the image",
         };
         text(doing, BODY_FONT, MUTED, SUBTITLE, frame);
         let bar = Rectangle::new(Point::new(MARGIN, BAR_TOP), Size::new(LINE, BAR_HEIGHT));
         let Ok(()) = bar
-            .into_styled(PrimitiveStyle::with_stroke(ACCENT, 2))
+            .into_styled(PrimitiveStyle::with_stroke(ACCENT, BAR_STROKE))
             .draw(frame);
-        let filled = u32::try_from(self.percent).map_or(LINE, |percent| LINE * percent / 100);
-        let Ok(()) = Rectangle::new(bar.top_left, Size::new(filled, BAR_HEIGHT))
+        let Ok(()) = Rectangle::new(bar.top_left, Size::new(self.filled(), BAR_HEIGHT))
             .into_styled(PrimitiveStyle::with_fill(ACCENT))
             .draw(frame);
-        let below = BAR_TOP + BAR_HEIGHT.cast_signed() + 8;
-        text(
-            &format!("{} %", self.percent),
-            BODY_FONT,
-            TEXT,
-            below,
-            frame,
-        );
+        draw_percent(self.percent, frame);
         let warning = match self.stage {
             Stage::Checking => Some("A reset now leaves no node, and the updater starts over."),
             Stage::Clearing => None,
@@ -129,13 +130,96 @@ impl Installing {
             }
         };
         if let Some(warning) = warning {
-            body.paragraph(warning, MUTED, below + 3 * LINE_HEIGHT, frame);
+            body.paragraph(warning, MUTED, PERCENT_TOP + 3 * LINE_HEIGHT, frame);
         }
+    }
+
+    /// Bounding region of the bar strip and percentage text that change from `self` to `next`.
+    fn progress_region(self, next: Self) -> Option<Region> {
+        let text_w = percent_text_width(self.percent).max(percent_text_width(next.percent));
+        let text_region = Region::from_bounds(
+            u16::try_from(MARGIN).ok()?,
+            u16::try_from(PERCENT_TOP).ok()?,
+            u16::try_from(MARGIN + text_w.cast_signed() - 1).ok()?,
+            u16::try_from(PERCENT_TOP + PERCENT_HEIGHT.cast_signed() - 1).ok()?,
+        )?;
+        let inner_right = LINE - BAR_INSET;
+        let lo = self.filled().min(next.filled()).max(BAR_INSET);
+        let hi = self.filled().max(next.filled()).min(inner_right);
+        if lo < hi {
+            let bar_region = Region::from_bounds(
+                u16::try_from(MARGIN + lo.cast_signed()).ok()?,
+                u16::try_from(BAR_TOP + BAR_INSET.cast_signed()).ok()?,
+                u16::try_from(MARGIN + hi.cast_signed() - 1).ok()?,
+                u16::try_from(BAR_TOP + (BAR_HEIGHT - BAR_INSET).cast_signed() - 1).ok()?,
+            )?;
+            Some(text_region.union(bar_region))
+        } else {
+            Some(text_region)
+        }
+    }
+
+    /// Updates only the progress bar interior and percentage text in place on a frame already
+    /// showing `prev` (same `offered` and `stage`).
+    fn redraw_progress(self, prev: Self, frame: &mut Frame) {
+        let prev_filled = prev.filled();
+        let curr_filled = self.filled();
+        let inner_top = BAR_TOP + BAR_INSET.cast_signed();
+        let inner_height = BAR_HEIGHT - 2 * BAR_INSET;
+        let inner_right = LINE - BAR_INSET;
+        if curr_filled != prev_filled {
+            let (start, end, color) = if curr_filled > prev_filled {
+                (
+                    prev_filled.max(BAR_INSET),
+                    curr_filled.min(inner_right),
+                    ACCENT,
+                )
+            } else {
+                (
+                    curr_filled.max(BAR_INSET),
+                    prev_filled.min(inner_right),
+                    BACKGROUND,
+                )
+            };
+            if let Some(width) = end.checked_sub(start).filter(|&width| width > 0) {
+                let strip = Rectangle::new(
+                    Point::new(MARGIN + start.cast_signed(), inner_top),
+                    Size::new(width, inner_height),
+                );
+                let Ok(()) = frame.fill_solid(&strip, color);
+            }
+        }
+        let clear_width = percent_text_width(prev.percent).max(percent_text_width(self.percent));
+        let label = Rectangle::new(
+            Point::new(MARGIN, PERCENT_TOP),
+            Size::new(clear_width, PERCENT_HEIGHT),
+        );
+        let Ok(()) = frame.fill_solid(&label, BACKGROUND);
+        draw_percent(self.percent, frame);
     }
 }
 
 const BAR_TOP: i32 = SUBTITLE + 40;
 const BAR_HEIGHT: u32 = 16;
+const BAR_STROKE: u32 = 2;
+/// `PrimitiveStyle::with_stroke` centres the stroke on the rectangle edge (embedded-graphics 0.8
+/// `primitive_style.rs:92,133`), so half the stroke lies inside the bar bounds.
+const BAR_INSET: u32 = BAR_STROKE / 2;
+const PERCENT_TOP: i32 = BAR_TOP + BAR_HEIGHT.cast_signed() + 8;
+const PERCENT_HEIGHT: u32 = BODY_FONT.character_size.height;
+
+const fn percent_text_width(percent: u64) -> u32 {
+    let chars = match percent {
+        0..=9 => 3,
+        10..=99 => 4,
+        _ => 5,
+    };
+    chars * BODY_FONT.character_size.width + chars.saturating_sub(1) * BODY_FONT.character_spacing
+}
+
+fn draw_percent(percent: u64, frame: &mut Frame) {
+    text(&format!("{percent} %"), BODY_FONT, TEXT, PERCENT_TOP, frame);
+}
 
 /// One read of the touch controller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -281,6 +365,27 @@ fn at(point: Point) -> Option<Choice> {
 fn seconds_left(ends: Duration, now: Duration) -> u64 {
     let left = ends.saturating_sub(now);
     left.as_secs() + u64::from(left.subsec_nanos() > 0)
+}
+
+/// Draws `next` into `frames` and returns the panel update, if anything changed from `shown`.
+/// Precondition: `shown` matches what `frames` last sent.
+pub fn update<'a>(
+    shown: Option<&Updater>,
+    next: &Updater,
+    frames: &'a mut Frames,
+) -> Option<Update<'a>> {
+    if shown == Some(next) && frames.has_sent() {
+        return None;
+    }
+    if let (Some(Updater::Installing(prev)), Updater::Installing(curr)) = (shown, next)
+        && prev.same_stage(*curr)
+        && let Some(region) = prev.progress_region(*curr)
+        && let Some(update) = frames.patch(region, |frame| curr.redraw_progress(*prev, frame))
+    {
+        return Some(update);
+    }
+    draw(next, frames.drawn());
+    frames.update()
 }
 
 /// Draws the updater's screen over the whole frame.
@@ -506,5 +611,111 @@ mod tests {
         let at = |after: u64| confirm.ticked(SHOWN + Duration::from_millis(after));
         assert_eq!(at(20), at(980));
         assert_ne!(at(980), at(1_000));
+    }
+
+    fn contains(outer: Region, inner: Region) -> bool {
+        outer.left() <= inner.left()
+            && outer.top() <= inner.top()
+            && outer.right() >= inner.right()
+            && outer.bottom() >= inner.bottom()
+    }
+
+    #[test]
+    fn partial_progress_redraw_matches_full_draw_across_all_stages_and_percents() {
+        let mut frames = Frames::default();
+        let mut shown: Option<Updater> = None;
+        let mut prev_full = Frame::new();
+
+        for stage in [
+            Stage::Clearing,
+            Stage::Erasing,
+            Stage::Writing,
+            Stage::Checking,
+        ] {
+            for percent in 0..=100 {
+                let next = Updater::Installing(Installing::new(FOUND.offered, stage, percent, 100));
+                let mut full = Frame::new();
+                draw(&next, &mut full);
+
+                let region = update(shown.as_ref(), &next, &mut frames)
+                    .map(|u| u.region())
+                    .expect("progress step must produce a panel update");
+                assert_eq!(
+                    frames.sent(),
+                    &full,
+                    "pixel mismatch at stage={stage:?} percent={percent}"
+                );
+                if let Some(exact) = full.changed(&prev_full)
+                    && shown.is_some()
+                {
+                    assert!(
+                        contains(region, exact),
+                        "dirty region {region:?} missed exact diff {exact:?} at stage={stage:?} percent={percent}"
+                    );
+                }
+                if percent > 0 {
+                    assert!(
+                        region.height() < 60,
+                        "same-stage progress update should stay bounded to the progress band, got {region:?}"
+                    );
+                }
+                assert!(update(Some(&next), &next, &mut frames).is_none());
+
+                shown = Some(next);
+                prev_full = full;
+            }
+        }
+    }
+
+    #[test]
+    fn partial_progress_redraw_handles_backwards_and_non_progress_transitions() {
+        let mut frames = Frames::default();
+        let mut shown: Option<Updater> = None;
+        let sequence = [
+            Updater::Checking,
+            Updater::Confirm(Confirm::limited(FOUND, SHOWN)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 100, 100)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 99, 100)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 10, 100)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 9, 100)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 1, 100)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 0, 100)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 100, 100)),
+            Updater::Installing(Installing::new(FOUND.offered, Stage::Checking, 0, 100)),
+            Updater::Starting,
+            Updater::Stopped {
+                why: "flash write failed".to_owned(),
+            },
+        ];
+
+        let mut prev_full = Frame::new();
+        for next in sequence {
+            let mut full = Frame::new();
+            draw(&next, &mut full);
+            let region = update(shown.as_ref(), &next, &mut frames)
+                .map(|u| u.region())
+                .expect("transition must produce an update");
+            assert_eq!(frames.sent(), &full, "pixel mismatch on {next:?}");
+            if let Some(exact) = full.changed(&prev_full)
+                && shown.is_some()
+            {
+                assert!(
+                    contains(region, exact),
+                    "region {region:?} missed {exact:?} on {next:?}"
+                );
+            }
+            shown = Some(next);
+            prev_full = full;
+        }
+
+        let p50 = Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 50, 100));
+        let p51 = Updater::Installing(Installing::new(FOUND.offered, Stage::Writing, 51, 100));
+        let _ = update(shown.as_ref(), &p50, &mut frames);
+        frames.invalidate();
+        let region = update(Some(&p50), &p51, &mut frames).map(|u| u.region());
+        assert_eq!(region, Some(Region::WHOLE));
+        let mut full = Frame::new();
+        draw(&p51, &mut full);
+        assert_eq!(frames.sent(), &full);
     }
 }

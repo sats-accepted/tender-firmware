@@ -277,8 +277,10 @@ leave only USB. The updater changes only by `just flash-updater`.
        and goes back as if cancelled;
   5. erases `otadata`, unless it reads as erased;
   6. erases the node's slot as far as the image reaches;
-  7. reads the image from the card again, keeps its first 4 KiB sector (which
-     holds the image's header) in RAM, and writes every other sector;
+  7. writes every sector after the first 4 KiB sector (which holds the image's
+     header) from the copy buffered in PSRAM during step 2, keeping that first
+     sector in RAM; if RAM could not hold the image, reads it from the card
+     again;
   8. hashes the kept sector followed by the rest of the image read back from
      flash, up to the image's length. It compares that hash with the signed
      SHA-256, and runs checks 3 to 5 again on the kept sector, which holds
@@ -391,10 +393,14 @@ each point where a reset can come:
   in the updater or the new node because `otadata` is erased while the node's
   slot is incomplete, but rows where `otadata` selects a failing slot may boot
   nothing until USB.
-- **Card modified between reads:** fails step 8. The slot is left without its
-  first sector, as a reset during the write leaves it.
-- **Card removed during an update:** leaves the slot as a reset would at that
-  point. The updater shows the read error.
+- **Card modified between reads (or RAM corruption before write):** fails
+  step 8. The slot is left without its first sector, as a reset during the
+  write leaves it.
+- **Card removed during an update:** before step 2 finishes, or at any point
+  before step 7 finishes on the unbuffered fallback, leaves the slot as a reset
+  would at that point and shows the read error. Once step 2 has buffered the
+  image in PSRAM, `Install::run` does not reopen the card and completes without
+  it.
 - **Read, erase, or write failure:** stops the update where it is. The updater
   shows the error and waits; its next boot starts again at step 1.
 - **Reset between step 5 and step 6:** step 5 forgets that a node was given up
@@ -455,7 +461,12 @@ Constraints:
   built with either has the same rollback and chip-revision (v1.x) settings.
   The updater turns off PSRAM execution (spec 00): it runs on one thread
   waiting mostly on card and flash I/O, so PSRAM execution would gain little
-  for the copy at each boot (inferred, not measured).
+  for the copy at each boot (inferred, not measured). It also raises
+  `CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS` to 500 ms (leaving the node at
+  ESP-IDF's 20 ms default), keeping worst-case consecutive erase wait below the
+  5 s task watchdog (`500 ms + 200 ms` idle + `4,100 ms` generic block erase =
+  4.8 s) while cutting yield sleeps during a 9+ MiB slot erase and RAM-backed
+  write.
 - An update's image is at most the size of the node's slot, checked before
   anything is erased.
 - The card is on SDMMC slot 0 and ESP-Hosted on slot 1 of the same host. A
@@ -523,6 +534,28 @@ Constraints:
   slot (the hash of all but the last 32 bytes), not the whole-image hash that
   the signature covers. Checked 2026-12-07: ESP-IDF v5.5.2 `components/app_update/esp_ota_ops.c:154-171`,
   `:600-635`, `:904-950`, `bootloader_common.c:143-171`.
+- **SPI flash erase and write yield:** `CONFIG_SPI_FLASH_YIELD_DURING_ERASE`
+  (default `y`) checks before each erase (`esp_flash_api.c:715-720`) and write
+  chunk (`esp_flash_api.c:1155-1160`) whether time since the last yield exceeds
+  `CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS` (default 20 ms), resetting the
+  counter if cache was enabled for at least
+  `CONFIG_SPI_FLASH_ERASE_YIELD_TICKS` (default 1 tick = 10 ms) between
+  operations, and sleeps that many ticks when exceeded. The generic flash
+  driver allows `200 ms` idle wait plus `4,100 ms` per block erase
+  (`spi_flash_chip_generic.c:64,67,248`), writes check yield once per 8 KiB
+  chunk (`esp_flash_api.c:1155`, each 256 B page program carrying a `500 ms`
+  timeout at `:68` while typical page program time is sub-millisecond), and
+  `CONFIG_ESP_TASK_WDT_TIMEOUT_S` defaults to 5 s. Checked 2026-12-30: ESP-IDF
+  v5.5.6 `components/spi_flash/Kconfig:318-344`,
+  `components/spi_flash/spi_flash_os_func_app.c:47-55`, `:564-578`,
+  `components/spi_flash/esp_flash_api.c:715-720`, `:1155-1160`,
+  `components/spi_flash/spi_flash_chip_generic.c:64-68`, `:248`,
+  `components/esp_system/Kconfig:509-516`.
+- **PSRAM malloc:** `CONFIG_SPIRAM_USE_MALLOC` (default `y`) routes
+  allocations above `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL` (default 16,384 B)
+  to external PSRAM. Checked 2026-12-29: ESP-IDF v5.5.6
+  `components/esp_psram/Kconfig.spiram.common:62-107`,
+  `components/esp_psram/system_layer/esp_psram.c:140-141`.
 - **NVS, FAT, and SDMMC:** NVS page load erases entries left half-written by a
   reset, so a reader of NVS may still write it
   (`components/nvs_flash/src/nvs_page.cpp:566`, `:660-740`). FAT long names
@@ -662,5 +695,5 @@ Constraints:
   installs what it signs. Requiring m-of-n signatures would add 7,856 bytes
   per signature and bump the format byte.
 - **Update time:** end-to-end update duration on the board is unmeasured
-  (signature check, ~9.1 MB flash erase/write, two card reads, and up to four
-  slot hashes). Settled by timing a full update on the board.
+  (signature check, ~9.1 MB flash erase/write, one card read or two on fallback,
+  and up to four slot hashes). Settled by timing a full update on the board.

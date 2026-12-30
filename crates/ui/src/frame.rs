@@ -60,8 +60,21 @@ impl Region {
         self.bottom - self.top + 1
     }
 
+    pub(crate) const fn from_bounds(left: u16, top: u16, right: u16, bottom: u16) -> Option<Self> {
+        if left <= right && (right as u32) < WIDTH && top <= bottom && (bottom as u32) < HEIGHT {
+            Some(Self {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        } else {
+            None
+        }
+    }
+
     /// The smallest region holding both.
-    fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         Self {
             left: self.left.min(other.left),
             top: self.top.min(other.top),

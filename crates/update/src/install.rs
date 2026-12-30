@@ -36,6 +36,91 @@ pub fn keep<'a>(kept: &mut [u8; SECTOR], at: usize, piece: &'a [u8]) -> (usize, 
 
 const _: () = assert!(HEAD <= SECTOR, "the first sector holds the image's head");
 
+/// Optional RAM copy of the update image while reading from the card, bounded to the image's exact
+/// byte length.
+#[derive(Debug)]
+pub struct ImageBuffer {
+    bytes: Option<Vec<u8>>,
+    expected: usize,
+}
+
+impl ImageBuffer {
+    /// Reserves `image` bytes and appends `head`, returning an unbuffered fallback on OOM.
+    #[must_use]
+    pub fn try_new(image: usize, head: &[u8]) -> Self {
+        if head.len() > image {
+            return Self {
+                bytes: None,
+                expected: image,
+            };
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(image).is_err() {
+            return Self {
+                bytes: None,
+                expected: image,
+            };
+        }
+        bytes.extend_from_slice(head);
+        Self {
+            bytes: Some(bytes),
+            expected: image,
+        }
+    }
+
+    /// Appends `piece` while within the reserved length; drops the buffer on overflow.
+    pub fn push(&mut self, piece: &[u8]) {
+        let Some(bytes) = &mut self.bytes else {
+            return;
+        };
+        if bytes.len().saturating_add(piece.len()) > self.expected {
+            self.bytes = None;
+            return;
+        }
+        bytes.extend_from_slice(piece);
+    }
+
+    /// Returns the buffered image if it holds the exact expected byte length.
+    #[must_use]
+    pub fn finish(mut self) -> Option<Vec<u8>> {
+        self.bytes
+            .take()
+            .filter(|bytes| bytes.len() == self.expected)
+    }
+
+    #[must_use]
+    pub const fn is_buffered(&self) -> bool {
+        self.bytes.is_some()
+    }
+}
+
+/// Stages `bytes` through `scratch`, keeping sector 0 in `kept` and writing the rest via `write`.
+/// Precondition: `!scratch.is_empty()`.
+pub fn stage_buffered<E>(
+    bytes: &[u8],
+    scratch: &mut [u8],
+    kept: &mut [u8; SECTOR],
+    mut write: impl FnMut(usize, &[u8]) -> Result<(), E>,
+    mut shown: impl FnMut(usize),
+) -> Result<(), E> {
+    let step = scratch.len();
+    bytes.chunks(step).enumerate().try_for_each(|(i, piece)| {
+        let at = i * step;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "piece came from chunks(scratch.len()), so piece.len() <= scratch.len()"
+        )]
+        let into = &mut scratch[..piece.len()];
+        into.copy_from_slice(piece);
+        let (to, rest) = keep(kept, at, into);
+        if !rest.is_empty() {
+            write(to, rest)?;
+        }
+        shown(at + piece.len());
+        Ok(())
+    })
+}
+
 /// Checks the slot before its first sector goes in: `sha256` of that sector, held in RAM as
 /// `kept`, followed by the rest of the image read back from flash.
 pub fn rechecked(
@@ -148,5 +233,78 @@ mod tests {
             rechecked(&sector(&head()), SHA256, signed(SHA256), |_| Err(refused)),
             Err(Miswritten::Refused(refused))
         );
+    }
+
+    #[test]
+    fn image_buffer_falls_back_cleanly_on_oom_short_or_overflow() {
+        let head = [0xA5; HEAD];
+        let oom = ImageBuffer::try_new(usize::MAX, &head);
+        assert!(!oom.is_buffered());
+        assert_eq!(oom.finish(), None);
+
+        let mut short = ImageBuffer::try_new(HEAD + 16, &head);
+        assert!(short.is_buffered());
+        short.push(&[1; 8]);
+        assert_eq!(short.finish(), None);
+
+        let mut overflow = ImageBuffer::try_new(HEAD + 4, &head);
+        overflow.push(&[2; 5]);
+        assert!(!overflow.is_buffered());
+        assert_eq!(overflow.finish(), None);
+
+        let mut ok = ImageBuffer::try_new(HEAD + 6, &head);
+        ok.push(&[1, 2, 3]);
+        ok.push(&[4, 5, 6]);
+        let finished = ok.finish().expect("exact image buffered");
+        assert_eq!(finished.len(), HEAD + 6);
+        assert_eq!(&finished[..HEAD], &head);
+        assert_eq!(&finished[HEAD..], &[1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn stage_buffered_keeps_first_sector_and_writes_rest_across_sizes() {
+        for size in [HEAD, SECTOR - 1, SECTOR, SECTOR + 1, 8_192, 3 * 8_192 + 777] {
+            let mut full = image(0..size);
+            full[..HEAD].copy_from_slice(&head());
+
+            let mut kept = [0xFF; SECTOR];
+            let mut slot = vec![0xFF; erased(size)];
+            let mut ticks = Vec::new();
+            let mut scratch = vec![0_u8; 8_192];
+            stage_buffered::<()>(
+                &full,
+                &mut scratch,
+                &mut kept,
+                |to, rest| {
+                    assert!(rest.len() <= 8_192);
+                    slot[to..to + rest.len()].copy_from_slice(rest);
+                    Ok(())
+                },
+                |done| ticks.push(done),
+            )
+            .expect("buffered stage succeeds");
+
+            let head_len = size.min(SECTOR);
+            assert_eq!(
+                &kept[..head_len],
+                &full[..head_len],
+                "kept bytes for {size}"
+            );
+            assert!(kept[head_len..].iter().all(|&b| b == 0xFF));
+            assert!(slot[..SECTOR].iter().all(|&b| b == 0xFF));
+            if size > SECTOR {
+                assert_eq!(
+                    &slot[SECTOR..size],
+                    &full[SECTOR..size],
+                    "slot bytes for {size}"
+                );
+            }
+            assert!(slot[size.max(SECTOR)..].iter().all(|&b| b == 0xFF));
+            let expected_ticks: Vec<usize> = (1..=size.div_ceil(8_192))
+                .map(|i| (i * 8_192).min(size))
+                .collect();
+            assert_eq!(ticks, expected_ticks);
+            assert!(rechecked(&kept, SHA256, signed(SHA256), installs).is_ok());
+        }
     }
 }

@@ -17,7 +17,7 @@ use emlit_board::nvs::NAMESPACE;
 use emlit_board::partition;
 use emlit_board::touch::{self, Controller};
 use emlit_ui::{
-    CONFIRM_WITHIN, Choice, Confirm, Found, Frames, Read, Touch, Updater, chain, draw_updater,
+    CONFIRM_WITHIN, Choice, Confirm, Found, Frames, Read, Touch, Updater, chain, update_updater,
 };
 use emlit_update::{Version, may_install};
 use esp_idf_svc::hal::ldo::{Adjustable, LDO4};
@@ -272,14 +272,10 @@ impl Screen {
         let Some(panel) = &mut self.panel else {
             return;
         };
-        if self.shown.as_ref() == Some(updater) {
-            return;
-        }
-        draw_updater(updater, self.frames.drawn());
-        self.shown = Some(updater.clone());
-        let Some(update) = self.frames.update() else {
+        let Some(update) = update_updater(self.shown.as_ref(), updater, &mut self.frames) else {
             return;
         };
+        self.shown = Some(updater.clone());
         if let Err(error) = panel.show(update) {
             log::warn!("the screen stopped: {}", chain(&error));
             self.panel = None;

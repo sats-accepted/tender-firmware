@@ -575,8 +575,10 @@ halts with both errors.
   PSRAM (costing ~64 ms per received payment in PSRAM). The firmware builds
   with `opt-level = "z"`, except `chacha20-poly1305`, `bitcoin_hashes`, and
   `bitcoin-io` at `opt-level = 3` (~50 ms faster received payment for ~8 KB;
-  building the whole image at 3 overflows the flash slot), and `sha2` at
-  `opt-level = 3` for the owner PIN's key derivation (spec 07). Rust `std`
+  building the whole image at 3 overflows the flash slot), `sha2` at
+  `opt-level = 3` for the owner PIN's key derivation (spec 07), and
+  `emlit-update` and `fips205` at `opt-level = 3` for update checks and
+  SLH-DSA signature verification (spec 04). Rust `std`
   builds with `backtrace-trace-only` and without `optimize_for_size` so
   `slice::sort_unstable` uses `ipnsort` and integer formatting uses digit
   tables instead of per-digit division loops. ESP-IDF C components build at

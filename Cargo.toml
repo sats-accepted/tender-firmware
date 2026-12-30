@@ -84,6 +84,13 @@ opt-level = 3
 [profile.firmware.package.chacha20-poly1305]
 opt-level = 3
 
+# Update header/image checks and SLH-DSA verification (spec 04).
+[profile.firmware.package.emlit-update]
+opt-level = 3
+
+[profile.firmware.package.fips205]
+opt-level = 3
+
 # PBKDF2 for the owner PIN (spec 07).
 [profile.firmware.package.sha2]
 opt-level = 3
