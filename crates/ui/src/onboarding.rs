@@ -12,7 +12,7 @@ use crate::frame::Frame;
 use crate::layout::{Body, LINE_HEIGHT, SUBTITLE, text, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::pin::{NoPin, PinEpoch, PinSetting};
-use crate::seed::{self, BELOW_WORDS, Backup, Goal, Seed, Stored, Uncreated};
+use crate::seed::{self, Backup, Goal, Seed, Stored, Uncreated};
 use crate::settings::{self, Pick};
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
@@ -349,15 +349,7 @@ impl Onboarding {
                 ),
                 frame,
             ),
-            Self::Seed(Seed::Backup(backup)) => {
-                seed::draw_backup(backup, "Your recovery phrase.", frame);
-                body.paragraph(
-                    "Write on paper. Do not photograph.",
-                    WAIT,
-                    BELOW_WORDS,
-                    frame,
-                );
-            }
+            Self::Seed(Seed::Backup(backup)) => seed::draw_warned(backup, body, frame),
             Self::Seed(seed) => seed::draw(seed, body, frame),
             Self::Starting { state, .. } => match state {
                 Stored::Asking { spinner, .. } => {

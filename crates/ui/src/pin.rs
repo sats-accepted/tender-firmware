@@ -4,6 +4,7 @@
 use core::time::Duration;
 
 use embedded_graphics::Drawable;
+use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive};
 use embedded_graphics::primitives::{Circle, PrimitiveStyle};
 use tender_fw_pin::PIN_LEN;
@@ -19,6 +20,7 @@ use crate::keyboard::Key;
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, centred, text, title};
 use crate::model::{ANSWER_WITHIN, Kept, Screen, Time, waiting, within};
 use crate::pay::{PayScreen, guard_elapsed};
+use crate::reveal;
 use crate::settings::{self, Choosing, Pick, Updating};
 use crate::setup::{Setup, live_if};
 use crate::spinner::Spinner;
@@ -29,6 +31,9 @@ use crate::text::{columns, wrap};
 
 /// How long without activity locks the screen again (spec 07, Unlocking and locking).
 pub const IDLE_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
+/// In place of both this and the screen's sleep timeout while a running board shows the seed's
+/// words, which take longer to copy (spec 01, Screen sleep).
+pub const SEED_BACKUP_TIMEOUT: Duration = Duration::from_secs(300);
 /// How long boot setup waits for its scan and credentials: past the 20 s a scan can take (spec
 /// 02, Boundaries & constraints).
 pub const SETUP_UNLOCK_WITHIN: Duration = Duration::from_secs(30);
@@ -84,12 +89,12 @@ struct PinIdleTimer {
 impl PinIdleTimer {
     /// Whether it ran out at `at`. It stands still while a request is `in_flight`, and starts
     /// over once none is.
-    fn expired(&mut self, in_flight: bool, at: Duration) -> bool {
+    fn expired(&mut self, in_flight: bool, timeout: Duration, at: Duration) -> bool {
         if self.paused && !in_flight {
             self.since = at;
         }
         self.paused = in_flight;
-        !in_flight && at.saturating_sub(self.since) >= IDLE_LOCK_TIMEOUT
+        !in_flight && at.saturating_sub(self.since) >= timeout
     }
 }
 
@@ -144,9 +149,9 @@ impl PinSession {
     }
 
     /// Whether the idle time ran out at `at`, which starts it over.
-    pub(crate) fn idled(&mut self, in_flight: bool, at: Duration) -> bool {
+    pub(crate) fn idled(&mut self, in_flight: bool, timeout: Duration, at: Duration) -> bool {
         self.at = at;
-        let expired = self.idle.expired(in_flight, at);
+        let expired = self.idle.expired(in_flight, timeout, at);
         if expired {
             self.idle.since = at;
         }
@@ -373,7 +378,11 @@ impl PinUnlock {
                     UnlockNotice::TimedOut => "Timed out; try again".to_owned(),
                     UnlockNotice::Wrong => "Wrong PIN".to_owned(),
                 });
-                entry(&self.entry, notice.as_deref(), frame);
+                entry(
+                    &self.entry,
+                    notice.as_deref().map(|notice| (notice, BAD)),
+                    frame,
+                );
             }
             UnlockStage::Locked { shown_secs, .. } => {
                 title("Enter PIN", TEXT, frame);
@@ -530,6 +539,7 @@ pub enum GatedAction {
     Currency,
     ManagePin,
     Mode,
+    SeedBackup,
     Send,
     Update,
     Wifi,
@@ -542,6 +552,7 @@ impl GatedAction {
             Self::Currency => (choosing(Pick::Currency, kept), None),
             Self::ManagePin => (screen(PinScreen::Manage, kept), None),
             Self::Mode => (choosing(Pick::Mode, kept), None),
+            Self::SeedBackup => reveal::asked(kept, now),
             Self::Send => {
                 let pay = PayScreen::Camera { started: now };
                 (Screen::Pay { pay, kept }, None)
@@ -570,7 +581,7 @@ impl GatedAction {
     /// The screen it was asked from.
     fn left(self, kept: Kept) -> Screen {
         match self {
-            Self::Currency | Self::Mode => Screen::More(kept),
+            Self::Currency | Self::Mode | Self::SeedBackup => Screen::More(kept),
             Self::ManagePin | Self::Update | Self::Wifi => Screen::Settings(kept),
             Self::Send => Screen::Status(kept),
         }
@@ -604,6 +615,8 @@ pub enum PinScreen {
     },
     /// A new PIN, typed twice.
     Set(PinSetting),
+    /// The first PIN, asked for before the seed's words, which are shown once it is stored.
+    SetForBackup(PinSetting),
     Unlock {
         action: GatedAction,
         unlock: PinUnlock,
@@ -746,9 +759,19 @@ impl PinSetting {
     }
 
     pub(crate) fn draw(&self, frame: &mut Frame) {
+        self.draw_noted(None, frame);
+    }
+
+    fn draw_for_backup(&self, frame: &mut Frame) {
+        let why = "Set an Owner PIN to view your recovery phrase";
+        self.draw_noted(Some(why), frame);
+    }
+
+    /// `why` shows until the two typed differ, which takes its place.
+    fn draw_noted(&self, why: Option<&str>, frame: &mut Frame) {
         match &self.step {
-            SetStep::Confirm { .. } => self.draw_entry("Repeat PIN", frame),
-            SetStep::EnterNew => self.draw_entry("New PIN", frame),
+            SetStep::Confirm { .. } => self.draw_entry("Repeat PIN", why, frame),
+            SetStep::EnterNew => self.draw_entry("New PIN", why, frame),
             SetStep::Saving { spinner, .. } => {
                 title("Storing", WAIT, frame);
                 spinner.draw(SPINNER, frame);
@@ -756,9 +779,10 @@ impl PinSetting {
         }
     }
 
-    fn draw_entry(&self, heading: &str, frame: &mut Frame) {
+    fn draw_entry(&self, heading: &str, why: Option<&str>, frame: &mut Frame) {
         title(heading, TEXT, frame);
-        let notice = self.mismatched.then_some("PINs did not match");
+        let mismatched = self.mismatched.then_some(("PINs did not match", BAD));
+        let notice = mismatched.or_else(|| why.map(|why| (why, MUTED)));
         entry(&self.entry, notice, frame);
     }
 }
@@ -797,6 +821,17 @@ pub(crate) fn manage(kept: Kept, session: &mut PinSession) -> Screen {
     }
 }
 
+/// Menu, then More, then Back up seed: the PIN asked again, or set first where there is none.
+#[inline(never)]
+pub(crate) fn back_up(kept: Kept, session: &mut PinSession) -> Screen {
+    if session.guards() {
+        session.relock();
+        prompt(GatedAction::SeedBackup, kept, session)
+    } else {
+        screen(PinScreen::SetForBackup(PinSetting::new()), kept)
+    }
+}
+
 /// The running screen after a tap on a PIN screen.
 // Out of line so it stays off the UI loop's frame (`just frames`).
 #[inline(never)]
@@ -816,6 +851,10 @@ pub(crate) fn tapped(
         (Target::Button(Button::Back), PinScreen::Set(setting)) if !setting.saving() => {
             session.relock();
             return (Screen::Settings(kept), None);
+        }
+        (Target::Button(Button::Back), PinScreen::SetForBackup(setting)) if !setting.saving() => {
+            session.relock();
+            return (Screen::More(kept), None);
         }
         (Target::Button(Button::Back), PinScreen::Unlock { action, .. }) => {
             session.relock();
@@ -846,6 +885,11 @@ pub(crate) fn tapped(
             let (setting, asked) = setting.pressed(key, now, session.epoch, ticket);
             request = asked;
             PinScreen::Set(setting)
+        }
+        (Target::Key(key), PinScreen::SetForBackup(setting)) => {
+            let (setting, asked) = setting.pressed(key, now, session.epoch, ticket);
+            request = asked;
+            PinScreen::SetForBackup(setting)
         }
         (Target::Key(key), PinScreen::Unlock { action, mut unlock }) => {
             request = unlock.pressed(key, session, now, ticket);
@@ -898,6 +942,22 @@ pub(crate) fn answered(
                 done(PinDone::Set)
             }
         }
+        (
+            Answer::PinSet {
+                outcome,
+                ticket: answered,
+            },
+            PinScreen::SetForBackup(setting),
+        ) if setting.awaits(answered, now) => {
+            if let Err(error) = outcome {
+                done(PinDone::Failed(error))
+            } else {
+                let locked_for = Duration::ZERO;
+                session.heard(PinStatus::Set { locked_for }, session.at);
+                session.unlocked = true;
+                return reveal::asked(kept, now);
+            }
+        }
         (Answer::PinVerified { outcome, ticket }, PinScreen::Unlock { action, mut unlock }) => {
             if unlock.answered(outcome, ticket, now, session) {
                 return action.opened(kept, now);
@@ -915,7 +975,7 @@ impl PinScreen {
         match self {
             Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => false,
             Self::Removing { .. } => true,
-            Self::Set(setting) => setting.saving(),
+            Self::Set(setting) | Self::SetForBackup(setting) => setting.saving(),
             Self::Unlock { unlock, .. } => unlock.checking(),
         }
     }
@@ -939,7 +999,7 @@ impl PinScreen {
                     };
                 }
             }
-            Self::Set(setting) => {
+            Self::Set(setting) | Self::SetForBackup(setting) => {
                 if !setting.ticked(now) {
                     *self = Self::Done {
                         kind: PinDone::OutcomeUnknown,
@@ -954,7 +1014,7 @@ impl PinScreen {
         match self {
             Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => None,
             Self::Removing { spinner, .. } => Some((SPINNER, spinner)),
-            Self::Set(setting) => setting.spinner_mut(),
+            Self::Set(setting) | Self::SetForBackup(setting) => setting.spinner_mut(),
             Self::Unlock { unlock, .. } => unlock.spinner_mut(),
         }
     }
@@ -966,7 +1026,7 @@ impl PinScreen {
                 Bar::Two(Shown::Live(Button::Cancel), live_if(*ready, Button::Remove))
             }
             Self::Removing { .. } => Bar::Empty,
-            Self::Set(setting) => {
+            Self::Set(setting) | Self::SetForBackup(setting) => {
                 if setting.saving() {
                     Bar::Empty
                 } else {
@@ -982,7 +1042,7 @@ impl PinScreen {
                 .into_iter()
                 .find(|(_, area)| area.contains(point))
                 .map(|(button, _)| Target::Button(button)),
-            Self::Set(setting) => setting.at(point),
+            Self::Set(setting) | Self::SetForBackup(setting) => setting.at(point),
             Self::Unlock { unlock, .. } => unlock.at(point),
             Self::Done { .. } | Self::RemoveConfirm { .. } | Self::Removing { .. } => None,
         }
@@ -1012,6 +1072,7 @@ impl PinScreen {
                 spinner.draw(SPINNER, frame);
             }
             Self::Set(setting) => setting.draw(frame),
+            Self::SetForBackup(setting) => setting.draw_for_backup(frame),
             Self::Unlock { unlock, .. } => unlock.draw(body, frame),
         }
     }
@@ -1089,14 +1150,14 @@ fn dots(filled: usize, frame: &mut Frame) {
 }
 
 /// The marks, the line under them and the keypad.
-fn entry(typed: &PinEntry, notice: Option<&str>, frame: &mut Frame) {
+fn entry(typed: &PinEntry, notice: Option<(&str, Rgb565)>, frame: &mut Frame) {
     dots(typed.len(), frame);
-    if let Some(notice) = notice {
+    if let Some((notice, color)) = notice {
         for (line, row) in wrap(notice, columns(BODY_FONT, LINE), NOTICE_ROWS)
             .iter()
             .zip(0..)
         {
-            text(line, BODY_FONT, BAD, NOTICE + row * LINE_HEIGHT, frame);
+            text(line, BODY_FONT, color, NOTICE + row * LINE_HEIGHT, frame);
         }
     }
     amount_entry::draw_keys(|key| live(typed, key), frame);

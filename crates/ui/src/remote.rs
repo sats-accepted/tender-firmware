@@ -8,6 +8,7 @@ use crate::model::{Model, Network, Phase, Restart, Screen};
 use crate::onchain::Onchain;
 use crate::pay::PayScreen;
 use crate::pin::{GatedAction, PinDone, PinScreen};
+use crate::reveal::SeedReveal;
 use crate::setup::{Networks, Setup, View};
 use crate::target::Target;
 
@@ -220,6 +221,7 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
             | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
+        Screen::SeedBackup { reveal, kept: _ } => seed_reveal(network, reveal),
         Screen::Setup {
             setup:
                 Setup {
@@ -329,6 +331,7 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
+        Screen::SeedBackup { reveal, kept: _ } => seed_reveal(network, reveal),
         Screen::Setup {
             setup:
                 Setup {
@@ -349,7 +352,8 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
     }
 }
 
-/// The PIN screens, which only a test network's may be seen or tapped.
+/// The PIN screens, which only a test network's may be seen or tapped; those that lead to the
+/// seed's words, only regtest's.
 const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
     match pin {
         PinScreen::Done {
@@ -365,17 +369,40 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
             spinner: _,
             ticket: _,
         }
-        | PinScreen::Set(_)
-        | PinScreen::Unlock {
-            action:
-                GatedAction::Currency
-                | GatedAction::ManagePin
-                | GatedAction::Mode
-                | GatedAction::Send
-                | GatedAction::Update
-                | GatedAction::Wifi,
-            unlock: _,
-        } => on_network(network),
+        | PinScreen::Set(_) => on_network(network),
+        PinScreen::SetForBackup(_) => on_regtest(network),
+        PinScreen::Unlock { action, unlock: _ } => match action {
+            GatedAction::Currency
+            | GatedAction::ManagePin
+            | GatedAction::Mode
+            | GatedAction::Send
+            | GatedAction::Update
+            | GatedAction::Wifi => on_network(network),
+            GatedAction::SeedBackup => on_regtest(network),
+        },
+    }
+}
+
+/// Every state of the seed's words, which only regtest's may be seen or tapped.
+const fn seed_reveal(network: Option<Network>, reveal: &SeedReveal) -> Permission {
+    match reveal {
+        SeedReveal::Asking {
+            since: _,
+            spinner: _,
+        }
+        | SeedReveal::ConfirmFailed {
+            backup: _,
+            error: _,
+        }
+        | SeedReveal::ConfirmUnanswered(_)
+        | SeedReveal::Confirming {
+            backup: _,
+            since: _,
+            spinner: _,
+        }
+        | SeedReveal::Refused { error: _ }
+        | SeedReveal::Shown(_)
+        | SeedReveal::Unanswered => on_regtest(network),
     }
 }
 
@@ -394,11 +421,13 @@ const fn pin_keys(pin: &PinScreen) -> Permission {
             spinner: _,
             ticket: _,
         }
-        | PinScreen::Set(_) => Permission::Open,
+        | PinScreen::Set(_)
+        | PinScreen::SetForBackup(_) => Permission::Open,
         PinScreen::Unlock { action, unlock: _ } => match action {
             GatedAction::Currency
             | GatedAction::ManagePin
             | GatedAction::Mode
+            | GatedAction::SeedBackup
             | GatedAction::Send
             | GatedAction::Wifi => Permission::Open,
             GatedAction::Update => Permission::Withheld,
@@ -471,6 +500,7 @@ const fn onboarding(target: Target) -> Permission {
         | Target::Button(
             Button::Activity
             | Button::Address
+            | Button::BackUpSeed
             | Button::Cancel
             | Button::ChangePin
             | Button::Code
@@ -511,6 +541,8 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
         (Screen::Setup { .. }, target) if matches!(on_regtest(network), Permission::Open) => {
             onboarding(target)
         }
+        (Screen::More(_), Target::Button(Button::BackUpSeed))
+        | (Screen::SeedBackup { .. }, Target::Button(Button::Written)) => on_regtest(network),
         (Screen::Pin { pin, .. }, Target::Key(_))
             if matches!(pin_keys(pin), Permission::Withheld) =>
         {
@@ -588,6 +620,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 Button::Activity
                 | Button::BackUpLater
                 | Button::BackUpNow
+                | Button::BackUpSeed
                 | Button::Cancel
                 | Button::ChangePin
                 | Button::Create
@@ -728,6 +761,8 @@ mod tests {
             ("receive-unanswered", Open, "Back blank"),
             ("settings", Open, "Activity Back More Pin Wifi blank"),
             ("more", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
+            ("settings-backup-needed", Open, "Activity Back More Pin Wifi blank"),
+            ("more-backup-needed", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
             ("mode", Open, "Back PickMode(Merchant) PickMode(Personal) blank"),
             ("currency", Open, "Back PickCurrency(Aud) PickCurrency(Cad) PickCurrency(Eur) PickCurrency(Gbp) PickCurrency(Jpy) PickCurrency(Krw) PickCurrency(Sats) PickCurrency(Usd) blank"),
             ("currency-not-saved", Open, "Back blank"),
@@ -812,6 +847,8 @@ mod tests {
             ("pin-manage", Open, "Back ChangePin RemovePin blank"),
             ("pin-set", Open, "Back blank key"),
             ("pin-remove-confirm", Open, "Cancel Remove blank"),
+            ("more-backup-set-pin", Withheld, ""),
+            ("more-backup-words", Withheld, ""),
             ("welcome", Withheld, ""),
             ("welcome-not-saved", Withheld, ""),
             ("onboarding-currency", Withheld, ""),
@@ -892,6 +929,7 @@ mod tests {
             Request::BackToWelcome => "back-to-welcome",
             Request::ChooseCurrency(_) => "choose-currency",
             Request::ChooseMode(_) => "choose-mode",
+            Request::ConfirmRunningBackup { .. } => "confirm-running-backup",
             Request::ConfirmSeedBackup(_) => "confirm-seed-backup",
             Request::Create(_) => "create",
             Request::CreateMerchantSeed => "create-merchant-seed",
@@ -901,6 +939,7 @@ mod tests {
             Request::Invoice { .. } => "invoice",
             Request::Join { .. } => "join",
             Request::ParseInvoice { .. } => "parse",
+            Request::ReadSeedForBackup { .. } => "read-seed-for-backup",
             Request::RemovePin { .. } => "remove-pin",
             Request::SaveTimeZone { .. } => "save-time-zone",
             Request::Scan { .. } => "scan",

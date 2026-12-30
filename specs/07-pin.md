@@ -57,6 +57,11 @@ node, on a halted one and when boot opens setup; an update from a running node;
 changing the device's mode or currency (spec 01); and every change under Menu,
 then PIN.
 
+Back up seed (spec 03) goes further: main reads and confirms a put-off backup
+only with a PIN set and unlocked, so with none set it is refused, unlike every
+other gated action. With none set, the screen asks for a new PIN first and then
+shows the words. The PIN is asked for again on every visit, unlocked or not.
+
 The boot also asks for it before it shows the words of a seed whose backup is
 owed and not put off, and halts without showing them where PIN storage is
 damaged (spec 03).
@@ -76,14 +81,18 @@ can never open.
   the digit.
 - A match unlocks until the screen locks. It locks on return to Status, when
   the node halts, after 60 s without a touch (a remote tap counts, spec 05)
-  while no request is in flight, when the screen sleeps, on leaving the PIN
-  prompt, when a PIN check times out, and on every restart.
+  while no request is in flight (300 s on the seed words, below), when the
+  screen sleeps, on leaving the PIN prompt, when a PIN check times out, and on
+  every restart.
 - Entering Menu, then PIN, with a PIN set asks for it again, unlocked or not.
 - Each gated request says which unlock it was made under, and main refuses one
   made under any other. The UI's state alone is never what allows an action.
 - Once main has heard of a lock, nothing made before it is let through, and a
   PIN check or a new PIN that finishes late still updates what is stored but
   unlocks nothing.
+- The seed words on Back up seed idle out after 300 s rather than 60 s, so that
+  they can be copied onto paper. A lock drops them whether or not a PIN is set,
+  as does leaving the screen.
 - A wrong PIN ends any unlock.
 - Until the UI has heard whether a PIN is set, it treats one as set.
 - When boot opens Wi-Fi setup with a PIN set, it neither scans nor hands the
@@ -146,6 +155,10 @@ count. Comparing a PIN or a hash takes the same time whatever it holds.
   from its words; without them the funds are lost.
 - **A passerby sets a PIN on a board that has none:** the owner is locked out of
   the gated actions, with the same way out.
+- **A passerby reads a put-off backup on a board that has no PIN:** Back up seed
+  lets whoever is at the screen set a PIN and then read the words. This follows
+  from offering the PIN with `Skip for now`; a shop that keeps funds on such a
+  till sets a PIN or confirms the backup.
 - **NVS loses both keys:** the board reads as having no PIN, and nothing is
   gated.
 - **NVS loses `pin` before its marker was written:** the same, in the window a

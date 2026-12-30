@@ -111,7 +111,8 @@ impl Target {
                 Phase::Running {
                     screen: Screen::More(_),
                     ..
-                } => settings::more_at(model.preferences, point).map(Self::Button),
+                } => settings::more_at(model.preferences, model.backup_needed, point)
+                    .map(Self::Button),
                 Phase::Running {
                     screen: Screen::Choosing { choosing, .. },
                     ..

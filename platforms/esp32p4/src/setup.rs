@@ -18,8 +18,8 @@ use esp_idf_svc::wifi::config::ScanConfig;
 use tender_fw_boot::stacks::Thread;
 use tender_fw_pin::PinGate;
 use tender_fw_ui::{
-    Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
+    Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice,
+    NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
 };
 use tender_fw_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 
@@ -165,6 +165,9 @@ pub(crate) fn wait(
             | Request::SetCurrency { .. }
             | Request::SetMode { .. }
             | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),
+            Request::ConfirmRunningBackup { .. } => {
+                Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
+            }
             Request::Create(_) | Request::CreateMerchantSeed => {
                 Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup)))
             }
@@ -182,6 +185,9 @@ pub(crate) fn wait(
                 parsed: Err(NoParse::NotServing),
                 ticket,
             },
+            Request::ReadSeedForBackup { .. } => {
+                Answer::SeedForBackup(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
+            }
             Request::RemovePin { ticket, .. } => Answer::PinRemoved {
                 outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
                 ticket,

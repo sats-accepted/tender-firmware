@@ -13,8 +13,8 @@ use tender_fw_pin::{
     Unreadable, VerifyStep,
 };
 use tender_fw_ui::{
-    Answer, FeeEstimate, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoUpdate, OnboardingStep,
-    Pin, PinEpoch, PinOutcome, PinStatus, Report, Request, chain,
+    Answer, FeeEstimate, NoBackup, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoUpdate,
+    OnboardingStep, Pin, PinEpoch, PinOutcome, PinStatus, Report, Request, chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
@@ -107,9 +107,11 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::Invoice { .. }
         | Request::SaveTimeZone { .. }
         | Request::SkipPin => None,
-        Request::EstimateFee { epoch, .. }
+        Request::ConfirmRunningBackup { epoch, .. }
+        | Request::EstimateFee { epoch, .. }
         | Request::Join { epoch, .. }
         | Request::ParseInvoice { epoch, .. }
+        | Request::ReadSeedForBackup { epoch }
         | Request::RemovePin { epoch, .. }
         | Request::Scan { epoch }
         | Request::Send { epoch, .. }
@@ -134,21 +136,29 @@ pub fn heard(gate: &mut PinGate, request: &Request) {
 const fn no_join(refusal: GateRefusal) -> NoJoin {
     match refusal {
         GateRefusal::Damaged => NoJoin::PinDamaged,
-        GateRefusal::Locked => NoJoin::Locked,
+        GateRefusal::Locked | GateRefusal::Unset => NoJoin::Locked,
     }
 }
 
 const fn no_pin(refusal: GateRefusal) -> NoPin {
     match refusal {
         GateRefusal::Damaged => NoPin::Damaged,
-        GateRefusal::Locked => NoPin::Locked,
+        GateRefusal::Locked | GateRefusal::Unset => NoPin::Locked,
     }
 }
 
 const fn no_update(refusal: GateRefusal) -> NoUpdate {
     match refusal {
         GateRefusal::Damaged => NoUpdate::PinDamaged,
-        GateRefusal::Locked => NoUpdate::Locked,
+        GateRefusal::Locked | GateRefusal::Unset => NoUpdate::Locked,
+    }
+}
+
+const fn no_backup(refusal: GateRefusal) -> NoBackup {
+    match refusal {
+        GateRefusal::Damaged => NoBackup::PinDamaged,
+        GateRefusal::Locked => NoBackup::Locked,
+        GateRefusal::Unset => NoBackup::PinUnset,
     }
 }
 
@@ -156,9 +166,13 @@ const fn no_update(refusal: GateRefusal) -> NoUpdate {
 /// goes through. [`set`] and [`remove`] check their own.
 #[inline(never)]
 pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
-    let refused = gate
-        .check_gated(GateCheck::RunningAction, epoch(request)?)
-        .err()?;
+    let check = match request {
+        Request::ConfirmRunningBackup { .. } | Request::ReadSeedForBackup { .. } => {
+            GateCheck::RequirePin
+        }
+        _ => GateCheck::RunningAction,
+    };
+    let refused = gate.check_gated(check, epoch(request)?).err()?;
     match request {
         Request::Acknowledge(_)
         | Request::Activity { .. }
@@ -178,6 +192,9 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::SetPin { .. }
         | Request::SkipPin
         | Request::VerifyPin { .. } => None,
+        Request::ConfirmRunningBackup { .. } => {
+            Some(Answer::BackupConfirmed(Err(no_backup(refused))))
+        }
         Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
@@ -186,25 +203,26 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
             parsed: Err(match refused {
                 GateRefusal::Damaged => NoParse::PinDamaged,
-                GateRefusal::Locked => NoParse::Locked,
+                GateRefusal::Locked | GateRefusal::Unset => NoParse::Locked,
             }),
             ticket: *ticket,
         }),
+        Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(no_backup(refused)))),
         Request::Scan { .. } => Some(Answer::Scan(Err(match refused {
             GateRefusal::Damaged => NoScan::PinDamaged,
-            GateRefusal::Locked => NoScan::Locked,
+            GateRefusal::Locked | GateRefusal::Unset => NoScan::Locked,
         }))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
             outcome: Err(match refused {
                 GateRefusal::Damaged => NoSend::PinDamaged,
-                GateRefusal::Locked => NoSend::Locked,
+                GateRefusal::Locked | GateRefusal::Unset => NoSend::Locked,
             }),
             ticket: *ticket,
         }),
         Request::SetCurrency { .. } | Request::SetMode { .. } => {
             Some(Answer::Saved(Err(match refused {
                 GateRefusal::Damaged => NoSave::PinDamaged,
-                GateRefusal::Locked => NoSave::Locked,
+                GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
             })))
         }
         Request::Setup { .. } => Some(Answer::Setup(no_join(refused))),

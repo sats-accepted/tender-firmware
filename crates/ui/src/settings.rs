@@ -25,13 +25,23 @@ pub(crate) const BUTTONS: [(Button, Rectangle); 5] = [
     (Button::More, row(4)),
 ];
 
-/// The buttons of the menu's second page, each naming what is chosen.
-const fn more_buttons(preferences: Preferences) -> [(Button, Rectangle); 3] {
+/// Under More and Back up seed while a backup is owed.
+const OWED: &str = "Backup needed";
+
+/// The buttons of the menu's second page, each setting naming what is chosen; Back up seed last,
+/// so that no other moves once the backup is confirmed.
+fn more_buttons(
+    preferences: Preferences,
+    backup_needed: bool,
+) -> impl Iterator<Item = (Button, Rectangle)> {
     [
-        (Button::Mode(preferences.mode), row(0)),
-        (Button::Currency(preferences.currency), row(1)),
-        (Button::TimeZone, row(2)),
+        Some((Button::Mode(preferences.mode), row(0))),
+        Some((Button::Currency(preferences.currency), row(1))),
+        Some((Button::TimeZone, row(2))),
+        backup_needed.then_some((Button::BackUpSeed, row(3))),
     ]
+    .into_iter()
+    .flatten()
 }
 
 /// The currencies offered, two to a row, left to right.
@@ -97,22 +107,34 @@ pub(crate) fn at(point: Point) -> Option<Button> {
 }
 
 /// The button of the menu's second page at `point`, if any.
-pub(crate) fn more_at(preferences: Preferences, point: Point) -> Option<Button> {
-    hit(more_buttons(preferences), point)
+pub(crate) fn more_at(
+    preferences: Preferences,
+    backup_needed: bool,
+    point: Point,
+) -> Option<Button> {
+    hit(more_buttons(preferences, backup_needed), point)
 }
 
-pub(crate) fn draw(frame: &mut Frame) {
+pub(crate) fn draw(backup_needed: bool, frame: &mut Frame) {
     title("Menu", TEXT, frame);
     for (button, area) in BUTTONS {
-        button.draw(area, ACCENT, frame);
+        if backup_needed && button == Button::More {
+            button.draw_noted(area, ACCENT, OWED, frame);
+        } else {
+            button.draw(area, ACCENT, frame);
+        }
     }
 }
 
 #[inline(never)]
-pub(crate) fn draw_more(preferences: Preferences, frame: &mut Frame) {
+pub(crate) fn draw_more(preferences: Preferences, backup_needed: bool, frame: &mut Frame) {
     title("More", TEXT, frame);
-    for (button, area) in more_buttons(preferences) {
-        button.draw(area, ACCENT, frame);
+    for (button, area) in more_buttons(preferences, backup_needed) {
+        if button == Button::BackUpSeed {
+            button.draw_noted(area, ACCENT, OWED, frame);
+        } else {
+            button.draw(area, ACCENT, frame);
+        }
     }
 }
 

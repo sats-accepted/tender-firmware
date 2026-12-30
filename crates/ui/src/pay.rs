@@ -1423,6 +1423,7 @@ mod tests {
 
     fn running_pay(pay: PayScreen) -> Model {
         Model {
+            backup_needed: false,
             battery: None,
             preferences: crate::mode::Preferences::default(),
             network: Some(Network::Mutinynet),

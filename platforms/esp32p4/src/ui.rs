@@ -16,10 +16,10 @@ use tender_fw_ui::Touch;
 #[cfg(feature = "remote")]
 use tender_fw_ui::draw;
 use tender_fw_ui::{
-    Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus,
-    PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, Region, Rendered, Report, Request,
-    ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain, render,
+    Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoBackup, NoCreate,
+    NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, PinOutcome,
+    PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, Region, Rendered,
+    Report, Request, ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain, render,
 };
 
 use crate::camera::{self, CameraHandle};
@@ -61,6 +61,7 @@ impl<T> Slot<T> {
 #[derive(Default)]
 struct Slots {
     pin: Slot<PinStatus>,
+    backup_needed: Slot<bool>,
     preferences: Slot<Preferences>,
     report: Slot<Report>,
     time_zone: Slot<TzOffset>,
@@ -105,6 +106,11 @@ impl Reporter {
     /// Replaces the report the UI has not read yet, if any.
     pub fn report(&self, report: Report) {
         self.0.report.put(report);
+    }
+
+    /// Replaces whether the seed's backup is owed, if the UI has not read that yet.
+    pub fn backup_needed(&self, backup_needed: bool) {
+        self.0.backup_needed.put(backup_needed);
     }
 
     /// Replaces the settings the UI has not read yet, if any.
@@ -219,6 +225,9 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Unsent(error))),
+        Request::ConfirmRunningBackup { .. } => {
+            Answer::BackupConfirmed(Err(NoBackup::Unsent(error)))
+        }
         Request::Create(_) | Request::CreateMerchantSeed => {
             Answer::Create(Err(NoCreate::Unsent(error)))
         }
@@ -236,6 +245,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             parsed: Err(NoParse::Unsent(error)),
             ticket: *ticket,
         },
+        Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Unsent(error))),
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Unsent(error)),
             ticket: *ticket,
@@ -574,6 +584,9 @@ fn take_report(
     if let Some(model) = &mut model {
         if let Some(status) = ui.slots.pin.take() {
             model.pin_status(status, at);
+        }
+        if let Some(backup_needed) = ui.slots.backup_needed.take() {
+            model.set_backup_needed(backup_needed);
         }
         if let Some(preferences) = ui.slots.preferences.take() {
             model.set_preferences(preferences);

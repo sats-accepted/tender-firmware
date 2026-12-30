@@ -597,6 +597,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             Phase::Onboarding(screen) if matches!(**screen, Onboarding::Currency(_))
         ),
         Request::ChooseMode(_) => matches!(phase, Phase::Welcome(_)),
+        Request::ConfirmRunningBackup { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::SeedBackup { .. },
+                ..
+            }
+        ),
         Request::ConfirmSeedBackup(_) | Request::CreateMerchantSeed | Request::FinishOnboarding => {
             matches!(
                 phase,
@@ -644,6 +651,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                     pay: PayScreen::Camera { .. },
                     ..
                 },
+                ..
+            }
+        ),
+        Request::ReadSeedForBackup { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pin { .. },
                 ..
             }
         ),
@@ -707,7 +721,11 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 Phase::Running {
                     screen: Screen::Pin { pin, .. },
                     ..
-                } => matches!(&**pin, PinScreen::Set(setting) if confirming(setting)),
+                } => matches!(
+                    &**pin,
+                    PinScreen::Set(setting) | PinScreen::SetForBackup(setting)
+                        if confirming(setting)
+                ),
                 _ => false,
             }
         }
@@ -949,6 +967,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         Answer::Acknowledge(_)
         | Answer::Activity { .. }
         | Answer::Address(_)
+        | Answer::BackupConfirmed(_)
         | Answer::Create(_)
         | Answer::EstimatedFee { .. }
         | Answer::Import(_)
@@ -959,6 +978,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::PinSet { .. }
         | Answer::PinVerified { .. }
         | Answer::Saved(_)
+        | Answer::SeedForBackup(_)
         | Answer::Sent { .. }
         | Answer::Setup(_)
         | Answer::SetupUnlocked { .. }
@@ -1203,6 +1223,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::BackToWelcome
                 | Request::ChooseCurrency(_)
                 | Request::ChooseMode(_)
+                | Request::ConfirmRunningBackup { .. }
                 | Request::ConfirmSeedBackup(_)
                 | Request::Create(_)
                 | Request::CreateMerchantSeed
@@ -1211,6 +1232,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::Import(_)
                 | Request::Join { .. }
                 | Request::ParseInvoice { .. }
+                | Request::ReadSeedForBackup { .. }
                 | Request::RemovePin { .. }
                 | Request::SaveTimeZone { .. }
                 | Request::Scan { .. }

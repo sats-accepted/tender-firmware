@@ -61,6 +61,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 #[must_use]
 pub fn samples() -> Vec<Sample> {
     let model = |phase| Model {
+        backup_needed: false,
         battery: None,
         network: Some(NETWORK),
         phase,
@@ -219,6 +220,15 @@ pub fn samples() -> Vec<Sample> {
         running_on(running(), Screen::Settings(Kept::Nothing)),
     );
     push("more", running_on(running(), Screen::More(Kept::Nothing)));
+    let owed = |screen| Model {
+        backup_needed: true,
+        ..running_on(running(), screen)
+    };
+    push(
+        "settings-backup-needed",
+        owed(Screen::Settings(Kept::Nothing)),
+    );
+    push("more-backup-needed", owed(Screen::More(Kept::Nothing)));
     let choose = |choosing| {
         running_on(
             running(),
@@ -716,6 +726,8 @@ pub fn samples() -> Vec<Sample> {
             .0
             .ticked(Time(NOW.0 + CONFIRM_GUARD)),
     );
+    push("more-backup-set-pin", more_owed(PinStatus::Unset));
+    push("more-backup-words", running_words());
     push("welcome", model(Phase::Welcome(None)));
     push(
         "welcome-not-saved",
@@ -933,6 +945,7 @@ fn setting_pin() -> Model {
 /// The status sample with the gate at `status`, after taps on `buttons`.
 fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
     let mut start = Model {
+        backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
         tickets: Ticket::default(),
@@ -974,6 +987,26 @@ fn managing() -> Model {
         .0
 }
 
+/// Back up seed tapped on the menu's second page, the gate at `status`.
+fn more_owed(status: PinStatus) -> Model {
+    let mut model = tapped_on_status(status, &[Button::Settings, Button::More]);
+    model.set_backup_needed(true);
+    model.tapped(Button::BackUpSeed, NOW).0
+}
+
+/// The words of a published test vector (spec 03, Secrets), once the PIN was entered.
+fn running_words() -> Model {
+    let locked_for = Duration::ZERO;
+    let checking = digits(more_owed(PinStatus::Set { locked_for }), "123456");
+    let ticket = Ticket::default();
+    let outcome = PinOutcome::Verified;
+    checking
+        .answered(Answer::PinVerified { outcome, ticket }, NOW)
+        .0
+        .answered(Answer::SeedForBackup(Ok(Entropy::Twelve([0; 16]))), NOW)
+        .0
+}
+
 /// A send to the receive sample's address.
 fn onchain_payee() -> ParsedOnchain {
     ParsedOnchain {
@@ -1008,6 +1041,7 @@ fn backup(entropy: Entropy) -> Model {
 /// The seed screens as the boot opens them, after taps on `buttons` and then `then`.
 fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
+        backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
         tickets: Ticket::default(),
@@ -1046,6 +1080,7 @@ fn words(words: &[&str]) -> Vec<Target> {
 /// The halted screen, after a build with VSS at an address from RFC 5737's documentation range.
 fn halted() -> Model {
     Model {
+        backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
         tickets: Ticket::default(),
@@ -1071,6 +1106,7 @@ fn erase() -> NoUpdate {
 /// The running status sample after taps on Settings and Wi-Fi and the sample scan's answer.
 fn by_hand() -> Model {
     let status = Model {
+        backup_needed: false,
         battery: None,
         preferences: Preferences::default(),
         tickets: Ticket::default(),

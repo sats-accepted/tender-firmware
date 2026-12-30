@@ -38,6 +38,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::BackToWelcome
                     | Request::ChooseCurrency(_)
                     | Request::ChooseMode(_)
+                    | Request::ConfirmRunningBackup { .. }
                     | Request::ConfirmSeedBackup(_)
                     | Request::Create(_)
                     | Request::CreateMerchantSeed
@@ -47,6 +48,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::Invoice { .. }
                     | Request::Join { .. }
                     | Request::ParseInvoice { .. }
+                    | Request::ReadSeedForBackup { .. }
                     | Request::RemovePin { .. }
                     | Request::SaveTimeZone { .. }
                     | Request::Scan { .. }

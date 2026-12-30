@@ -460,6 +460,7 @@ impl Setup {
             Answer::Acknowledge(_)
             | Answer::Activity { .. }
             | Answer::Address(_)
+            | Answer::BackupConfirmed(_)
             | Answer::Create(_)
             | Answer::EstimatedFee { .. }
             | Answer::Import(_)
@@ -470,6 +471,7 @@ impl Setup {
             | Answer::PinSet { .. }
             | Answer::PinVerified { .. }
             | Answer::Saved(_)
+            | Answer::SeedForBackup(_)
             | Answer::Sent { .. }
             | Answer::Setup(_)
             | Answer::SetupUnlocked { .. }

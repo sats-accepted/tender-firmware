@@ -123,6 +123,9 @@ pub enum Request {
     ChooseCurrency(Currency),
     /// Store the mode picked on the welcome screen (spec 03); answered only if it cannot.
     ChooseMode(DeviceMode),
+    /// The words of this seed, shown on the running board, are written down: acknowledge it,
+    /// answered with [`Answer::BackupConfirmed`] (spec 03).
+    ConfirmRunningBackup { entropy: Entropy, epoch: PinEpoch },
     /// The words of this seed, a shop till's, are written down: acknowledge it and restart the
     /// board (spec 03); answered only if it cannot.
     ConfirmSeedBackup(Entropy),
@@ -159,6 +162,8 @@ pub enum Request {
         raw: ScanText,
         ticket: Ticket,
     },
+    /// The seed whose backup is owed, answered with [`Answer::SeedForBackup`] (spec 07).
+    ReadSeedForBackup { epoch: PinEpoch },
     /// Remove the owner PIN, answered with `ticket` (spec 07).
     RemovePin { epoch: PinEpoch, ticket: Ticket },
     /// Keep `offset` across restarts; no answer comes.
@@ -230,9 +235,11 @@ impl Request {
             | Self::Invoice { .. }
             | Self::SaveTimeZone { .. }
             | Self::SkipPin => {}
-            Self::EstimateFee { epoch, .. }
+            Self::ConfirmRunningBackup { epoch, .. }
+            | Self::EstimateFee { epoch, .. }
             | Self::Join { epoch, .. }
             | Self::ParseInvoice { epoch, .. }
+            | Self::ReadSeedForBackup { epoch }
             | Self::RemovePin { epoch, .. }
             | Self::Scan { epoch }
             | Self::Send { epoch, .. }
@@ -256,12 +263,14 @@ impl Request {
             | Self::BackToWelcome
             | Self::ChooseCurrency(_)
             | Self::ChooseMode(_)
+            | Self::ConfirmRunningBackup { .. }
             | Self::ConfirmSeedBackup(_)
             | Self::Create(_)
             | Self::CreateMerchantSeed
             | Self::FinishOnboarding
             | Self::Import(_)
             | Self::Join { .. }
+            | Self::ReadSeedForBackup { .. }
             | Self::SaveTimeZone { .. }
             | Self::Scan { .. }
             | Self::SetCurrency { .. }
@@ -293,6 +302,8 @@ pub enum Answer {
         ticket: Ticket,
     },
     Address(Result<Address, NoAddress>),
+    /// Whether the running board stored the backup as acknowledged.
+    BackupConfirmed(Result<(), NoBackup>),
     Create(Result<Entropy, NoCreate>),
     /// The answer to the fee estimate request that carried `ticket`.
     EstimatedFee {
@@ -335,6 +346,8 @@ pub enum Answer {
     /// The setting stored, or why it was not.
     Saved(Result<Preference, NoSave>),
     Scan(Result<Scan, NoScan>),
+    /// The seed whose backup is owed, for its words.
+    SeedForBackup(Result<Entropy, NoBackup>),
     /// The answer to the send request that carried `ticket`.
     Sent {
         outcome: Result<SentPayment, NoSend>,
@@ -355,6 +368,7 @@ impl Answer {
     pub const fn is_node_owned(&self) -> bool {
         match self {
             Self::Acknowledge(_)
+            | Self::BackupConfirmed(_)
             | Self::Create(_)
             | Self::Import(_)
             | Self::Join(_)
@@ -363,6 +377,7 @@ impl Answer {
             | Self::PinVerified { .. }
             | Self::Saved(_)
             | Self::Scan(_)
+            | Self::SeedForBackup(_)
             | Self::Setup(_)
             | Self::SetupUnlocked { .. }
             | Self::Update(_) => false,
@@ -564,6 +579,33 @@ fn amount_of(invoice: Option<&Msat>) -> String {
     invoice.map_or_else(|| "no amount".to_owned(), ToString::to_string)
 }
 
+/// Why the running board gave no seed to back up, or did not store its backup as confirmed.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoBackup {
+    #[error("no seed is stored")]
+    Absent,
+    #[error("the backup is already confirmed, and the words are not shown again")]
+    Acknowledged,
+    #[error("another seed is stored than the one shown")]
+    Differs,
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    #[error("locked: enter the PIN again")]
+    Locked,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
+    #[error("no PIN is set")]
+    PinUnset,
+    /// The firmware's reason, as its text.
+    #[error("reading the seed's slot: {reason}")]
+    Read { reason: String },
+    #[error("asking the board about the seed")]
+    Unsent(#[source] Unsent),
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
+    #[error("writing the seed to NVS: {reason}")]
+    Write { reason: String },
+}
+
 /// Why Create drew or stored no seed.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoCreate {
@@ -733,6 +775,8 @@ mod tests {
         ];
         let main = [
             Answer::Acknowledge(NoStore::Unsent(closed)),
+            Answer::BackupConfirmed(Err(NoBackup::Unsent(closed))),
+            Answer::SeedForBackup(Err(NoBackup::Unsent(closed))),
             Answer::Create(Err(NoCreate::Unsent(closed))),
             Answer::Import(NoStore::Unsent(closed)),
             Answer::Join(NoJoin::Unsent(closed)),

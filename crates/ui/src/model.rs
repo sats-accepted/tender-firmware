@@ -12,8 +12,8 @@ use crate::amount::PositiveSats;
 use crate::amount_entry::{self, Typed};
 use crate::battery::Battery;
 use crate::boundary::{
-    Answer, Halt, NoAddress, NoInvoice, NoPayment, NoSave, Paid, Readings, Reason, Report, Request,
-    Ticket,
+    Answer, Halt, NoAddress, NoBackup, NoInvoice, NoPayment, NoSave, Paid, Readings, Reason,
+    Report, Request, Ticket,
 };
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
@@ -22,8 +22,10 @@ use crate::onboarding::Onboarding;
 use crate::onchain::OnchainStage;
 use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
 use crate::pin::{
-    self, GatedAction, PinEpoch, PinScreen, PinSession, PinStatus, PinUnlock, SetupGate,
+    self, GatedAction, IDLE_LOCK_TIMEOUT, PinEpoch, PinScreen, PinSession, PinStatus, PinUnlock,
+    SEED_BACKUP_TIMEOUT, SetupGate,
 };
+use crate::reveal::{self, SeedReveal};
 use crate::seed::{Backup, Seed};
 use crate::settings::{Choosing, Pick, Updating};
 use crate::setup::{Joining, Setup};
@@ -43,6 +45,8 @@ pub const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 /// What the screens show.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Model {
+    /// Whether the seed's backup is still owed, as the boot found it or until it is confirmed.
+    pub backup_needed: bool,
     pub battery: Option<Battery>,
     /// `None` if the boot never learned it.
     pub network: Option<Network>,
@@ -63,6 +67,7 @@ impl Model {
     pub fn new(network: Option<Network>, report: Report, now: Time) -> Self {
         let session = Box::<PinSession>::default();
         Self {
+            backup_needed: false,
             battery: None,
             network,
             phase: Phase::after(report, now, None, &session),
@@ -75,6 +80,10 @@ impl Model {
 
     pub fn set_battery(&mut self, battery: Option<Battery>) {
         self.battery = battery;
+    }
+
+    pub const fn set_backup_needed(&mut self, backup_needed: bool) {
+        self.backup_needed = backup_needed;
     }
 
     pub const fn set_preferences(&mut self, preferences: Preferences) {
@@ -103,32 +112,39 @@ impl Model {
     #[inline(never)]
     pub fn tick_mono(&mut self, at: Duration) {
         let in_flight = self.in_flight();
-        if self.session.idled(in_flight, at) {
+        let timeout = if self.shows_words() {
+            SEED_BACKUP_TIMEOUT
+        } else {
+            IDLE_LOCK_TIMEOUT
+        };
+        if self.session.idled(in_flight, timeout, at) {
             self.lock_now();
         }
         self.follow_session();
     }
 
+    /// Whether the running board's Back up seed screen shows.
+    pub(crate) const fn shows_words(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Running {
+                screen: Screen::SeedBackup { .. },
+                ..
+            }
+        )
+    }
+
     /// Ends any unlock and leaves the screens it opened, as the screen's sleep does (spec 07,
-    /// Unlocking and locking).
+    /// Unlocking and locking). The running board's seed words never outlast it, PIN or none.
     #[inline(never)]
     pub fn lock_now(&mut self) {
-        let gated = match &self.phase {
-            Phase::Halted { restart, .. } => matches!(restart, Restart::PinUnlock(_)),
-            Phase::Running { screen, .. } => matches!(
-                screen,
-                Screen::Choosing { .. }
-                    | Screen::Pay { .. }
-                    | Screen::Pin { .. }
-                    | Screen::Setup { .. }
-                    | Screen::Update { .. }
-            ),
-            Phase::Onboarding(_) | Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {
-                false
-            }
-            Phase::SeedLocked(_) | Phase::Setup(_) | Phase::SetupLocked(_) => true,
+        let opened = self.phase.opened();
+        let relocks = match opened {
+            Opened::Gated => self.session.guards(),
+            Opened::Open => self.session.guards() && self.session.unlocked,
+            Opened::Words => true,
         };
-        if !(self.session.guards() && (self.session.unlocked || gated)) {
+        if !relocks {
             return;
         }
         self.session.relock();
@@ -138,11 +154,10 @@ impl Model {
                     *restart = Restart::Idle(Wifi::Offered);
                 }
             }
-            Phase::Running { screen, .. } => {
-                if gated {
-                    screen.show_status();
-                }
-            }
+            Phase::Running { screen, .. } => match opened {
+                Opened::Gated | Opened::Words => screen.show_status(),
+                Opened::Open => {}
+            },
             Phase::Onboarding(_) | Phase::Seed(_) | Phase::Starting { .. } | Phase::Welcome(_) => {}
             Phase::SeedLocked(unlock) => **unlock = PinUnlock::new(&self.session),
             phase @ (Phase::Setup(_) | Phase::SetupLocked(_)) => {
@@ -199,6 +214,7 @@ impl Model {
     #[inline(never)]
     pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
         let Self {
+            backup_needed,
             battery,
             network,
             phase,
@@ -222,6 +238,7 @@ impl Model {
             _ => tickets,
         };
         let model = Self {
+            backup_needed,
             battery,
             network,
             phase,
@@ -236,8 +253,13 @@ impl Model {
     /// Takes a scanned QR payload when a camera screen is open: a payment's is sent to be
     /// parsed, setup's is read here (spec 02).
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per screen that takes a scan"
+    )]
     pub fn scanned(self, raw: ScanText, now: Time) -> (Self, Option<Request>) {
         let Self {
+            backup_needed,
             battery,
             network,
             phase,
@@ -276,6 +298,7 @@ impl Model {
                 };
                 (
                     Self {
+                        backup_needed,
                         battery,
                         network,
                         phase,
@@ -300,6 +323,7 @@ impl Model {
                 };
                 (
                     Self {
+                        backup_needed,
                         battery,
                         network,
                         phase,
@@ -315,6 +339,7 @@ impl Model {
                 setup.read_qr(raw.as_str());
                 (
                     Self {
+                        backup_needed,
                         battery,
                         network,
                         phase: Phase::Setup(setup),
@@ -328,6 +353,7 @@ impl Model {
             }
             phase => (
                 Self {
+                    backup_needed,
                     battery,
                     network,
                     phase,
@@ -345,6 +371,7 @@ impl Model {
     #[must_use]
     pub fn camera_failed(self, error: CameraError) -> Self {
         let Self {
+            backup_needed,
             battery,
             network,
             phase,
@@ -391,6 +418,7 @@ impl Model {
             phase => phase,
         };
         Self {
+            backup_needed,
             battery,
             network,
             phase,
@@ -411,6 +439,7 @@ impl Model {
     #[expect(clippy::too_many_lines, reason = "one arm per answer a phase takes")]
     pub fn answered(self, answer: Answer, now: Time) -> (Self, Option<Request>) {
         let Self {
+            backup_needed,
             battery,
             network,
             phase,
@@ -421,6 +450,12 @@ impl Model {
         } = self;
         let mut request = None;
         // Stored is stored, whatever screen the answer finds.
+        let backup_needed = backup_needed
+            && !matches!(
+                answer,
+                Answer::BackupConfirmed(Ok(()) | Err(NoBackup::Acknowledged))
+                    | Answer::SeedForBackup(Err(NoBackup::Acknowledged))
+            );
         let preferences = match &answer {
             Answer::Saved(Ok(saved)) => preferences.with(*saved),
             _ => preferences,
@@ -515,6 +550,7 @@ impl Model {
             _ => tickets,
         };
         let model = Self {
+            backup_needed,
             battery,
             network,
             phase,
@@ -645,7 +681,8 @@ impl Model {
     /// Whether `self` and `other` draw the same pixels, ignoring unrendered running state.
     #[must_use]
     pub fn same_shown(&self, other: &Self) -> bool {
-        if self.battery != other.battery
+        if self.backup_needed != other.backup_needed
+            || self.battery != other.battery
             || self.network != other.network
             || self.preferences != other.preferences
             || self.time_zone != other.time_zone
@@ -769,6 +806,7 @@ impl Model {
                     Receive::Address(_) | Receive::Failed { .. } | Receive::Unanswered => None,
                     Receive::Asking { spinner, .. } => Some((receive::SPINNER, spinner)),
                 },
+                Screen::SeedBackup { reveal, .. } => reveal.spinner_mut(),
                 Screen::Setup { setup, .. } => setup.spinner_mut(),
                 Screen::Update { update, .. } => update.spinner_mut(),
             },
@@ -977,7 +1015,50 @@ impl From<Halt> for Wifi {
     }
 }
 
+/// What the screen showing holds that a lock ends.
+#[derive(Clone, Copy)]
+enum Opened {
+    /// What the PIN opened, or asks for.
+    Gated,
+    Open,
+    /// The seed's words, on the running board.
+    Words,
+}
+
 impl Phase {
+    const fn opened(&self) -> Opened {
+        match self {
+            Self::Halted { restart, .. } => {
+                if matches!(restart, Restart::PinUnlock(_)) {
+                    Opened::Gated
+                } else {
+                    Opened::Open
+                }
+            }
+            Self::Running { screen, .. } => match screen {
+                Screen::Activity { .. }
+                | Screen::Amount { .. }
+                | Screen::Invoice { .. }
+                | Screen::More(_)
+                | Screen::Receive { .. }
+                | Screen::Settings(_)
+                | Screen::Status(_)
+                | Screen::TimeZone { .. }
+                | Screen::Why { .. } => Opened::Open,
+                Screen::Choosing { .. }
+                | Screen::Pay { .. }
+                | Screen::Pin { .. }
+                | Screen::Setup { .. }
+                | Screen::Update { .. } => Opened::Gated,
+                Screen::SeedBackup { .. } => Opened::Words,
+            },
+            Self::Onboarding(_) | Self::Seed(_) | Self::Starting { .. } | Self::Welcome(_) => {
+                Opened::Open
+            }
+            Self::SeedLocked(_) | Self::Setup(_) | Self::SetupLocked(_) => Opened::Gated,
+        }
+    }
+
     /// Whether a PIN screen or prompt shows.
     const fn prompts(&self) -> bool {
         match self {
@@ -1177,6 +1258,9 @@ pub enum Screen {
         receive: Receive,
         amount: Option<Typed>,
     },
+    /// The words of a seed whose backup is owed, boxed to keep the screen small, and what the
+    /// status screen kept.
+    SeedBackup { reveal: Box<SeedReveal>, kept: Kept },
     /// The menu screen, and what the status screen kept, for Back.
     Settings(Kept),
     /// Setup a person opened from the menu screen, which Back returns to.
@@ -1241,6 +1325,9 @@ impl Screen {
                     receive: right,
                 },
             ) => left_amount == right_amount && left == right,
+            (Self::SeedBackup { reveal: left, .. }, Self::SeedBackup { reveal: right, .. }) => {
+                left == right
+            }
             (Self::More(_), Self::More(_)) | (Self::Settings(_), Self::Settings(_)) => true,
             (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
             (
@@ -1335,6 +1422,10 @@ impl Screen {
                 | Answer::PinVerified { .. }),
                 Self::Pin { pin, kept },
             ) => return pin::answered(pin, kept, answer, now, session),
+            (
+                answer @ (Answer::BackupConfirmed(_) | Answer::SeedForBackup(_)),
+                Self::SeedBackup { reveal, kept },
+            ) => reveal::answered(reveal, kept, answer, now),
             (Answer::Update(error), Self::Update { update, kept }) => Self::Update {
                 update: update.answered(error, now),
                 kept,
@@ -1453,6 +1544,13 @@ impl Screen {
                 };
                 code.address_answered(address, now).explaining(fee)
             }
+            Self::SeedBackup {
+                reveal,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::SeedBackup {
+                reveal,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
             screen => screen,
         }
     }
@@ -1514,6 +1612,9 @@ impl Screen {
                 pin::tapped(pin, kept, target, now, ticket, session)
             }
             (target, Self::More(kept)) => Self::more_tapped(kept, target, session),
+            (target, Self::SeedBackup { reveal, kept }) => {
+                reveal::tapped(reveal, kept, target, now, session)
+            }
             (target, Self::Choosing { choosing, kept }) => {
                 Self::choosing_tapped(choosing, kept, target, now)
             }
@@ -1648,9 +1749,14 @@ impl Screen {
     /// A tap on the menu's second page, whose settings a set PIN guards.
     // Out of line as `activity` is.
     #[inline(never)]
-    fn more_tapped(kept: Kept, target: Target, session: &PinSession) -> (Self, Option<Request>) {
+    fn more_tapped(
+        kept: Kept,
+        target: Target,
+        session: &mut PinSession,
+    ) -> (Self, Option<Request>) {
         let (action, pick) = match target {
             Target::Button(Button::Back) => return (Self::Settings(kept), None),
+            Target::Button(Button::BackUpSeed) => return (pin::back_up(kept, session), None),
             Target::Button(Button::Currency(_)) => (GatedAction::Currency, Pick::Currency),
             Target::Button(Button::Mode(_)) => (GatedAction::Mode, Pick::Mode),
             _ => return (Self::More(kept), None),
@@ -1731,6 +1837,7 @@ impl Screen {
             },
             Self::Pin { pin, .. } => pin.waiting(),
             Self::Receive { receive, .. } => matches!(receive, Receive::Asking { .. }),
+            Self::SeedBackup { reveal, .. } => reveal.waiting(),
             Self::Setup { setup, .. } => setup.in_flight(),
             Self::Update { update, .. } => update.asking(),
             Self::Amount { .. }
@@ -1753,6 +1860,7 @@ impl Screen {
             | Self::More(kept)
             | Self::Pay { kept, .. }
             | Self::Pin { kept, .. }
+            | Self::SeedBackup { kept, .. }
             | Self::Settings(kept)
             | Self::Setup { kept, .. }
             | Self::Status(kept)
@@ -1801,6 +1909,13 @@ impl Screen {
                 receive: receive.ticked(now),
                 amount,
             },
+            Self::SeedBackup { mut reveal, kept } => {
+                *reveal = reveal.ticked(now);
+                Self::SeedBackup {
+                    reveal,
+                    kept: kept.ticked(now),
+                }
+            }
             Self::Settings(kept) => Self::Settings(kept.ticked(now)),
             Self::Setup { setup, kept } => Self::Setup {
                 setup: setup.ticked(now),
@@ -2867,6 +2982,10 @@ mod tests {
             }
             | Phase::Welcome(_) => false,
             Phase::Onboarding(screen) => screen.saving(),
+            Phase::Running {
+                screen: Screen::SeedBackup { reveal, .. },
+                ..
+            } => reveal.waiting(),
             Phase::Running {
                 screen: Screen::Choosing { choosing, .. },
                 ..

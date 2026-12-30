@@ -78,6 +78,27 @@ impl Backup {
     fn shown(&self) -> Vec<(usize, Word)> {
         on_page(Phrase::from(&self.entropy).words(), self.page).collect()
     }
+
+    pub(crate) const fn entropy(&self) -> &Entropy {
+        &self.entropy
+    }
+
+    /// Written down, beside More where the words take two pages.
+    pub(crate) fn bar_after(&self, first: Option<Button>) -> Bar {
+        match (first, self.pages() > 1) {
+            (None, false) => Bar::one(Button::Written),
+            (None, true) => Bar::two(Button::More, Button::Written),
+            (Some(first), false) => Bar::two(first, Button::Written),
+            (Some(first), true) => Bar::three(first, Button::More, Button::Written),
+        }
+    }
+
+    pub(crate) fn turned(self) -> Self {
+        Self {
+            page: (self.page + 1) % self.pages(),
+            ..self
+        }
+    }
 }
 
 /// Which word is typed: the next of a phrase not yet full, its last, or word `at` of a full
@@ -289,13 +310,7 @@ fn counted(goal: Goal, count: Count, now: Time) -> (Seed, Option<Request>) {
 impl Seed {
     pub(crate) fn bar(&self) -> Bar {
         match self {
-            Self::Backup(backup) => {
-                if backup.pages() > 1 {
-                    Bar::two(Button::More, Button::Written)
-                } else {
-                    Bar::one(Button::Written)
-                }
-            }
+            Self::Backup(backup) => backup.bar_after(None),
             Self::Count(_) => {
                 Bar::three(Button::TwelveWords, Button::TwentyFourWords, Button::Back)
             }
@@ -363,10 +378,7 @@ impl Seed {
                     None => (Self::Review(review), None),
                 };
             }
-            (Target::Button(Button::More), Self::Backup(backup)) => Self::Backup(Backup {
-                page: (backup.page + 1) % backup.pages(),
-                ..backup
-            }),
+            (Target::Button(Button::More), Self::Backup(backup)) => Self::Backup(backup.turned()),
             (Target::Button(Button::More), Self::Review(review)) => Self::Review(Review {
                 page: (review.page + 1) % review.pages(),
                 ..review
@@ -489,6 +501,17 @@ impl Seed {
             | Self::Word(_) => None,
         }
     }
+}
+
+/// The words under the warning a shop till's carry.
+pub(crate) fn draw_warned(backup: &Backup, body: Body, frame: &mut Frame) {
+    draw_backup(backup, "Your recovery phrase.", frame);
+    body.paragraph(
+        "Write on paper. Do not photograph.",
+        WAIT,
+        BELOW_WORDS,
+        frame,
+    );
 }
 
 pub fn draw(seed: &Seed, body: Body, frame: &mut Frame) {

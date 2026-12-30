@@ -229,6 +229,22 @@ boot halts, as a halt on the seed, without showing the words.
   same words again. The node starts on a seed whose backup is shown only where
   the marker says a shop till put the backup off.
 
+### Backing up later
+
+- While a shop till's backup is put off, the menu says `Backup needed` on `More`
+  and its second page offers Back up seed, behind the owner PIN (spec 07, What
+  is gated). Once the backup is acknowledged neither shows, and no screen shows
+  the words again.
+- Main reads the slot again for each request. It gives the seed only while the
+  slot holds it with its backup shown, and it never sends words formatted as
+  text, only the entropy.
+- "Written down" asks main to confirm the seed on screen. Main writes it as
+  acknowledged, only over the same seed with its backup shown, then erases the
+  marker. The node keeps running, and the menu drops the reminder with no
+  restart. A reset between the two writes leaves an acknowledged seed, whose
+  marker the next boot erases.
+- A node stopping for an update, and a halted board, refuse both requests.
+
 ### Importing
 
 - Restore asks first for the word count, 12 or 24, then for each word in turn
@@ -292,6 +308,10 @@ boot halts, as a halt on the seed, without showing the words.
 - **Backup.** Numbered words, twelve per page in two columns of six (24 words
   page with More), a line saying they are shown only this once, and "Written
   down" across the bottom (beside More with 24 words).
+- **Back up seed.** The same words under "Your recovery phrase." and "Write on
+  paper. Do not photograph.", with Back beside "Written down" (and More with 24
+  words). While main reads or stores, it shows a spinner. A refusal, or no
+  answer within 15 s, says so and offers Back.
 - **Word count.** 12 words, 24 words, and Back to the seed screen (after both
   Create and Restore).
 - **Word.** Title "Word n of N", typed letters, up to four offered words in
@@ -325,8 +345,7 @@ boot halts, as a halt on the seed, without showing the words.
   seed on the board is the only copy. Losing or breaking the board, erasing
   NVS, or NVS dropping a damaged `seed0` loses every satoshi received, on chain
   and in channels. The VSS store does not help, as its keys derive from the
-  same seed. No screen of the running node shows the words yet (Open questions,
-  Backing up later).
+  same seed.
 - **A reset during a shop till's Create:** between the marker's write and the
   seed's, the slot is empty and the wallet screen opens again. After the seed's
   write the next boot starts the node with the backup put off.
@@ -334,6 +353,10 @@ boot halts, as a halt on the seed, without showing the words.
   the loss fails towards a forced backup.
 - **A reset between the acknowledgement's write and the restart:** the next
   boot finds the backup acknowledged and starts the node.
+- **Confirming a put-off backup fails:** the screen says why and returns to the
+  words. No answer within 15 s leaves it unknown whether the backup is stored;
+  the next read says so if it is.
+- **A reset while Back up seed shows the words:** the backup stays put off.
 - **Storing fails:** the restarting screen says why and returns to the backup
   or review screen. The seed's value is as it was, but the restart count may
   already be zero.
@@ -370,7 +393,7 @@ restart count and the 480 s deadline (spec 00), Wi-Fi (spec 02), or the panel,
 touch and rendering (spec 01).
 
 The UI asks main, not the node, to create a seed, to acknowledge its backup,
-to put it off and to import a phrase, as requests across spec 01's boundary. A create is
+to put it off, to read it back for a put-off backup and to import a phrase, as requests across spec 01's boundary. A create is
 answered by the words to back up, or by why there are none. Acknowledge and
 import are answered by the restart, or by why the seed could not be stored.
 NVS writes run on main, whose stack is in internal RAM (spec 02, Boundaries &
@@ -383,7 +406,8 @@ Exposure: with flash encryption off, the seed's entropy is plain text in NVS,
 as spec 02's Wi-Fi password is (spec 00, Open questions). Anyone holding the
 board can read it over USB with `espflash` (inferred, as for spec 02's
 credentials). Anyone who sees the screen during the backup or a restore sees
-the words, and until the tap a reset shows the backup again. eFuses and flash
+the words, and until the tap a reset shows the backup again. A put-off backup
+can be shown again, behind the owner PIN, until it is confirmed. eFuses and flash
 encryption are the maintainer's.
 
 Constraints:
@@ -573,9 +597,6 @@ Constraints:
 
 ## Open questions
 
-- **Backing up later:** the running node has no screen that shows a put-off
-  backup's words or says one is owed. Settled before a shop till is used with
-  funds.
 - **Backup check on mainnet:** whether a node holding real funds asks for some
   words back before it starts. Settled before mainnet.
 - **15, 18 and 21 words:** import takes 12 or 24. Settled when someone needs

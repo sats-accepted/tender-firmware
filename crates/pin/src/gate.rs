@@ -27,6 +27,8 @@ pub enum GateCheck {
     /// An update from the halted screen, which its signature guards instead (spec 04).
     HaltedUpdate,
     HaltedWifi,
+    /// What only a set PIN opens, such as the seed's words: unlike the others, refused with none.
+    RequirePin,
     /// Anything gated on a running node, its update included, unlike [`Self::HaltedUpdate`].
     RunningAction,
     SetPin,
@@ -38,6 +40,8 @@ pub enum GateRefusal {
     Damaged,
     #[error("locked")]
     Locked,
+    #[error("no PIN is set")]
+    Unset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -138,16 +142,16 @@ impl PinGate {
     }
 
     pub fn check_gated(&self, action: GateCheck, epoch: PinEpoch) -> Result<(), GateRefusal> {
-        match action {
-            GateCheck::HaltedUpdate => Ok(()),
-            GateCheck::HaltedWifi | GateCheck::RunningAction | GateCheck::SetPin => {
-                match &self.state {
-                    State::Damaged => Err(GateRefusal::Damaged),
-                    State::Set(set) if set.unlocked_for == Some(epoch) => Ok(()),
-                    State::Set(_) => Err(GateRefusal::Locked),
-                    State::Unset => Ok(()),
-                }
-            }
+        let unset = match action {
+            GateCheck::HaltedUpdate => return Ok(()),
+            GateCheck::HaltedWifi | GateCheck::RunningAction | GateCheck::SetPin => Ok(()),
+            GateCheck::RequirePin => Err(GateRefusal::Unset),
+        };
+        match &self.state {
+            State::Damaged => Err(GateRefusal::Damaged),
+            State::Set(set) if set.unlocked_for == Some(epoch) => Ok(()),
+            State::Set(_) => Err(GateRefusal::Locked),
+            State::Unset => unset,
         }
     }
 
@@ -343,6 +347,27 @@ mod tests {
         let gate = boot(None, false);
         assert!(open(&gate, ONE));
         assert_eq!(gate.begin_verify(NOW), VerifyStep::Verified);
+    }
+
+    #[test]
+    fn what_requires_a_pin_is_refused_with_none_or_a_damaged_one() {
+        let require = |gate: &PinGate| gate.check_gated(GateCheck::RequirePin, ONE);
+        assert_eq!(require(&boot(None, false)), Err(GateRefusal::Unset));
+        assert_eq!(require(&boot(None, true)), Err(GateRefusal::Damaged));
+    }
+
+    #[test]
+    fn what_requires_a_pin_opens_only_the_current_unlocked_epoch() {
+        let require = |gate: &PinGate, epoch| gate.check_gated(GateCheck::RequirePin, epoch);
+        let mut gate = set(0);
+        assert_eq!(require(&gate, ONE), Err(GateRefusal::Locked));
+        gate.complete_unlock(ONE);
+        assert_eq!(require(&gate, ONE), Ok(()));
+        assert_eq!(require(&gate, TWO), Err(GateRefusal::Locked));
+        gate.lock(TWO);
+        assert_eq!(require(&gate, ONE), Err(GateRefusal::Locked));
+        gate.apply_pin_erased();
+        assert_eq!(require(&gate, TWO), Err(GateRefusal::Unset));
     }
 
     #[test]

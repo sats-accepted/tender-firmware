@@ -7,6 +7,7 @@ use embedded_graphics::prelude::Point;
 use crate::model::{Invoicing, Model, Phase, Receive, Screen};
 use crate::onchain::OnchainStage;
 use crate::pay::PayScreen;
+use crate::pin::SEED_BACKUP_TIMEOUT;
 use crate::settings::Updating;
 
 /// The inactivity after which the screen turns off.
@@ -176,7 +177,7 @@ impl ScreenPower {
         }
         match self.state {
             PowerState::Awake { last_active, .. }
-                if at.saturating_sub(last_active) >= SCREEN_TIMEOUT =>
+                if at.saturating_sub(last_active) >= timeout(model) =>
             {
                 self.state = PowerState::Asleep;
                 PowerTransition::Slept
@@ -185,6 +186,15 @@ impl ScreenPower {
                 PowerTransition::Unchanged
             }
         }
+    }
+}
+
+/// The inactivity after which the model's screen turns off.
+const fn timeout(model: &Model) -> Duration {
+    if model.shows_words() {
+        SEED_BACKUP_TIMEOUT
+    } else {
+        SCREEN_TIMEOUT
     }
 }
 
@@ -232,6 +242,7 @@ fn allows_sleep(model: &Model) -> bool {
                 Receive::Address(_) | Receive::Asking { .. } => false,
                 Receive::Failed { .. } | Receive::Unanswered => true,
             },
+            Screen::SeedBackup { reveal, .. } => !reveal.waiting(),
             Screen::Setup { .. } | Screen::Why { .. } => false,
             Screen::Update { update, .. } => match update {
                 Updating::Asking { .. } => false,
@@ -321,6 +332,24 @@ mod tests {
             PowerTransition::Unchanged
         );
         assert!(power.is_asleep());
+    }
+
+    #[test]
+    fn the_seed_words_stay_lit_until_300_s_not_60() {
+        let words = named("more-backup-words");
+        let mut power = ScreenPower::new(Duration::ZERO);
+        assert_eq!(
+            power.observe(&words, true, secs(60)),
+            PowerTransition::Unchanged
+        );
+        assert_eq!(
+            power.observe(&words, true, secs(299)),
+            PowerTransition::Unchanged
+        );
+        assert_eq!(
+            power.observe(&words, true, secs(300)),
+            PowerTransition::Slept
+        );
     }
 
     #[test]
@@ -541,6 +570,7 @@ mod tests {
         };
         assert!(allows_sleep(&invoice(Invoicing::Unanswered)));
         let halted = |restart| Model {
+            backup_needed: false,
             battery: None,
             preferences: crate::mode::Preferences::default(),
             network: status().network,

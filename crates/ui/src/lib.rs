@@ -27,6 +27,7 @@ mod pin;
 mod receive;
 mod remote;
 mod render;
+mod reveal;
 mod sample;
 mod seed;
 mod settings;
@@ -56,9 +57,9 @@ pub use battery::{
     PowerReading, battery_asleep,
 };
 pub use boundary::{
-    Answer, Elsewhere, Filled, Halt, InvalidInvoice, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoPayment, NoSave, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings, Reason,
-    Report, Request, Ticket, Unsent, Withheld,
+    Answer, Elsewhere, Filled, Halt, InvalidInvoice, NoActivity, NoAddress, NoBackup, NoCreate,
+    NoInvoice, NoJoin, NoPayment, NoSave, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings,
+    Reason, Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{
@@ -89,6 +90,7 @@ pub use pin::{
 };
 pub use remote::Permission;
 pub use render::{Rendered, render};
+pub use reveal::SeedReveal;
 pub use sample::{Sample, address as sample_address, samples};
 pub use sleep::{PowerTransition, ScreenPower, TouchStep};
 pub use spinner::Spinner;
@@ -193,13 +195,17 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Seed(seed) => seed::draw(seed, body, frame),
         Phase::SetupLocked(gate) => gate.draw(body, frame),
         Phase::Running {
+            screen: Screen::SeedBackup { reveal, .. },
+            ..
+        } => reveal.draw(body, frame),
+        Phase::Running {
             screen: Screen::Settings(_),
             ..
-        } => settings::draw(frame),
+        } => settings::draw(model.backup_needed, frame),
         Phase::Running {
             screen: Screen::More(_),
             ..
-        } => settings::draw_more(model.preferences, frame),
+        } => settings::draw_more(model.preferences, model.backup_needed, frame),
         Phase::Running {
             screen: Screen::Choosing { choosing, .. },
             ..

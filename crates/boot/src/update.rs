@@ -4,8 +4,8 @@
 use core::time::Duration;
 
 use tender_fw_ui::{
-    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
+    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin,
+    NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
 };
 
 use crate::Phase;
@@ -124,6 +124,9 @@ fn refuse(request: &Request) -> Option<Answer> {
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))),
+        Request::ConfirmRunningBackup { .. } => Some(Answer::BackupConfirmed(Err(
+            NoBackup::Elsewhere(Elsewhere::Halted),
+        ))),
         Request::Create(_) | Request::CreateMerchantSeed => {
             Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted))))
         }
@@ -141,6 +144,9 @@ fn refuse(request: &Request) -> Option<Answer> {
             parsed: Err(NoParse::NotServing),
             ticket: *ticket,
         }),
+        Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(NoBackup::Elsewhere(
+            Elsewhere::Halted,
+        )))),
         Request::RemovePin { ticket, .. } => Some(Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
@@ -198,6 +204,13 @@ mod tests {
             Request::ConfirmSeedBackup(entropy.clone()),
             Request::Create(Count::Twelve),
             Request::CreateMerchantSeed,
+            Request::ConfirmRunningBackup {
+                entropy: entropy.clone(),
+                epoch: PinEpoch::default(),
+            },
+            Request::ReadSeedForBackup {
+                epoch: PinEpoch::default(),
+            },
             Request::FinishOnboarding,
             Request::Import(entropy),
             Request::Invoice {

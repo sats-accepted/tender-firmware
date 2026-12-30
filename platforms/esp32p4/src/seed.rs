@@ -9,13 +9,13 @@ use esp_idf_svc::sys::EspError;
 use tender_fw_boot::opening::Marker;
 use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
 use tender_fw_pin::PinGate;
-use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing};
+use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing, Unowed};
 use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use tender_fw_ui::{
-    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep, PinOutcome, Report, Request,
-    chain,
+    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin,
+    NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep, PinOutcome, Report,
+    Request, chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
@@ -200,6 +200,50 @@ pub fn onboard(
     }
 }
 
+/// The seed whose backup is owed, for the running board's Back up seed.
+#[inline(never)]
+pub fn owed(namespace: &EspNvs<NvsDefault>) -> Result<Entropy, NoBackup> {
+    let held = backup_slot(namespace)?;
+    slot::owed(held.as_ref())
+        .cloned()
+        .map_err(|unowed| refused("show the seed's words", unowed))
+}
+
+/// Stores the backup of `entropy` as acknowledged, the node running on, then erases the marker,
+/// a failure of which is left to the next boot.
+#[inline(never)]
+pub fn confirm(namespace: &EspNvs<NvsDefault>, entropy: &Entropy) -> Result<(), NoBackup> {
+    let held = backup_slot(namespace)?;
+    let stored = slot::confirm(held.as_ref(), entropy)
+        .map_err(|unowed| refused("confirm the seed's backup", unowed))?;
+    log::info!("storing the seed's backup as acknowledged");
+    nvs::put(namespace, KEY, &Vec::from(&stored)).map_err(|error| {
+        let reason = error.to_string();
+        log::warn!("writing the acknowledged seed to NVS key {NAMESPACE:?}/{NAME:?}: {reason}");
+        NoBackup::Write { reason }
+    })?;
+    erase_marker(namespace).ok();
+    Ok(())
+}
+
+fn backup_slot(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, NoBackup> {
+    read(namespace).map_err(|error| {
+        let reason = chain(&error);
+        log::warn!("{reason}");
+        NoBackup::Read { reason }
+    })
+}
+
+fn refused(operation: &str, unowed: Unowed) -> NoBackup {
+    let refusal = match unowed {
+        Unowed::Absent => NoBackup::Absent,
+        Unowed::Acknowledged => NoBackup::Acknowledged,
+        Unowed::Differs => NoBackup::Differs,
+    };
+    log::warn!("refusing to {operation}: {refusal}");
+    refusal
+}
+
 /// Restarts into the node with the backup put off, or says why the seed is not so recorded.
 fn finish(namespace: &EspNvs<NvsDefault>, zero: impl Fn() -> Result<(), EspError>) -> NoStore {
     let held = match read(namespace) {
@@ -249,6 +293,9 @@ pub fn elsewhere(request: &Request) -> Answer {
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
+        Request::ConfirmRunningBackup { .. } => {
+            Answer::BackupConfirmed(Err(NoBackup::Elsewhere(here)))
+        }
         Request::Create(_) | Request::CreateMerchantSeed => {
             Answer::Create(Err(NoCreate::Elsewhere(here)))
         }
@@ -266,6 +313,7 @@ pub fn elsewhere(request: &Request) -> Answer {
             parsed: Err(NoParse::NotServing),
             ticket: *ticket,
         },
+        Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Elsewhere(here))),
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(here)),
             ticket: *ticket,

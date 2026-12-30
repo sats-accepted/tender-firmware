@@ -109,7 +109,8 @@ node, and `espflash` locks that node already (External evidence).
   - the running status, menu, amount, receive, and invoice screens, the
     menu's second page, and the mode and currency screens
   - the menu's PIN screens and the PIN prompts, on mutinynet and regtest; they
-    draw a mark per digit, never the digit (spec 07)
+    draw a mark per digit, never the digit (spec 07); those that lead to Back up
+    seed are on regtest alone
   - Update's screen
   - a fee's explanation
   - the network list opened from the menu screen
@@ -118,9 +119,10 @@ node, and `espflash` locks that node already (External evidence).
     `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
     mutinynet and regtest
   - a halt
-  - on regtest alone, the welcome screen, a shop till's onboarding with its
-    wallet screens, seed setup, the PIN prompts the boot shows before setup and
-    before a backup's words, and every setup screen but the camera
+  - on regtest alone, Back up seed with the PIN screens that lead to it, the
+    welcome screen, a shop till's onboarding with its wallet screens, seed
+    setup, the PIN prompts the boot shows before setup and before a backup's
+    words, and every setup screen but the camera
 
   Both camera screens, the send flow's `Camera` and setup's, are withheld from
   capture, so a shot never dumps a live viewfinder over UART.
@@ -134,6 +136,8 @@ node, and `espflash` locks that node already (External evidence).
     `Back`, and, on mutinynet and regtest, `Mode`, `Currency`, every choice
     they offer, `Time zone`, `-30 min`, `+30 min`, and `Save`, none of which is
     secret
+  - on regtest alone, `Back up seed` on the menu's second page, the PIN screens
+    that lead to it, and every button of its screen
   - on the running node's PIN screens, on mutinynet and regtest: `Back`,
     `Cancel`, `Change PIN`, `Remove PIN`, `Remove` and the digit pad, except the
     digit pad of the prompt that leads to an update
@@ -178,6 +182,8 @@ node, and `espflash` locks that node already (External evidence).
     the stored password filled in), and its PIN prompt
   - off regtest, onboarding (stores a currency and a PIN, and creates, shows
     and restores a seed)
+  - off regtest, `Back up seed`, the PIN screens that lead to it and its screen
+    (shows seed words)
   - off regtest, the welcome screen and all of seed setup (shows seed words and
     can store a seed), and the PIN prompt before a backup's words
   - a boot step

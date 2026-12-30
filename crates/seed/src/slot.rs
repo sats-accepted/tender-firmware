@@ -29,6 +29,43 @@ pub fn create(slot: Option<&Stored>) -> Create {
     }
 }
 
+/// Why the slot holds no backup still owed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unowed {
+    Absent,
+    Acknowledged,
+    /// The slot holds another seed than the one whose backup is confirmed.
+    Differs,
+}
+
+/// The seed whose backup `slot` still owes, the only one whose words a running board shows.
+pub fn owed(slot: Option<&Stored>) -> Result<&Entropy, Unowed> {
+    match slot {
+        None => Err(Unowed::Absent),
+        Some(Stored {
+            backup: Backup::Acknowledged,
+            ..
+        }) => Err(Unowed::Acknowledged),
+        Some(Stored {
+            backup: Backup::Shown,
+            entropy,
+        }) => Ok(entropy),
+    }
+}
+
+/// What to write over `slot` once the words of `entropy` are written down.
+pub fn confirm(slot: Option<&Stored>, entropy: &Entropy) -> Result<Stored, Unowed> {
+    let held = owed(slot)?;
+    if held == entropy {
+        Ok(Stored {
+            backup: Backup::Acknowledged,
+            entropy: entropy.clone(),
+        })
+    } else {
+        Err(Unowed::Differs)
+    }
+}
+
 /// A request to store a seed with its backup acknowledged, then restart.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Store {
@@ -106,6 +143,27 @@ mod tests {
             backup: Backup::Acknowledged,
             entropy,
         }
+    }
+
+    #[test]
+    fn only_a_shown_seed_owes_its_backup() {
+        assert_eq!(owed(None), Err(Unowed::Absent));
+        assert_eq!(owed(Some(&acknowledged(ZEROS))), Err(Unowed::Acknowledged));
+        assert_eq!(owed(Some(&shown(SEVENS))), Ok(&SEVENS));
+    }
+
+    #[test]
+    fn a_backup_is_confirmed_only_for_the_seed_that_owes_it() {
+        assert_eq!(
+            confirm(Some(&shown(ZEROS)), &ZEROS),
+            Ok(acknowledged(ZEROS))
+        );
+        assert_eq!(confirm(Some(&shown(ZEROS)), &SEVENS), Err(Unowed::Differs));
+        assert_eq!(
+            confirm(Some(&acknowledged(ZEROS)), &ZEROS),
+            Err(Unowed::Acknowledged)
+        );
+        assert_eq!(confirm(None, &ZEROS), Err(Unowed::Absent));
     }
 
     #[test]

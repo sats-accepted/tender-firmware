@@ -9,7 +9,7 @@ use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::mode::{Currency, DeviceMode};
 use crate::model::{Model, Phase, Restart, Screen, Wifi};
 use crate::setup::Opened;
-use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED};
+use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED, SMALL_FONT};
 use embedded_graphics::Drawable;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
@@ -30,6 +30,8 @@ pub enum Button {
     BackUpLater,
     /// Shows the new seed's words to write down (spec 03).
     BackUpNow,
+    /// Shows the words of a seed whose backup is owed, behind the owner PIN (spec 03).
+    BackUpSeed,
     /// Goes back to the node without installing (spec 04).
     Cancel,
     /// Starts changing the owner PIN (spec 07).
@@ -232,6 +234,10 @@ impl Bar {
                 ..
             } => pin.bar(),
             Phase::Running {
+                screen: Screen::SeedBackup { reveal, .. },
+                ..
+            } => reveal.bar(),
+            Phase::Running {
                 screen: Screen::Setup { setup, .. },
                 ..
             } => setup.bar(Opened::Hand),
@@ -311,6 +317,25 @@ impl Bar {
 impl Button {
     /// Its outline, inside `area`, and its label, in `color`.
     pub(crate) fn draw(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
+        Self::outline(area, color, frame);
+        self.draw_label(area.center(), color, frame);
+    }
+
+    /// As [`Self::draw`], with a muted `note` under the label.
+    pub(crate) fn draw_noted(self, area: Rectangle, color: Rgb565, note: &str, frame: &mut Frame) {
+        Self::outline(area, color, frame);
+        self.draw_label(area.center() - Point::new(0, 8), color, frame);
+        frame.draw_text(
+            note,
+            SMALL_FONT,
+            MUTED,
+            area.center() + Point::new(0, 12),
+            Alignment::Center,
+            Baseline::Middle,
+        );
+    }
+
+    fn outline(area: Rectangle, color: Rgb565, frame: &mut Frame) {
         let outline = PrimitiveStyleBuilder::new()
             .stroke_color(color)
             .stroke_width(2)
@@ -319,6 +344,9 @@ impl Button {
         let Ok(()) = RoundedRectangle::with_equal_corners(area, Size::new_equal(6))
             .into_styled(outline)
             .draw(frame);
+    }
+
+    fn draw_label(self, centre: Point, color: Rgb565, frame: &mut Frame) {
         let label = self.label();
         let font = if label.len() > HEADING_LABEL_MAX {
             BODY_FONT
@@ -329,7 +357,7 @@ impl Button {
             &label,
             font,
             color,
-            area.center(),
+            centre,
             Alignment::Center,
             Baseline::Middle,
         );
@@ -342,6 +370,7 @@ impl Button {
             Self::Back => "Back",
             Self::BackUpLater => "Back up later",
             Self::BackUpNow => "Back up now",
+            Self::BackUpSeed => "Back up seed",
             Self::Cancel => "Cancel",
             Self::ChangePin => "Change PIN",
             Self::Code => "Back to code",
@@ -452,6 +481,8 @@ mod tests {
                 ("receive-unanswered", back),
                 ("settings", back),
                 ("more", back),
+                ("settings-backup-needed", back),
+                ("more-backup-needed", back),
                 ("mode", back),
                 ("currency", back),
                 ("currency-not-saved", back),
@@ -551,6 +582,8 @@ mod tests {
                     "pin-remove-confirm",
                     Bar::two(Button::Cancel, Button::Remove)
                 ),
+                ("more-backup-set-pin", back),
+                ("more-backup-words", Bar::two(Button::Back, Button::Written)),
                 ("welcome", Bar::Empty),
                 ("welcome-not-saved", Bar::Empty),
                 ("onboarding-currency", back),

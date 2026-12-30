@@ -39,10 +39,11 @@ use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use tender_fw_pin::PinGate;
+use tender_fw_seed::slot;
 use tender_fw_ui::{
-    Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate,
-    NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder,
-    PinOutcome, PinStatus, Preference, Report, Request, Step, Ticket, chain,
+    Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoBackup,
+    NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate,
+    OnchainOrder, PinOutcome, PinStatus, Preference, Report, Request, Step, Ticket, chain,
 };
 use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
 
@@ -281,8 +282,10 @@ fn found(
     namespace: &EspNvs<NvsDefault>,
     config: &LoadedConfig,
     pin: PinStatus,
+    reporter: &Reporter,
 ) -> Result<Start, Error> {
     let seed = seed::read(namespace).map_err(Error::Seed)?;
+    reporter.backup_needed(slot::owed(seed.as_ref()).is_ok());
     if let Some(seed) = &seed {
         log::info!(
             "seed: {} words, backup {:?}",
@@ -1029,7 +1032,12 @@ fn read(
     boot.reporter.time_zone(time_zone::read(&namespace));
     let gate = pin::read(&namespace, boot.mono());
     boot.publish_pin(&gate);
-    let start = found(&namespace, &config, gate.status(boot.mono()))?;
+    let start = found(
+        &namespace,
+        &config,
+        gate.status(boot.mono()),
+        &boot.reporter,
+    )?;
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
         Err(error) => {
@@ -1221,6 +1229,7 @@ impl Outboxes {
             Answer::Acknowledge(_)
             | Answer::Activity { .. }
             | Answer::Address(_)
+            | Answer::BackupConfirmed(_)
             | Answer::Create(_)
             | Answer::EstimatedFee { .. }
             | Answer::Import(_)
@@ -1230,6 +1239,7 @@ impl Outboxes {
             | Answer::Parsed { .. }
             | Answer::Saved(_)
             | Answer::Scan(_)
+            | Answer::SeedForBackup(_)
             | Answer::Setup(_)
             | Answer::Update(_) => None,
             Answer::PinRemoved { ticket, .. }
@@ -1318,6 +1328,9 @@ fn serve(
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Running)))),
+        Request::ConfirmRunningBackup { entropy, .. } => {
+            Some(Answer::BackupConfirmed(seed::confirm(namespace, &entropy)))
+        }
         Request::Create(_) | Request::CreateMerchantSeed => {
             Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running))))
         }
@@ -1355,6 +1368,7 @@ fn serve(
                 parsed: Err(NoParse::Unsent(error)),
                 ticket,
             }),
+        Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
         Request::RemovePin { epoch, ticket } => {
             let outcome = pin::remove(namespace, &mut held.gate, epoch);
             boot.publish_pin(&held.gate);
@@ -1519,6 +1533,9 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),
+        Request::ConfirmRunningBackup { .. } => {
+            Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::Halted)))
+        }
         Request::Create(_) | Request::CreateMerchantSeed => {
             Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Halted)))
         }
@@ -1536,6 +1553,9 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             parsed: Err(NoParse::NotServing),
             ticket: *ticket,
         },
+        Request::ReadSeedForBackup { .. } => {
+            Answer::SeedForBackup(Err(NoBackup::Elsewhere(Elsewhere::Halted)))
+        }
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
