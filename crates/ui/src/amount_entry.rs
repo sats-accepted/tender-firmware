@@ -17,7 +17,9 @@ use crate::keyboard::Key;
 use crate::layout::{BODY, LINE, LINE_HEIGHT, MARGIN, TOGGLE, figure, text, title, toggle};
 use crate::mode::{Currency, Preferences};
 use crate::model::Time;
-use crate::rate::{CurrencyQuote, FiatAmount, RateFreshness, RateTable, fiat_to_sats, sats_at};
+use crate::rate::{
+    CurrencyQuote, FiatAmount, FiatQuote, RateFreshness, RateTable, fiat_to_sats, sats_at,
+};
 use crate::style::{BAD, BODY_FONT, KEY_FONT, MUTED, SMALL_FONT, TEXT, WAIT};
 use crate::text::{columns, cut, fitting};
 
@@ -228,6 +230,20 @@ impl Entry {
             } => None,
             Self::Fiat { minor, quote, .. } => fiat_to_sats(minor, quote.rate),
             Self::Sats(amount) => amount,
+        }
+    }
+
+    /// What an invoice for `sats` was asked for in a local currency, if in one.
+    pub(crate) const fn quoted(self, sats: Typed) -> Option<FiatQuote> {
+        match self {
+            Self::Fiat {
+                currency, minor, ..
+            } => Some(FiatQuote {
+                currency,
+                minor,
+                sats,
+            }),
+            Self::Sats(_) => None,
         }
     }
 

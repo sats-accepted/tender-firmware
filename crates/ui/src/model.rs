@@ -26,7 +26,7 @@ use crate::pin::{
     self, GatedAction, IDLE_LOCK_TIMEOUT, PinEpoch, PinScreen, PinSession, PinStatus, PinUnlock,
     SEED_BACKUP_TIMEOUT, SetupGate,
 };
-use crate::rate::RateTable;
+use crate::rate::{FiatQuote, RateTable};
 use crate::reveal::{self, SeedReveal};
 use crate::seed::{Backup, Seed};
 use crate::settings::{Choosing, Pick, Updating};
@@ -824,7 +824,7 @@ impl Model {
                     Invoicing::Expired
                     | Invoicing::Failed { .. }
                     | Invoicing::Lapsed { .. }
-                    | Invoicing::Received(_)
+                    | Invoicing::Received { .. }
                     | Invoicing::Shown { .. }
                     | Invoicing::Unanswered
                     | Invoicing::Unwatched { .. } => None,
@@ -1316,6 +1316,7 @@ pub enum Screen {
         ticket: Ticket,
         invoice: Invoice,
         fee: PositiveSats,
+        fiat: Option<FiatQuote>,
         kept: Kept,
     },
 }
@@ -1412,6 +1413,7 @@ impl Screen {
                         Invoicing::Asking {
                             ticket: asked,
                             since,
+                            fiat,
                             ..
                         },
                     kept,
@@ -1419,7 +1421,11 @@ impl Screen {
             ) if ticket == asked && invoice_waiting(since, now) => Self::Invoice {
                 invoicing: invoice.map_or_else(
                     |error| Invoicing::Failed { error },
-                    |invoice| Invoicing::Shown { ticket, invoice },
+                    |invoice| Invoicing::Shown {
+                        ticket,
+                        invoice,
+                        fiat,
+                    },
                 ),
                 kept,
             },
@@ -1431,7 +1437,7 @@ impl Screen {
                 },
                 Self::Invoice { invoicing, kept },
             ) if invoicing.followed() == Some((ticket, payment_hash)) => Self::Invoice {
-                invoicing: end.into(),
+                invoicing: Invoicing::ended(end, invoicing.fiat()),
                 kept,
             },
             (Answer::Activity { page, ticket }, Self::Activity { mut activity, kept }) => {
@@ -1480,11 +1486,11 @@ impl Screen {
                     ticket,
                     invoice,
                     fee,
+                    fiat,
                     kept,
                 },
             ) => {
-                let invoicing = Invoicing::Shown { ticket, invoice };
-                let code = Self::Invoice { invoicing, kept };
+                let code = Self::explained(ticket, invoice, fiat, kept);
                 let (code, request) = code.answered(answer, now, next_ticket, session);
                 return (code.explaining(fee), request);
             }
@@ -1583,14 +1589,11 @@ impl Screen {
                 ticket,
                 invoice,
                 fee,
+                fiat,
                 kept,
-            } => {
-                let code = Self::Invoice {
-                    invoicing: Invoicing::Shown { ticket, invoice },
-                    kept,
-                };
-                code.address_answered(address, now).explaining(fee)
-            }
+            } => Self::explained(ticket, invoice, fiat, kept)
+                .address_answered(address, now)
+                .explaining(fee),
             Self::SeedBackup {
                 reveal,
                 kept: Kept::Asking { since },
@@ -1602,16 +1605,32 @@ impl Screen {
         }
     }
 
+    /// The invoice screen an explanation stands in for, whatever the time.
+    fn explained(ticket: Ticket, invoice: Invoice, fiat: Option<FiatQuote>, kept: Kept) -> Self {
+        let invoicing = Invoicing::Shown {
+            ticket,
+            invoice,
+            fiat,
+        };
+        Self::Invoice { invoicing, kept }
+    }
+
     /// An invoice screen back under the explanation of its `fee`, while it still shows its code.
     fn explaining(self, fee: PositiveSats) -> Self {
         match self {
             Self::Invoice {
-                invoicing: Invoicing::Shown { ticket, invoice },
+                invoicing:
+                    Invoicing::Shown {
+                        ticket,
+                        invoice,
+                        fiat,
+                    },
                 kept,
             } => Self::Why {
                 ticket,
                 invoice,
                 fee,
+                fiat,
                 kept,
             },
             screen => screen,
@@ -1724,17 +1743,23 @@ impl Screen {
                 Self::Why {
                     ticket,
                     invoice,
+                    fiat,
                     kept,
                     ..
                 },
-            ) => (Self::code(ticket, invoice, kept, now), None),
+            ) => (Self::code(ticket, invoice, fiat, kept, now), None),
             (
                 Target::Fee,
                 Self::Invoice {
-                    invoicing: Invoicing::Shown { ticket, invoice },
+                    invoicing:
+                        Invoicing::Shown {
+                            ticket,
+                            invoice,
+                            fiat,
+                        },
                     kept,
                 },
-            ) => (Self::why(ticket, invoice, kept, now), None),
+            ) => (Self::why(ticket, invoice, fiat, kept, now), None),
             (Target::Button(Button::Receive), Self::Status(kept)) => {
                 (Self::amount(Entry::from(local), local, kept), None)
             }
@@ -1819,6 +1844,7 @@ impl Screen {
             ticket,
             since: now,
             spinner: Spinner::at(now),
+            fiat: entry.quoted(amount),
         };
         let request = Request::Invoice { ticket, amount };
         (Self::Invoice { invoicing, kept }, Some(request))
@@ -2011,28 +2037,47 @@ impl Screen {
             Self::Why {
                 ticket,
                 invoice,
+                fiat,
                 kept,
                 ..
-            } => Self::why(ticket, invoice, kept.ticked(now), now),
+            } => Self::why(ticket, invoice, fiat, kept.ticked(now), now),
         }
     }
 
     /// The invoice screen at `now` for an invoice it has shown: its code, until its stated expiry.
-    fn code(ticket: Ticket, invoice: Invoice, kept: Kept, now: Time) -> Self {
-        let invoicing = Invoicing::Shown { ticket, invoice }.ticked(now);
+    fn code(
+        ticket: Ticket,
+        invoice: Invoice,
+        fiat: Option<FiatQuote>,
+        kept: Kept,
+        now: Time,
+    ) -> Self {
+        let invoicing = Invoicing::Shown {
+            ticket,
+            invoice,
+            fiat,
+        }
+        .ticked(now);
         Self::Invoice { invoicing, kept }
     }
 
     /// The explanation of the invoice's fee at `now`; its invoice screen if expired or free.
-    fn why(ticket: Ticket, invoice: Invoice, kept: Kept, now: Time) -> Self {
+    fn why(
+        ticket: Ticket,
+        invoice: Invoice,
+        fiat: Option<FiatQuote>,
+        kept: Kept,
+        now: Time,
+    ) -> Self {
         match invoice.fee() {
             Some(fee) if now < invoice.expires() => Self::Why {
                 ticket,
                 invoice,
                 fee,
+                fiat,
                 kept,
             },
-            Some(_) | None => Self::code(ticket, invoice, kept, now),
+            Some(_) | None => Self::code(ticket, invoice, fiat, kept, now),
         }
     }
 }
@@ -2147,6 +2192,7 @@ pub enum Invoicing {
         ticket: Ticket,
         since: Time,
         spinner: Spinner,
+        fiat: Option<FiatQuote>,
     },
     /// The node stopped following the invoice with no payment received.
     Expired,
@@ -2157,11 +2203,16 @@ pub enum Invoicing {
     Lapsed {
         ticket: Ticket,
         payment_hash: PaymentHash,
+        fiat: Option<FiatQuote>,
     },
-    Received(Paid),
+    Received {
+        paid: Paid,
+        fiat: Option<FiatQuote>,
+    },
     Shown {
         ticket: Ticket,
         invoice: Invoice,
+        fiat: Option<FiatQuote>,
     },
     /// The node gave no answer within [`INVOICE_WITHIN`].
     Unanswered,
@@ -2178,14 +2229,37 @@ impl Invoicing {
             Self::Asking { .. }
             | Self::Expired
             | Self::Failed { .. }
-            | Self::Received(_)
+            | Self::Received { .. }
             | Self::Unanswered
             | Self::Unwatched { .. } => None,
             Self::Lapsed {
                 ticket,
                 payment_hash,
+                ..
             } => Some((*ticket, *payment_hash)),
-            Self::Shown { ticket, invoice } => Some((*ticket, invoice.payment_hash())),
+            Self::Shown {
+                ticket, invoice, ..
+            } => Some((*ticket, invoice.payment_hash())),
+        }
+    }
+
+    /// What the invoice was asked for in a local currency, if in one.
+    const fn fiat(&self) -> Option<FiatQuote> {
+        match self {
+            Self::Asking { fiat, .. }
+            | Self::Lapsed { fiat, .. }
+            | Self::Received { fiat, .. }
+            | Self::Shown { fiat, .. } => *fiat,
+            Self::Expired | Self::Failed { .. } | Self::Unanswered | Self::Unwatched { .. } => None,
+        }
+    }
+
+    /// How the followed invoice ended, `fiat` being what it was asked for.
+    fn ended(end: Result<Paid, NoPayment>, fiat: Option<FiatQuote>) -> Self {
+        match end {
+            Err(NoPayment::Expired) => Self::Expired,
+            Err(NoPayment::Node { reason }) => Self::Unwatched { reason },
+            Ok(paid) => Self::Received { paid, fiat },
         }
     }
 
@@ -2193,33 +2267,34 @@ impl Invoicing {
     /// lapsed from its stated expiry.
     fn ticked(self, now: Time) -> Self {
         match self {
-            Self::Asking { ticket, since, .. } if invoice_waiting(since, now) => Self::Asking {
+            Self::Asking {
+                ticket,
+                since,
+                fiat,
+                ..
+            } if invoice_waiting(since, now) => Self::Asking {
                 ticket,
                 since,
                 spinner: Spinner::at(now),
+                fiat,
             },
             Self::Asking { .. } => Self::Unanswered,
-            Self::Shown { ticket, invoice } if now >= invoice.expires() => Self::Lapsed {
+            Self::Shown {
+                ticket,
+                invoice,
+                fiat,
+            } if now >= invoice.expires() => Self::Lapsed {
                 ticket,
                 payment_hash: invoice.payment_hash(),
+                fiat,
             },
             Self::Expired
             | Self::Failed { .. }
             | Self::Lapsed { .. }
-            | Self::Received(_)
+            | Self::Received { .. }
             | Self::Shown { .. }
             | Self::Unanswered
             | Self::Unwatched { .. } => self,
-        }
-    }
-}
-
-impl From<Result<Paid, NoPayment>> for Invoicing {
-    fn from(end: Result<Paid, NoPayment>) -> Self {
-        match end {
-            Err(NoPayment::Expired) => Self::Expired,
-            Err(NoPayment::Node { reason }) => Self::Unwatched { reason },
-            Ok(paid) => Self::Received(paid),
         }
     }
 }
@@ -2293,11 +2368,12 @@ mod tests {
     use crate::mode::{Currency, DeviceMode};
     use crate::pin::PinEpoch;
     use crate::pin::PinStatus;
-    use crate::rate::RateFreshness;
+    use crate::rate::{CurrencyQuote, RateFreshness};
     use crate::sample::{NOW, address, samples};
     use crate::seed::{Stored, Storing};
     use crate::setup::{Joining, Networks, View};
     use crate::spinner::STEP;
+    use core::num::NonZeroU128;
     use embedded_graphics::prelude::Point;
     use tender_fw_wifi::Scan;
 
@@ -3433,6 +3509,7 @@ mod tests {
         Invoicing::Shown {
             ticket,
             invoice: invoice(sats),
+            fiat: None,
         }
     }
 
@@ -3670,7 +3747,13 @@ mod tests {
             .clone()
             .answered(ended(Ticket(0), hash, Ok(paid())), NOW)
             .0;
-        assert_eq!(invoicing(&received), Some(&Invoicing::Received(paid())));
+        assert_eq!(
+            invoicing(&received),
+            Some(&Invoicing::Received {
+                paid: paid(),
+                fiat: None,
+            })
+        );
         for (ticket, hash) in [(Ticket(1), hash), (Ticket(0), WRONG), (Ticket(1), WRONG)] {
             let end = ended(ticket, hash, Ok(paid()));
             assert_eq!(shown.clone().answered(end, NOW).0, shown);
@@ -3693,7 +3776,8 @@ mod tests {
             invoicing(&lapsed),
             Some(&Invoicing::Lapsed {
                 ticket: Ticket(0),
-                payment_hash: hash
+                payment_hash: hash,
+                fiat: None,
             })
         );
         assert_eq!(
@@ -3704,7 +3788,13 @@ mod tests {
         let late = lapsed
             .answered(ended(Ticket(0), hash, Ok(paid())), expires)
             .0;
-        assert_eq!(invoicing(&late), Some(&Invoicing::Received(paid())));
+        assert_eq!(
+            invoicing(&late),
+            Some(&Invoicing::Received {
+                paid: paid(),
+                fiat: None,
+            })
+        );
     }
 
     #[test]
@@ -3722,7 +3812,13 @@ mod tests {
             let ended = lapsed.clone().answered(ended(Ticket(0), hash, end), days).0;
             invoicing(&ended).cloned()
         };
-        assert_eq!(end(Ok(paid())), Some(Invoicing::Received(paid())));
+        assert_eq!(
+            end(Ok(paid())),
+            Some(Invoicing::Received {
+                paid: paid(),
+                fiat: None,
+            })
+        );
         assert_eq!(end(Err(NoPayment::Expired)), Some(Invoicing::Expired));
     }
 
@@ -3732,7 +3828,13 @@ mod tests {
         let lapsed = shown.clone().ticked(expires);
         let reason = Reason::from("offline");
         let ends = [
-            (Ok(paid()), Invoicing::Received(paid())),
+            (
+                Ok(paid()),
+                Invoicing::Received {
+                    paid: paid(),
+                    fiat: None,
+                },
+            ),
             (Err(NoPayment::Expired), Invoicing::Expired),
             (
                 Err(NoPayment::Node {
@@ -3832,7 +3934,13 @@ mod tests {
         let (why, hash, _) = explaining();
         let reason = Reason::from("offline");
         let ends = [
-            (Ok(paid()), Invoicing::Received(paid())),
+            (
+                Ok(paid()),
+                Invoicing::Received {
+                    paid: paid(),
+                    fiat: None,
+                },
+            ),
             (Err(NoPayment::Expired), Invoicing::Expired),
             (
                 Err(NoPayment::Node {
@@ -3860,6 +3968,7 @@ mod tests {
         let lapsed = Some(Invoicing::Lapsed {
             ticket: Ticket(0),
             payment_hash: hash,
+            fiat: None,
         });
         let before = Time(expires.0.saturating_sub(Duration::from_millis(1)));
         assert_eq!(explained(&why.clone().ticked(before)), Some(Sats(200)));
@@ -3944,7 +4053,7 @@ mod tests {
             .filter(|sample| sample.name.starts_with("invoice-"))
             .map(|sample| (sample.name, rendered(&sample.model), sample.model))
             .collect();
-        assert_eq!(ends.len(), 14);
+        assert_eq!(ends.len(), 17);
         for (name, frame, model) in &ends {
             for (other, other_frame, other_model) in &ends {
                 let same = name == other;
@@ -4066,5 +4175,63 @@ mod tests {
         let (fiat, _) = targets(sat, keyed("5"));
         let (fiat, _) = fiat.tapped(Target::Unit, NOW);
         assert_eq!(entry(&fiat), entry(&till("")));
+    }
+
+    /// The quote [`till`]'s `450` freezes.
+    fn usd_450() -> FiatQuote {
+        FiatQuote {
+            currency: Currency::Usd,
+            minor: 450,
+            sats: typed(9_327),
+        }
+    }
+
+    /// The till's invoice for `USD 4.50`, shown, after its rate has moved.
+    fn till_showing() -> (Model, PaymentHash, Time) {
+        let (mut asked, _) = till("450").tapped(Button::Invoice, NOW);
+        let moved = CurrencyQuote {
+            rate: NonZeroU128::new(2 * 4_824_647).unwrap(),
+            quoted_at: after(600),
+        };
+        asked.set_rates(crate::fake::sample_rates(after(600)).with(Currency::Usd, moved));
+        let invoice = invoice(9_327);
+        let shown = asked.answered(invoiced(Ticket(0), 9_327), NOW).0;
+        (shown, invoice.payment_hash(), invoice.expires())
+    }
+
+    fn received_fiat() -> Invoicing {
+        Invoicing::Received {
+            paid: paid(),
+            fiat: Some(usd_450()),
+        }
+    }
+
+    #[test]
+    fn a_fiat_invoice_keeps_what_it_was_asked_for_through_the_fees_explanation() {
+        let (shown, ..) = till_showing();
+        assert_eq!(invoicing(&shown).and_then(Invoicing::fiat), Some(usd_450()));
+        let (why, _) = shown.clone().tapped(Target::Fee, NOW);
+        assert!(explained(&why).is_some());
+        let (code, _) = why.ticked(NOW).tapped(Button::Code, NOW);
+        assert_eq!(invoicing(&code), invoicing(&shown));
+    }
+
+    #[test]
+    fn a_payment_arriving_under_the_explanation_keeps_the_fiat_quote() {
+        let (shown, hash, _) = till_showing();
+        let (why, _) = shown.tapped(Target::Fee, NOW);
+        let after = why.answered(ended(Ticket(0), hash, Ok(paid())), NOW).0;
+        assert_eq!(invoicing(&after), Some(&received_fiat()));
+    }
+
+    #[test]
+    fn a_late_payment_after_the_lapse_keeps_the_fiat_quote() {
+        let (shown, hash, expires) = till_showing();
+        let lapsed = shown.ticked(expires);
+        assert!(matches!(invoicing(&lapsed), Some(Invoicing::Lapsed { .. })));
+        let late = lapsed
+            .answered(ended(Ticket(0), hash, Ok(paid())), expires)
+            .0;
+        assert_eq!(invoicing(&late), Some(&received_fiat()));
     }
 }

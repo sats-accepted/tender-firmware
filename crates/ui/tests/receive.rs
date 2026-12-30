@@ -187,6 +187,7 @@ fn an_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
                 &invoicing(Invoicing::Shown {
                     ticket: Ticket(0),
                     invoice,
+                    fiat: None,
                 }),
                 &mut frame,
             );
@@ -233,8 +234,12 @@ fn an_invoice_refused_or_ended_draws_no_qr_code() {
         Invoicing::Lapsed {
             ticket: Ticket(0),
             payment_hash: PaymentHash([0; 32]),
+            fiat: None,
         },
-        Invoicing::Received(Paid::new(Msat(19_800_000), Msat(200_000))),
+        Invoicing::Received {
+            paid: Paid::new(Msat(19_800_000), Msat(200_000)),
+            fiat: None,
+        },
         Invoicing::Unwatched {
             reason: "offline".into(),
         },
@@ -313,6 +318,7 @@ fn a_regtest_invoice_frame_decodes_to_its_uri() -> Result<(), Box<dyn Error>> {
             &regtest(invoicing(Invoicing::Shown {
                 ticket: Ticket(0),
                 invoice,
+                fiat: None,
             })),
             &mut frame,
         );

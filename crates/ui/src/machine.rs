@@ -1077,7 +1077,10 @@ fn shown(model: &Model) -> Option<(Ticket, &Invoice)> {
         Phase::Running {
             screen:
                 Screen::Invoice {
-                    invoicing: Invoicing::Shown { ticket, invoice },
+                    invoicing:
+                        Invoicing::Shown {
+                            ticket, invoice, ..
+                        },
                     ..
                 },
             ..
@@ -1102,6 +1105,7 @@ fn followed(model: &Model) -> Option<(Ticket, PaymentHash)> {
         Some(Invoicing::Lapsed {
             ticket,
             payment_hash,
+            ..
         }) => Some((*ticket, *payment_hash)),
         _ => shown(model)
             .or_else(|| explaining(model))
@@ -1112,7 +1116,7 @@ fn followed(model: &Model) -> Option<(Ticket, PaymentHash)> {
 fn end_shown(model: &Model) -> Option<Result<Paid, NoPayment>> {
     match invoicing(model)? {
         Invoicing::Expired => Some(Err(NoPayment::Expired)),
-        Invoicing::Received(paid) => Some(Ok(*paid)),
+        Invoicing::Received { paid, .. } => Some(Ok(*paid)),
         Invoicing::Unwatched { reason } => Some(Err(NoPayment::Node {
             reason: reason.clone(),
         })),

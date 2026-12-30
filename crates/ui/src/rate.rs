@@ -120,6 +120,31 @@ impl fmt::Display for FiatAmount {
     }
 }
 
+/// What an invoice was asked for in a local currency, frozen when it was asked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FiatQuote {
+    pub currency: Currency,
+    /// In the currency's minor units.
+    pub minor: u64,
+    /// What `minor` came to at the rate the amount screen kept.
+    pub sats: Typed,
+}
+
+impl From<FiatQuote> for FiatAmount {
+    fn from(quote: FiatQuote) -> Self {
+        let FiatQuote {
+            currency, minor, ..
+        } = quote;
+        Self { currency, minor }
+    }
+}
+
+impl fmt::Display for FiatQuote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", FiatAmount::from(*self), Sats::from(self.sats))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

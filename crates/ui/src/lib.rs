@@ -89,7 +89,7 @@ pub use pin::{
     PinSetting, PinStatus, PinUnlock, SETUP_UNLOCK_WITHIN, SetStep, SetupGate, UnlockNotice,
     UnlockStage, Unlocked,
 };
-pub use rate::{CurrencyQuote, RateFreshness, RateTable};
+pub use rate::{CurrencyQuote, FiatQuote, RateFreshness, RateTable};
 pub use remote::Permission;
 pub use render::{Rendered, render};
 pub use reveal::SeedReveal;

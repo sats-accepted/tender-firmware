@@ -38,6 +38,7 @@ use crate::pay::{
     SendFailReason, SendFee, default_routing_fee,
 };
 use crate::pin::{NoPin, PinOutcome, PinSession, PinStatus};
+use crate::rate::FiatQuote;
 use crate::seed::Seed;
 use crate::settings::{Choosing, Pick, Updating};
 use crate::setup::{Found, Networks, Setup, View};
@@ -393,9 +394,10 @@ pub fn samples() -> Vec<Sample> {
             ticket: Ticket::default(),
             since: NOW,
             spinner: Spinner::at(NOW),
+            fiat: None,
         }),
     );
-    let shown = |sats, route| {
+    let shown = |sats, route, fiat| {
         Typed::try_from(Sats(sats))
             .map_err(|_| NoInvoice::TooMany)
             .and_then(|amount| made(amount, route, NOW))
@@ -404,15 +406,41 @@ pub fn samples() -> Vec<Sample> {
                 |invoice| Invoicing::Shown {
                     ticket: Ticket::default(),
                     invoice,
+                    fiat,
                 },
             )
     };
-    let jit = invoice(shown(20_000, Route::Jit));
+    let jit = invoice(shown(20_000, Route::Jit, None));
     push("invoice-jit", jit.clone());
     push("invoice-why", jit.tapped(Target::Fee, NOW).0);
     // A 2,500 sat fee, the dev LSP's largest.
-    push("invoice-jit-large-fee", invoice(shown(250_000, Route::Jit)));
-    push("invoice-channel", invoice(shown(20_000, Route::Channel)));
+    push(
+        "invoice-jit-large-fee",
+        invoice(shown(250_000, Route::Jit, None)),
+    );
+    push(
+        "invoice-channel",
+        invoice(shown(20_000, Route::Channel, None)),
+    );
+    let asked = |currency, minor, sats| {
+        Typed::try_from(Sats(sats)).ok().map(|sats| FiatQuote {
+            currency,
+            minor,
+            sats,
+        })
+    };
+    push(
+        "invoice-fiat",
+        invoice(shown(9_327, Route::Jit, asked(Currency::Usd, 450, 9_327))),
+    );
+    push(
+        "invoice-fiat-long",
+        invoice(shown(
+            7_407_407,
+            Route::Jit,
+            asked(Currency::Krw, 5_000_000, 7_407_407),
+        )),
+    );
     push(
         "invoice-failed",
         invoice(Invoicing::Failed {
@@ -436,14 +464,25 @@ pub fn samples() -> Vec<Sample> {
         }),
     );
     let received = |route| {
-        Typed::try_from(Sats(20_000)).map_or(Invoicing::Unanswered, |amount| {
-            Invoicing::Received(paid(amount, route))
+        Typed::try_from(Sats(20_000)).map_or(Invoicing::Unanswered, |amount| Invoicing::Received {
+            paid: paid(amount, route),
+            fiat: None,
         })
     };
     push("invoice-received", invoice(received(Route::Jit)));
     push(
         "invoice-received-under-1-sat",
-        invoice(Invoicing::Received(Paid::new(Msat(49_500), Msat(500)))),
+        invoice(Invoicing::Received {
+            paid: Paid::new(Msat(49_500), Msat(500)),
+            fiat: None,
+        }),
+    );
+    push(
+        "invoice-fiat-paid",
+        invoice(Invoicing::Received {
+            paid: Paid::new(Msat(9_327_000), Msat(0)),
+            fiat: asked(Currency::Usd, 450, 9_327),
+        }),
     );
     push(
         "invoice-received-channel",
@@ -454,6 +493,7 @@ pub fn samples() -> Vec<Sample> {
         invoice(Invoicing::Lapsed {
             ticket: Ticket::default(),
             payment_hash: PaymentHash([0x5a; 32]),
+            fiat: None,
         }),
     );
     push("invoice-expired", invoice(Invoicing::Expired));

@@ -216,7 +216,7 @@ fn allows_sleep(model: &Model) -> bool {
                 }
                 Invoicing::Expired
                 | Invoicing::Failed { .. }
-                | Invoicing::Received(_)
+                | Invoicing::Received { .. }
                 | Invoicing::Unanswered
                 | Invoicing::Unwatched { .. } => true,
             },
@@ -622,6 +622,8 @@ mod tests {
         "invoice-why",
         "invoice-jit-large-fee",
         "invoice-channel",
+        "invoice-fiat",
+        "invoice-fiat-long",
         "invoice-lapsed",
         "pay-camera",
         "pay-parsing",

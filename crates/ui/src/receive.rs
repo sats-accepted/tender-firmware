@@ -21,9 +21,10 @@ use crate::frame::{Frame, QrBlit, WIDTH};
 use crate::invoice::Invoice;
 use crate::layout::{Body, LINE, LINE_HEIGHT, RULE, SUBTITLE, centred, figure, text_at, title};
 use crate::model::{ANSWER_WITHIN, INVOICE_WITHIN, Invoicing, Receive};
+use crate::rate::{FiatAmount, FiatQuote};
 use crate::spinner;
 use crate::style::{ACCENT, AMOUNT_FONT, BODY_FONT, GOOD, MUTED, TEXT};
-use crate::text::{columns, wrap};
+use crate::text::{columns, cut, fitting, wrap};
 
 /// A QR code's quiet zone, in modules on each side.
 const QUIET: u32 = 4;
@@ -234,7 +235,7 @@ pub fn draw(receive: &Receive, amount: Option<Typed>, body: Body, frame: &mut Fr
                 }
                 Ok(below) => {
                     if let Some(typed) = amount {
-                        amount_drawn(typed.into(), below, frame);
+                        amount_drawn(&Sats::from(typed).to_string(), below, frame);
                     }
                     let first = below + under.first();
                     lines
@@ -282,11 +283,15 @@ pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
             "A payment already on its way may still arrive, and shows here if it does.",
             frame,
         ),
-        Invoicing::Received(paid) => received(paid, body, frame),
-        Invoicing::Shown { invoice, .. } => match draw_invoice_code(invoice, frame) {
+        Invoicing::Received { paid, fiat } => received(paid, *fiat, body, frame),
+        Invoicing::Shown { invoice, fiat, .. } => match draw_invoice_code(invoice, frame) {
             Err(error) => body.failure("No invoice", &chain(&error), frame),
             Ok(below) => {
-                amount_drawn(invoice.amount().into(), below, frame);
+                let row = fiat.map_or_else(
+                    || Sats::from(invoice.amount()).to_string(),
+                    |fiat| fiat.to_string(),
+                );
+                amount_drawn(&row, below, frame);
                 if let Some(fee) = invoice.fee() {
                     let first = below + under_invoice(invoice).first();
                     fee_drawn(fee.into(), first, frame);
@@ -308,13 +313,22 @@ fn unwatched(reason: &Reason) -> String {
     format!("A payment to the invoice still reaches the balance. Cause: {reason}")
 }
 
-fn received(paid: &Paid, body: Body, frame: &mut Frame) {
+fn received(paid: &Paid, fiat: Option<FiatQuote>, body: Body, frame: &mut Frame) {
     title("Received", GOOD, frame);
     let font = figure(&paid.received.to_string(), TEXT, SUBTITLE, frame);
-    if let Some(kept) = kept_row(paid.withheld) {
+    if let Some(row) = received_row(paid, fiat) {
         let below = SUBTITLE + font.character_size.height.cast_signed() + GAP;
-        body.paragraph(&kept, MUTED, below, frame);
+        body.paragraph(&row, MUTED, below, frame);
     }
+}
+
+/// The line under the received amount: what the LSP kept, else the local amount asked for,
+/// only beside the sats it was converted to.
+fn received_row(paid: &Paid, fiat: Option<FiatQuote>) -> Option<String> {
+    kept_row(paid.withheld).or_else(|| {
+        fiat.filter(|fiat| paid.received == Sats::from(fiat.sats))
+            .map(|fiat| FiatAmount::from(fiat).to_string())
+    })
 }
 
 fn kept_row(withheld: Withheld) -> Option<String> {
@@ -350,10 +364,13 @@ fn why(fee: PositiveSats) -> [Cow<'static, str>; 3] {
     ]
 }
 
-/// `amount`, large, under a code whose bottom is `code`.
-fn amount_drawn(amount: Sats, code: i32, frame: &mut Frame) {
+/// `row`, the amount, under a code whose bottom is `code`: large if it fits across the screen.
+fn amount_drawn(row: &str, code: i32, frame: &mut Frame) {
     let top = code + AMOUNT_GAP;
-    centred(&amount.to_string(), AMOUNT_FONT, TEXT, top, frame);
+    let font = fitting(row, WIDTH, &[AMOUNT_FONT], BODY_FONT);
+    let width = columns(font, WIDTH);
+    let shortened = (row.chars().count() > width).then(|| cut(row, width));
+    centred(shortened.as_deref().unwrap_or(row), font, TEXT, top, frame);
 }
 
 /// The fee's sentence and the mark that says a tap explains it, centred together, at row `y`.
@@ -694,9 +711,9 @@ mod tests {
     use crate::button::{Bar, Button};
     use crate::invoice::{INVOICE_MAX, InvoiceText, PaymentHash};
     use crate::layout;
+    use crate::mode::Currency;
     use crate::model::{Network, Time};
     use crate::style::{BACKGROUND, FIGURE_FALLBACK, FIGURE_FONTS};
-    use crate::text::fitting;
 
     const P2WPKH: &str = "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg";
 
@@ -1059,6 +1076,36 @@ mod tests {
     }
 
     #[test]
+    fn the_fiat_amount_shows_as_received_only_when_the_lsp_kept_nothing()
+    -> Result<(), Box<dyn Error>> {
+        let fiat = Some(FiatQuote {
+            currency: Currency::Usd,
+            minor: 450,
+            sats: typed(9_327).ok_or("untypable")?,
+        });
+        let rows = [0, 1, 200_000].map(|withheld| {
+            let paid = Paid::new(Msat(9_327_000 - withheld), Msat(withheld));
+            received_row(&paid, fiat)
+        });
+        assert_eq!(
+            rows.each_ref().map(Option::as_deref),
+            [
+                Some("USD 4.50"),
+                Some("the LSP kept <1 sat"),
+                Some("the LSP kept 200 sat")
+            ]
+        );
+        let unfee = |received| received_row(&Paid::new(Msat(received), Msat(0)), fiat);
+        assert_eq!(unfee(18_654_000), None, "overpaid");
+        assert_eq!(unfee(9_326_000), None, "short with no fee");
+        assert_eq!(
+            received_row(&Paid::new(Msat(9_327_000), Msat(0)), None),
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
     fn the_largest_received_amount_fits_its_row() {
         let most = Paid::new(Msat(u64::MAX), Msat(u64::MAX));
         assert_eq!(most.received, Sats(18_446_744_073_709_551));
@@ -1166,12 +1213,59 @@ mod tests {
                 let shown = Invoicing::Shown {
                     ticket: Ticket::default(),
                     invoice,
+                    fiat: None,
                 };
                 let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut frame);
                 draw_invoice(&shown, body, &mut frame);
                 assert!(clear_above_the_button(&frame), "{sats} {lsp_fee}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_amount_row_takes_the_large_font_then_the_body_font_then_is_cut() {
+        let drawn = |row: &str| {
+            let mut frame = Frame::new();
+            amount_drawn(row, TOP, &mut frame);
+            frame
+        };
+        let expected = |row: &str, font| {
+            let mut frame = Frame::new();
+            centred(row, font, TEXT, TOP + AMOUNT_GAP, &mut frame);
+            frame
+        };
+        let [large, body] = [AMOUNT_FONT, BODY_FONT].map(|font| columns(font, WIDTH));
+        let row = |chars| "8".repeat(chars);
+        assert_eq!(drawn(&row(large)), expected(&row(large), AMOUNT_FONT));
+        assert_eq!(drawn(&row(large + 1)), expected(&row(large + 1), BODY_FONT));
+        assert_eq!(drawn(&row(body)), expected(&row(body), BODY_FONT));
+        let shortened = format!("{}...", row(body - 3));
+        assert_eq!(drawn(&row(body + 1)), expected(&shortened, BODY_FONT));
+    }
+
+    #[test]
+    fn a_long_fiat_quote_keeps_the_longest_fee_invoice_at_4_px_and_above_the_button()
+    -> Result<(), Box<dyn Error>> {
+        let head = "lntbs9999999990n1";
+        let longest = format!("{head}{}", "q".repeat(INVOICE_MAX - head.len()));
+        let invoice = made_from(&longest, 999_999_999, Msat(1))?;
+        assert!(invoice.fee().is_some());
+        let (code, scale) = fitted_invoice(&invoice)?;
+        assert_eq!((code.modules, scale), (69, 4));
+        let shown = Invoicing::Shown {
+            ticket: Ticket::default(),
+            invoice,
+            fiat: Some(FiatQuote {
+                currency: Currency::Krw,
+                minor: u64::MAX,
+                sats: typed(999_999_999).ok_or("untypable")?,
+            }),
+        };
+        let mut frame = Frame::new();
+        let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut frame);
+        draw_invoice(&shown, body, &mut frame);
+        assert!(clear_above_the_button(&frame));
         Ok(())
     }
 
@@ -1422,6 +1516,7 @@ mod tests {
         let shown = Invoicing::Shown {
             ticket: Ticket::default(),
             invoice,
+            fiat: None,
         };
         let mut reused = Frame::new();
         let draw_addr_fresh = |amt| {
