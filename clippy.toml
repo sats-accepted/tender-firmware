@@ -6,7 +6,7 @@ disallowed-macros = [
     { path = "std::dbg", reason = "it writes to stderr, which on the device is the serial console" },
 ]
 disallowed-methods = [
-    { path = "slice::sort", reason = "its scratch buffer takes 4 KiB of stack under std's optimize_for_size, as the firmware builds it: use sort_by_cached_key, which keeps equals in order, or an unstable sort" },
-    { path = "slice::sort_by", reason = "its scratch buffer takes 4 KiB of stack under std's optimize_for_size, as the firmware builds it: use sort_by_cached_key, which keeps equals in order, or an unstable sort" },
-    { path = "slice::sort_by_key", reason = "its scratch buffer takes 4 KiB of stack under std's optimize_for_size, as the firmware builds it: use sort_by_cached_key, which keeps equals in order, or an unstable sort" },
+    { path = "slice::sort", reason = "its scratch buffer takes 4 KiB of stack past 20 elements in std's stable sort (driftsort_main): use sort_by_cached_key, which keeps equals in order, or an unstable sort" },
+    { path = "slice::sort_by", reason = "its scratch buffer takes 4 KiB of stack past 20 elements in std's stable sort (driftsort_main): use sort_by_cached_key, which keeps equals in order, or an unstable sort" },
+    { path = "slice::sort_by_key", reason = "its scratch buffer takes 4 KiB of stack past 20 elements in std's stable sort (driftsort_main): use sort_by_cached_key, which keeps equals in order, or an unstable sort" },
 ]

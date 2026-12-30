@@ -280,9 +280,10 @@ Constraints:
   records there were.
 - The main task's stack is 16 KiB of internal RAM (External evidence). A scan
   runs on it, and the UI's thread sorts the scan's answer. Neither uses std's
-  stable sort, which takes 4 KiB of stack as the firmware builds std, and
-  `clippy.toml` refuses it in this repo's crates. After each scan the console
-  logs the least free stack the main task has had since boot.
+  stable sort, which allocates a 4 KiB stack scratch buffer past 20 elements
+  (`driftsort_main`), and `clippy.toml` refuses it in this repo's crates. After
+  each scan the console logs the least free stack the main task has had since
+  boot.
 - Each call to the C6 waits at most 5 s for its answer. A scan therefore fails
   past about 5 s and holds main at most about 15 s, or 20 s while the link is
   down (External evidence, inferred). At boot, setup turns the 480 s deadline
@@ -405,8 +406,8 @@ Constraints:
 ### Rust std (pinned nightly)
 
 - **Stable sort stack scratch:** `slice::sort_by_key` allocates a 4,096 B
-  scratch buffer on the stack when std is built with `optimize_for_size`.
-  Checked 2026-12-23: `core/src/slice/sort/stable/mod.rs`.
+  scratch buffer on the stack in `driftsort_main` (for `len > 20`).
+  Checked 2026-12-29: `core/src/slice/sort/stable/mod.rs:119-121`.
 
 ## Open questions
 

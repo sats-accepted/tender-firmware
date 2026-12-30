@@ -561,8 +561,9 @@ halts with both errors.
   MHz); `espflash` requires `--flash-freq 80mhz`. Secure boot and flash
   encryption are off; only the maintainer burns eFuses.
 - **RAM & cache:** 768 KB HP L2 SRAM and 32 MB PSRAM (CPU 360 MHz, PSRAM 200
-  MHz). `CONFIG_CACHE_L2_CACHE_256KB=y` (128 KB above default) leaves ~470 KiB
-  internal heap (~600 KiB at 128 KB cache).
+  MHz). `CONFIG_CACHE_L2_CACHE_256KB=y` (128 KB above default) reserves 256 KiB
+  of HP L2 SRAM for cache, leaving 512 KiB of HP SRAM before static
+  `.iram0`/`.dram0` allocations.
 - **XIP from PSRAM:** `CONFIG_SPIRAM_XIP_FROM_PSRAM=y` copies the ~9 MB node
   image to PSRAM at boot (+~0.8 s boot, ~1.2 s vs ~1.5 s CPU time per received
   payment, routing unchanged), leaving 24.4 MB PSRAM heap (16.2 MB lowest free
@@ -575,8 +576,14 @@ halts with both errors.
   with `opt-level = "z"`, except `chacha20-poly1305`, `bitcoin_hashes`, and
   `bitcoin-io` at `opt-level = 3` (~50 ms faster received payment for ~8 KB;
   building the whole image at 3 overflows the flash slot), and `sha2` at
-  `opt-level = 3` for the owner PIN's key derivation (spec 07). An opt-in
-  `firmware-dev` profile (`lto = false`, 16 codegen units, inheriting
+  `opt-level = 3` for the owner PIN's key derivation (spec 07). Rust `std`
+  builds with `backtrace-trace-only` and without `optimize_for_size` so
+  `slice::sort_unstable` uses `ipnsort` and integer formatting uses digit
+  tables instead of per-digit division loops. ESP-IDF C components build at
+  `-O2` (`CONFIG_COMPILER_OPTIMIZATION_PERF=y`, assertions kept enabled) with
+  `CONFIG_SPI_MASTER_IN_IRAM=y` placing SPI master transaction queueing in IRAM
+  beside its ISR (`CONFIG_LWIP_IRAM_OPTIMIZATION` stays off; External evidence).
+  An opt-in `firmware-dev` profile (`lto = false`, 16 codegen units, inheriting
   `firmware`) speeds up local builds; `build`, `build-remote`, `build-regtest`,
   `build-updater`, and `sign-update` stay on fat LTO, and `frames` and `size`
   default to the fat-LTO ELF.
@@ -670,8 +677,7 @@ halts with both errors.
   `components/spi_flash/esp32p4/Kconfig.flash_freq:3-12`; ESP-IDF v6.0 release
   notes.
 - **L2 cache & heap placement:** `CONFIG_CACHE_L2_CACHE_256KB=y` shrinks
-  `SRAM_HIGH_SIZE` from 384 KiB to 256 KiB (leaving ~460–471 KiB internal heap
-  with Wi-Fi: 471,311 B and 482,351 B). `SPIRAM_MALLOC_ALWAYSINTERNAL` defaults to 16,384 B; with
+  `SRAM_HIGH_SIZE` from 384 KiB to 256 KiB. `SPIRAM_MALLOC_ALWAYSINTERNAL` defaults to 16,384 B; with
   `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP` off, lwIP uses plain `malloc` and
   `LWIP_WND_SCALE` is disabled. Checked 2026-11-15 and 2026-12-16: ESP-IDF
   v5.5.6 `components/esp_system/ld/esp32p4/memory.ld.in:31`,
@@ -743,6 +749,29 @@ halts with both errors.
   `espflash flash --partition-table`. Checked 2026-11-19 and 2026-11-29:
   `esp-idf-svc` 0.53.0 `src/wifi.rs`, `src/eventloop.rs`,
   `src/private/waitable.rs`; `esp-idf-sys` 0.38.1 `README.md`.
+- **Compiler optimisation & IRAM options (v5.5.6):** ESP-IDF defaults to `-Og`
+  (`Kconfig:340`), and `esp-idf-sys 0.38.1` forwards Cargo's `opt-level = "z"`
+  as `CONFIG_COMPILER_OPTIMIZATION_SIZE=y` (`-Os -freorder-blocks`;
+  `build/native/cargo_driver.rs:628-653`). Setting
+  `CONFIG_COMPILER_OPTIMIZATION_PERF=y` in `sdkconfig.defaults` overrides that
+  forwarding (so Cargo's `opt-level` no longer controls ESP-IDF C code) and
+  switches ESP-IDF C compilation to `-O2` while keeping
+  `CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_ENABLE=y` (no `-DNDEBUG`), keeping
+  `-fno-jump-tables -fno-tree-switch-conversion`, and enabling
+  `__builtin_expect` in `likely()`/`unlikely()`. `CONFIG_SPI_MASTER_IN_IRAM=y`
+  places `spi_device_queue_trans`, `spi_device_get_trans_result`,
+  `spi_device_transmit`, `spi_device_queue_multi_trans`, and
+  `spi_device_get_multi_trans_result` in IRAM and selects
+  `ESP_SPI_BUS_LOCK_FUNCS_IN_IRAM` (`CONFIG_SPI_MASTER_ISR_IN_IRAM` already
+  defaults `y`). `CONFIG_LWIP_IRAM_OPTIMIZATION` places 64 lwIP functions in
+  IRAM (Kconfig cites ~10 KiB IRAM and minimal benefit on dual-core targets).
+  Checked 2026-12-30: ESP-IDF v5.5.6 `Kconfig:338-407`,
+  `CMakeLists.txt:49-67,273-278`,
+  `components/esp_common/include/esp_compiler.h:19-33`,
+  `components/esp_driver_spi/Kconfig:3-35`,
+  `components/esp_driver_spi/src/gpspi/spi_master.c:141-144,1265,1317,1342,1839,1937`,
+  `components/lwip/Kconfig:82-91`, `components/lwip/linker.lf:4-68`;
+  `esp-idf-sys 0.38.1` `build/native/cargo_driver.rs:628-653`.
 - **Panic handler:** device target panic strategy is `abort`; ESP-IDF defaults
   to `ESP_SYSTEM_PANIC_PRINT_REBOOT`. Checked 2026-11-20:
   `rustc --print target-spec-json`; ESP-IDF `components/esp_system/Kconfig`.
@@ -1065,9 +1094,14 @@ halts with both errors.
   `CONFIG_PTHREAD_TASK_STACK_SIZE_DEFAULT` (3,072 B) over `esp_pthread_cfg_t`
   unless `RUST_MIN_STACK` is set (read once at first unsized spawn). `Condvar`
   timed waits use `CLOCK_REALTIME` (`gettimeofday`; `pthread_condattr_setclock`
-  is unsupported), so backward SNTP jumps extend `shutdown_timeout`. Checked
-  2026-11-24, 2026-11-30, and 2026-12-22: pinned `std` source and ESP-IDF
-  v5.5.6 `pthread_cond_var.c`.
+  is unsupported), so backward SNTP jumps extend `shutdown_timeout`. Building
+  `std` with `optimize_for_size` replaces `ipnsort` with `heapsort`, forces
+  per-digit division loops in integer decimal formatting, and disables SWAR
+  UTF-8 char counting and fast slice rotation. Checked 2026-11-24, 2026-11-30,
+  2026-12-22, and 2026-12-29: pinned `std` source
+  (`core/src/slice/sort/unstable/mod.rs:39`, `core/src/fmt/num.rs:136-175`,
+  `core/src/str/count.rs:28`, `core/src/slice/rotate.rs:23`) and ESP-IDF v5.5.6
+  `pthread_cond_var.c`.
 
 ### Protocol specifications (BOLT, bLIP, BIP)
 

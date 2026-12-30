@@ -6,7 +6,7 @@ set dotenv-filename := ".env.local"
 
 # The P4's HP cores under ESP-IDF; tier 3, so std is built from source
 target := "riscv32imafc-esp-espidf"
-build_std_base := "-Zbuild-std=std,panic_abort -Zbuild-std-features=optimize_for_size,backtrace-trace-only -Zpanic-immediate-abort"
+build_std_base := "-Zbuild-std=std,panic_abort -Zbuild-std-features=backtrace-trace-only -Zpanic-immediate-abort"
 build_std := build_std_base + " --config 'profile.firmware.panic=\"immediate-abort\"'"
 build_std_dev := build_std_base + " --config 'profile.firmware-dev.panic=\"immediate-abort\"'"
 firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " " + build_std

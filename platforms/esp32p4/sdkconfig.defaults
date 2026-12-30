@@ -38,3 +38,6 @@ CONFIG_CAMERA_OV5647_MIPI_RAW8_800X640_50FPS=y
 CONFIG_CAMERA_OV5647_MIPI_DEFAULT_FMT_RAW8_800X640_50FPS=y
 # Match I2C_TIMEOUT_MS (100 ms; default 500 ms in espressif/esp_sccb_intf Kconfig:5-6)
 CONFIG_ESP_SCCB_TRANS_TIMEOUT_DEFAULT=100
+CONFIG_SPI_MASTER_IN_IRAM=y
+# Overrides esp-idf-sys 0.38.1 forwarding opt-level "z" as -Os (build/native/cargo_driver.rs)
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
