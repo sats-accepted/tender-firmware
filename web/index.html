@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src *; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Tender firmware flasher</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <h1>Tender firmware flasher</h1>
+
+    <div class="notice danger" role="note">
+      <p><strong>Pre-mainnet software.</strong> Signet (mutinynet) and regtest only. Never use it with mainnet funds.</p>
+      <p><strong>Your seed, Owner PIN and Wi-Fi password are never entered in this browser.</strong>
+        You enter them on the board. Any page that asks for them is not this flasher.</p>
+    </div>
+
+    <div id="no-serial" class="notice warn" role="alert" hidden>
+      <p><strong>This browser has no Web Serial</strong> (Firefox and Safari have none, and it needs HTTPS or localhost).</p>
+      <p>Use a Chromium-based browser, or flash with <code>espflash</code> by following
+        “Flashing a release bundle via CLI” in the repository's <code>README.md</code>.</p>
+    </div>
+
+    <form id="form" novalidate>
+      <fieldset id="firmware">
+        <legend>1. Firmware</legend>
+        <label class="inline"><input type="radio" name="mode" value="release" checked> Release bundle</label>
+        <label class="inline"><input type="radio" name="mode" value="local"> Local files</label>
+
+        <div id="release">
+          <label for="base-url">Bundle base URL (holds <code>manifest.json</code>)</label>
+          <input id="base-url" type="text" value="./bundle/" spellcheck="false">
+          <button id="load" type="button">Download and verify</button>
+        </div>
+
+        <div id="local" hidden>
+          <label for="files">Either <code>manifest.json</code> with its five <code>.bin</code> files, or
+            <code>tender-fw-node.bin</code> alone</label>
+          <input id="files" type="file" multiple accept=".bin,.json">
+          <p class="hint">The node alone updates a board that already boots it. It does not set up a blank board,
+            and does not bring back a node the bootloader has given up on.</p>
+        </div>
+
+        <div id="verification" role="status" aria-live="polite">No firmware verified.</div>
+        <div id="fingerprint-box" hidden>
+          <p>SHA-256 of <code>tender-fw-node.bin</code>:</p>
+          <pre id="fingerprint"></pre>
+          <p class="hint">Compare it with a copy published separately from the download. The manifest is not signed:
+            matching it shows only that the files are intact.</p>
+        </div>
+      </fieldset>
+
+      <fieldset id="endpoints">
+        <legend>2. Endpoints</legend>
+        <label for="network">Network</label>
+        <select id="network">
+          <option value="mutinynet" selected>mutinynet</option>
+          <option value="regtest">regtest</option>
+        </select>
+
+        <details>
+          <summary>Fill from <code>.env.local</code> lines</summary>
+          <label for="env">Paste <code>TENDER_FW_*</code> lines</label>
+          <textarea id="env" rows="5" spellcheck="false"></textarea>
+        </details>
+
+        <label for="vss_url">VSS URL</label>
+        <input id="vss_url" type="text" spellcheck="false" autocomplete="off" aria-describedby="vss_url-error vss-warning">
+        <p class="error" id="vss_url-error"></p>
+        <p class="notice warn" id="vss-warning">On a board that already has a seed, a different VSS URL points it at
+          another store and <strong>can lose funds</strong>.</p>
+
+        <label for="esplora_url">Esplora URL</label>
+        <input id="esplora_url" type="text" spellcheck="false" autocomplete="off" aria-describedby="esplora_url-error">
+        <p class="error" id="esplora_url-error"></p>
+
+        <label for="rgs_url">RGS URL</label>
+        <input id="rgs_url" type="text" spellcheck="false" autocomplete="off" aria-describedby="rgs_url-error">
+        <p class="error" id="rgs_url-error"></p>
+
+        <label for="lsp_node_id">LSP node ID</label>
+        <input id="lsp_node_id" type="text" spellcheck="false" autocomplete="off" aria-describedby="lsp_node_id-error">
+        <p class="error" id="lsp_node_id-error"></p>
+
+        <label for="lsp_address">LSP address (<code>host:port</code>)</label>
+        <input id="lsp_address" type="text" spellcheck="false" autocomplete="off" aria-describedby="lsp_address-error">
+        <p class="error" id="lsp_address-error"></p>
+      </fieldset>
+
+      <fieldset>
+        <legend>3. Flash</legend>
+        <label class="inline"><input id="erase-nvs" type="checkbox"> Erase NVS</label>
+        <p class="notice danger">Leave this off to keep the board's state. Checking it <strong>wipes the seed, Wi-Fi
+          credentials, Owner PIN and version floor</strong>. Without a written backup of the seed, funds are lost.</p>
+        <button id="flash" type="button" disabled>Connect &amp; Flash</button>
+        <div id="progress"></div>
+        <p id="result" role="status" aria-live="polite"></p>
+        <pre id="log" tabindex="0" aria-label="Flashing log"></pre>
+      </fieldset>
+    </form>
+  </main>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

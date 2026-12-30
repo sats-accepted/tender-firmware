@@ -63,6 +63,20 @@ just --list
 
 On first boot with a blank `tender` NVS namespace, the board guides you through 12- or 24-word BIP 39 seed creation or restore, restarts, then guides you through Wi-Fi setup and restarts into the node.
 
+## Flashing from the browser (Web Serial)
+
+`web/` is a static flasher for Chromium-based browsers, using a vendored copy of [`@espressif/esptool-js`](https://github.com/espressif/esptool-js) 0.8.3 (Apache-2.0). It loads no third-party code, and your seed, Owner PIN and Wi-Fi password are never entered in it.
+
+```sh
+just release-bundle path/to/update-key.der
+mkdir -p web/bundle && cp target/release-bundle/* web/bundle/
+just serve-flasher
+```
+
+Open <http://127.0.0.1:8080>. It verifies the bundle, shows the node's SHA-256 fingerprint, and writes the images and your endpoint configuration. NVS is left alone unless you check **Erase NVS**, which wipes the seed, Wi-Fi credentials, PIN and version floor. To flash a rebuild of the node alone, choose **Local files** and pick its `tender-fw-node.bin`.
+
+A bundle URL on another origin must allow cross-origin requests. `just test-web` runs the flasher's tests (Node 24).
+
 ## Flashing a release bundle via CLI (`espflash`)
 
 For browsers without Web Serial (Firefox, Safari) and for air-gapped machines. You need the bundle directory, this checkout, and its `nix develop` shell (fetched beforehand if the machine is offline). A bundle is made with `just release-bundle <update-key.der> [out-dir] [signing-key.pem]` ([04-updates.md](specs/04-updates.md), The release bundle). Run the commands below from the checkout.

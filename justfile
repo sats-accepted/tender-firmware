@@ -273,6 +273,15 @@ test:
     scripts/test-regtest-env.sh
     python3 -B scripts/test-regtest-board.py
     python3 -B scripts/test-release-bundle.py
+    @if command -v node >/dev/null; then just test-web; else echo "node not found: web flasher tests skipped" >&2; fi
+
+# Run the web flasher's tests, the cross-check against the Rust encoder needing cargo (Node 24)
+test-web:
+    node --test web/test/*.test.mjs
+
+# Serve the web flasher on localhost; it reads a release bundle from web/bundle/
+serve-flasher port="8080":
+    python3 -m http.server --bind 127.0.0.1 {{quote(port)}} --directory web
 
 # Run tests matching a name (e.g. just test-one password)
 test-one name:

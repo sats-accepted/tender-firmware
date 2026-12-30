@@ -7,6 +7,9 @@ result
 # Flash dumps of the board, kept local
 backups/
 
+# The bundle the web flasher serves
+/web/bundle/
+
 # A golden test's frame that differs from its golden PNG
 *.actual.png
 
