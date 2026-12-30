@@ -1520,6 +1520,7 @@ where
             &reader,
             &mut tasks,
             running,
+            Some(initial_status),
             reporter,
             asks,
             answerer,
@@ -1736,9 +1737,21 @@ fn warn_of_locks(runtime: &Runtime, wallet: &Wallet, fail_stop: &FailStopCell) {
     }
 }
 
+fn next_status(
+    runtime: &Runtime,
+    wallet: &Wallet,
+    initial: &mut Option<WalletStatus>,
+    fail_stop: &FailStopCell,
+) -> Result<Result<WalletStatus, StatusError>, FailStopReason> {
+    match initial.take() {
+        Some(status) => Ok(Ok(status)),
+        None => status_or_fail_stop(runtime, wallet, fail_stop),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "the loop's state and ten inputs from `run`, each one it polls, checks, answers or notes through"
+    reason = "the loop's state and eleven inputs from `run`, each one it polls, checks, answers or notes through"
 )]
 fn serve_loop(
     runtime: &Runtime,
@@ -1746,6 +1759,7 @@ fn serve_loop(
     reader: &BalanceReader,
     tasks: &mut WalletTasks,
     mut running: Running,
+    mut initial_status: Option<WalletStatus>,
     reporter: &Reporter,
     asks: &Asks<NodeAsk>,
     answerer: &Answerer,
@@ -1817,7 +1831,7 @@ fn serve_loop(
         if let Some(ended) = wallet.events_ended() {
             return LoopEnd::Halt(running.on_events_ended(ended));
         }
-        let status = match status_or_fail_stop(runtime, wallet, fail_stop) {
+        let status = match next_status(runtime, wallet, &mut initial_status, fail_stop) {
             Err(cause) => {
                 return LoopEnd::Halt(running.on_fail_stopped(cause));
             }
