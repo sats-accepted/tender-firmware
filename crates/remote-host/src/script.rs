@@ -139,6 +139,8 @@ impl FromStr for Step {
 pub struct Script {
     ended: bool,
     held: Vec<u8>,
+    /// Bytes before `offset` are consumed.
+    offset: usize,
     /// Dropping the rest of an overlong line.
     skipping: bool,
 }
@@ -159,13 +161,25 @@ impl Script {
         self.ended
     }
 
+    fn consume(&mut self, count: usize) {
+        self.offset = self.offset.saturating_add(count).min(self.held.len());
+        if self.offset == self.held.len() {
+            self.held.clear();
+            self.offset = 0;
+        } else if self.offset >= self.held.len() / 2 {
+            self.held.drain(..self.offset);
+            self.offset = 0;
+        }
+    }
+
     /// The next step among the lines held.
     pub fn step(&mut self) -> Option<Step> {
         loop {
-            let end = self.held.iter().position(|&byte| byte == b'\n');
-            let length = end.unwrap_or(self.held.len());
+            let rest = self.held.get(self.offset..).unwrap_or_default();
+            let end = rest.iter().position(|&byte| byte == b'\n');
+            let length = end.unwrap_or(rest.len());
             if self.skipping {
-                self.held.drain(..end.map_or(length, |end| end + 1));
+                self.consume(end.map_or(length, |end| end + 1));
                 self.skipping = end.is_none();
                 if self.skipping {
                     return None;
@@ -179,19 +193,24 @@ impl Script {
             if end.is_none() && !(self.ended && length > 0) {
                 return None;
             }
-            let line: Vec<u8> = self
-                .held
-                .drain(..end.map_or(length, |end| end + 1))
-                .collect();
-            let line = String::from_utf8_lossy(&line);
-            // Cut, `tap 240 445` reads as a tap elsewhere.
-            if end.is_none() {
-                let line = line.into_owned();
-                return Some(Step::Bad(BadStep::Cut { line }));
-            }
-            let line = line.trim_end_matches(['\n', '\r']);
-            if !line.is_empty() && !line.starts_with('#') {
-                return Some(line.parse().unwrap_or_else(Step::Bad));
+            let consumed = end.map_or(length, |end| end + 1);
+            let raw = rest.get(..consumed).unwrap_or_default();
+            let parsed = {
+                let line = String::from_utf8_lossy(raw);
+                // Cut, `tap 240 445` reads as a tap elsewhere.
+                if end.is_none() {
+                    Some(Step::Bad(BadStep::Cut {
+                        line: line.into_owned(),
+                    }))
+                } else {
+                    let line = line.trim_end_matches(['\n', '\r']);
+                    (!line.is_empty() && !line.starts_with('#'))
+                        .then(|| line.parse().unwrap_or_else(Step::Bad))
+                }
+            };
+            self.consume(consumed);
+            if let Some(step) = parsed {
+                return Some(step);
             }
         }
     }
@@ -319,5 +338,31 @@ mod tests {
         assert_eq!(script.held.len(), 0);
         script.push(b"a\nreset\n");
         assert_eq!(script.step(), Some(Step::Reset));
+    }
+
+    #[test]
+    fn ten_thousand_lines_parse_in_order_and_release_buffer() {
+        let mut input = Vec::with_capacity(200_000);
+        for i in 0..10_000u32 {
+            let line = match i % 4 {
+                0 => format!("tap {} {}\n", i % WIDTH, i % HEIGHT),
+                1 => format!("wait 30 - needle-{i}\n"),
+                2 => format!("shot frame-{i}.png\n"),
+                _ => "# comment\n".to_owned(),
+            };
+            input.extend_from_slice(line.as_bytes());
+        }
+        let mut script = Script::default();
+        script.push(&input);
+        script.end();
+        let steps: Vec<Step> = core::iter::from_fn(|| script.step()).collect();
+        assert_eq!(steps.len(), 7_500);
+        assert_eq!(script.held.len(), 0);
+        assert_eq!(script.offset, 0);
+        assert_eq!(steps.first(), Some(&Step::Tap(Point::new(0, 0))));
+        assert_eq!(
+            steps.last(),
+            Some(&Step::Shot(PathBuf::from("frame-9998.png")))
+        );
     }
 }

@@ -1,20 +1,26 @@
 //! Spec 05, The host program: the QR codes a shot holds.
 
 use emlit_ui::{Frame, HEIGHT, WIDTH};
-use emlit_ui_png::to_rgb888;
 
 /// Every QR code found in the frame's green channel, decoded or why not.
 #[must_use]
 pub fn codes(frame: &Frame) -> Vec<Result<String, rqrr::DeQRError>> {
-    let green: Vec<u8> = to_rgb888(frame).into_iter().skip(1).step_by(3).collect();
+    let pixels = frame.raw_pixels();
     let (width, height) = (WIDTH as usize, HEIGHT as usize);
     rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
-        green.get(y * width + x).copied().unwrap_or(u8::MAX)
+        pixels.get(y * width + x).copied().map_or(u8::MAX, green)
     })
     .detect_grids()
     .iter()
     .map(|grid| grid.decode().map(|(_, content)| content))
     .collect()
+}
+
+#[inline]
+fn green(rgb565: u16) -> u8 {
+    let [low, _] = (rgb565 >> 5).to_le_bytes();
+    let g = low & 0x3f;
+    (g << 2) | (g >> 4)
 }
 
 #[cfg(test)]
@@ -51,5 +57,19 @@ mod tests {
     #[test]
     fn a_screen_without_a_code_gives_none() {
         assert_eq!(read("status-running"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn green_matches_rgb888_widening_for_every_rgb565_value() {
+        let mut pixels = vec![0u16; (WIDTH * HEIGHT) as usize];
+        for (slot, raw) in pixels.iter_mut().zip(0..=u16::MAX) {
+            *slot = raw;
+        }
+        let frame = Frame::try_from(pixels).unwrap();
+        let rgb = emlit_ui_png::to_rgb888(&frame);
+        for raw in 0..=u16::MAX {
+            let expected = rgb[usize::from(raw) * 3 + 1];
+            assert_eq!(green(raw), expected, "rgb565=0x{raw:04x}");
+        }
     }
 }

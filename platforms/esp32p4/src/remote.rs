@@ -3,7 +3,7 @@
 
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use emlit_board::touch::Controller;
 use emlit_remote::{Act, Answer, Ask, Id, Inbox, Order, PanelState, Reply, Script, Status, Unread};
@@ -17,7 +17,9 @@ const STACK: usize = 16 * 1024;
 const PRIORITY: u8 = 4;
 /// One scheduler tick: a shorter sleep busy-waits (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
 const TICK: Duration = Duration::from_millis(10);
-/// The most bytes read between sleeps, the UART's FIFO.
+/// Elapsed time after which console I/O yields one tick to idle tasks (TWDT is 5 s, spec 00).
+const YIELD_INTERVAL: Duration = Duration::from_millis(250);
+/// The most bytes read per call, the UART's FIFO.
 const READ_MAX: usize = 128;
 
 #[derive(Debug, thiserror::Error)]
@@ -184,6 +186,7 @@ pub fn start() -> Result<Desk, Error> {
                 answered,
                 ask,
                 frame: Some(Frame::new()),
+                last_yield: Instant::now(),
             }
             .serve()
         });
@@ -200,6 +203,7 @@ struct Port {
     ask: SyncSender<Ask>,
     /// The one buffer for shots; gone once the UI has stopped with it.
     frame: Option<Frame>,
+    last_yield: Instant,
 }
 
 impl Port {
@@ -211,26 +215,30 @@ impl Port {
         let mut bytes = [0; READ_MAX];
         loop {
             match console.read(&mut bytes) {
-                Ok(read) => bytes
-                    .iter()
-                    .take(read)
-                    .filter_map(|&byte| inbox.push(byte))
-                    .for_each(|order| self.run(order)),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Ok(0) => self.yield_tick(),
+                Ok(read) => {
+                    bytes
+                        .iter()
+                        .take(read)
+                        .filter_map(|&byte| inbox.push(byte))
+                        .for_each(|order| self.run(order));
+                    self.maybe_yield();
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.yield_tick(),
                 Err(error) => {
                     if !failed {
                         log::warn!("skipping console reads that fail, the first: {error}");
                         failed = true;
                     }
+                    self.yield_tick();
                 }
             }
-            std::thread::sleep(TICK);
         }
     }
 
     fn run(&mut self, order: Order) {
         let (id, answer) = match order {
-            Order::Reply(reply) => return write(&reply.to_string()),
+            Order::Reply(reply) => return self.write(reply.to_string()),
             Order::Scan { id, text } => (id, self.asked(Ask::Scan { id, text })),
             Order::Shot(id) => {
                 let frame = self.frame.take();
@@ -250,7 +258,7 @@ impl Port {
             }
             Some(Answer::Reply(reply)) => reply,
             Some(Answer::Shot { id, frame }) => {
-                dump::encode(&name(id), &frame).for_each(|line| write(&line));
+                dump::encode(&name(id), &frame).for_each(|line| self.write(line));
                 self.frame = Some(frame);
                 Reply::Answer {
                     id,
@@ -258,7 +266,7 @@ impl Port {
                 }
             }
         };
-        write(&reply.to_string());
+        self.write(reply.to_string());
     }
 
     /// The UI's answer, `None` if it is not running, or stopped before it answered.
@@ -266,22 +274,33 @@ impl Port {
         self.ask.send(ask).ok()?;
         self.answered.recv().ok()
     }
+
+    /// Writes `line` in one write (spec 05, Protocol) and yields once [`YIELD_INTERVAL`] has elapsed.
+    fn write(&mut self, mut line: String) {
+        line.push('\n');
+        let mut console = io::stdout().lock();
+        if let Err(error) = console
+            .write_all(line.as_bytes())
+            .and_then(|()| console.flush())
+        {
+            log::warn!("writing an answer to the console: {error}");
+        }
+        drop(console);
+        self.maybe_yield();
+    }
+
+    fn maybe_yield(&mut self) {
+        if self.last_yield.elapsed() >= YIELD_INTERVAL {
+            self.yield_tick();
+        }
+    }
+
+    fn yield_tick(&mut self) {
+        std::thread::sleep(TICK);
+        self.last_yield = Instant::now();
+    }
 }
 
 fn name(Id(id): Id) -> String {
     format!("shot-{id}")
-}
-
-/// Writes `line` in one write, which no other can cut (spec 05, Protocol), then sleeps a tick, so
-/// a dump leaves the idle tasks time to run.
-fn write(line: &str) {
-    let mut console = io::stdout().lock();
-    if let Err(error) = console
-        .write_all(format!("{line}\n").as_bytes())
-        .and_then(|()| console.flush())
-    {
-        log::warn!("writing an answer to the console: {error}");
-    }
-    drop(console);
-    std::thread::sleep(TICK);
 }

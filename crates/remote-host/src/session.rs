@@ -5,7 +5,7 @@ use core::time::Duration;
 use emlit_remote::{Bad, Command, Id, RESYNC, Reply, ScanChunk, Status, Verb};
 use emlit_ui::{Frame, dump};
 
-use crate::console::{Joiner, Line};
+use crate::console::{Joiner, LineRef, Stepped, lossy_text};
 use crate::script::{BadStep, Since, Step};
 
 const RESET_DEADLINE: Duration = Duration::from_secs(5);
@@ -145,10 +145,8 @@ impl UnderWay {
     }
 }
 
-/// Every time is since the run's start.
 #[derive(Debug)]
-pub struct Session {
-    joiner: Joiner,
+struct Core {
     /// The bytes in the log.
     logged: u64,
     next_id: u64,
@@ -160,35 +158,47 @@ pub struct Session {
     under_way: Option<UnderWay>,
 }
 
+/// Every time is since the run's start.
+#[derive(Debug)]
+pub struct Session {
+    core: Core,
+    joiner: Joiner,
+}
+
 impl Session {
     /// A run whose ids start at `first_id`, on a log of `logged` bytes, and the resync it opens
     /// with.
     #[must_use]
     pub fn new(first_id: u64, logged: u64) -> (Self, Vec<Effect>) {
         let mut session = Self {
-            joiner: Joiner::at(logged),
-            logged,
-            next_id: first_id,
-            resyncs: 0,
-            sent: Mark {
-                at: logged,
-                line: logged,
+            core: Core {
+                logged,
+                next_id: first_id,
+                resyncs: 0,
+                sent: Mark {
+                    at: logged,
+                    line: logged,
+                },
+                under_way: None,
             },
-            under_way: None,
+            joiner: Joiner::at(logged),
         };
-        let resync = session.resync();
+        let resync = session.core.resync();
         (session, vec![resync])
     }
 
     #[must_use]
     pub const fn idle(&self) -> bool {
-        self.under_way.is_none()
+        self.core.under_way.is_none()
     }
 
     /// When [`Self::tick`] is next due.
     #[must_use]
     pub fn deadline(&self) -> Option<Duration> {
-        self.under_way.as_ref().map(|under_way| under_way.deadline)
+        self.core
+            .under_way
+            .as_ref()
+            .map(|under_way| under_way.deadline)
     }
 
     /// Starts the script's next step. `next` is called only when no step is under way.
@@ -201,48 +211,105 @@ impl Session {
 
     /// Takes bytes read from the port and already appended to the log.
     pub fn read(&mut self, now: Duration, bytes: &[u8]) -> Vec<Effect> {
-        bytes.iter().fold(Vec::new(), |mut effects, &byte| {
-            self.logged += 1;
-            // The waiter first, so that a wait for the ROM's line finds it rather than fails on it.
-            self.waited(now, byte, &mut effects);
-            if let Some((begun, line)) = self.joiner.push(byte) {
-                self.line(now, begun, line, &mut effects);
+        let mut effects = Vec::new();
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let waiting = matches!(
+                self.core.under_way,
+                Some(UnderWay {
+                    awaits: Awaits::Line { .. },
+                    ..
+                })
+            );
+            if !waiting {
+                self.read_single(now, rest, false, &mut effects);
+                break;
             }
-            effects
-        })
+            let synced = matches!(
+                &self.core.under_way,
+                Some(UnderWay {
+                    awaits: Awaits::Line { joiner, .. },
+                    ..
+                }) if self.joiner.same_state(joiner)
+            );
+            if synced {
+                self.read_single(now, rest, true, &mut effects);
+                if let Some(UnderWay {
+                    awaits: Awaits::Line { joiner, .. },
+                    ..
+                }) = &mut self.core.under_way
+                {
+                    joiner.copy_state_from(&self.joiner);
+                }
+                break;
+            }
+            // Unsynced wait: advance at most one line or split boundary so waiter precedes main.
+            let wait_room = match &self.core.under_way {
+                Some(UnderWay {
+                    awaits: Awaits::Line { joiner, .. },
+                    ..
+                }) => joiner.room(),
+                _ => usize::MAX,
+            };
+            let max_room = self.joiner.room().min(wait_room).max(1);
+            let window = rest.get(..rest.len().min(max_room)).unwrap_or_default();
+            let take = window
+                .iter()
+                .position(|&byte| byte == b'\n')
+                .map_or(window.len(), |nl| nl + 1);
+            let (piece, tail) = rest.split_at_checked(take).unwrap_or((rest, &[]));
+            rest = tail;
+            // The waiter first, so that a wait for the ROM's line finds it rather than fails on it.
+            self.core.waited_slice(now, piece, &mut effects);
+            self.read_single(now, piece, false, &mut effects);
+        }
+        effects
+    }
+
+    fn read_single(
+        &mut self,
+        now: Duration,
+        mut rest: &[u8],
+        check_wait: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        while let Some(stepped) = self.joiner.step(&mut rest) {
+            self.core.handle(now, stepped, check_wait, effects);
+        }
+        self.core.logged = self.joiner.next();
     }
 
     /// Lets the step know the board is out of the reset [`Effect::Reset`] holds it in, all it
     /// sent before having been read: the reset's command goes out now.
     pub fn released(&mut self) {
         let mark = self.mark();
-        if let Some(under_way) = &mut self.under_way
+        if let Some(under_way) = &mut self.core.under_way
             && matches!(under_way.awaits, Awaits::Held)
         {
             under_way.awaits = Awaits::Boot;
             under_way.at = mark.at;
-            self.sent = mark;
+            self.core.sent = mark;
         }
     }
 
     fn mark(&self) -> Mark {
         Mark {
-            at: self.logged,
-            line: self.joiner.begun().unwrap_or(self.logged),
+            at: self.core.logged,
+            line: self.joiner.begun().unwrap_or(self.core.logged),
         }
     }
 
     /// Takes the log's bytes a wait asked for with [`Effect::Replay`].
     pub fn replayed(&mut self, now: Duration, bytes: &[u8]) -> Vec<Effect> {
-        bytes.iter().fold(Vec::new(), |mut effects, &byte| {
-            self.waited(now, byte, &mut effects);
-            effects
-        })
+        let mut effects = Vec::new();
+        self.core.waited_slice(now, bytes, &mut effects);
+        effects
     }
 
     /// Fails the step under way if its deadline has passed. Its id is never used again.
     pub fn tick(&mut self, now: Duration) -> Vec<Effect> {
         let Some(under_way) = self
+            .core
             .under_way
             .take_if(|under_way| now >= under_way.deadline)
         else {
@@ -279,41 +346,42 @@ impl Session {
             Err(failure),
         );
         core::iter::once(failed)
-            .chain(sent.then(|| self.resync()))
+            .chain(sent.then(|| self.core.resync()))
             .collect()
     }
 
-    fn resync(&mut self) -> Effect {
-        self.resyncs = self.resyncs.saturating_add(1);
-        Effect::Send(RESYNC.to_owned())
-    }
-
     fn start(&mut self, now: Duration, step: Step) -> Vec<Effect> {
+        let mark = self.mark();
         let fail = |at, step, failure| vec![finished(now, at, step, now, Err(failure))];
         let (at, awaits, deadline, effect) = match &step {
             Step::Bad(bad) => {
                 let failure = Failure::Script(bad.clone());
-                return fail(self.logged, step, failure);
+                return fail(self.core.logged, step, failure);
             }
-            Step::Reset => (self.logged, Awaits::Held, RESET_DEADLINE, Effect::Reset),
+            Step::Reset => (
+                self.core.logged,
+                Awaits::Held,
+                RESET_DEADLINE,
+                Effect::Reset,
+            ),
             Step::Scan(chunks) => {
                 let mut left = chunks.clone().into_iter();
-                let (id, send, left) = self.scan(&mut left);
+                let (id, send, left) = self.core.scan(mark, &mut left);
                 let awaits = Awaits::Scan { id, left };
-                (self.logged, awaits, SCAN_DEADLINE, send)
+                (self.core.logged, awaits, SCAN_DEADLINE, send)
             }
             Step::Shot(_) => {
-                let (id, send) = self.command(Verb::Shot);
+                let (id, send) = self.core.command(mark, Verb::Shot);
                 let awaits = Awaits::Shot {
                     id,
                     decoder: dump::Decoder::default(),
                     dumped: None,
                 };
-                (self.logged, awaits, SHOT_DEADLINE, send)
+                (self.core.logged, awaits, SHOT_DEADLINE, send)
             }
             &Step::Tap(at) => {
-                let (id, send) = self.command(Verb::Tap(at));
-                (self.logged, Awaits::Tap { id }, TAP_DEADLINE, send)
+                let (id, send) = self.core.command(mark, Verb::Tap(at));
+                (self.core.logged, Awaits::Tap { id }, TAP_DEADLINE, send)
             }
             Step::Wait {
                 deadline,
@@ -322,10 +390,10 @@ impl Session {
             } => {
                 let Mark { at, line } = match *from {
                     Since::At(at) => Mark { at, line: at },
-                    Since::LastSent => self.sent,
+                    Since::LastSent => self.core.sent,
                 };
-                if at > self.logged {
-                    let end = self.logged;
+                if at > self.core.logged {
+                    let end = self.core.logged;
                     return fail(at, step, Failure::PastEnd { from: at, end });
                 }
                 let awaits = Awaits::Line {
@@ -335,7 +403,7 @@ impl Session {
                 (at, awaits, *deadline, Effect::Replay { from: line })
             }
         };
-        self.under_way = Some(UnderWay {
+        self.core.under_way = Some(UnderWay {
             at,
             awaits,
             deadline: now.saturating_add(deadline),
@@ -344,23 +412,31 @@ impl Session {
         });
         vec![effect]
     }
+}
+
+impl Core {
+    fn resync(&mut self) -> Effect {
+        self.resyncs = self.resyncs.saturating_add(1);
+        Effect::Send(RESYNC.to_owned())
+    }
 
     /// A command under a new id, which the log's position is remembered for.
-    fn command(&mut self, verb: Verb) -> (Id, Effect) {
+    fn command(&mut self, mark: Mark, verb: Verb) -> (Id, Effect) {
         let id = Id(self.next_id);
         self.next_id = self.next_id.wrapping_add(1);
-        self.sent = self.mark();
+        self.sent = mark;
         (id, Effect::Send(format!("{}\n", Command { id, verb })))
     }
 
     /// The next of a scan's commands: a chunk of `left`, or the `scan` that ends it.
     fn scan(
         &mut self,
+        mark: Mark,
         left: &mut std::vec::IntoIter<ScanChunk>,
     ) -> (Id, Effect, Option<std::vec::IntoIter<ScanChunk>>) {
         let chunk = left.next();
         let rest = chunk.is_some().then(|| core::mem::take(left));
-        let (id, send) = self.command(chunk.map_or(Verb::Scan, Verb::ScanChunk));
+        let (id, send) = self.command(mark, chunk.map_or(Verb::Scan, Verb::ScanChunk));
         (id, send, rest)
     }
 
@@ -370,29 +446,81 @@ impl Session {
             .map(|under| finished(now, under.at, under.step, under.started, result))
     }
 
-    /// A byte for the wait under way, if one is.
-    fn waited(&mut self, now: Duration, byte: u8, effects: &mut Vec<Effect>) {
+    fn handle(
+        &mut self,
+        now: Duration,
+        stepped: Stepped<'_>,
+        check_wait: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        self.logged = stepped.next;
+        match stepped.line {
+            LineRef::Board(raw) => {
+                let line = String::from_utf8_lossy(raw);
+                effects.extend(self.board(now, stepped.begun, stepped.line_begun, &line));
+            }
+            LineRef::Log(raw) => {
+                if check_wait {
+                    self.match_wait(now, stepped.begun, stepped.next, raw, effects);
+                }
+                if raw.starts_with(ROM_RESET.as_bytes()) {
+                    self.rebooted(now, stepped.begun, effects);
+                }
+            }
+            LineRef::Split(raw) => {
+                if check_wait {
+                    self.match_wait(now, stepped.begun, stepped.next, raw, effects);
+                }
+                effects.push(Effect::Note(Note::Split));
+            }
+        }
+    }
+
+    /// Bytes for the wait under way, if one is.
+    fn waited_slice(&mut self, now: Duration, mut rest: &[u8], effects: &mut Vec<Effect>) {
         let Some(under_way) = &mut self.under_way else {
             return;
         };
         let Awaits::Line { joiner, needle } = &mut under_way.awaits else {
             return;
         };
-        let Some((begun, Line::Log(line) | Line::Split(line))) = joiner.push(byte) else {
-            return;
-        };
-        let next = joiner.next();
-        if line.contains(needle.as_str()) && under_way.counts(begun) {
+        let at = under_way.at;
+        let mut matched = None;
+        while let Some(stepped) = joiner.step(&mut rest) {
+            if let LineRef::Log(raw) | LineRef::Split(raw) = stepped.line
+                && stepped.begun >= at
+                && contains_needle(raw, needle)
+            {
+                matched = Some((lossy_text(raw), stepped.next));
+                break;
+            }
+        }
+        if let Some((line, next)) = matched {
             effects.extend(self.finish(now, Ok(Done::Waited { line, next })));
         }
     }
 
-    fn line(&mut self, now: Duration, begun: u64, line: Line, effects: &mut Vec<Effect>) {
-        match line {
-            Line::Board(line) => effects.extend(self.board(now, begun, &line)),
-            Line::Log(line) if line.starts_with(ROM_RESET) => self.rebooted(now, begun, effects),
-            Line::Log(_) => {}
-            Line::Split(_) => effects.push(Effect::Note(Note::Split)),
+    fn match_wait(
+        &mut self,
+        now: Duration,
+        begun: u64,
+        next: u64,
+        raw: &[u8],
+        effects: &mut Vec<Effect>,
+    ) {
+        let matched = match &self.under_way {
+            Some(under) => match &under.awaits {
+                Awaits::Line { needle, .. }
+                    if under.counts(begun) && contains_needle(raw, needle) =>
+                {
+                    Some(lossy_text(raw))
+                }
+                _ => None,
+            },
+            None => None,
+        };
+        if let Some(line) = matched {
+            effects.extend(self.finish(now, Ok(Done::Waited { line, next })));
         }
     }
 
@@ -422,7 +550,13 @@ impl Session {
     }
 
     /// A line of the board's: a shot's dump, or an answer.
-    fn board(&mut self, now: Duration, begun: u64, line: &str) -> Option<Effect> {
+    fn board(
+        &mut self,
+        now: Duration,
+        begun: u64,
+        line_begun: Option<u64>,
+        line: &str,
+    ) -> Option<Effect> {
         // A line that does not parse is a damaged one, or a dump's: the log has it.
         let reply = line.parse::<Reply>().ok();
         // A resync's error is no step's, whenever it began.
@@ -451,7 +585,7 @@ impl Session {
             return None;
         }
         match reply? {
-            Reply::Answer { id, status } => self.answered(now, id, status),
+            Reply::Answer { id, status } => self.answered(now, line_begun, id, status),
             Reply::Error(bad) => match under_way.awaits {
                 Awaits::Scan { .. } | Awaits::Shot { .. } | Awaits::Tap { .. } => {
                     self.finish(now, Err(Failure::Refused(bad)))
@@ -461,11 +595,17 @@ impl Session {
         }
     }
 
-    fn answered(&mut self, now: Duration, id: Id, status: Status) -> Option<Effect> {
+    fn answered(
+        &mut self,
+        now: Duration,
+        line_begun: Option<u64>,
+        id: Id,
+        status: Status,
+    ) -> Option<Effect> {
         let under_way = self.under_way.as_mut()?;
         let result = match &mut under_way.awaits {
             Awaits::Scan { id: sent, left } if *sent == id => match (status, left.take()) {
-                (Status::Done, Some(left)) => return Some(self.continued(now, left)),
+                (Status::Done, Some(left)) => return Some(self.continued(now, line_begun, left)),
                 (Status::Done, None) => Ok(Done::Scanned),
                 (status, _) => Err(Failure::Board(status)),
             },
@@ -497,15 +637,53 @@ impl Session {
     }
 
     /// A chunk was taken: sends what follows it, under a deadline of its own.
-    fn continued(&mut self, now: Duration, mut left: std::vec::IntoIter<ScanChunk>) -> Effect {
+    fn continued(
+        &mut self,
+        now: Duration,
+        line_begun: Option<u64>,
+        mut left: std::vec::IntoIter<ScanChunk>,
+    ) -> Effect {
         self.resyncs = 0;
-        let (id, send, left) = self.scan(&mut left);
+        let mark = Mark {
+            at: self.logged,
+            line: line_begun.unwrap_or(self.logged),
+        };
+        let (id, send, left) = self.scan(mark, &mut left);
         if let Some(under_way) = &mut self.under_way {
             under_way.awaits = Awaits::Scan { id, left };
             under_way.deadline = now.saturating_add(SCAN_DEADLINE);
         }
         send
     }
+}
+
+fn contains_needle(raw: &[u8], needle: &str) -> bool {
+    // Valid UTF-8 sequences are self-synchronising, so raw byte search matches
+    // `String::from_utf8_lossy(raw).contains(needle)` unless `needle` holds U+FFFD.
+    if needle.contains('\u{FFFD}') {
+        return lossy_text(raw).contains(needle);
+    }
+    let needle_bytes = needle.as_bytes();
+    let Some(&first) = needle_bytes.first() else {
+        return true;
+    };
+    let mut offset = 0;
+    while let Some(rest) = raw.get(offset..) {
+        if rest.len() < needle_bytes.len() {
+            return false;
+        }
+        let Some(pos) = rest.iter().position(|&byte| byte == first) else {
+            return false;
+        };
+        let at = offset + pos;
+        if let Some(tail) = raw.get(at..)
+            && tail.starts_with(needle_bytes)
+        {
+            return true;
+        }
+        offset = at + 1;
+    }
+    false
 }
 
 fn finished(
@@ -1066,5 +1244,85 @@ mod tests {
         tapped(&mut session, FIRST);
         let next = session.next(at(0), || Some(Step::Reset));
         assert_eq!(effects(next), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unsynced_mid_line_wait_matches_and_resyncs_cleanly() {
+        let mut session = session();
+        read(&mut session, "hello EMLIT-REMOTE 1 ok\n");
+        assert_eq!(start(&mut session, "wait 2 6 world"), ["replay 6"]);
+        assert_eq!(
+            effects(session.replayed(at(0), b"EMLIT-REMOTE 1 ok\n")),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            read(&mut session, "world\r\nnext line\r\n"),
+            ["done wait 31 world"]
+        );
+    }
+
+    #[test]
+    fn a_replacement_char_needle_matches_invalid_utf8_lines() {
+        let mut session = session();
+        start(&mut session, "wait 2 0 \u{FFFD}");
+        assert_eq!(
+            effects(session.read(at(100), b"bad \xff byte\r\n")),
+            ["done wait 12 bad \u{FFFD} byte"]
+        );
+    }
+
+    #[test]
+    fn large_interleaved_log_with_dumps_and_reset_replays_cleanly() {
+        let mut session = answered_session();
+        let (frame, lines) = shot();
+        let mut log = Vec::new();
+        let noise = b"I (100) emlit::node: periodic status tick spendable=50000 sat\r\n";
+        for _ in 0..20_000 {
+            log.extend_from_slice(noise);
+        }
+        for chunk in log.chunks(4096) {
+            assert_eq!(effects(session.read(at(10), chunk)), Vec::<String>::new());
+        }
+        assert_eq!(start(&mut session, "shot a.png"), [sent(FIRST, Verb::Shot)]);
+        let mut stream = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if i % 10 == 0 {
+                stream.extend_from_slice(b"I (101) emlit: mid-dump ");
+            }
+            stream.extend_from_slice(line.as_bytes());
+            if i % 10 == 0 {
+                stream.extend_from_slice(b"log tail\r\n");
+            }
+        }
+        stream.extend_from_slice(b"EMLIT-REMOTE 1000 ok\r\n");
+        let mut got_shot = false;
+        for chunk in stream.chunks(512) {
+            for effect in session.read(at(200), chunk) {
+                if let Effect::Finished(done) = effect
+                    && matches!(&done.result, Ok(Done::Shot(s)) if **s == frame)
+                {
+                    got_shot = true;
+                }
+            }
+        }
+        assert!(got_shot);
+        let replay_from = "EMLIT-REMOTE - error syntax 1\r\n".len() + log.len();
+        assert_eq!(
+            start(&mut session, "wait 5 - never_seen"),
+            [format!("replay {replay_from}")]
+        );
+        assert_eq!(
+            effects(session.replayed(at(250), &stream)),
+            Vec::<String>::new()
+        );
+        let mut combined = Vec::new();
+        for _ in 0..1000 {
+            combined.extend_from_slice(noise);
+        }
+        combined.extend_from_slice(b"rst:0xc (SW_CPU_RESET)\r\n");
+        assert_eq!(
+            effects(session.read(at(300), &combined)),
+            ["failed the board reset", "send ?"]
+        );
     }
 }

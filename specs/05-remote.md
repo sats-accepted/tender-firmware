@@ -362,15 +362,16 @@ Constraints:
 - The remote thread starts with the UI thread (so early boot halts can be
   captured), with a 16 KiB PSRAM stack (calls no flash API; default stack would
   be 256 KiB, spec 00) at priority 4 (below UI priority 5).
-- The remote thread sleeps at least one tick when nothing is available to read,
-  after each written line, and after at most 128 bytes read, so neither a dump
-  nor an input flood starves the idle task past the 5 s task watchdog (spec 00).
+- The remote thread sleeps at least one tick when nothing is available to read
+  and yields a tick once 250 ms has elapsed during output or continuous input,
+  so neither a dump nor an input flood starves the idle task past the 5 s task
+  watchdog (spec 00) while avoiding per-line idle gaps during a shot.
 - A shot copies into a single 307,200 B PSRAM buffer allocated at startup and
   owned by the remote thread until the dump finishes, preventing overwrites.
-- Shot transfer time is driven by UART throughput at 11,520 char/s plus
-  per-line 1-tick (up to 2-tick) sleeps: computed 1.4 s (status), 2.6 s
-  (amount), and 6.4 s (invoice) before tick-sleep overhead, up to about twice
-  that with two-tick sleeps.
+- Shot transfer time is driven by UART throughput at 11,520 char/s, since a
+  1-tick (10-20 ms) yield after 250 ms of output adds little beyond the
+  11.1 ms drain of the 128-byte TX FIFO: computed 1.4 s (status), 2.6 s
+  (amount), and 6.4 s (invoice) near the wire floor.
 
 ## External evidence
 

@@ -17,8 +17,14 @@ const BYTES: usize = PIXELS * 2;
 const LINE_BYTES: usize = 72;
 /// One run: a big-endian count of 1 to 65,535 pixels, then the pixel.
 const RUN_BYTES: usize = 4;
+const LINE_RUNS: usize = LINE_BYTES / RUN_BYTES;
+const BASE64_LINE_LEN: usize = LINE_BYTES / 3 * 4;
+const CHECKSUM_CHUNK_PIXELS: usize = 256;
 /// The most run bytes a frame can take, every run a single pixel.
 const MAX_RUN_BYTES: usize = PIXELS * RUN_BYTES;
+
+const _: () = assert!(LINE_BYTES.is_multiple_of(RUN_BYTES));
+const _: () = assert!(LINE_BYTES.is_multiple_of(3));
 
 /// The frame as console lines: a begin marker with `name`, which the decoder takes only if
 /// `is_name`, its length in bytes and its CRC-32, the runs in base64, and an end marker.
@@ -27,36 +33,80 @@ pub fn encode<'a>(name: &'a str, frame: &'a Frame) -> impl Iterator<Item = Strin
         "{PREFIX}{BEGIN} {name} {BYTES} {:08x}",
         checksum(frame.raw_pixels())
     );
-    let mut bytes = runs(frame.raw_pixels()).flat_map(|(count, pixel)| {
-        let [count_high, count_low] = count.to_be_bytes();
-        let [pixel_high, pixel_low] = pixel.to_be_bytes();
-        [count_high, count_low, pixel_high, pixel_low]
-    });
+    let mut runs = runs(frame.raw_pixels());
     let body = core::iter::from_fn(move || {
-        let line: Vec<u8> = bytes.by_ref().take(LINE_BYTES).collect();
-        (!line.is_empty()).then(|| format!("{PREFIX}{}", STANDARD.encode(line)))
+        let mut buf = [[0u8; RUN_BYTES]; LINE_RUNS];
+        let mut filled = 0;
+        for slot in &mut buf {
+            let Some((count, pixel)) = runs.next() else {
+                break;
+            };
+            let [count_high, count_low] = count.to_be_bytes();
+            let [pixel_high, pixel_low] = pixel.to_be_bytes();
+            *slot = [count_high, count_low, pixel_high, pixel_low];
+            filled += 1;
+        }
+        let raw = buf.get(..filled)?.as_flattened();
+        if raw.is_empty() {
+            return None;
+        }
+        let mut line = String::with_capacity(PREFIX.len() + BASE64_LINE_LEN + 1);
+        line.push_str(PREFIX);
+        STANDARD.encode_string(raw, &mut line);
+        Some(line)
     });
     core::iter::once(begin)
         .chain(body)
         .chain(core::iter::once(format!("{PREFIX}{END}")))
 }
 
+// Kept out of callers so its 512 B conversion buffer does not enlarge their stack frames.
+#[inline(never)]
 fn checksum(pixels: &[u16]) -> u32 {
-    pixels
-        .iter()
-        .fold(crc32fast::Hasher::new(), |mut hasher, pixel| {
-            hasher.update(&pixel.to_be_bytes());
-            hasher
-        })
-        .finalize()
+    let mut hasher = crc32fast::Hasher::new();
+    let mut buf = [[0u8; 2]; CHECKSUM_CHUNK_PIXELS];
+    let (chunks, rest) = pixels.as_chunks::<CHECKSUM_CHUNK_PIXELS>();
+    for chunk in chunks {
+        buf.iter_mut()
+            .zip(chunk)
+            .for_each(|(slot, pixel)| *slot = pixel.to_be_bytes());
+        hasher.update(buf.as_flattened());
+    }
+    if let Some(dst) = buf.get_mut(..rest.len())
+        && !dst.is_empty()
+    {
+        dst.iter_mut()
+            .zip(rest)
+            .for_each(|(slot, pixel)| *slot = pixel.to_be_bytes());
+        hasher.update(dst.as_flattened());
+    }
+    hasher.finalize()
 }
 
-/// Consecutive equal pixels as (count, pixel), each run at most `u16::MAX` long.
-fn runs(pixels: &[u16]) -> impl Iterator<Item = (u16, u16)> + '_ {
-    pixels
-        .chunk_by(|a, b| a == b)
-        .flat_map(|run| run.chunks(usize::from(u16::MAX)))
-        .filter_map(|run| Some((u16::try_from(run.len()).ok()?, *run.first()?)))
+/// Consecutive equal pixels as `(count, pixel)`, each run at most `u16::MAX` long.
+struct Runs<'a> {
+    rest: &'a [u16],
+}
+
+impl Iterator for Runs<'_> {
+    type Item = (u16, u16);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (&pixel, tail) = self.rest.split_first()?;
+        let max_tail = usize::from(u16::MAX) - 1;
+        let probe = tail.get(..max_tail).unwrap_or(tail);
+        let same = probe
+            .iter()
+            .position(|&other| other != pixel)
+            .unwrap_or(probe.len());
+        let count = same + 1;
+        self.rest = self.rest.get(count..).unwrap_or_default();
+        Some((u16::try_from(count).unwrap_or(u16::MAX), pixel))
+    }
+}
+
+fn runs(pixels: &[u16]) -> Runs<'_> {
+    Runs { rest: pixels }
 }
 
 /// A dump that could not be read back.
@@ -161,17 +211,38 @@ impl Decoder {
                 checksum,
                 mut runs,
                 lines,
-            } => match STANDARD.decode(content) {
-                Err(cause) => Some(Err(Error::Base64 {
-                    name,
-                    line: lines + 1,
-                    cause,
-                })),
-                Ok(bytes) if runs.len() + bytes.len() > MAX_RUN_BYTES => {
-                    Some(Err(Error::Overrun { name }))
-                }
-                Ok(bytes) => {
-                    runs.extend(bytes);
+            } => {
+                let mut scratch = [0u8; LINE_BYTES];
+                let decoded = match STANDARD.decode_slice(content, &mut scratch) {
+                    Ok(len) => {
+                        let written = len.min(scratch.len());
+                        if runs.len() + written > MAX_RUN_BYTES {
+                            return Some(Err(Error::Overrun { name }));
+                        }
+                        runs.extend(scratch.iter().take(written).copied());
+                        Ok(())
+                    }
+                    Err(base64::DecodeSliceError::DecodeError(cause)) => Err(cause),
+                    Err(base64::DecodeSliceError::OutputSliceTooSmall) => {
+                        match STANDARD.decode(content) {
+                            Err(cause) => Err(cause),
+                            Ok(bytes) if runs.len() + bytes.len() > MAX_RUN_BYTES => {
+                                return Some(Err(Error::Overrun { name }));
+                            }
+                            Ok(bytes) => {
+                                runs.extend_from_slice(&bytes);
+                                Ok(())
+                            }
+                        }
+                    }
+                };
+                if let Err(cause) = decoded {
+                    Some(Err(Error::Base64 {
+                        name,
+                        line: lines + 1,
+                        cause,
+                    }))
+                } else {
                     *self = Self::Reading {
                         name,
                         checksum,
@@ -180,7 +251,7 @@ impl Decoder {
                     };
                     None
                 }
-            },
+            }
         }
     }
 
@@ -228,25 +299,23 @@ fn finish(name: String, expected: u32, bytes: &[u8]) -> Result<(String, Frame), 
             run_bytes: bytes.len(),
         });
     }
-    let pixels = runs.iter().try_fold(
-        Vec::with_capacity(PIXELS),
-        |mut pixels, &[count_high, count_low, pixel_high, pixel_low]| {
-            let count = usize::from(u16::from_be_bytes([count_high, count_low]));
-            let pixel = u16::from_be_bytes([pixel_high, pixel_low]);
-            match count {
-                0 => Err(Error::ZeroRun { name: name.clone() }),
-                _ if pixels.len() + count > PIXELS => Err(Error::Overrun { name: name.clone() }),
-                _ => {
-                    pixels.extend(core::iter::repeat_n(pixel, count));
-                    Ok(pixels)
-                }
-            }
-        },
-    )?;
-    if pixels.len() != PIXELS {
+    let mut pixels = vec![0u16; PIXELS];
+    let mut tail = pixels.as_mut_slice();
+    for &[count_high, count_low, pixel_high, pixel_low] in runs {
+        let count = usize::from(u16::from_be_bytes([count_high, count_low]));
+        if count == 0 {
+            return Err(Error::ZeroRun { name });
+        }
+        let Some((head, next)) = tail.split_at_mut_checked(count) else {
+            return Err(Error::Overrun { name });
+        };
+        head.fill(u16::from_be_bytes([pixel_high, pixel_low]));
+        tail = next;
+    }
+    if !tail.is_empty() {
         return Err(Error::Short {
             name,
-            pixels: pixels.len(),
+            pixels: PIXELS - tail.len(),
         });
     }
     let found = checksum(&pixels);
@@ -257,12 +326,13 @@ fn finish(name: String, expected: u32, bytes: &[u8]) -> Result<(String, Frame), 
             found,
         });
     }
-    Frame::try_from(pixels)
-        .map(|frame| (name.clone(), frame))
-        .map_err(|pixels| Error::Short {
+    match Frame::try_from(pixels) {
+        Ok(frame) => Ok((name, frame)),
+        Err(pixels) => Err(Error::Short {
             name,
             pixels: pixels.len(),
-        })
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -406,5 +476,101 @@ mod tests {
             decode(short).as_slice(),
             [Err(Error::Short { .. })]
         ));
+    }
+
+    #[test]
+    fn chunked_checksum_matches_byte_by_byte_crc32() {
+        let naive = |pixels: &[u16]| {
+            pixels
+                .iter()
+                .fold(crc32fast::Hasher::new(), |mut hasher, pixel| {
+                    hasher.update(&pixel.to_be_bytes());
+                    hasher
+                })
+                .finalize()
+        };
+        for len in [0, 1, 7, 255, 256, 257, 513, PIXELS] {
+            let pixels: Vec<u16> = (0..len)
+                .map(|i| u16::try_from((i.wrapping_mul(2_654_435_761) >> 16) & 0xffff).unwrap())
+                .collect();
+            assert_eq!(checksum(&pixels), naive(&pixels), "len={len}");
+        }
+        assert_eq!(
+            checksum(sample_frame().raw_pixels()),
+            naive(sample_frame().raw_pixels())
+        );
+    }
+
+    #[test]
+    fn worst_case_checkerboard_round_trips() {
+        let pixels: Vec<u16> = (0..PIXELS)
+            .map(|i| {
+                let x = i % (crate::WIDTH as usize);
+                let y = i / (crate::WIDTH as usize);
+                if (x + y).is_multiple_of(2) {
+                    0xffff
+                } else {
+                    0x0000
+                }
+            })
+            .collect();
+        let frame = Frame::try_from(pixels).unwrap();
+        let lines: Vec<String> = encode("checker", &frame).collect();
+        assert_eq!(
+            decode(lines.iter().map(String::as_str)),
+            [Ok(("checker".to_owned(), frame))]
+        );
+    }
+
+    #[test]
+    fn malformed_runs_and_long_body_lines_are_handled() {
+        let frame = Frame::new();
+        let expected = checksum(frame.raw_pixels());
+        let begin = format!("{PREFIX}{BEGIN} x {BYTES} {expected:08x}");
+        let end = format!("{PREFIX}{END}");
+
+        let zero = format!("{PREFIX}{}", STANDARD.encode([0, 0, 0, 0]));
+        assert_eq!(
+            decode([begin.as_str(), zero.as_str(), end.as_str()]),
+            [Err(Error::ZeroRun {
+                name: "x".to_owned()
+            })]
+        );
+
+        let part = format!("{PREFIX}{}", STANDARD.encode([0, 1, 0]));
+        assert_eq!(
+            decode([begin.as_str(), part.as_str(), end.as_str()]),
+            [Err(Error::PartRun {
+                name: "x".to_owned(),
+                run_bytes: 3
+            })]
+        );
+
+        let over = format!(
+            "{PREFIX}{}",
+            STANDARD.encode([0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0])
+        );
+        assert_eq!(
+            decode([begin.as_str(), over.as_str(), end.as_str()]),
+            [Err(Error::Overrun {
+                name: "x".to_owned()
+            })]
+        );
+
+        let mut long_runs = Vec::new();
+        for _ in 0..32 {
+            long_runs.extend_from_slice(&[0, 1, 0, 0]);
+        }
+        let rem = PIXELS - 32 - 2 * usize::from(u16::MAX);
+        for count in [u16::MAX, u16::MAX, u16::try_from(rem).unwrap()] {
+            let [hi, lo] = count.to_be_bytes();
+            long_runs.extend_from_slice(&[hi, lo, 0, 0]);
+        }
+        let long_line = format!("{PREFIX}{}", STANDARD.encode(&long_runs));
+        assert!(long_line.len() > PREFIX.len() + 128);
+        assert_eq!(
+            decode([begin.as_str(), long_line.as_str(), end.as_str()]),
+            [Ok(("x".to_owned(), frame))]
+        );
     }
 }
