@@ -1,6 +1,6 @@
 # TENDER_FW_VSS_URL, TENDER_FW_ESPLORA_URL, TENDER_FW_RGS_URL, TENDER_FW_LSP_NODE_ID and
-# TENDER_FW_LSP_ADDRESS, compiled into the firmware; gitignored. The seed is set
-# up and Wi-Fi credentials entered on the board (specs 02 and 03).
+# TENDER_FW_LSP_ADDRESS, flashed into the config partition (spec 00); gitignored. The seed is
+# set up and Wi-Fi credentials entered on the board (specs 02 and 03).
 # Single-quote the values: unquoted and double-quoted ones expand `$`.
 set dotenv-filename := ".env.local"
 
@@ -45,9 +45,11 @@ espflash_flash := "espflash flash --baud " + flash_baud + " --flash-freq 80mhz -
 flash_node := espflash_flash + " --bootloader " + out + "/build/bootloader.bin --target-app-partition node"
 flash_node_dev := espflash_flash + " --bootloader " + out_dev + "/build/bootloader.bin --target-app-partition node"
 flash_remote := espflash_flash + " --bootloader " + remote_out + "/build/bootloader.bin --target-app-partition node"
-flash_regtest := espflash_flash + " --bootloader " + regtest_out + "/build/bootloader.bin --target-app-partition node"
-flash_regtest_dev := espflash_flash + " --bootloader " + regtest_dev_out + "/build/bootloader.bin --target-app-partition node"
 flash_updater := espflash_flash + " --bootloader " + updater_out + "/build/bootloader.bin --target-app-partition updater"
+# Shell text, as for tty: the config partition's offset
+config_offset := "$(awk -F ',' '$1 == \"config\" { gsub(/[[:space:]]/, \"\", $4); print $4 }' " + partitions + ")"
+encode_config := "cargo run -q -p tender-fw-config-host --"
+write_config := "espflash write-bin --baud " + flash_baud
 # The lock on the port's device node (spec 05). espflash takes it itself when it opens the port,
 # so its recipes only check it is free, to say who holds it.
 port_lock := "scripts/port-lock.sh"
@@ -305,16 +307,26 @@ board-info port="/dev/ttyACM0":
     {{port_lock}} {{quote(port)}}
     espflash board-info --port {{quote(port)}}
 
-# Flash the node's image with the bootloader ESP-IDF built for it and the firmware partition table
+# Write the config partition alone, for mutinynet from .env.local, passing write-bin's flags
+flash-config port="/dev/ttyACM0" *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    {{encode_config}} --network mutinynet --out "$tmp/config.bin"
+    {{port_lock}} {{quote(port)}}
+    {{write_config}} {{flags}} --port {{quote(port)}} "{{config_offset}}" "$tmp/config.bin"
+
+# Flash the config partition, then the node's image with the bootloader ESP-IDF built for it and the firmware partition table
 flash port="/dev/ttyACM0" *flags: build
     scripts/remote-mark.sh absent {{out}}/tender-fw-esp32p4
-    {{port_lock}} {{quote(port)}}
+    @just flash-config {{quote(port)}} --after no-reset
     {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/tender-fw-esp32p4
 
 # Flash the fast dev node image; verifies remote control is absent (spec 05)
 flash-fast port="/dev/ttyACM0" *flags: build-fast
     scripts/remote-mark.sh absent {{out_dev}}/tender-fw-esp32p4
-    {{port_lock}} {{quote(port)}}
+    @just flash-config {{quote(port)}} --after no-reset
     {{flash_node_dev}} {{flags}} --port {{quote(port)}} {{out_dev}}/tender-fw-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
@@ -333,18 +345,13 @@ build-remote:
 
 # Flash the remote image into the node's slot, with its own bootloader; just flash puts the node back
 flash-remote port="/dev/ttyACM0" *flags: build-remote
-    {{port_lock}} {{quote(port)}}
+    @just flash-config {{quote(port)}} --after no-reset
     {{flash_remote}} {{flags}} --port {{quote(port)}} {{remote_out}}/tender-fw-esp32p4
 
 [private]
 _build-regtest profile:
     #!/usr/bin/env bash
     set -euo pipefail
-    unset TENDER_FW_VSS_URL TENDER_FW_ESPLORA_URL TENDER_FW_RGS_URL TENDER_FW_LSP_NODE_ID TENDER_FW_LSP_ADDRESS
-    regtest_exports="$(scripts/regtest-env.sh .env.regtest .env.local)"
-    set -a
-    eval "$regtest_exports"
-    set +a
     profile={{quote(profile)}}
     out="target/regtest/{{target}}/$profile"
     built="$({{regtest_env}} cargo build --profile "$profile" -p tender-fw-esp32p4 --target {{target}} {{build_std_base}} --config "profile.${profile}.panic=\"immediate-abort\"" --features regtest --target-dir target/regtest --bin tender-fw-esp32p4 --message-format=json-render-diagnostics)"
@@ -352,22 +359,36 @@ _build-regtest profile:
     scripts/sdkconfig-holds.sh "$idf/sdkconfig" platforms/esp32p4/sdkconfig.defaults
     scripts/remote-mark.sh present "$out/tender-fw-esp32p4"
 
-# Build the regtest image (implies remote control), validated from .env.regtest against .env.local (spec 05)
+# Build the regtest image (implies remote control; spec 05)
 build-regtest: (_build-regtest "firmware")
     just frames {{regtest_out}}/tender-fw-esp32p4
 
-# Flash the regtest image into the node's slot, with its own bootloader; just flash puts the node back
-flash-regtest port="/dev/ttyACM0" *flags: build-regtest
+# The image goes first: the resident node must never boot onto regtest endpoints (spec 05)
+[private]
+_flash-regtest out port *flags:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out={{quote(out)}}
+    unset TENDER_FW_VSS_URL TENDER_FW_ESPLORA_URL TENDER_FW_RGS_URL TENDER_FW_LSP_NODE_ID TENDER_FW_LSP_ADDRESS
+    regtest_exports="$(scripts/regtest-env.sh .env.regtest .env.local)"
+    set -a
+    eval "$regtest_exports"
+    set +a
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    {{encode_config}} --network regtest --out "$tmp/config.bin"
     {{port_lock}} {{quote(port)}}
-    {{flash_regtest}} {{flags}} --port {{quote(port)}} {{regtest_out}}/tender-fw-esp32p4
+    {{espflash_flash}} --bootloader "$out/build/bootloader.bin" --target-app-partition node --after no-reset --port {{quote(port)}} "$out/tender-fw-esp32p4"
+    {{write_config}} {{flags}} --port {{quote(port)}} "{{config_offset}}" "$tmp/config.bin"
+
+# Flash the regtest image into the node's slot, then a config from .env.regtest validated against .env.local; just flash puts the node back
+flash-regtest port="/dev/ttyACM0" *flags: build-regtest (_flash-regtest regtest_out port flags)
 
 # Build the regtest image with the fast dev profile (no LTO, 16 CGUs); skips stack-frame gate (spec 05)
 build-regtest-fast: (_build-regtest "firmware-dev")
 
-# Flash the fast dev regtest image into the node's slot; just flash puts the node back
-flash-regtest-fast port="/dev/ttyACM0" *flags: build-regtest-fast
-    {{port_lock}} {{quote(port)}}
-    {{flash_regtest_dev}} {{flags}} --port {{quote(port)}} {{regtest_dev_out}}/tender-fw-esp32p4
+# Flash the fast dev regtest image and its config, as flash-regtest does
+flash-regtest-fast port="/dev/ttyACM0" *flags: build-regtest-fast (_flash-regtest regtest_dev_out port flags)
 
 # Build the updater (spec 04)
 build-updater:
@@ -403,14 +424,14 @@ read-flash offset length port="/dev/ttyACM0":
     espflash read-flash --baud {{flash_baud}} --port {{quote(port)}} "$offset" "$length" "$file"
     echo "$file"
 
-# The maintainer's, by hand: erase otadata or updater, and no other partition (spec 04, Recovery)
+# The maintainer's, by hand: erase config, otadata or updater, and no other partition (spec 04, Recovery)
 erase-partition name port="/dev/ttyACM0":
     #!/usr/bin/env bash
     set -euo pipefail
     name={{quote(name)}}
     case "$name" in
-        otadata|updater) ;;
-        *) echo "only otadata or updater, not $name" >&2; exit 1;;
+        config|otadata|updater) ;;
+        *) echo "only config, otadata or updater, not $name" >&2; exit 1;;
     esac
     {{port_lock}} {{quote(port)}}
     espflash erase-parts --baud {{flash_baud}} --port {{quote(port)}} --partition-table {{partitions}} "$name"

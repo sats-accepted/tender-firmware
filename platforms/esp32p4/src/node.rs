@@ -47,26 +47,25 @@ use tender_fw_ui::{
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use tender_core::scan::{Destination, destination};
+use tender_node::bitcoin::Address;
 use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::bitcoin::hashes::Hash;
-use tender_node::bitcoin::{Address, secp256k1};
 use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     ActivityCursor, ActivityEntry, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
     DEFAULT_EXPIRY_SECS, DuplicateSend, EntropyError, EsploraLimits, EsploraSyncConcurrency,
     EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack, FollowError, InvoiceEnd,
-    InvoiceError, LnSendActivityStatus, LockReportError, LogSink, Lsp, MaxActivityEntries,
+    InvoiceError, LnSendActivityStatus, LockReportError, LogSink, MaxActivityEntries,
     MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic,
     NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus,
     OnchainAmount as SendAmount, OnchainPayment, OnchainRefused, OnchainSendActivityStatus,
     OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
     ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart, RateRefused, Receivable,
     ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerVb, ScanError, SendEnd, SendState,
-    Settings, SettingsError, SettleError, SignedSend, SignedState, SocketAddressParseError,
-    SpliceInActivityStatus, StartError, StatusError, StopError, StuckSendAfter, Subscription,
-    ToSelfDelay, TxPrevoutBudget, VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus,
-    ldk_network, receive_qr,
+    Settings, SettingsError, SettleError, SignedSend, SignedState, SpliceInActivityStatus,
+    StartError, StatusError, StopError, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget,
+    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -77,32 +76,9 @@ use tender_fw_esp32p4::heap;
 use tender_fw_esp32p4::ui::{Answerer, Reporter};
 
 use crate::asks::Asks;
+use crate::config::{LoadedConfig, node_network, screen_network};
 use crate::stacks;
 
-const VSS_URL: Option<&str> = non_empty(option_env!("TENDER_FW_VSS_URL"));
-const ESPLORA_URL: Option<&str> = non_empty(option_env!("TENDER_FW_ESPLORA_URL"));
-/// ldk-node appends `/<timestamp>` (ldk-node 175cd67 `src/gossip.rs:130`).
-const RGS_URL: Option<&str> = non_empty(option_env!("TENDER_FW_RGS_URL"));
-const LSP_NODE_ID: Option<&str> = non_empty(option_env!("TENDER_FW_LSP_NODE_ID"));
-const LSP_ADDRESS: Option<&str> = non_empty(option_env!("TENDER_FW_LSP_ADDRESS"));
-
-/// Mutinynet shares signet's genesis block (spec 00, External evidence).
-#[cfg(not(feature = "regtest"))]
-const NETWORK: Network = Network::Signet;
-#[cfg(not(feature = "regtest"))]
-pub const SCREEN_NETWORK: tender_fw_ui::Network = tender_fw_ui::Network::Mutinynet;
-#[cfg(feature = "regtest")]
-const NETWORK: Network = Network::Regtest;
-#[cfg(feature = "regtest")]
-pub const SCREEN_NETWORK: tender_fw_ui::Network = tender_fw_ui::Network::Regtest;
-const _: () = assert!(
-    matches!(
-        (NETWORK, SCREEN_NETWORK),
-        (Network::Signet, tender_fw_ui::Network::Mutinynet)
-            | (Network::Regtest, tender_fw_ui::Network::Regtest)
-    ),
-    "node and screen networks must match and stay on mutinynet or regtest (spec 05, Image)"
-);
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
 
@@ -258,73 +234,37 @@ pub enum ProvisionError {
     },
     #[error("setting the Esplora response limits")]
     EsploraLimits(#[source] SettingsError),
-    #[error("parsing TENDER_FW_ESPLORA_URL: not a valid http:// or https:// base URL")]
-    EsploraUrl,
-    #[error("parsing TENDER_FW_LSP_ADDRESS")]
-    LspAddress(#[source] SocketAddressParseError),
-    #[error("parsing TENDER_FW_LSP_NODE_ID")]
-    LspNodeId(#[source] secp256k1::Error),
-    #[error("no TENDER_FW_ESPLORA_URL in the build environment")]
-    NoEsploraUrl,
-    #[error("no TENDER_FW_LSP_ADDRESS in the build environment")]
-    NoLspAddress,
-    #[error("no TENDER_FW_LSP_NODE_ID in the build environment")]
-    NoLspNodeId,
-    #[error("no TENDER_FW_RGS_URL in the build environment")]
-    NoRgsUrl,
-    #[error("no TENDER_FW_VSS_URL in the build environment")]
-    NoVssUrl,
-    #[error("parsing TENDER_FW_RGS_URL: not a valid http:// or https:// base URL")]
-    RgsUrl,
     #[error("deriving the VSS store id from the seed")]
     StoreId(#[source] VssStoreIdError),
 }
 
 pub struct Provision {
     mnemonic: Mnemonic,
+    network: tender_fw_config::Network,
     settings: Settings,
     store_id: VssStoreId,
     vss_url: &'static str,
 }
 
 impl Provision {
-    /// From the seed's entropy and the build's configuration.
-    pub fn new(entropy: &Entropy) -> Result<Self, ProvisionError> {
+    /// From the seed's entropy and the flashed configuration.
+    pub fn new(entropy: &Entropy, config: &LoadedConfig) -> Result<Self, ProvisionError> {
+        let network = node_network(config.network);
         let mnemonic =
             Mnemonic::from_entropy(entropy.reveal()).map_err(|source| ProvisionError::Entropy {
                 source,
                 words: entropy.words(),
             })?;
-        let store_id = mnemonic
-            .vss_store_id(NETWORK)
-            .map_err(ProvisionError::StoreId)?;
-        let esplora_url = ESPLORA_URL
-            .ok_or(ProvisionError::NoEsploraUrl)?
-            .parse()
-            .map_err(|_| ProvisionError::EsploraUrl)?;
-        let rgs_url = RGS_URL
-            .ok_or(ProvisionError::NoRgsUrl)?
-            .parse()
-            .map_err(|_| ProvisionError::RgsUrl)?;
-        let lsp = Lsp {
-            node_id: LSP_NODE_ID
-                .ok_or(ProvisionError::NoLspNodeId)?
-                .parse()
-                .map_err(ProvisionError::LspNodeId)?,
-            address: LSP_ADDRESS
-                .ok_or(ProvisionError::NoLspAddress)?
-                .parse()
-                .map_err(ProvisionError::LspAddress)?,
-        };
+        let store_id = store_id(&mnemonic, network)?;
         let settings = Settings {
-            network: NETWORK,
-            esplora_url,
+            network,
+            esplora_url: config.esplora_url.clone(),
             esplora_limits: esplora_limits().map_err(ProvisionError::EsploraLimits)?,
             onchain_sync_interval: None,
             // Default is a file logger with no path, which start_with_store refuses.
             log: LogSink::Facade,
-            lsp,
-            rgs_url,
+            lsp: config.lsp.clone(),
+            rgs_url: config.rgs_url.clone(),
             rgs_timeout: None,
             network_graph_capacity: Some(NetworkGraphCapacity {
                 nodes: GRAPH_NODES,
@@ -340,11 +280,20 @@ impl Provision {
         };
         Ok(Self {
             mnemonic,
+            network: config.network,
             settings,
             store_id,
-            vss_url: VSS_URL.ok_or(ProvisionError::NoVssUrl)?,
+            vss_url: config.vss_url,
         })
     }
+}
+
+// Kept out of line: inlined, it takes `bring_up` past its frame allowance (`just frames`).
+#[inline(never)]
+fn store_id(mnemonic: &Mnemonic, network: Network) -> Result<VssStoreId, ProvisionError> {
+    mnemonic
+        .vss_store_id(network)
+        .map_err(ProvisionError::StoreId)
 }
 
 fn esplora_limits() -> Result<EsploraLimits, SettingsError> {
@@ -354,14 +303,6 @@ fn esplora_limits() -> Result<EsploraLimits, SettingsError> {
         MAX_PAGE_PREVOUTS,
     )?
     .with_max_response_bytes(MAX_RESPONSE)
-}
-
-/// An empty value in .env.local is unset.
-const fn non_empty(value: Option<&'static str>) -> Option<&'static str> {
-    match value {
-        Some(value) if !value.is_empty() => Some(value),
-        _ => None,
-    }
 }
 
 fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
@@ -1476,6 +1417,7 @@ where
         Err(error) => return RunEnd::Halted(reported(halting, error)),
     };
     fail_stop.set_loop_wake(asks.waker());
+    let network = provision.network;
     let (ended, drained, fail_stopped) = 'run: {
         let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
@@ -1533,6 +1475,7 @@ where
             &fail_stop,
             update_stop,
             offline_flag,
+            network,
         ) {
             LoopEnd::Halt(reason) => {
                 let error = halt_error(reason, &fail_stop, &store_id, vss_url);
@@ -1615,12 +1558,13 @@ fn build_vss_store(
     mnemonic: &Mnemonic,
     store_id: &VssStoreId,
     vss_url: &'static str,
+    network: tender_fw_config::Network,
 ) -> Result<VssStore, Error> {
     VssStoreBuilder::new(
         mnemonic.entropy(),
         vss_url.to_owned(),
         store_id.as_str().to_owned(),
-        ldk_network(NETWORK),
+        ldk_network(node_network(network)),
     )
     .build_with_sigs_auth(HashMap::new())
     .map_err(|source| Error::VssBuild {
@@ -1698,13 +1642,14 @@ fn start(
     runtime: &Runtime,
     Provision {
         mnemonic,
+        network,
         settings,
         store_id,
         vss_url,
     }: Provision,
     fail_stop: &FailStopCell,
 ) -> Result<(Wallet, VssStoreId, &'static str), Error> {
-    let vss_store = build_vss_store(&mnemonic, &store_id, vss_url)?;
+    let vss_store = build_vss_store(&mnemonic, &store_id, vss_url, network)?;
     let wallet = start_wallet(
         runtime, &settings, mnemonic, vss_store, &store_id, vss_url, fail_stop,
     )?;
@@ -1772,6 +1717,7 @@ fn serve_loop(
     fail_stop: &FailStopCell,
     update_stop: &AtomicBool,
     offline_flag: &AtomicBool,
+    network: tender_fw_config::Network,
 ) -> LoopEnd {
     let running_since = Instant::now();
     let mut logged = running_since;
@@ -1796,6 +1742,7 @@ fn serve_loop(
             &mut issued,
             &waker,
             fail_stop,
+            network,
         ) {
             return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
@@ -1868,6 +1815,7 @@ fn serve_loop(
                 answerer,
                 fail_stop,
                 ask,
+                network,
             )
         {
             return LoopEnd::Halt(running.on_fail_stopped(cause));
@@ -1926,6 +1874,7 @@ fn handle_ask(
     answerer: &Answerer,
     fail_stop: &FailStopCell,
     ask: NodeAsk,
+    network: tender_fw_config::Network,
 ) -> Result<(), FailStopReason> {
     match ask {
         NodeAsk::Activity { cursor, ticket } => {
@@ -1935,7 +1884,7 @@ fn handle_ask(
             if let Some(cause) = fail_stop.check() {
                 return Err(cause);
             }
-            let address = address(runtime, wallet, fail_stop)?;
+            let address = address(runtime, wallet, fail_stop, network)?;
             if let Some(cause) = fail_stop.check() {
                 if let Err(error) = address {
                     log::warn!("halting on the fail-stop, not on: {}", chain(&error));
@@ -1984,7 +1933,9 @@ fn handle_ask(
             }
         }
         NodeAsk::ParseInvoice { raw, ticket } => {
-            ask_parse(runtime, wallet, tasks, answerer, fail_stop, ticket, &raw)?;
+            ask_parse(
+                runtime, wallet, tasks, answerer, fail_stop, ticket, &raw, network,
+            )?;
         }
         NodeAsk::Send {
             amount,
@@ -2131,6 +2082,10 @@ fn finish_activity(
 }
 
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one ask's task slots, fail-stop cell and request"
+)]
 fn ask_parse(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
@@ -2139,6 +2094,7 @@ fn ask_parse(
     fail_stop: &FailStopCell,
     ticket: Ticket,
     raw: &ScanText,
+    network: tender_fw_config::Network,
 ) -> Result<(), FailStopReason> {
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
@@ -2159,7 +2115,7 @@ fn ask_parse(
             log::warn!("answering the UI: {error}");
         }
     } else {
-        tasks.parse = Some(spawn_parse(runtime, wallet, ticket, raw));
+        tasks.parse = Some(spawn_parse(runtime, wallet, ticket, raw, network));
     }
     Ok(())
 }
@@ -2841,6 +2797,10 @@ fn hand_over_end(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the receive's task slots, outbox and fail-stop cell"
+)]
 fn finish_receive(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
@@ -2849,6 +2809,7 @@ fn finish_receive(
     issued: &mut Issued,
     waker: &Waker,
     fail_stop: &FailStopCell,
+    network: tender_fw_config::Network,
 ) -> Result<(), FailStopReason> {
     let Some((Receiving { amount, ticket, .. }, joined)) =
         take_ended(&mut tasks.receive, |receiving| &mut receiving.handle, waker)
@@ -2858,7 +2819,7 @@ fn finish_receive(
     let made = flattened(joined);
     *issued = issued.after(&made);
     let payment_hash = made.as_ref().ok().map(|made| made.invoice.payment_hash());
-    let invoice = invoice(made, amount, ticket);
+    let invoice = invoice(made, amount, ticket, network);
     let shows = payment_hash.filter(|_| invoice.is_ok());
     let offered = offer(outbox, ticket, Answer::Invoice { ticket, invoice });
     if let (Some(payment_hash), Some(Offered::Held)) = (shows, offered) {
@@ -2958,7 +2919,13 @@ fn spawn_activity(
     Listing { handle, ticket }
 }
 
-fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &ScanText) -> Parsing {
+fn spawn_parse(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    ticket: Ticket,
+    raw: &ScanText,
+    network: tender_fw_config::Network,
+) -> Parsing {
     let wallet = Arc::clone(wallet);
     let raw = raw.as_str().to_owned();
     let handle = runtime.spawn(async move {
@@ -2968,7 +2935,7 @@ fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &Sc
                 log::warn!("reading the clock to parse a QR: {}", chain(&error));
                 ParseFailure::Clock
             })?;
-        let payable = match destination(&raw, NETWORK, now) {
+        let payable = match destination(&raw, node_network(network), now) {
             Ok(Destination::Bolt11(payable)) => payable,
             Ok(found @ Destination::OnChain(_)) => return Ok(found),
             // Tender's own parse also says whether an expired invoice was paid or is in flight.
@@ -3869,6 +3836,7 @@ fn invoice(
     made: Result<Receivable, ReceiveFailed>,
     amount: Typed,
     ticket: Ticket,
+    network: tender_fw_config::Network,
 ) -> Result<tender_fw_ui::Invoice, NoInvoice> {
     let made = made.map_err(|error| {
         let reason = chain(&error);
@@ -3896,7 +3864,7 @@ fn invoice(
         Msat(lsp_fee.0),
         Time(expires),
         tender_fw_ui::PaymentHash(invoice.payment_hash().0),
-        SCREEN_NETWORK,
+        screen_network(network),
     )
 }
 
@@ -3904,6 +3872,7 @@ fn address(
     runtime: &Runtime,
     wallet: &Wallet,
     fail_stop: &FailStopCell,
+    network: tender_fw_config::Network,
 ) -> Result<Result<tender_fw_ui::Address, NoAddress>, FailStopReason> {
     let address = match block_on_or_fail_stop(runtime, fail_stop, wallet.new_address()) {
         Err(Stopped { cause, finished }) => {
@@ -3920,7 +3889,7 @@ fn address(
         })
         .and_then(|address| {
             log::info!("new on-chain address {address}");
-            tender_fw_ui::Address::new(&address.to_string(), SCREEN_NETWORK)
+            tender_fw_ui::Address::new(&address.to_string(), screen_network(network))
                 .map_err(NoAddress::Invalid)
         });
     Ok(result)

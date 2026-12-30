@@ -95,23 +95,29 @@ leave only USB. The updater changes only by `just flash-updater`.
 
 - Flash holds, by offset:
 
-  | Name       | Type | Subtype | Offset     | Size       |
-  |------------|------|---------|------------|------------|
-  | bootloader |      |         | `0x2000`   | `0x6000`   |
-  | table      |      |         | `0x8000`   | `0x1000`   |
-  | `nvs`      | data | nvs     | `0x9000`   | `0x6000`   |
-  | `node`     | app  | ota_0   | `0x10000`  | `0xE00000` |
-  | spare      |      |         | `0xE10000` | `0xEE000`  |
-  | `otadata`  | data | ota     | `0xEFE000` | `0x2000`   |
-  | `updater`  | app  | factory | `0xF00000` | `0x100000` |
+  | Name       | Type | Subtype   | Offset     | Size       |
+  |------------|------|-----------|------------|------------|
+  | bootloader |      |           | `0x2000`   | `0x6000`   |
+  | table      |      |           | `0x8000`   | `0x1000`   |
+  | `nvs`      | data | nvs       | `0x9000`   | `0x6000`   |
+  | `node`     | app  | ota_0     | `0x10000`  | `0xE00000` |
+  | spare      |      |           | `0xE10000` | `0xEC000`  |
+  | `config`   | data | undefined | `0xEFC000` | `0x2000`   |
+  | `otadata`  | data | ota       | `0xEFE000` | `0x2000`   |
+  | `updater`  | app  | factory   | `0xF00000` | `0x100000` |
 
   The bootloader and the table sit where ESP-IDF puts them on the P4. NVS
   keeps the offset and size it had, so the seed (spec 03) and the Wi-Fi
-  credentials (spec 02) survive the change of table.
+  credentials (spec 02) survive the change of table. `config` holds the network
+  and service endpoints (spec 00, Config partition).
+- The updater never writes the partition table. A board whose table has no
+  `config` must be flashed over USB with `just flash`, which writes the table
+  and the configuration, before it takes a card update built for this table;
+  updated by card first, it halts on the missing configuration.
 - The node's slot starts where the factory slot did, so an image already on a
   board stays where it is. Neither `otadata` nor the updater's slot overlaps
   it. The node's slot is 14 MiB (14,680,064 B) and can grow into the spare by
-  changing only its size, to at most `0xEEE000`.
+  changing only its size, to at most `0xEEC000`.
 - The updater's slot is 1 MiB at the top of flash.
 - The bootloader boots the node when `otadata` selects `ota_0` and the node's
   image verifies. It boots the updater when `otadata` is erased or invalid,
@@ -123,7 +129,8 @@ leave only USB. The updater changes only by `just flash-updater`.
   updater over the node, the first app in the table. Remote and regtest flash
   recipes (spec 05) write `node` as `just flash` does. All of these recipes pin
   the table at `0x8000`, and none erases `nvs` or `otadata` (External
-  evidence).
+  evidence). The node, remote and regtest flash recipes also write `config`;
+  `just flash-config` writes it alone.
 
 ### Images
 
@@ -354,8 +361,8 @@ leave only USB. The updater changes only by `just flash-updater`.
   why, names the file it looks for, and waits. It reads the card again at its
   next boot: a person inserts a card and resets or powers the board.
 - The maintainer recovers any board over USB. `just flash` writes a node at
-  or above the floor and leaves NVS as it is. `just flash-updater` writes the
-  updater. Neither clears `otadata`, so after the bootloader has given up on a
+  or above the floor, and the configuration, and leaves NVS as it is.
+  `just flash-updater` writes the updater. Neither clears `otadata`, so after the bootloader has given up on a
   node, the maintainer erases that partition too. A board whose updater slot
   is lost still boots a node that verifies.
 
@@ -686,9 +693,9 @@ Constraints:
   it shows no Update button and only USB recovers it. An Update button on the
   starting screen, or counting panics as boot restarts, would settle this.
 - **Reproducible builds:** published images come from the project's Nix build,
-  and whether it produces identical bytes across machines is open. The Nix
-  build must take the five `TENDER_FW_*` endpoint/LSP inputs (published with the
-  release), fetch the ESP-IDF components from `components_esp32p4.lock` (whose
+  and whether it produces identical bytes across machines is open. The node
+  image embeds no service endpoint (spec 00, Config partition). The Nix build
+  must fetch the ESP-IDF components from `components_esp32p4.lock` (whose
   `manifest_hash` must match the generated manifest so the component manager
   does not re-solve ranges, inferred) and `-Zbuild-std`'s dependencies, and
   verify that ESP-IDF's build and panic paths do not vary across machines

@@ -1,5 +1,5 @@
-//! Spec 04, The partition table and The update: the node's slot and `otadata`, each held by at
-//! most one value at a time.
+//! Specs 00 and 04, Config partition, The partition table and The update: the config partition,
+//! the node's slot and `otadata`, each held by at most one value at a time.
 
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,8 @@ pub enum Unfound {
     Held(&'static str),
 }
 
+/// Whether a `Partition` for the config partition is alive.
+static CONFIG: AtomicBool = AtomicBool::new(false);
 /// Whether a `Partition` for the node's slot is alive.
 static SLOT: AtomicBool = AtomicBool::new(false);
 /// Whether a `Partition` for `otadata` is alive.
@@ -71,6 +73,32 @@ pub struct Partition {
 }
 
 impl Partition {
+    /// The partition labelled `config`, of type data and subtype undefined.
+    pub fn config() -> Result<Self, Unfound> {
+        const NAME: &str = "the config partition";
+        if CONFIG.swap(true, Ordering::Acquire) {
+            return Err(Unfound::Held(NAME));
+        }
+        let claim = Hold(&CONFIG);
+        #[expect(unsafe_code, reason = "esp-idf-svc's wrapper is itself unsafe")]
+        // SAFETY: `CONFIG` admits one `Partition` for the label until it drops, and nothing else
+        // here looks this partition up, so no two `EspPartition`s for it are alive at once.
+        let found = unsafe { EspPartition::cnew(c"config") };
+        // esp-idf-svc 0.53.0 never returns Err here (src/partition.rs:285-299).
+        found
+            .ok()
+            .flatten()
+            .filter(|flash| {
+                flash.partition_type() == EspPartitionType::Data(EspDataPartitionSubtype::Undefined)
+            })
+            .map(|flash| Self {
+                name: NAME,
+                flash,
+                _hold: claim,
+            })
+            .ok_or(Unfound::Absent(NAME))
+    }
+
     /// The node's slot, `ota_0`.
     pub fn slot() -> Result<Self, Unfound> {
         Self::find(

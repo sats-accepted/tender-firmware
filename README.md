@@ -39,7 +39,7 @@ just --list
 
    `just pre-commit` runs offline guards, formatting, host tests, and firmware cross-lints; `just check` adds dev-shell flake evaluation and a network `cargo-deny` audit.
 
-2. **Configure your node environment** in a gitignored `.env.local` (single-quote all values so `$` is not expanded; the node halts on boot if any of the five variables are missing):
+2. **Configure your node environment** in a gitignored `.env.local` (single-quote all values so `$` is not expanded). Flashing writes these into the board's config partition; `just build` needs no `.env.local`, and the node halts on boot without a valid configuration:
 
    ```sh
    TENDER_FW_VSS_URL='https://...'
@@ -59,11 +59,14 @@ just --list
    just monitor /dev/ttyACM0
    ```
 
+`just flash` writes the configuration along with the node; `just flash-config /dev/ttyACM0` changes it without reflashing the node. Changing the VSS URL of a board that already has a seed points it at another store and can lose funds ([00-overview.md](specs/00-overview.md), Configuration).
+
 On first boot with a blank `tender` NVS namespace, the board guides you through 12- or 24-word BIP 39 seed creation or restore, restarts, then guides you through Wi-Fi setup and restarts into the node.
 
 ## Workspace layout
 
 - `crates/boot`: pure node lifecycle, balance and activity projection, send and follow state machines, Wi-Fi power-save policy
+- `crates/config` / `crates/config-host`: flash-time config partition codec (`TENDERCF` v1 + CRC-32) and host encoder CLI
 - `crates/frames`: stack-frame budget checker run against the built RISC-V ELF images
 - `crates/pin`: salted PBKDF2-HMAC-SHA256 owner PIN hashing, constant-time verification, and lockout schedule
 - `crates/remote` / `crates/remote-host`: gated serial remote-control protocol and host runner for hardware tests

@@ -1,6 +1,7 @@
 //! Specs 00, 01, 02, 03, 04, 05 and 07: the node's image, which owns the board's peripherals.
 
 mod asks;
+mod config;
 mod entropy;
 mod floor;
 mod node;
@@ -55,6 +56,7 @@ use tender_fw_esp32p4::ui::{self, Backer, Reporter, Ui};
 use tender_fw_esp32p4::{heap, trial};
 
 use crate::asks::Asker;
+use crate::config::{LoadError, LoadedConfig};
 
 #[cfg(not(feature = "remote"))]
 tender_fw_board::describe!("tender-fw-node");
@@ -101,6 +103,8 @@ enum Error {
         "the clock was not set within {waited:?}: the node needs a start time unique to this run"
     )]
     ClockUnset { waited: Duration },
+    #[error("loading the configuration from the config partition")]
+    Config(#[source] LoadError),
     #[error("starting the boot deadline's thread")]
     DeadlineSpawn(#[source] std::io::Error),
     #[error("taking the system event loop")]
@@ -124,7 +128,7 @@ enum Error {
     PasswordTooLong,
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
-    #[error("provisioning the node from its seed and the build")]
+    #[error("provisioning the node from its seed and configuration")]
     Provision(#[source] node::ProvisionError),
     #[cfg(feature = "remote")]
     #[error("starting the console's remote control")]
@@ -256,7 +260,10 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
 }
 
 /// The seed NVS holds, the node provisioned from it once its backup is acknowledged (spec 03).
-fn found(namespace: &EspNvs<NvsDefault>) -> Result<Found<node::Provision>, Error> {
+fn found(
+    namespace: &EspNvs<NvsDefault>,
+    config: &LoadedConfig,
+) -> Result<Found<node::Provision>, Error> {
     let seed = seed::read(namespace).map_err(Error::Seed)?;
     if let Some(seed) = &seed {
         log::info!(
@@ -266,7 +273,7 @@ fn found(namespace: &EspNvs<NvsDefault>) -> Result<Found<node::Provision>, Error
         );
     }
     Found::from(seed)
-        .try_map(|entropy| node::Provision::new(&entropy))
+        .try_map(|entropy| node::Provision::new(&entropy, config))
         .map_err(Error::Provision)
 }
 
@@ -332,6 +339,11 @@ fn main() -> Result<Infallible, Error> {
     let (first_shown, shown) = mpsc::sync_channel(1);
     #[cfg(feature = "remote")]
     let ui = ui.commanded(remote::start().map_err(Error::Remote)?);
+    let loaded_config = config::load();
+    let screen_network = loaded_config
+        .as_ref()
+        .ok()
+        .map(|config| config.screen_network());
     let taps = start_ui(
         peripherals.spi2,
         peripherals.i2c0,
@@ -339,6 +351,7 @@ fn main() -> Result<Infallible, Error> {
         ui,
         first_shown,
         Arc::clone(&boot.battery_asleep),
+        screen_network,
     );
     heap::log();
     let mut outboxes = Outboxes::default();
@@ -348,6 +361,7 @@ fn main() -> Result<Infallible, Error> {
         &backer,
         taps,
         &shown,
+        loaded_config,
         &mut outboxes,
     );
     let mut held = match brought {
@@ -563,6 +577,7 @@ fn start_ui(
     ui: Ui,
     first_shown: SyncSender<()>,
     battery_asleep: Arc<AtomicBool>,
+    network: Option<tender_fw_ui::Network>,
 ) -> Taps {
     let pins = tender_fw_board::Pins::from(pins);
     let (panel, controller, bus) =
@@ -597,7 +612,7 @@ fn start_ui(
                 panel,
                 devices,
                 &ui,
-                Some(node::SCREEN_NETWORK),
+                network,
                 battery_asleep,
                 first_shown,
                 measured,
@@ -624,6 +639,7 @@ const fn halt_cause(error: &Error) -> HaltCause {
 
 const fn halted_on(error: &Error) -> Halt {
     match error {
+        Error::Config(_) => Halt::Config,
         Error::Floor(_) => Halt::Floor,
         Error::Nvs(_)
         | Error::Provision(_)
@@ -786,9 +802,10 @@ fn bring_up(
     backer: &Backer,
     taps: Taps,
     shown: &Receiver<()>,
+    loaded_config: Result<Box<LoadedConfig>, LoadError>,
     outboxes: &mut Outboxes,
 ) -> HaltOutcome {
-    let (mut held, provision) = match read(boot, backer, taps, shown) {
+    let (mut held, provision) = match read(boot, backer, taps, shown, loaded_config) {
         Ok(read) => read,
         Err(error) => return HaltOutcome::Unheld(error),
     };
@@ -817,6 +834,7 @@ fn read(
     backer: &Backer,
     taps: Taps,
     shown: &Receiver<()>,
+    loaded_config: Result<Box<LoadedConfig>, LoadError>,
 ) -> Result<(Box<Held>, node::Provision), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
@@ -825,7 +843,17 @@ fn read(
     floor::raise(&namespace).map_err(Error::Floor)?;
     boot.step(Step::Wifi)?;
     pass_trial(shown);
-    let found = found(&namespace)?;
+    // After the trial mark, so a card-updated image is kept; before the seed and the restart count.
+    let config = loaded_config.map_err(Error::Config)?;
+    log::info!(
+        "config: network={} esplora={} rgs={} vss={} lsp={}",
+        config.network,
+        config.esplora_url,
+        config.rgs_url,
+        config.vss_url,
+        config.lsp,
+    );
+    let found = found(&namespace, &config)?;
     let gate = pin::read(&namespace, boot.mono());
     boot.publish_pin(&gate);
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {

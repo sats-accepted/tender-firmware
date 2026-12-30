@@ -135,9 +135,10 @@ to the typed path and cannot replace it.
 - A halt on the seed shows the halted screen without its Wi-Fi button
   (spec 02), because setup restarts into the same halt. A halt on the seed is
   a halt on initialising NVS, reading the seed, setting one up, or
-  provisioning the node from it and the build's configuration (URLs, LSP node
-  id and address, Esplora limits, and VSS store id derivation), including a
-  missing or unparseable value. All of these halts come before Wi-Fi.
+  provisioning the node from it (Esplora limits and VSS store id derivation).
+  All of these halts come before Wi-Fi. A missing or invalid service endpoint
+  is a config halt instead, before the seed is read (spec 00, Config
+  partition).
 - A board with neither a seed nor Wi-Fi credentials sets up the seed,
   restarts, opens Wi-Fi setup, and restarts again into the join.
 

@@ -85,9 +85,9 @@ would save nothing and make desktop and device measurements incomparable.
   keys.
 - The node's keys come from a BIP 39 seed set up on the screen (generated or
   imported) and stored in NVS (spec 03), so every boot of a board is the same
-  node. An image does not start the node if built without a VSS URL, Esplora
-  URL, RGS URL, LSP node ID, or LSP address, or with an unparseable Esplora
-  URL, RGS URL, LSP node ID, or LSP address.
+  node. A node image is built without any network or service endpoint: it takes
+  them from the board's config partition and does not start the node unless
+  that holds a valid configuration (Config partition).
 - To send Lightning payments, the device scans BOLT 11 and BIP 321 payment QR
   codes with its camera (specs 01 and 06).
 - The node uses Tender's default fee limits: `max_liquidity_fee` at 2%
@@ -130,8 +130,9 @@ would save nothing and make desktop and device measurements incomparable.
 - At startup, before anything draws randomness (TLS, wallet), the firmware
   re-enables the RNG's SAR ADC noise source and keeps it on while the node
   runs. Nothing else uses the ADC.
-- Flash holds Tender firmware's partition table: NVS, the node slot, and an updater app
-  that rewrites the node slot from microSD (spec 04).
+- Flash holds Tender firmware's partition table: NVS, the node slot, the
+  `config` partition, `otadata`, and an updater app that rewrites the node slot
+  from microSD (spec 04).
 - Node images execute code from PSRAM (copied with constants from flash at
   boot); the updater executes from flash (spec 04).
 - Every Rust allocation comes from PSRAM; ESP-IDF's C components keep their own
@@ -139,6 +140,49 @@ would save nothing and make desktop and device measurements incomparable.
 - Every 2 minutes while the node runs, each status line logs heap counters and,
   on one line, the least free stack and stack size of the main task, the node
   thread, tokio's threads (one combined minimum), and the UI thread.
+
+### Config partition
+
+The partition named `config` (spec 04, The partition table) holds the network
+and the five service endpoints: the VSS URL, Esplora URL, RGS URL, LSP node ID
+and LSP address. `just flash-config` writes it over USB and leaves every other
+partition as it is; a card update does not touch it.
+
+Version 1 is the whole 8 KiB partition, with little-endian integers:
+
+| Offset   | Size | Field          | Value                                              |
+|----------|------|----------------|----------------------------------------------------|
+| 0        | 8    | magic          | ASCII `TENDERCF`                                   |
+| 8        | 1    | version        | 1                                                  |
+| 9        | 1    | network        | 1 mutinynet, 2 regtest                             |
+| 10       | 2    | reserved       | zero                                               |
+| 12       | 4    | payload length | at most 8,172                                      |
+| 16       | 4    | CRC-32         | IEEE 802.3, over bytes 0 to 15, then the payload   |
+| 20       |      | payload        | the five strings, each a 2-byte length, then bytes |
+| after it |      | padding        | `0xFF` to the end of the partition                 |
+
+- The strings are in the order VSS URL, Esplora URL, RGS URL, LSP node ID, LSP
+  address, with no bytes left over in the payload.
+- Every string is printable ASCII without spaces.
+  - A URL is 1 to 512 bytes, starts `http://` or `https://`, names a host that
+    is not a bracketed IP literal, has no `@`, `?` or `#`, and any port is 1 to
+    65535. The Esplora and RGS URLs do not end with `/`.
+  - The LSP node ID is 66 hexadecimal digits starting `02` or `03`, and must
+    also be a public key on the curve.
+  - The LSP address is 1 to 256 bytes of `host:port`, the port 1 to 65535. The
+    host is a bracketed IPv6 address, or ASCII letters, digits, `.`, `_` and
+    `-`; a `.onion` host is 56 base32 characters before the suffix.
+- There is no mainnet code, and any code but 1 or 2 is refused.
+- A regtest image (spec 05) refuses a configuration for any other network.
+- A node image reads every earlier version of the format, so that a card update
+  which brings a newer one does not stop a board until it is flashed over USB.
+
+The boot reads the partition once, before the screen starts, so the screen
+names the configured network, or none if the configuration did not load. It
+acts on a failure only after checking the version floor and marking the image
+valid (spec 04), so that flashing a configuration afterwards boots the same
+image, and before reading the seed or the count of boot restarts. The halt
+takes no restart, and its screen has the Update button and no Wi-Fi button.
 
 ## Failure modes
 
@@ -482,6 +526,20 @@ Update (spec 04). If the count's NVS namespace cannot be opened, boot halts
 (Wi-Fi credentials share it, spec 02); if the count cannot be read, boot logs
 and continues with 0 restarts allowed; if a restart cannot be recorded, boot
 halts with both errors.
+
+### Configuration
+
+- A config partition that is missing, is not 8 KiB, cannot be read, is erased
+  ("no configuration flashed"), or does not hold a valid configuration halts
+  the boot with that cause. Nothing is sent over the network and NVS keeps the
+  seed; `just flash-config` recovers the board.
+- A board still on a partition table without `config` halts the same way after
+  a card update; it needs the new table over USB (spec 04).
+- **Changing the VSS URL of a board that has a seed points the node at another
+  store.** The seed gives the same store ID there. An empty store starts a
+  fresh node that knows none of the channels, so their funds stay in them until
+  the LSP closes them (inferred); an older copy of the state is stale state
+  (Stale state and revoked commitments). Nothing on the board detects either.
 
 ## Boundaries & constraints
 
@@ -1264,9 +1322,11 @@ halts with both errors.
   headers).
 - **Backups and recovery:** whether a watchtower watches channels while the
   board is offline, given VSS holds the only state copy.
-- **Provisioning & flash encryption:** how runtime service URLs and LSP config
-  reach the device, and enabling flash encryption so NVS seed and Wi-Fi
-  credentials are no longer plaintext in flash.
+- **Flash encryption:** enabling it, so the NVS seed and Wi-Fi credentials are
+  no longer plaintext in flash.
+- **Changing the VSS URL:** whether a tool that lets users write the config
+  partition may change the VSS URL of a seeded board, and what warns or stops
+  them. Settled before such a tool offers it.
 - **QIO app on a DIO bootloader (card update):** card updates do not overwrite
   `bootloader.bin` (spec 04), so an already-flashed board updated from microSD
   runs a QIO-built app under its older DIO bootloader. Cache reads stay in DIO

@@ -247,9 +247,12 @@ node, and `espflash` locks that node already (External evidence).
   off by default. The thread, channels, commands, and remote crate are all
   behind `remote`. The `regtest` feature enables `remote`, so there is no bare
   regtest image.
-- Any `(node, screen)` network pair other than mutinynet or regtest fails to
-  compile, so mainnet never builds with remote control and node and screen
-  cannot disagree.
+- The configuration names only mutinynet or regtest (spec 00, Config
+  partition), and a mapping to any other node or screen network, or one that
+  lets the two disagree, fails to compile. So no image with remote control runs
+  on mainnet.
+- A regtest image halts on a configuration for any other network. This checks
+  the label only; the endpoints are checked when the configuration is flashed.
 - Remote and regtest images use dedicated recipes and target directories
   (`target/remote` and `target/regtest`), flashing with their own bootloaders
   and setting `CARGO_WORKSPACE_DIR` in their builds so sdkconfig defaults are
@@ -261,12 +264,14 @@ node, and `espflash` locks that node already (External evidence).
   fat-LTO `build-remote` and `build-regtest` also pass `just frames`, while
   opt-in `build-regtest-fast` skips `just frames` (spec 00, Boundaries &
   constraints).
-- `build-regtest` and `build-regtest-fast` clear the five `TENDER_FW_*` variables
-  from `.env.local`, validate `.env.regtest` (all five non-empty, no trailing
-  `/` on Esplora or RGS URLs), and fail closed if any endpoint authority or LSP
-  node id overlaps with `.env.local` (when present) after normalising IP
-  literals, case, trailing dots, and default ports (DNS aliases are not
-  detected).
+- `flash-regtest` and `flash-regtest-fast` clear the five `TENDER_FW_*`
+  variables from `.env.local`, validate `.env.regtest` (all five non-empty, no
+  trailing `/` on Esplora or RGS URLs), and fail closed if any endpoint
+  authority or LSP node id overlaps with `.env.local` (when present) after
+  normalising IP literals, case, trailing dots, and default ports (DNS aliases
+  are not detected). They write the image before the configuration, so the
+  image already on the board never boots on the regtest endpoints. The regtest
+  build recipes read no endpoints.
 - The image's description names it `tender-fw-remote` (mutinynet) or
   `tender-fw-regtest-remote` (regtest). The updater accepts only `tender-fw-node`
   (spec 04, Behaviour), refusing both even if signed.

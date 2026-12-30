@@ -3024,6 +3024,7 @@ dependencies = [
  "tender-core",
  "tender-fw-board",
  "tender-fw-boot",
+ "tender-fw-config",
  "tender-fw-pin",
  "tender-fw-remote",
  "tender-fw-seed",
