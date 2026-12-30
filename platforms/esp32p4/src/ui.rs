@@ -609,18 +609,30 @@ fn take_report(
     model
 }
 
-/// Cleared on drop, so a stopped UI never leaves main in modem sleep.
-struct BatteryAsleep(Arc<AtomicBool>);
+/// What the UI's thread alone says of the screen.
+#[derive(Clone, Default)]
+pub struct ScreenFlags {
+    pub asleep_on_battery: Arc<AtomicBool>,
+    pub awake: Arc<AtomicBool>,
+}
 
-impl BatteryAsleep {
-    fn publish(&self, asleep: bool) {
-        self.0.store(asleep, Ordering::Release);
+/// Cleared on drop, so a stopped UI never leaves main in modem sleep, or the rates being fetched.
+struct Published(ScreenFlags);
+
+impl Published {
+    fn battery_asleep(&self, asleep: bool) {
+        self.0.asleep_on_battery.store(asleep, Ordering::Release);
+    }
+
+    fn awake(&self, awake: bool) {
+        self.0.awake.store(awake, Ordering::Release);
     }
 }
 
-impl Drop for BatteryAsleep {
+impl Drop for Published {
     fn drop(&mut self) {
-        self.publish(false);
+        self.battery_asleep(false);
+        self.awake(false);
     }
 }
 
@@ -633,7 +645,7 @@ fn apply_power(
     shown: &mut Option<Model>,
     model: &mut Option<Model>,
     set_sleep_irq: impl FnOnce(bool),
-    published: &BatteryAsleep,
+    published: &Published,
 ) -> Result<(), display::Error> {
     match transition {
         PowerTransition::Slept => {
@@ -648,7 +660,7 @@ fn apply_power(
         PowerTransition::Unchanged => {}
         PowerTransition::Woke => {
             // Before `panel.wake()`'s 120 ms block, or main leaves modem sleep that much later.
-            published.publish(false);
+            published.battery_asleep(false);
             set_sleep_irq(false);
             panel.wake()?;
             frames.invalidate();
@@ -725,7 +737,7 @@ pub fn run_observed(
     devices: I2cDevices,
     ui: &Ui,
     network: Option<Network>,
-    asleep_on_battery: Arc<AtomicBool>,
+    flags: ScreenFlags,
     first_shown: impl FnOnce(),
     mut on_redraw: impl FnMut(Redraw),
 ) -> Result<Infallible, display::Error> {
@@ -736,7 +748,7 @@ pub fn run_observed(
     // Declared after `finger`/`hands` so an early panel error stops the camera before touch drops.
     let mut camera = Box::new(CameraState::new(devices.bus));
     let mut pmic = devices.pmic.map(|pmic| (pmic, PowerPoll::default()));
-    let published = BatteryAsleep(asleep_on_battery);
+    let published = Published(flags);
     let mut first_shown = Some(first_shown);
     let mut frames = Frames::default();
     let mut model: Option<Model> = None;
@@ -790,7 +802,8 @@ pub fn run_observed(
             &published,
         )?;
         let vbus_good = pmic.as_ref().and_then(|(_, poll)| poll.vbus_good());
-        published.publish(battery_asleep(vbus_good, power.is_asleep()));
+        published.battery_asleep(battery_asleep(vbus_good, power.is_asleep()));
+        published.awake(!power.is_asleep());
         let Some(current) = &model else {
             continue;
         };

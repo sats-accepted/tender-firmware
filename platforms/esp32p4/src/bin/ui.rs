@@ -2,8 +2,6 @@
 
 use core::time::Duration;
 use std::io::Write;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use esp_idf_svc::hal::peripherals::Peripherals;
@@ -106,7 +104,7 @@ fn main() -> Result<(), Error> {
                         devices,
                         &ui,
                         Some(Network::Mutinynet),
-                        Arc::new(AtomicBool::new(false)),
+                        ui::ScreenFlags::default(),
                         trial::pass,
                         log_redraw,
                     );

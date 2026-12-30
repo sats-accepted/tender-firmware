@@ -122,6 +122,12 @@ pub struct Preferences {
 }
 
 impl Preferences {
+    /// Whether amounts are taken in a local currency: on a shop till whose currency is not sats.
+    #[must_use]
+    pub fn takes_fiat(self) -> bool {
+        self.mode == DeviceMode::Merchant && self.currency != Currency::Sats
+    }
+
     #[must_use]
     pub const fn with(self, preference: Preference) -> Self {
         match preference {

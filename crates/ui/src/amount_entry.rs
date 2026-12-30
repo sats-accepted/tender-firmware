@@ -15,7 +15,7 @@ use crate::button;
 use crate::frame::Frame;
 use crate::keyboard::Key;
 use crate::layout::{BODY, LINE, LINE_HEIGHT, MARGIN, TOGGLE, figure, text, title, toggle};
-use crate::mode::{Currency, DeviceMode, Preferences};
+use crate::mode::{Currency, Preferences};
 use crate::model::Time;
 use crate::rate::{CurrencyQuote, FiatAmount, RateFreshness, RateTable, fiat_to_sats, sats_at};
 use crate::style::{BAD, BODY_FONT, KEY_FONT, MUTED, SMALL_FONT, TEXT, WAIT};
@@ -104,10 +104,10 @@ pub enum LocalRate {
 impl LocalRate {
     /// What the screen opening at `now` gets.
     pub(crate) fn opened(preferences: Preferences, rates: &RateTable, now: Time) -> Self {
-        let Preferences { currency, mode } = preferences;
-        if mode != DeviceMode::Merchant || currency == Currency::Sats {
+        if !preferences.takes_fiat() {
             return Self::Unwanted;
         }
+        let currency = preferences.currency;
         rates
             .get(currency)
             .map(|quote| Offer {
@@ -473,6 +473,7 @@ pub(crate) fn draw_keys(live: impl Fn(Key) -> bool, frame: &mut Frame) {
 mod tests {
     use super::*;
     use crate::frame::WIDTH;
+    use crate::mode::DeviceMode;
 
     fn typed(text: &str) -> Option<Typed> {
         text.chars().map(Key::Char).fold(None, pressed)

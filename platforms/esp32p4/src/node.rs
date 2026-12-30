@@ -280,6 +280,10 @@ pub struct Provision {
 }
 
 impl Provision {
+    pub const fn network(&self) -> tender_fw_config::Network {
+        self.network
+    }
+
     /// From the seed's entropy and the flashed configuration.
     pub fn new(entropy: &Entropy, config: &LoadedConfig) -> Result<Self, ProvisionError> {
         let network = node_network(config.network);

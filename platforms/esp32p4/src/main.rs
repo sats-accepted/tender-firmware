@@ -7,6 +7,7 @@ mod floor;
 mod mode;
 mod node;
 mod pin;
+mod rate;
 mod seed;
 mod setup;
 mod stacks;
@@ -43,7 +44,8 @@ use tender_fw_seed::slot;
 use tender_fw_ui::{
     Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoBackup,
     NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate,
-    OnchainOrder, PinOutcome, PinStatus, Preference, Report, Request, Step, Ticket, chain,
+    OnchainOrder, PinOutcome, PinStatus, Preference, Preferences, Report, Request, Step, Ticket,
+    chain,
 };
 use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
 
@@ -503,7 +505,7 @@ fn main() -> Result<Infallible, Error> {
         peripherals.pins,
         ui,
         first_shown,
-        Arc::clone(&boot.battery_asleep),
+        boot.screen.clone(),
         screen_network,
     );
     heap::log();
@@ -541,8 +543,9 @@ struct Boot {
     fail_stop: node::FailStopCell,
     /// The start of the monotonic clock the PIN's lockout runs on.
     began: Instant,
-    /// Written by the UI's thread alone.
-    battery_asleep: Arc<AtomicBool>,
+    screen: ui::ScreenFlags,
+    /// Whether the stored settings take amounts in a local currency.
+    active_fiat: Arc<AtomicBool>,
 }
 
 impl Boot {
@@ -556,8 +559,14 @@ impl Boot {
             count: OnceLock::new(),
             fail_stop,
             began: Instant::now(),
-            battery_asleep: Arc::new(AtomicBool::new(false)),
+            screen: ui::ScreenFlags::default(),
+            active_fiat: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn note_preferences(&self, preferences: Preferences) {
+        self.active_fiat
+            .store(preferences.takes_fiat(), Ordering::Release);
     }
 
     fn mono(&self) -> Duration {
@@ -729,7 +738,7 @@ fn start_ui(
     pins: Pins,
     ui: Ui,
     first_shown: SyncSender<()>,
-    battery_asleep: Arc<AtomicBool>,
+    screen: ui::ScreenFlags,
     network: Option<tender_fw_ui::Network>,
 ) -> Taps {
     let pins = tender_fw_board::Pins::from(pins);
@@ -761,15 +770,8 @@ fn start_ui(
             let measured = |_| {
                 stacks::measure_periodic(Thread::Ui);
             };
-            let Err(error) = ui::run_observed(
-                panel,
-                devices,
-                &ui,
-                network,
-                battery_asleep,
-                first_shown,
-                measured,
-            );
+            let Err(error) =
+                ui::run_observed(panel, devices, &ui, network, screen, first_shown, measured);
             log::warn!("the screen stopped: {}", chain(&error));
         });
     match spawned {
@@ -1016,7 +1018,9 @@ fn read(
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
     floor::raise(&namespace).map_err(Error::Floor)?;
-    boot.reporter.preferences(mode::read(&namespace));
+    let preferences = mode::read(&namespace);
+    boot.note_preferences(preferences);
+    boot.reporter.preferences(preferences);
     boot.step(Step::Wifi)?;
     pass_trial(shown);
     // After the trial mark, so a card-updated image is kept; before the seed and the restart count.
@@ -1111,6 +1115,7 @@ fn run(
     );
 
     boot.step(Step::Node)?;
+    let mut rates = Rates::new(provision.network());
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let (forward, asks) = asks::line();
@@ -1155,10 +1160,11 @@ fn run(
         if checked.elapsed() >= LINK_CHECK {
             // A rejoin would cut the writes of a node stopping for an update.
             let lost = update_stop == UpdateStop::Idle && offline.load(Ordering::Relaxed);
-            keep_up(wifi, lost, &mut watch, begun.elapsed());
+            rates.link(keep_up(wifi, lost, &mut watch, begun.elapsed()));
             checked = Instant::now();
         }
         sync_power_save(power_save, update_stop, boot, &offline, begun);
+        rates.follow(boot, update_stop);
         let mut update = UpdateControl {
             begun,
             flag: &stop_flag,
@@ -1167,6 +1173,61 @@ fn run(
         serve(wifi, backer, &forward, outboxes, held, boot, &mut update);
     }
     Err(finish_node(node, update_stop))
+}
+
+/// Main's side of the rate fetcher.
+struct Rates {
+    link_up: Arc<AtomicBool>,
+    stopping: Arc<AtomicBool>,
+    unstarted: bool,
+}
+
+impl Rates {
+    /// For a station that has joined. On regtest nothing is fetched, as it reaches nothing outside
+    /// its own network.
+    fn new(network: tender_fw_config::Network) -> Self {
+        Self {
+            link_up: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+            unstarted: network != tender_fw_config::Network::Regtest,
+        }
+    }
+
+    fn link(&self, up: bool) {
+        self.link_up.store(up, Ordering::Release);
+    }
+
+    /// Starts the fetcher once the node runs, and tells it once no new fetch may start.
+    #[inline(never)]
+    fn follow(&mut self, boot: &Boot, update_stop: UpdateStop) {
+        if update_stop != UpdateStop::Idle || !boot.goes_on() {
+            self.stop();
+        }
+        if !self.unstarted || *boot.phase() != Phase::Running {
+            return;
+        }
+        self.unstarted = false;
+        let gates = rate::Gates {
+            active_fiat: Arc::clone(&boot.active_fiat),
+            link_up: Arc::clone(&self.link_up),
+            screen_awake: Arc::clone(&boot.screen.awake),
+            stopping: Arc::clone(&self.stopping),
+        };
+        if let Err(error) = rate::start(gates, boot.reporter.clone()) {
+            log::warn!("fetching no exchange rates: {}", chain(&error));
+        }
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+}
+
+/// Main stops following the node only once it has ended.
+impl Drop for Rates {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct UpdateControl<'a> {
@@ -1425,12 +1486,13 @@ fn serve(
                 ticket,
             },
         ),
-        Request::SetCurrency { currency, .. } => Some(Answer::Saved(mode::save(
+        Request::SetCurrency { currency, .. } => Some(save_setting(
+            boot,
             namespace,
             Preference::Currency(currency),
-        ))),
+        )),
         Request::SetMode { mode, .. } => {
-            Some(Answer::Saved(mode::save(namespace, Preference::Mode(mode))))
+            Some(save_setting(boot, namespace, Preference::Mode(mode)))
         }
         Request::SetPin { epoch, pin, ticket } => {
             let outcome = pin::set(namespace, &mut held.gate, epoch, &pin);
@@ -1452,6 +1514,16 @@ fn serve(
     if let Some(answer) = answer {
         outboxes.answer(backer, boot.fail_stop.is_set(), answer);
     }
+}
+
+/// Stores a setting changed while the node runs, and tells the rate fetcher of it.
+#[inline(never)]
+fn save_setting(boot: &Boot, namespace: &EspNvs<NvsDefault>, preference: Preference) -> Answer {
+    let saved = mode::save(namespace, preference);
+    if saved.is_ok() {
+        boot.note_preferences(mode::read(namespace));
+    }
+    Answer::Saved(saved)
 }
 
 /// Forwards `ask`, the estimate for `ticket`, answering unavailable if the node cannot take it.
@@ -1723,8 +1795,14 @@ fn this_boot() -> Reset {
 }
 
 /// Asks to rejoin a dropped link and returns, as main answers the UI between checks; on a link
-/// that looks up while the node is `offline`, probes the C6 and rejoins as `watch` says.
-fn keep_up(wifi: &mut EspWifi<'static>, offline: bool, watch: &mut LinkWatch, at: Duration) {
+/// that looks up while the node is `offline`, probes the C6 and rejoins as `watch` says. Returns
+/// whether the link looks up.
+fn keep_up(
+    wifi: &mut EspWifi<'static>,
+    offline: bool,
+    watch: &mut LinkWatch,
+    at: Duration,
+) -> bool {
     match (wifi.driver().is_sta_connected(), wifi.sta_netif().is_up()) {
         (Ok(true), Ok(true)) => {
             let action = match watch.check(offline, at) {
@@ -1734,6 +1812,7 @@ fn keep_up(wifi: &mut EspWifi<'static>, offline: bool, watch: &mut LinkWatch, at
             if action == LinkAction::Reconnect {
                 reconnect(wifi);
             }
+            return true;
         }
         (Ok(true), Ok(false)) => {
             log::warn!("Wi-Fi associated without an address yet");
@@ -1748,6 +1827,7 @@ fn keep_up(wifi: &mut EspWifi<'static>, offline: bool, watch: &mut LinkWatch, at
             log::warn!("reading the Wi-Fi link's state: {error}");
         }
     }
+    false
 }
 
 /// Asks the C6 for the access point, a call that crosses the SDIO link, and logs whether it
@@ -1796,7 +1876,7 @@ fn sync_power_save(
         return;
     }
     let desired = wifi_power(
-        boot.battery_asleep.load(Ordering::Acquire),
+        boot.screen.asleep_on_battery.load(Ordering::Acquire),
         offline.load(Ordering::Relaxed),
     );
     if let Some(target) = power_save.due(desired, begun.elapsed()) {

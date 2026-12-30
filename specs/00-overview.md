@@ -154,6 +154,14 @@ would save nothing and make desktop and device measurements incomparable.
 - Every 2 minutes while the node runs, each status line logs heap counters and,
   on one line, the least free stack and stack size of the main task, the node
   thread, tokio's threads (one combined minimum), and the UI thread.
+- A shop till with a local currency fetches its exchange rates (spec 01) once
+  the node runs, never on regtest. The fetcher's thread asks only while the
+  screen is lit, the Wi-Fi link looks up and no update or halt is stopping the
+  node: five minutes after an answer, one minute after a failure, and at once
+  if that long has already passed. It is never joined; a restart cuts off a
+  request in flight. Its 64 KiB stack is in PSRAM, at priority 1, and the
+  thread `bitreq` starts to time a request out inherits both, but for the size,
+  which is `std`'s 256 KiB. Priority 1 preempts the node's threads.
 
 ### Config partition
 
@@ -560,6 +568,17 @@ Update (spec 04). If the count's NVS namespace cannot be opened, boot halts
 and continues with 0 restarts allowed; if a restart cannot be recorded, boot
 halts with both errors.
 
+### Exchange rate fetch
+
+A failed request, a status other than 200 or a response the parser refuses is
+logged without its body, and the rates held stay, ageing until spec 01 stops
+using them. `bitreq` panics, which resets the board, if it cannot start the
+thread that times a request out. DNS and the TCP connect run on the rate thread,
+so its 10 s timeout does not bound the lookup. A timeout during the TLS
+handshake, request write or header read returns to the fetcher but leaves that
+thread running until the connection ends (inferred), and a drip-fed response is
+bounded only by the socket timeouts.
+
 ### Configuration
 
 - A config partition that is missing, is not 8 KiB, cannot be read, is erased
@@ -640,8 +659,8 @@ halts with both errors.
   standard transactions paying the node fill PSRAM, breaking every subsequent
   load; inferred). The wallet never sees more than 50 unconfirmed transactions
   per script (server cap). A malformed bare-LF header line in `bitreq` can wrap
-  its header budget and lift the header cap on LDK's sync and VSS's client
-  (External evidence; inferred).
+  its header budget and lift the header cap on LDK's sync, VSS's client and the
+  exchange rate fetch (External evidence; inferred).
 
 ### Hardware, memory, flash, stack, and scheduling constraints
 
@@ -1162,8 +1181,22 @@ halts with both errors.
   line 1 byte short of the remaining header budget, then subtracts `len + 2`
   for CRLF; a bare-LF line at that exact length wraps `usize` to `usize::MAX`
   in release builds (without `overflow-checks`), lifting the header limit for
-  both LDK Esplora sync and `vss-client-ng` (inferred). Checked 2026-12-15:
+  LDK Esplora sync, `vss-client-ng` and the `yadio.io` fetch (inferred). Checked 2026-12-15:
   `bitreq` 0.3.8 `src/response.rs:514-516,624-626,669-695`.
+- **`bitreq` blocking requests:** `Request::send` runs `Connection::new` (DNS
+  through `to_socket_addrs`, TCP `connect_timeout`,
+  `rustls_stream::wrap_stream`) on the calling thread, so the request timeout
+  does not bound DNS. `Connection::send` runs the request write (and with it the
+  TLS handshake), status and header read and redirects (none here:
+  `with_max_redirects(0)`) under `enforce_timeout`, on a thread from
+  `std::thread::spawn`, which panics if it cannot start; a timed-out request
+  leaves that thread unjoined. TLS takes `rustls`'s process-wide provider through
+  `ClientConfig::builder()` and trusts `webpki-roots`. This build turns on both
+  `ring` and `aws-lc-rs`, so the builder panics until one is installed
+  (inferred), which `ldk-node` does as it builds a node (`src/builder.rs:1754`,
+  rev `a68c67c`). Checked 2026-12-31: `bitreq` 0.3.8 `src/request.rs:296-304`,
+  `src/connection.rs:715-769,819-839,948-978`,
+  `src/connection/rustls_stream.rs:36-50`.
 - **Blockstream `electrs` (`a5e1bd6`):** accepts request bodies <= 1,000,000 B
   (30 s) and headers (10 s); returns <= 50 unconfirmed + 25 confirmed on page 1
   and 25 confirmed on subsequent `/txs/chain/:last_seen` pages (unconfirmed >
@@ -1328,9 +1361,12 @@ halts with both errors.
   unmeasured. Settled by measuring both on the board.
 - **Blocking-pool sizing & `bitreq` header wrap:** the pool's allowance for the
   send path, the activity-page read and the fee estimate is untested on device;
-  `bitreq` 0.3.8's bare-LF header-budget wrap remains unmitigated for LDK sync
-  and VSS. Settled by a board run under a VSS stall, and by fixing or replacing
+  `bitreq` 0.3.8's bare-LF header-budget wrap remains unmitigated for LDK sync,
+  VSS and the exchange rate fetch. Settled by a board run under a VSS stall, and by fixing or replacing
   `bitreq`'s header-budget arithmetic.
+- **Rate fetcher's memory:** the stacks of the rate thread and of `bitreq`'s
+  timeout thread, and the internal RAM low point with a fetch running beside
+  the camera, are unmeasured. Settled by a board run.
 - **Force-close on device:** unilateral force-close (zero-fee commitment + CPFP
   child via `submitpackage`) is tested only in Tender's host regtest suite, not
   on the board. Settled by a regtest hardware run.

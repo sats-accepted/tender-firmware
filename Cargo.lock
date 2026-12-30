@@ -3016,6 +3016,7 @@ dependencies = [
 name = "tender-fw-esp32p4"
 version = "0.0.1"
 dependencies = [
+ "bitreq",
  "embuild",
  "esp-idf-svc",
  "log",
