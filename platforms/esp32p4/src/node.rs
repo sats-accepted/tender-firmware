@@ -104,6 +104,8 @@ const BALANCE_BACKSTOP: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_secs(1);
 /// How long dropping the runtime waits for its blocking work (spec 00, Failure modes).
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
+/// How long Tender may take to start the node before the boot halts (spec 00, Failure modes).
+const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Shared deadline a halt gives in-flight tasks that hold a blocking thread (spec 00, Failure modes).
 const HALT_DRAIN: Duration = Duration::from_secs(60);
 /// How often a follower re-reads a send still negotiating, so none waits on an event alone (spec
@@ -228,12 +230,28 @@ pub enum Error {
         store_id: VssStoreId,
         vss_url: &'static str,
     },
+    #[error(
+        "timed out starting the node after {} s; check the Wi-Fi network and its firewall",
+        after.as_secs()
+    )]
+    StartTimeout {
+        after: Duration,
+        store_id: VssStoreId,
+        vss_url: &'static str,
+    },
     #[error("reading the node's status")]
     Status(#[source] StatusError),
     #[error("building VSS store {store_id} at {vss_url}")]
     VssBuild {
         #[source]
         source: VssStoreBuildError,
+        store_id: VssStoreId,
+        vss_url: &'static str,
+    },
+    #[error("joining the task building VSS store {store_id} at {vss_url}")]
+    VssBuildTask {
+        #[source]
+        source: JoinError,
         store_id: VssStoreId,
         vss_url: &'static str,
     },
@@ -751,7 +769,7 @@ struct SendLoop {
     slot: SendSlot<PendingDestination>,
 }
 
-/// Whether a halt's shared drain of in-flight tasks ran out.
+/// Whether a halt left work running on the runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Drained {
     Abandoned,
@@ -1437,11 +1455,16 @@ where
         let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
             Ok(begun) => begun,
             Err(error) => {
+                // A timed-out start keeps running on a blocking thread, which needs the runtime's timers.
+                let drained = match error {
+                    Error::StartTimeout { .. } => Drained::Abandoned,
+                    _ => Drained::Clear,
+                };
                 let error = start_error(error, &fail_stop);
                 let fail_stopped = is_fail_stop_error(&error);
                 break 'run (
                     RunEnd::Halted(reported(halting, error)),
-                    Drained::Clear,
+                    drained,
                     fail_stopped,
                 );
             }
@@ -1567,25 +1590,81 @@ fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
     }
 }
 
-// Kept out of `start`, or `build_with_sigs_auth` stacks on `start_with_store` (`just frames`).
+// Kept out of `launch` so it stays under its frame limit (`just frames`).
 #[inline(never)]
-fn build_vss_store(
+fn vss_store_builder(
     mnemonic: &Mnemonic,
     store_id: &VssStoreId,
     vss_url: &'static str,
     network: tender_fw_config::Network,
-) -> Result<VssStore, Error> {
+) -> VssStoreBuilder {
     VssStoreBuilder::new(
         mnemonic.entropy(),
         vss_url.to_owned(),
         store_id.as_str().to_owned(),
         ldk_network(node_network(network)),
     )
-    .build_with_sigs_auth(HashMap::new())
-    .map_err(|source| Error::VssBuild {
-        source,
-        store_id: store_id.clone(),
-        vss_url,
+}
+
+type Launch<'a> = Pin<Box<dyn Future<Output = Result<Box<Wallet>, Box<Error>>> + 'a>>;
+
+// Kept out of `launch`'s poll, which would hold the start's future on its frame (`just frames`).
+#[inline(never)]
+fn start_on_store<'a>(
+    runtime: &Runtime,
+    settings: &'a Settings,
+    mnemonic: Mnemonic,
+    vss_store: VssStore,
+    fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
+) -> Pin<Box<dyn Future<Output = Result<Wallet, StartError>> + 'a>> {
+    Box::pin(Wallet::start_with_store(
+        settings,
+        mnemonic,
+        vss_store,
+        runtime.handle().clone(),
+        fail_stop,
+    ))
+}
+
+/// Builds the VSS store, then starts the node on it.
+// Boxed as `dyn`, output included, to keep its poll and size out of callers' frames (`just frames`).
+#[inline(never)]
+fn launch<'a>(
+    runtime: &'a Runtime,
+    settings: &'a Settings,
+    mnemonic: Mnemonic,
+    network: tender_fw_config::Network,
+    store_id: &'a VssStoreId,
+    vss_url: &'static str,
+    fail_stop: &FailStopCell,
+) -> Launch<'a> {
+    let builder = vss_store_builder(&mnemonic, store_id, vss_url, network);
+    let handler = fail_stop.handler();
+    Box::pin(async move {
+        // `build_with_sigs_auth` blocks through VSS's retries, so no timeout can preempt it inline.
+        let vss_store = runtime
+            .spawn_blocking(move || builder.build_with_sigs_auth(HashMap::new()))
+            .await
+            .map_err(|source| Error::VssBuildTask {
+                source,
+                store_id: store_id.clone(),
+                vss_url,
+            })?
+            .map_err(|source| Error::VssBuild {
+                source,
+                store_id: store_id.clone(),
+                vss_url,
+            })?;
+        start_on_store(runtime, settings, mnemonic, vss_store, handler)
+            .await
+            .map(Box::new)
+            .map_err(|source| {
+                Box::new(Error::Start {
+                    source,
+                    store_id: store_id.clone(),
+                    vss_url,
+                })
+            })
     })
 }
 
@@ -1595,20 +1674,15 @@ fn start_wallet(
     runtime: &Runtime,
     settings: &Settings,
     mnemonic: Mnemonic,
-    vss_store: VssStore,
+    network: tender_fw_config::Network,
     store_id: &VssStoreId,
     vss_url: &'static str,
     fail_stop: &FailStopCell,
 ) -> Result<Wallet, Error> {
-    // Boxed, output included, so neither inflates a frame (`just frames`).
-    let started = Wallet::start_with_store(
-        settings,
-        mnemonic,
-        vss_store,
-        runtime.handle().clone(),
-        fail_stop.handler(),
+    let launched = launch(
+        runtime, settings, mnemonic, network, store_id, vss_url, fail_stop,
     );
-    let started = Box::pin(async { started.await.map(Box::new).map_err(Box::new) });
+    let started = Box::pin(async { tokio::time::timeout(START_TIMEOUT, launched).await });
     match block_on_or_fail_stop(runtime, fail_stop, started) {
         Err(Stopped { cause, finished }) => {
             match finished {
@@ -1616,38 +1690,49 @@ fn start_wallet(
                     "abandoned starting the node on VSS store {store_id} at {vss_url} after a \
                      fail-stop"
                 ),
-                Some(Err(source)) => {
-                    let replaced = Error::Start {
-                        source: *source,
-                        store_id: store_id.clone(),
-                        vss_url,
-                    };
-                    log::warn!("halting on the fail-stop, not on: {}", chain(&replaced));
+                Some(Err(elapsed)) => log::warn!(
+                    "starting the node on VSS store {store_id} at {vss_url} timed out ({elapsed}) \
+                     alongside a fail-stop"
+                ),
+                Some(Ok(Err(replaced))) => {
+                    log::warn!(
+                        "halting on the fail-stop, not on: {}",
+                        chain(replaced.as_ref())
+                    );
                 }
-                Some(Ok(_)) => log::warn!(
+                Some(Ok(Ok(_))) => log::warn!(
                     "the node finished starting on VSS store {store_id} at {vss_url} alongside a \
                      fail-stop; dropping the wallet"
                 ),
             }
             Err(cause.into_error())
         }
-        Ok(Err(source)) => {
+        Ok(Err(elapsed)) => {
+            log::warn!(
+                "abandoned starting the node on VSS store {store_id} at {vss_url}: {elapsed}"
+            );
+            Err(Error::StartTimeout {
+                after: START_TIMEOUT,
+                store_id: store_id.clone(),
+                vss_url,
+            })
+        }
+        Ok(Ok(Err(error))) => {
             if matches!(
-                *source,
-                StartError::Start {
-                    source: NodeError::FailStopped,
+                *error,
+                Error::Start {
+                    source: StartError::Start {
+                        source: NodeError::FailStopped,
+                        ..
+                    },
                     ..
                 }
             ) {
                 return Err(fail_stop.observe(None).into_error());
             }
-            Err(Error::Start {
-                source: *source,
-                store_id: store_id.clone(),
-                vss_url,
-            })
+            Err(*error)
         }
-        Ok(Ok(wallet)) => Ok(*wallet),
+        Ok(Ok(Ok(wallet))) => Ok(*wallet),
     }
 }
 
@@ -1664,9 +1749,8 @@ fn start(
     }: Provision,
     fail_stop: &FailStopCell,
 ) -> Result<(Wallet, VssStoreId, &'static str), Error> {
-    let vss_store = build_vss_store(&mnemonic, &store_id, vss_url, network)?;
     let wallet = start_wallet(
-        runtime, &settings, mnemonic, vss_store, &store_id, vss_url, fail_stop,
+        runtime, &settings, mnemonic, network, &store_id, vss_url, fail_stop,
     )?;
     log::info!(
         "node {} started through Tender, store {store_id} in VSS at {vss_url}, \

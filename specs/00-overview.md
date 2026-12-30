@@ -202,10 +202,11 @@ after `VssStore`'s retries (up to about 5 minutes):
 - Any other graph or scorer write is logged only.
 
 At startup, `VssStore` reads `vss_schema_version` first, then Tender reads its
-`tender` schema key and builds `ldk-node`. If VSS is unreachable once retries
-exhaust, startup fails: the firmware logs the error, shows the halt screen
-(spec 01), drops Wi-Fi, and waits for a reset or a setup request (spec 02). Any
-leftover background work then fails on its sockets (inferred).
+`tender` schema key and builds `ldk-node`. If that fails, or outlasts the
+start's 60 s (below), which cuts the retries short, startup fails: the firmware
+logs the error, shows the halt screen (spec 01), drops Wi-Fi, and waits for a
+reset or a setup request (spec 02). Any leftover background work then fails on
+its sockets (inferred).
 
 If Tender's event loop ends (`Wallet::events_ended()`), the first balance read
 fails after `VssStore` retries, or a local `status()` read fails (runtime shut
@@ -515,16 +516,25 @@ stored, a setup request is stored, or never-joined credentials fail to
 associate. Once the node is running, a dropped Wi-Fi link rejoins without
 restarting.
 
+The node's start has 60 s of its own. A start that takes longer halts the boot
+without a restart, saying to check the Wi-Fi network and its firewall; the
+halted screen offers Wi-Fi (spec 02) and Update (spec 04). The 60 s covers
+building the VSS store and starting the node, each on a blocking thread that
+nothing can cancel, so the halt leaves the runtime running under it. A store
+that finishes building later starts no node, and a node that finishes starting
+later is stopped as it is dropped (inferred). The limit also cuts short
+`VssStore`'s own retries, so a VSS or a network too slow to start the node in
+60 s halts every boot.
+
 A boot never hangs except while waiting on a setup screen (specs 02 and 03),
 where the deadline is paused. If the node is not running with its first balance
 within 480 s of firmware start (covering ~60 s Wi-Fi with 5 s ESP-Hosted RPC
-bounds, <= 30 s SNTP, and ~5 min for `VssStore`'s first request), the board
-restarts—or halts if stuck before reading its restart count. A multi-request
-startup that stalls partway through VSS or Esplora can also hit the 480 s
-deadline and restart. Once halted (by deadline or otherwise), boot takes no
-further steps except setup (spec 02), behind its PIN check (spec 07), or
-update (spec 04), shows no second halt, stops any node that finishes starting late, and leaves Wi-Fi up on a deadline
-halt until the stuck step returns.
+bounds, <= 30 s SNTP, the 60 s node start and the first balance), the board
+restarts—or halts if stuck before reading its restart count. Once halted (by
+deadline or otherwise), boot takes no further steps except setup (spec 02),
+behind its PIN check (spec 07), or update (spec 04), shows no second halt, stops
+any node that finishes starting late, and leaves Wi-Fi up on a deadline halt
+until the stuck step returns.
 
 The Wi-Fi failures above and the 480 s boot deadline restart at most 3 times in
 a row (counted together in NVS), then halt and leave the count stored. The

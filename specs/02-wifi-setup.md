@@ -136,9 +136,13 @@ cannot enter any of these well.
 - While the node is offline and the station reports itself associated and
   addressed, main asks the C6 for the access point's record on the first link
   check that finds this state, and then at most once every 60 s. Going back
-  online resets the limit. The console logs the channel and RSSI the C6
-  answered with, or the call's error, and never the SSID. The probe only
-  observes: it does not reconnect or restart.
+  online starts the probes over. The console logs the channel and RSSI the C6
+  answered with, or the call's error, and never the SSID.
+- Main leaves the network and joins it again when a probe fails, or at the
+  second probe and after while the node stays offline, at most once every
+  300 s. Going back online does not shorten that wait. A down ISP or LSP also
+  reads as offline, so it costs a rejoin every 300 s. Nothing restarts the
+  board, and a node stopping for an update is neither probed nor rejoined.
 
 ### When setup opens
 
@@ -208,7 +212,8 @@ cannot enter any of these well.
   row after every page, and also shows when a scan finds none. Shows a spinner
   while scanning, "No networks found" when empty, and the error on failure.
   Missing font glyphs draw as `?`; long SSIDs truncate with an ellipsis;
-  identical-looking rows remain distinct by position.
+  identical-looking rows remain distinct by position. Under the rows, a muted
+  line says "2.4 GHz networks only".
 - **Network name.** Title "Other network", printable-ASCII field (non-ASCII
   hidden SSIDs cannot be entered), bounds line, keyboard without Show,
   Networks and Next (muted until the field holds a valid SSID; opens the
@@ -265,9 +270,9 @@ cannot enter any of these well.
 - **A power-save change fails:** the C6 may hold either mode. The retry's wait
   applies to leaving modem sleep too, so a woken or offline node can stay in it
   for 10 s, or 60 s after repeated failures.
-- **The link reports up but carries nothing:** the node runs offline and the
-  probe logs whether the C6 still answers. Nothing recovers the link by
-  itself.
+- **The link reports up but carries nothing:** the node runs offline, and main
+  rejoins the network. If the C6 or the SDIO link to it has stopped answering,
+  the rejoin's calls fail too and only a reset recovers.
 - **A halt whose thread is stuck in a step** (spec 00, a halt by the
   deadline): nothing answers the Wi-Fi button's request, and it fails.
 
@@ -335,7 +340,8 @@ Constraints:
   off before it scans, so this bound is what keeps a C6 that stops answering
   from holding the boot there.
 - The offline probe is one such call on main, so it can hold the UI's requests
-  for 5 s once a minute. A power-save change is another: unanswered, it holds
+  for 5 s once a minute, and a rejoin's two calls for 10 s more once every
+  300 s. A power-save change is another: unanswered, it holds
   them for 5 s, at most once per retry.
 
 ## External evidence
@@ -470,6 +476,8 @@ Constraints:
 - **The C6's copy:** whether the C6's flash holds the development network's
   password, and how to erase it. Settled by the slave firmware's source at its
   version, or by reading the C6's NVS.
+- **Rejoining a stalled link:** whether leaving and joining the network clears
+  a stall has not been seen on the board. Settled by a stall on hardware.
 - **Signal bars:** the RSSI at which each bar is drawn is a choice, not a
   measurement. Settled by scanning near and far from an access point.
 - **Forgetting a network:** setup replaces the stored credentials but cannot

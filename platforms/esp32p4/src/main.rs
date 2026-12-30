@@ -30,7 +30,7 @@ use esp_idf_svc::sys::{
     EspError, esp, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_MIN_MODEM, wifi_ps_type_t_WIFI_PS_NONE,
 };
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
-use tender_fw_boot::node::ProbeLimit;
+use tender_fw_boot::node::{LinkAction, LinkWatch};
 use tender_fw_boot::outbox::{Outbox, Sent};
 use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
@@ -972,14 +972,15 @@ fn run(
         .map_err(Error::Spawn)?;
     let begun = Instant::now();
     let mut checked = begun;
-    let mut probe = ProbeLimit::default();
+    let mut watch = LinkWatch::default();
     let mut update_stop = UpdateStop::Idle;
     while !matches!(ended.try_recv(), Err(TryRecvError::Disconnected)) {
         check_update_stop_cap(update_stop, begun);
         stacks::measure_periodic(Thread::Main);
         if checked.elapsed() >= LINK_CHECK {
-            let lost = offline.load(Ordering::Relaxed);
-            keep_up(wifi, lost, &mut probe, begun.elapsed());
+            // A rejoin would cut the writes of a node stopping for an update.
+            let lost = update_stop == UpdateStop::Idle && offline.load(Ordering::Relaxed);
+            keep_up(wifi, lost, &mut watch, begun.elapsed());
             checked = Instant::now();
         }
         sync_power_save(power_save, update_stop, boot, &offline, begun);
@@ -1496,12 +1497,16 @@ fn this_boot() -> Reset {
 }
 
 /// Asks to rejoin a dropped link and returns, as main answers the UI between checks; on a link
-/// that looks up while the node is `offline`, probes the C6.
-fn keep_up(wifi: &mut EspWifi<'static>, offline: bool, probe: &mut ProbeLimit, at: Duration) {
+/// that looks up while the node is `offline`, probes the C6 and rejoins as `watch` says.
+fn keep_up(wifi: &mut EspWifi<'static>, offline: bool, watch: &mut LinkWatch, at: Duration) {
     match (wifi.driver().is_sta_connected(), wifi.sta_netif().is_up()) {
         (Ok(true), Ok(true)) => {
-            if probe.due(offline, at) {
-                probe_c6(wifi);
+            let action = match watch.check(offline, at) {
+                action @ (LinkAction::None | LinkAction::Reconnect) => action,
+                LinkAction::Probe => watch.probed(probe_c6(wifi), at),
+            };
+            if action == LinkAction::Reconnect {
+                reconnect(wifi);
             }
         }
         (Ok(true), Ok(false)) => {
@@ -1522,16 +1527,32 @@ fn keep_up(wifi: &mut EspWifi<'static>, offline: bool, probe: &mut ProbeLimit, a
 /// Asks the C6 for the access point, a call that crosses the SDIO link, and logs whether it
 /// answered; the SSID stays out of the line (specs 02 and 05).
 #[inline(never)]
-fn probe_c6(wifi: &EspWifi<'static>) {
+fn probe_c6(wifi: &EspWifi<'static>) -> bool {
     match wifi.driver().get_ap_info() {
-        Ok(ap) => log::warn!(
-            "Wi-Fi link looks up while node is offline; C6 RPC answered (channel {}, rssi {})",
-            ap.channel,
-            ap.signal_strength
-        ),
+        Ok(ap) => {
+            log::warn!(
+                "Wi-Fi link looks up while node is offline; C6 RPC answered (channel {}, rssi {})",
+                ap.channel,
+                ap.signal_strength
+            );
+            true
+        }
         Err(error) => {
             log::warn!("Wi-Fi link looks up while node is offline; C6 RPC failed: {error}");
+            false
         }
+    }
+}
+
+/// Leaves the network and joins it again, for a link that looks up but carries nothing.
+#[inline(never)]
+fn reconnect(wifi: &mut EspWifi<'static>) {
+    log::warn!("rejoining the network, as the node stays offline");
+    if let Err(error) = wifi.disconnect() {
+        log::warn!("leaving the network to rejoin it: {error}");
+    }
+    if let Err(error) = wifi.connect() {
+        log::warn!("rejoining the network: {error}");
     }
 }
 

@@ -570,8 +570,12 @@ const ROW: i32 = 40;
 const ROWS_TOP: i32 = SUBTITLE + 18;
 /// Where a row takes a tap: the screen's width and the row's height.
 const ROW_SIZE: Size = Size::new(WIDTH, ROW.unsigned_abs());
-/// Rows on a page, each ending above the buttons.
-const PER_PAGE: usize = ((button::ABOVE - ROWS_TOP) / ROW).unsigned_abs() as usize;
+/// Rows that fit above the buttons.
+const ROWS: i32 = (button::ABOVE - ROWS_TOP) / ROW;
+/// Rows on a page.
+const PER_PAGE: usize = ROWS.unsigned_abs() as usize;
+/// The band hint's top, under a full page's last row.
+const HINT_TOP: i32 = ROWS_TOP + ROWS * ROW + 8;
 
 pub fn draw(setup: &Setup, body: Body, frame: &mut Frame) {
     match &setup.view {
@@ -714,6 +718,7 @@ fn draw_networks(networks: &Networks, body: Body, frame: &mut Frame) {
                 Row::Network(_, point) => draw_row(point, top, frame),
                 Row::Other => text("Other network", BODY_FONT, ACCENT, text_top(top), frame),
             });
+            text("2.4 GHz networks only", BODY_FONT, MUTED, HINT_TOP, frame);
         }
         Networks::Unanswered => body.failure(
             "No scan",

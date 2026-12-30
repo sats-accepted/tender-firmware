@@ -1,5 +1,5 @@
 //! Specs 00, 01 and 02: exact millisatoshi balance conversion, the running node's background-reader
-//! coordinator, and when an offline node's Wi-Fi link is probed.
+//! coordinator, and when an offline node's Wi-Fi link is probed and rejoined.
 
 use core::task::Poll;
 use core::time::Duration;
@@ -16,6 +16,10 @@ const OFFLINE_AFTER: Duration = Duration::from_secs(300);
 
 const PROBE_EVERY: Duration = Duration::from_secs(60);
 
+const PROBES_BEFORE_RECONNECT: u8 = 2;
+
+const RECONNECT_EVERY: Duration = Duration::from_secs(300);
+
 /// Whether the LSP is disconnected and the last sync is at least 300 s old; a node that never
 /// synced counts `running_for` as that age.
 pub fn offline(
@@ -28,26 +32,54 @@ pub fn offline(
         && synced.map_or(running_for, |synced| now.0.saturating_sub(synced.0)) >= OFFLINE_AFTER
 }
 
-/// Limits the link probe to one every 60 s while offline, starting over once back online.
-#[derive(Debug, Default)]
-pub struct ProbeLimit {
-    last: Option<Duration>,
+/// What to do about a link that reports itself up.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkAction {
+    None,
+    Probe,
+    Reconnect,
 }
 
-impl ProbeLimit {
-    /// Whether to probe at `at`, read from a monotonic clock; a `true` counts as a probe made.
-    pub fn due(&mut self, offline: bool, at: Duration) -> bool {
-        let due = offline
-            && self
-                .last
-                .is_none_or(|last| at.saturating_sub(last) >= PROBE_EVERY);
-        self.last = match (offline, due) {
-            (false, _) => None,
-            (true, false) => self.last,
-            (true, true) => Some(at),
-        };
-        due
+/// Probes an offline node's link every 60 s, and rejoins it when a probe fails or from the second
+/// probe on, at most once every 300 s. Times are read from a monotonic clock.
+#[derive(Debug, Default)]
+pub struct LinkWatch {
+    probed: Option<Duration>,
+    probes: u8,
+    reconnected: Option<Duration>,
+}
+
+impl LinkWatch {
+    /// [`LinkAction::Probe`] when a probe is due, which counts it as made. Going online starts the
+    /// probes over, but not the wait between rejoins.
+    pub fn check(&mut self, offline: bool, at: Duration) -> LinkAction {
+        if !offline {
+            self.probed = None;
+            self.probes = 0;
+            return LinkAction::None;
+        }
+        if within(self.probed, at, PROBE_EVERY) {
+            return LinkAction::None;
+        }
+        self.probed = Some(at);
+        self.probes = self.probes.saturating_add(1);
+        LinkAction::Probe
     }
+
+    /// Takes whether the C6 answered the probe [`Self::check`] asked for; a
+    /// [`LinkAction::Reconnect`] counts as a rejoin made.
+    pub fn probed(&mut self, answered: bool, at: Duration) -> LinkAction {
+        let stalled = !answered || self.probes >= PROBES_BEFORE_RECONNECT;
+        if !stalled || within(self.reconnected, at, RECONNECT_EVERY) {
+            return LinkAction::None;
+        }
+        self.reconnected = Some(at);
+        LinkAction::Reconnect
+    }
+}
+
+fn within(last: Option<Duration>, at: Duration, wait: Duration) -> bool {
+    last.is_some_and(|last| at.saturating_sub(last) < wait)
 }
 
 /// One balance read, with held locked coins and when its chain view last synced (Tender's `synced_at`).
@@ -1012,19 +1044,97 @@ mod tests {
         assert!(!offline(true, None, now, Duration::from_secs(300)));
     }
 
-    #[test]
-    fn an_offline_node_is_probed_at_once_then_every_60_s() {
-        let mut limit = ProbeLimit::default();
-        let due = [0, 10, 59, 60, 119, 120].map(|secs| limit.due(true, Duration::from_secs(secs)));
-        assert_eq!(due, [true, false, false, true, false, true]);
+    fn checks(watch: &mut LinkWatch, seen: &[(bool, u64)]) -> Vec<LinkAction> {
+        seen.iter()
+            .map(|&(offline, secs)| watch.check(offline, Duration::from_secs(secs)))
+            .collect()
+    }
+
+    /// Each probe due at `secs` while offline, answered or not, and what followed it.
+    fn probes(watch: &mut LinkWatch, seen: &[(bool, u64)]) -> Vec<LinkAction> {
+        seen.iter()
+            .map(|&(answered, secs)| {
+                let at = Duration::from_secs(secs);
+                assert_eq!(watch.check(true, at), LinkAction::Probe, "at {secs} s");
+                watch.probed(answered, at)
+            })
+            .collect()
     }
 
     #[test]
-    fn going_back_online_resets_the_probe_limit() {
-        let mut limit = ProbeLimit::default();
-        let due = [(true, 0), (false, 10), (true, 20), (true, 30)]
-            .map(|(offline, secs)| limit.due(offline, Duration::from_secs(secs)));
-        assert_eq!(due, [true, false, true, false]);
+    fn an_offline_node_is_probed_at_once_then_every_60_s() {
+        use LinkAction::{None, Probe};
+        let seen = [
+            (true, 7),
+            (true, 17),
+            (true, 66),
+            (true, 67),
+            (true, 77),
+            (true, 127),
+        ];
+        assert_eq!(
+            checks(&mut LinkWatch::default(), &seen),
+            [Probe, None, None, Probe, None, Probe]
+        );
+    }
+
+    #[test]
+    fn an_online_node_is_never_probed() {
+        assert_eq!(
+            checks(&mut LinkWatch::default(), &[(false, 0), (false, 600)]),
+            [LinkAction::None; 2]
+        );
+    }
+
+    #[test]
+    fn a_failed_probe_rejoins_at_once() {
+        assert_eq!(
+            probes(&mut LinkWatch::default(), &[(false, 0)]),
+            [LinkAction::Reconnect]
+        );
+    }
+
+    #[test]
+    fn a_node_offline_60_s_past_the_first_probe_rejoins_although_the_c6_answers() {
+        assert_eq!(
+            probes(&mut LinkWatch::default(), &[(true, 0), (true, 60)]),
+            [LinkAction::None, LinkAction::Reconnect]
+        );
+    }
+
+    #[test]
+    fn rejoins_are_at_least_300_s_apart() {
+        use LinkAction::{None, Reconnect};
+        let seen = [
+            (false, 0),
+            (false, 60),
+            (true, 120),
+            (false, 299),
+            (true, 359),
+        ];
+        assert_eq!(
+            probes(&mut LinkWatch::default(), &seen),
+            [Reconnect, None, None, None, Reconnect]
+        );
+    }
+
+    #[test]
+    fn going_back_online_starts_the_probes_over() {
+        let mut watch = LinkWatch::default();
+        assert_eq!(probes(&mut watch, &[(true, 0)]), [LinkAction::None]);
+        assert_eq!(checks(&mut watch, &[(false, 10)]), [LinkAction::None]);
+        assert_eq!(
+            probes(&mut watch, &[(true, 20), (true, 80)]),
+            [LinkAction::None, LinkAction::Reconnect]
+        );
+    }
+
+    #[test]
+    fn going_back_online_keeps_the_wait_between_rejoins() {
+        let mut watch = LinkWatch::default();
+        assert_eq!(probes(&mut watch, &[(false, 0)]), [LinkAction::Reconnect]);
+        assert_eq!(checks(&mut watch, &[(false, 10)]), [LinkAction::None]);
+        assert_eq!(probes(&mut watch, &[(false, 20)]), [LinkAction::None]);
     }
 
     #[test]
