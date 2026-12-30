@@ -355,6 +355,54 @@ leave only USB. The updater changes only by `just flash-updater`.
   more, so a board moves to this partition table by flashing a node that marks
   itself.
 
+### The release bundle
+
+- `just release-bundle <update_key> [out] [sign_key]` builds the node and an
+  updater that trusts `update_key` (a DER public key, which must exist), and
+  writes what a blank board is flashed with into `out`
+  (default `target/release-bundle`):
+
+  | File                    | Offset                     |
+  |-------------------------|----------------------------|
+  | `bootloader.bin`        | `0x2000`                   |
+  | `partition-table.bin`   | `0x8000`                   |
+  | `otadata-node.bin`      | `otadata`                  |
+  | `tender-fw-updater.bin` | `updater`                  |
+  | `tender-fw-node.bin`    | `node`                     |
+  | `manifest.json`         | not flashed                |
+  | `UPDATE.BIN`            | not flashed; for the card |
+
+  Partition offsets come from `platforms/esp32p4/partitions.csv`. The bundle
+  holds no configuration and nothing for `nvs`. `config` is encoded and written
+  per board (spec 00, Config partition).
+- `otadata-node.bin` is 8,192 bytes that select `ota_0`, so that a board
+  flashed with the bundle boots the node and not the updater in `factory`. Its
+  first 32 bytes are ESP-IDF's `esp_ota_select_entry_t`, little-endian:
+  `ota_seq` = 1 (bytes 0–3), `seq_label` all `0xFF` (4–23), `ota_state` =
+  `0xFFFFFFFF`, undefined (24–27), and the CRC-32 of `ota_seq` (28–31). Every
+  other byte is `0xFF`. An undefined state boots with no rollback: a node
+  flashed this way is not given up on if it never marks itself valid.
+- `UPDATE.BIN` (Images) is written only when `sign_key` is given, and its
+  signature is checked against `update_key`. The release key is not used here:
+  the recipe builds with cargo (Images).
+- `manifest.json`, schema version 1, is one object:
+  - `schema_version` (1), `project` (`tender-firmware`), `version` (the
+    workspace's), `git_rev` (the 40 hex digits of `HEAD`, which does not record
+    uncommitted changes);
+  - `chip`, `flash_mode`, `flash_freq`, `flash_size`;
+  - `config_partition`: `offset`, `size`, `format_version`;
+  - `images`, the five flashed files in the table's order: `id`, `file`,
+    `offset` (a `0x` string), `size`, `sha256`, and `fingerprint`, the SHA-256
+    in the confirm screen's four lines of four groups;
+  - `update_bin`: `null`, or `file`, `size`, `sha256`, `node_sha256` and
+    `node_fingerprint`.
+- `scripts/release-bundle.py verify --dir <out> [--update-key <der>]` checks
+  every listed file's size, SHA-256 and fingerprint, the `otadata` entry, that
+  the node is an app image without the remote-control mark (spec 05), that
+  `UPDATE.BIN` carries that node, and, with a key, its signature. The manifest
+  is not signed: matching it shows only that the files are intact. The
+  signature in `UPDATE.BIN` covers the node alone.
+
 ### Recovery
 
 - An updater that has no image that verifies and no file it can install shows
@@ -432,7 +480,8 @@ each point where a reset can come:
 ## Boundaries & constraints
 
 Owns: the partition table, the update file's format and checks, the version
-floor, the updater app, and the order of the update's writes.
+floor, the updater app, the order of the update's writes, and the release
+bundle.
 
 Does not own:
 - the bootloader, which ESP-IDF builds and `just flash` writes;
@@ -524,6 +573,15 @@ Constraints:
   `components/bootloader/Kconfig.app_rollback`, `Kconfig.projbuild:148-211`,
   `bootloader_utility.c:310-350`, `:394-403`, `:443-455`, `:633-775`,
   `bootloader_start.c:90-111`.
+- **`otadata` entry:** `esp_ota_select_entry_t` is `uint32_t ota_seq`,
+  `uint8_t seq_label[20]`, `uint32_t ota_state`, `uint32_t crc` (of `ota_seq`
+  only). The bootloader takes an entry whose sequence is not `0xFFFFFFFF`,
+  whose state is neither invalid nor aborted, and whose CRC is
+  `esp_rom_crc32_le(UINT32_MAX, &ota_seq, 4)`; `otatool.py` computes it as
+  `binascii.crc32(seq, 0xFFFFFFFF)`. Checked 2026-12-30: ESP-IDF v5.5.6
+  `components/bootloader_support/include/esp_flash_partitions.h:78-83`,
+  `components/bootloader_support/src/bootloader_common_loader.c:75-88`,
+  `components/app_update/otatool.py:167-169`.
 - **Image and `esp_app_desc_t` format:** 24-byte header (magic `0xE9`, at most
   16 segments, chip id `0x0012` for P4, revision range, `hash_appended`),
   8-byte segment headers, and 256-byte `esp_app_desc_t` (magic `0xABCD5432`,

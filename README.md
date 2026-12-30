@@ -63,6 +63,46 @@ just --list
 
 On first boot with a blank `tender` NVS namespace, the board guides you through 12- or 24-word BIP 39 seed creation or restore, restarts, then guides you through Wi-Fi setup and restarts into the node.
 
+## Flashing a release bundle via CLI (`espflash`)
+
+For browsers without Web Serial (Firefox, Safari) and for air-gapped machines. You need the bundle directory, this checkout, and its `nix develop` shell (fetched beforehand if the machine is offline). A bundle is made with `just release-bundle <update-key.der> [out-dir] [signing-key.pem]` ([04-updates.md](specs/04-updates.md), The release bundle). Run the commands below from the checkout.
+
+1. **Verify.** Pass the public key you expect `UPDATE.BIN` to be signed with, or drop `--update-key` for an unsigned bundle:
+
+   ```sh
+   BUNDLE=target/release-bundle
+   python3 scripts/release-bundle.py verify --dir "$BUNDLE" --update-key path/to/update-key.der
+   for f in bootloader partition-table otadata-node tender-fw-updater tender-fw-node; do
+       echo "$f"; sha256sum < "$BUNDLE/$f.bin" | grep -oE '[0-9a-f]{4}' | paste -sd ' ' | fold -sw 20; echo
+   done
+   ```
+
+   Compare the fingerprints with a copy published separately from the download. `manifest.json` is not signed, and the signature covers only the node.
+
+2. **Encode your configuration** (single-quote the values):
+
+   ```sh
+   cargo run -q -p tender-fw-config-host -- --network mutinynet --out config.bin \
+       --vss-url 'https://...' --esplora-url 'https://...' --rgs-url 'https://...' \
+       --lsp-node-id '02...' --lsp-address 'host:9735'
+   ```
+
+   On a board that already has a seed, a different VSS URL can lose funds.
+
+3. **Write the five images and the configuration.** Nothing here writes or erases `nvs`, which holds the seed and Wi-Fi credentials:
+
+   ```sh
+   PORT=/dev/ttyACM0
+   write() { espflash write-bin --chip esp32p4 --port "$PORT" --baud 2000000 --after no-reset "$1" "$2"; }
+   write 0x2000   "$BUNDLE/bootloader.bin" &&
+   write 0x8000   "$BUNDLE/partition-table.bin" &&
+   write 0xEFE000 "$BUNDLE/otadata-node.bin" &&
+   write 0xF00000 "$BUNDLE/tender-fw-updater.bin" &&
+   write 0x10000  "$BUNDLE/tender-fw-node.bin" &&
+   write 0xEFC000 config.bin &&
+   espflash reset --chip esp32p4 --port "$PORT"
+   ```
+
 ## Workspace layout
 
 - `crates/boot`: pure node lifecycle, balance and activity projection, send and follow state machines, Wi-Fi power-save policy

@@ -272,6 +272,7 @@ test:
     scripts/test-commit-msg.sh
     scripts/test-regtest-env.sh
     python3 -B scripts/test-regtest-board.py
+    python3 -B scripts/test-release-bundle.py
 
 # Run tests matching a name (e.g. just test-one password)
 test-one name:
@@ -493,6 +494,27 @@ sign-update key file="target/UPDATE.BIN" image="":
     mv "$tmp/update" {{quote(file)}}
     echo "the image's SHA-256, as the updater shows it:"
     sha256sum < "$tmp/image" | grep -oE '[0-9a-f]{4}' | paste -sd ' ' | fold -sw 20
+
+# Build the node and a keyed updater and assemble a release bundle in out, signing UPDATE.BIN with PEM sign_key if given (spec 04)
+release-bundle update_key out="target/release-bundle" sign_key="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    update_key={{quote(update_key)}} sign_key={{quote(sign_key)}}
+    # -s: the updater's build takes an empty file as no key
+    [[ -f $update_key && -s $update_key ]] || { echo "no update key at '$update_key'" >&2; exit 1; }
+    [[ -z $sign_key || -f $sign_key ]] || { echo "no signing key at '$sign_key'" >&2; exit 1; }
+    just=({{quote(just_executable())}} --justfile {{quote(justfile())}})
+    "${just[@]}" --dotenv-filename .env.none build
+    TENDER_FW_UPDATE_KEY="$update_key" "${just[@]}" build-updater
+    node=target/{{target}}/firmware
+    args=(
+        --out {{quote(out)}} --partitions {{partitions}}
+        --bootloader "$node/build/bootloader.bin" --node-elf "$node/tender-fw-esp32p4"
+        --updater-bootloader {{updater_out}}/build/bootloader.bin --updater-elf {{updater_out}}/tender-fw-updater
+        --update-key "$update_key"
+    )
+    [[ -z $sign_key ]] || args+=(--sign-key "$sign_key")
+    python3 -B scripts/release-bundle.py assemble "${args[@]}"
 
 # Reset the board and print its console until interrupted, symbolising with the image's ELF
 monitor port="/dev/ttyACM0" image="tender-fw-esp32p4":
