@@ -92,10 +92,14 @@ fn main() -> Result<(), Error> {
                 .name("ui".to_owned())
                 .stack_size(ui::STACK)
                 .spawn(move || {
+                    let devices = ui::I2cDevices {
+                        bus: None,
+                        controller,
+                        pmic: None,
+                    };
                     let Err(error) = ui::run_observed(
                         panel,
-                        controller,
-                        None,
+                        devices,
                         &ui,
                         Network::Mutinynet,
                         trial::pass,

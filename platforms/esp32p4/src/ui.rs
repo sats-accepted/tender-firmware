@@ -9,16 +9,18 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use emlit_board::display::{self, Panel};
 use emlit_board::i2c::Bus;
+use emlit_board::pmic::Pmic;
 use emlit_board::touch::Controller;
+#[cfg(not(feature = "remote"))]
+use emlit_ui::Touch;
 #[cfg(feature = "remote")]
 use emlit_ui::draw;
 use emlit_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus,
-    PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time, Unsent, render,
+    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus, PollFailure,
+    PowerPoll, PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time, Unsent,
+    chain, render,
 };
-#[cfg(not(feature = "remote"))]
-use emlit_ui::{Touch, chain};
 
 use crate::camera::{self, CameraHandle};
 #[cfg(feature = "remote")]
@@ -595,23 +597,61 @@ fn pass_asleep(hands: &mut Hands<'_>, current: &Model, frames: &mut Frames) {
     }
 }
 
+/// What the UI reaches over I2C0, each `None` if it did not come up.
+pub struct I2cDevices {
+    pub bus: Option<Bus>,
+    pub controller: Option<Controller>,
+    pub pmic: Option<Pmic>,
+}
+
+// Kept out of `run_observed`, as `take_report` is (`just frames`).
+#[inline(never)]
+fn poll_pmic(
+    polled: &mut Option<(Pmic, PowerPoll)>,
+    model: &mut Option<Model>,
+    asleep: bool,
+    at: Duration,
+) {
+    let (Some((pmic, poll)), Some(model)) = (polled, model) else {
+        return;
+    };
+    if model.is_camera_open() || !poll.due(at, asleep) {
+        return;
+    }
+    match pmic.read() {
+        Err(error) => match poll.failed(at) {
+            PollFailure::First => log::warn!("reading the battery: {}", chain(&error)),
+            PollFailure::Lost => model.set_battery(None),
+            PollFailure::Repeated => {}
+        },
+        Ok(reading) => {
+            match poll.succeeded(at, reading) {
+                None => {}
+                Some(false) => log::info!("power: running on battery"),
+                Some(true) => log::info!("power: USB VBUS connected"),
+            }
+            model.set_battery(reading.battery);
+        }
+    }
+}
+
 /// Nothing shows before the first report. Calls `first_shown` once, after the first frame, and
 /// `on_redraw` after each redraw.
 pub fn run_observed(
     mut panel: Panel,
-    controller: Option<Controller>,
-    bus: Option<Bus>,
+    devices: I2cDevices,
     ui: &Ui,
     network: Network,
     first_shown: impl FnOnce(),
     mut on_redraw: impl FnMut(Redraw),
 ) -> Result<Infallible, display::Error> {
     #[cfg(not(feature = "remote"))]
-    let mut finger = controller.map(Finger::new);
+    let mut finger = devices.controller.map(Finger::new);
     #[cfg(feature = "remote")]
-    let mut hands = Hands::new(controller, ui.desk.as_ref());
+    let mut hands = Hands::new(devices.controller, ui.desk.as_ref());
     // Declared after `finger`/`hands` so an early panel error stops the camera before touch drops.
-    let mut camera = Box::new(CameraState::new(bus));
+    let mut camera = Box::new(CameraState::new(devices.bus));
+    let mut pmic = devices.pmic.map(|pmic| (pmic, PowerPoll::default()));
     let mut first_shown = Some(first_shown);
     let mut frames = Frames::default();
     let mut model: Option<Model> = None;
@@ -643,6 +683,7 @@ pub fn run_observed(
             model = Some(current);
         }
         sync_camera(ui, &mut camera, &mut model, now, at);
+        poll_pmic(&mut pmic, &mut model, power.is_asleep(), at);
         let Some(current) = &model else {
             continue;
         };

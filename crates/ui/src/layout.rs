@@ -1,16 +1,18 @@
 //! Spec 01, Screens: what every screen shares, its skeleton, margins and text.
 
-use embedded_graphics::Drawable;
 use embedded_graphics::mono_font::MonoFont;
 use embedded_graphics::pixelcolor::Rgb565;
-use embedded_graphics::prelude::{DrawTarget, Point, Primitive};
-use embedded_graphics::primitives::{Line, PrimitiveStyle};
+use embedded_graphics::prelude::{DrawTarget, Point, Primitive, Size};
+use embedded_graphics::primitives::{Line, PrimitiveStyle, Rectangle};
 use embedded_graphics::text::{Alignment, Baseline};
+use embedded_graphics::{Drawable, Pixel};
 
+use crate::battery::{Battery, BatteryPercent, ChargeState};
 use crate::button::{self, Bar};
 use crate::frame::{Frame, HEIGHT, WIDTH};
 use crate::style::{
-    ACCENT, BACKGROUND, BAD, BODY_FONT, FIGURE_FALLBACK, FIGURE_FONTS, HEADING_FONT, MUTED, TEXT,
+    ACCENT, BACKGROUND, BAD, BODY_FONT, FIGURE_FALLBACK, FIGURE_FONTS, GOOD, HEADING_FONT, MUTED,
+    SMALL_FONT, TEXT,
 };
 use crate::text::{columns, fitting, wrap};
 
@@ -72,6 +74,91 @@ fn header(right: &str, frame: &mut Frame) {
     )
     .into_styled(PrimitiveStyle::with_stroke(MUTED, 1))
     .draw(frame);
+}
+
+/// Rows of a glyph, each a mask whose highest of `width` bits is the leftmost pixel.
+struct Glyph<const ROWS: usize> {
+    rows: [u8; ROWS],
+    width: u32,
+}
+
+const BOLT: Glyph<9> = Glyph {
+    rows: [
+        0b00011, 0b00110, 0b01100, 0b11000, 0b11111, 0b00011, 0b00110, 0b01100, 0b11000,
+    ],
+    width: 5,
+};
+/// `ProFont`'s own `%` reads as another glyph.
+const PERCENT: Glyph<7> = Glyph {
+    rows: [
+        0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+    ],
+    width: 5,
+};
+
+impl<const ROWS: usize> Glyph<ROWS> {
+    fn draw(&self, color: Rgb565, at: Point, frame: &mut Frame) {
+        let width = self.width;
+        let pixels = (0..).zip(self.rows).flat_map(|(y, row)| {
+            (0..width)
+                .filter(move |x| row & (1 << (width - 1 - x)) != 0)
+                .map(move |x| Pixel(at + Point::new(x.cast_signed(), y), color))
+        });
+        let Ok(()) = frame.draw_iter(pixels);
+    }
+}
+
+fn fill(color: Rgb565, at: Point, size: Size, frame: &mut Frame) {
+    let Ok(()) = frame.fill_solid(&Rectangle::new(at, size), color);
+}
+
+/// The battery in the header, left of `right`: its percentage, a bolt while charging, and its icon.
+#[inline(never)]
+pub fn draw_battery(battery: Battery, right: &str, frame: &mut Frame) {
+    let advance = HEADING_FONT.character_size.width + HEADING_FONT.character_spacing;
+    let badge = right
+        .chars()
+        .fold(0_u32, |width, _| width.saturating_add(advance));
+    // The icon's body and nub are 22 px, and end 10 px left of the badge.
+    let body = RIGHT + 1 - badge.cast_signed() - 10 - 22;
+    let level = battery.percent.map(BatteryPercent::get);
+    let color = match (battery.charge, level) {
+        (_, None) => MUTED,
+        (ChargeState::Discharging | ChargeState::Idle, Some(0..=10)) => BAD,
+        (ChargeState::Discharging | ChargeState::Idle, Some(11..=20)) => ACCENT,
+        (
+            ChargeState::Charging
+            | ChargeState::Discharging
+            | ChargeState::Full
+            | ChargeState::Idle,
+            Some(_),
+        ) => GOOD,
+    };
+    let Ok(()) = Rectangle::new(Point::new(body, 15), Size::new(20, 10))
+        .into_styled(PrimitiveStyle::with_stroke(color, 1))
+        .draw(frame);
+    fill(color, Point::new(body + 20, 18), Size::new(2, 4), frame);
+    if let Some(level) = level {
+        let size = Size::new(u32::from(level) * 16 / 100, 6);
+        fill(color, Point::new(body + 2, 17), size, frame);
+    }
+    let mut left = body;
+    if battery.charge == ChargeState::Charging {
+        left -= 3 + BOLT.width.cast_signed();
+        BOLT.draw(ACCENT, Point::new(left, 15), frame);
+    }
+    if let Some(level) = level {
+        left -= 4 + PERCENT.width.cast_signed();
+        PERCENT.draw(TEXT, Point::new(left, 17), frame);
+        frame.draw_text(
+            &level.to_string(),
+            SMALL_FONT,
+            TEXT,
+            Point::new(left - 2, 15),
+            Alignment::Right,
+            Baseline::Top,
+        );
+    }
 }
 
 impl Body {

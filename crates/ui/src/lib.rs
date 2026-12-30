@@ -5,6 +5,7 @@ mod activity;
 mod address;
 mod amount;
 mod amount_entry;
+mod battery;
 mod boundary;
 mod button;
 mod camera;
@@ -46,6 +47,10 @@ pub use activity::{
 pub use address::{Address, ParseAddressError};
 pub use amount::{Msat, PositiveSats, Sats};
 pub use amount_entry::{Typed, Untypable};
+pub use battery::{
+    Axp2101Regs, Battery, BatteryPercent, ChargeState, PercentOverFull, PollFailure, PowerPoll,
+    PowerReading,
+};
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoActivity, NoAddress,
     NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM,
@@ -95,7 +100,11 @@ use setup::Joining;
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {
-    let body = layout::screen(&model.network.to_string(), Bar::on(model), frame);
+    let network = model.network.to_string();
+    let body = layout::screen(&network, Bar::on(model), frame);
+    if let Some(battery) = model.battery {
+        layout::draw_battery(battery, &network, frame);
+    }
     match &model.phase {
         Phase::Halted {
             restart: Restart::PinUnlock(unlock),

@@ -113,6 +113,7 @@ mod tests {
 
     use super::check::{blit, covers, fresh, region};
     use super::*;
+    use crate::battery::{Battery, BatteryPercent, ChargeState};
     use crate::camera::PREVIEW_PIXELS;
     use crate::model::{Kept, Phase, Restart, Screen, Time, Wifi};
     use crate::onchain::OnchainStage;
@@ -352,6 +353,59 @@ mod tests {
                 "{name}: {rendered:?}"
             );
         }
+    }
+
+    fn charged(mut model: Model, percent: u8) -> Model {
+        model.set_battery(Some(Battery {
+            charge: ChargeState::Discharging,
+            percent: BatteryPercent::try_from(percent).ok(),
+        }));
+        model
+    }
+
+    #[test]
+    fn a_change_of_battery_alone_redraws_the_header() {
+        let none = sample("status-running");
+        let full = charged(none.clone(), 90);
+        let lower = charged(none.clone(), 89);
+        let mut frames = sent(&none);
+        for (previous, next) in [(&none, &full), (&full, &lower), (&lower, &none)] {
+            let rendered = stepped(&mut frames, previous, next, "battery");
+            assert!(
+                rendered.is_some_and(|region| i32::from(region.bottom()) < crate::layout::RULE),
+                "{rendered:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_of_battery_on_a_spinner_tick_redraws_both() {
+        let previous = charged(sample("status-starting").ticked(NOW), 90);
+        let next = charged(previous.clone().ticked(Time(NOW.0 + STEP)), 89);
+        assert_eq!(previous.spinner_only_change(&next), None);
+        let mut frames = sent(&previous);
+        stepped(&mut frames, &previous, &next, "battery and spinner");
+    }
+
+    #[test]
+    fn a_change_of_battery_under_the_camera_redraws_the_header_and_keeps_the_preview() {
+        let previous = charged(sample("pay-camera"), 90);
+        let next = charged(previous.clone(), 89);
+        let luma = luma(5);
+        let mut frames = Frames::default();
+        let _ = render(&mut frames, None, &previous, false, blit(Some(&luma)));
+        let was = frames.sent().clone();
+        let rendered = region(render(
+            &mut frames,
+            Some(&previous),
+            &next,
+            false,
+            blit(Some(&luma)),
+        ));
+        let fresh = fresh(&next, Some(&luma));
+        assert!(rendered.is_some());
+        assert_eq!(frames.sent(), &fresh);
+        assert!(covers(rendered, &fresh, &was));
     }
 
     #[test]

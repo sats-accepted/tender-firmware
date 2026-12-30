@@ -9,6 +9,7 @@ pub mod floor;
 pub mod i2c;
 pub mod nvs;
 pub mod partition;
+pub mod pmic;
 pub mod psram;
 pub mod touch;
 

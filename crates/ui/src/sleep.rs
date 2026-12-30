@@ -531,6 +531,7 @@ mod tests {
         };
         assert!(allows_sleep(&invoice(Invoicing::Unanswered)));
         let halted = |restart| Model {
+            battery: None,
             network: status().network,
             phase: Phase::Halted {
                 error: "halted".to_owned(),

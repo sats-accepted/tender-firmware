@@ -13,6 +13,7 @@ use crate::activity::{
 use crate::address::Address;
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
+use crate::battery::{Battery, BatteryPercent, ChargeState};
 use emlit_seed::words::Letter;
 
 use crate::boundary::{
@@ -57,6 +58,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 #[must_use]
 pub fn samples() -> Vec<Sample> {
     let model = |phase| Model {
+        battery: None,
         network: NETWORK,
         phase,
         tickets: Ticket::default(),
@@ -122,7 +124,7 @@ pub fn samples() -> Vec<Sample> {
     };
 
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(94);
+    let mut list = Vec::with_capacity(98);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -171,6 +173,23 @@ pub fn samples() -> Vec<Sample> {
             uncounted: true,
         }),
     );
+    for (name, charge, percent) in [
+        ("status-battery-charging", ChargeState::Charging, Some(64)),
+        (
+            "status-battery-discharging",
+            ChargeState::Discharging,
+            Some(78),
+        ),
+        ("status-battery-low", ChargeState::Discharging, Some(8)),
+        ("status-battery-unknown-pct", ChargeState::Charging, None),
+    ] {
+        let mut model = status(running());
+        model.set_battery(Some(Battery {
+            charge,
+            percent: percent.and_then(|percent| BatteryPercent::try_from(percent).ok()),
+        }));
+        push(name, model);
+    }
     push("status-halted", halted());
     push("receive", receive(address().into()));
     push(
@@ -722,6 +741,7 @@ pub fn samples() -> Vec<Sample> {
 /// The status sample with the gate at `status`, after taps on `buttons`.
 fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
     let mut start = Model {
+        battery: None,
         tickets: Ticket::default(),
         session: Box::default(),
         network: NETWORK,
@@ -794,6 +814,7 @@ fn backup(entropy: Entropy) -> Model {
 /// The seed screens as the boot opens them, after taps on `buttons` and then `then`.
 fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
+        battery: None,
         tickets: Ticket::default(),
         session: Box::new(PinSession::unset()),
         network: NETWORK,
@@ -829,6 +850,7 @@ fn words(words: &[&str]) -> Vec<Target> {
 /// The halted screen, after a build with VSS at an address from RFC 5737's documentation range.
 fn halted() -> Model {
     Model {
+        battery: None,
         tickets: Ticket::default(),
         session: Box::new(PinSession::unset()),
         network: NETWORK,
@@ -851,6 +873,7 @@ fn erase() -> NoUpdate {
 /// The running status sample after taps on Settings and Wi-Fi and the sample scan's answer.
 fn by_hand() -> Model {
     let status = Model {
+        battery: None,
         tickets: Ticket::default(),
         session: Box::new(PinSession::unset()),
         network: NETWORK,

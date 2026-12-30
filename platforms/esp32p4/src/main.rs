@@ -43,6 +43,7 @@ use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
 
 use emlit_board::nvs::{self, NAMESPACE};
 use emlit_board::partition::Otadata;
+use emlit_board::pmic::Pmic;
 use emlit_board::psram;
 use emlit_boot::stacks::Thread;
 #[cfg(feature = "remote")]
@@ -567,6 +568,11 @@ fn start_ui(
     } else {
         Taps::Unread
     };
+    let devices = ui::I2cDevices {
+        pmic: bus.as_ref().and_then(Pmic::attach),
+        bus,
+        controller,
+    };
     let spawned = std::thread::Builder::new()
         .name("ui".to_owned())
         .stack_size(ui::STACK)
@@ -579,8 +585,7 @@ fn start_ui(
             };
             let Err(error) = ui::run_observed(
                 panel,
-                controller,
-                bus,
+                devices,
                 &ui,
                 node::SCREEN_NETWORK,
                 first_shown,

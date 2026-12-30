@@ -214,6 +214,7 @@ mod tests {
     fn a_spinner_step_redraws_only_its_square() {
         let drawn = |step| {
             let model = Model {
+                battery: None,
                 network: Network::Mutinynet,
                 tickets: crate::Ticket::default(),
                 session: Box::default(),

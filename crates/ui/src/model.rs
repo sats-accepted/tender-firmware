@@ -10,6 +10,7 @@ use crate::activity::{ActivityScreen, ActivityTap};
 use crate::address::Address;
 use crate::amount::PositiveSats;
 use crate::amount_entry::{self, Typed};
+use crate::battery::Battery;
 use crate::boundary::{
     Answer, Halt, NoAddress, NoInvoice, NoPayment, Paid, Readings, Reason, Report, Request, Ticket,
 };
@@ -38,6 +39,7 @@ pub const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 /// What the screens show.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Model {
+    pub battery: Option<Battery>,
     pub network: Network,
     pub phase: Phase,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
@@ -52,11 +54,16 @@ impl Model {
     pub fn new(network: Network, report: Report, now: Time) -> Self {
         let session = Box::<PinSession>::default();
         Self {
+            battery: None,
             network,
             phase: Phase::after(report, now, None, &session),
             tickets: Ticket::default(),
             session,
         }
+    }
+
+    pub fn set_battery(&mut self, battery: Option<Battery>) {
+        self.battery = battery;
     }
 
     /// Takes the gate's status, heard at the monotonic time `at`; its lockout runs from then.
@@ -164,6 +171,7 @@ impl Model {
     #[inline(never)]
     pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
         let Self {
+            battery,
             network,
             phase,
             tickets,
@@ -241,6 +249,7 @@ impl Model {
             _ => tickets,
         };
         let model = Self {
+            battery,
             network,
             phase,
             tickets,
@@ -253,6 +262,7 @@ impl Model {
     #[must_use]
     pub fn scanned(self, raw: ScanText, now: Time) -> (Self, Option<Request>) {
         let Self {
+            battery,
             network,
             phase,
             tickets,
@@ -288,6 +298,7 @@ impl Model {
                 };
                 (
                     Self {
+                        battery,
                         network,
                         phase,
                         tickets: tickets.next(),
@@ -298,6 +309,7 @@ impl Model {
             }
             phase => (
                 Self {
+                    battery,
                     network,
                     phase,
                     tickets,
@@ -312,6 +324,7 @@ impl Model {
     #[must_use]
     pub fn camera_failed(self, error: CameraError) -> Self {
         let Self {
+            battery,
             network,
             phase,
             tickets,
@@ -339,6 +352,7 @@ impl Model {
             phase => phase,
         };
         Self {
+            battery,
             network,
             phase,
             tickets,
@@ -355,6 +369,7 @@ impl Model {
     #[must_use]
     pub fn answered(self, answer: Answer, now: Time) -> (Self, Option<Request>) {
         let Self {
+            battery,
             network,
             phase,
             tickets,
@@ -442,6 +457,7 @@ impl Model {
             _ => tickets,
         };
         let model = Self {
+            battery,
             network,
             phase,
             tickets,
@@ -553,7 +569,7 @@ impl Model {
     /// Whether `self` and `other` draw the same pixels, ignoring unrendered running state.
     #[must_use]
     pub fn same_shown(&self, other: &Self) -> bool {
-        if self.network != other.network {
+        if self.battery != other.battery || self.network != other.network {
             return false;
         }
         match (&self.phase, &other.phase) {
