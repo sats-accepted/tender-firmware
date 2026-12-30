@@ -85,7 +85,8 @@ impl Region {
 }
 
 pub(crate) struct QrBlit<'a> {
-    pub colors: &'a [qrcode::Color],
+    /// Row by row, `true` dark.
+    pub colors: &'a [bool],
     pub dark: Rgb565,
     pub left: usize,
     pub light: Rgb565,
@@ -200,7 +201,7 @@ impl Frame {
                 first_span.fill(light_raw);
                 module_row.chunk_by(|a, b| a == b).fold(quiet_px, |x, run| {
                     let px = run.len() * blit.scale;
-                    if run.first() == Some(&qrcode::Color::Dark)
+                    if run.first() == Some(&true)
                         && let Some(dark_span) = first_span.get_mut(x..x + px)
                     {
                         dark_span.fill(dark_raw);

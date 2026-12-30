@@ -9,9 +9,7 @@ use embedded_graphics::Drawable;
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
 use embedded_graphics::prelude::{DrawTarget, Point, Size};
 use embedded_graphics::primitives::{Circle, Primitive, PrimitiveStyle, Rectangle};
-use qrcode::bits::Bits;
-use qrcode::types::QrError;
-use qrcode::{Color, EcLevel, QrCode, Version};
+use qrcodegen::{DataTooLong, QrCode, QrCodeEcc, QrSegment, Version};
 
 use crate::address::Address;
 use crate::amount::{PositiveSats, Sats};
@@ -50,9 +48,9 @@ const DARK: Rgb565 = Rgb565::BLACK;
 const LIGHT: Rgb565 = Rgb565::WHITE;
 const SATS_PER_BTC: u64 = 100_000_000;
 
-/// A QR code's modules, row by row, light or dark.
+/// A QR code's modules, row by row, `true` dark.
 struct Code {
-    colors: Vec<Color>,
+    colors: Vec<bool>,
     /// Modules on a side, without the quiet zone.
     modules: u32,
 }
@@ -81,8 +79,8 @@ impl QrCache {
 mod alphanumeric {
     use super::Unencodable;
 
-    /// QR's alphanumeric set: qrcode 0.15.0 encodes any other byte as `0` without an error
-    /// (`src/bits.rs`, `alphanumeric_digit`; spec 01, External evidence).
+    /// QR's alphanumeric set: qrcodegen 1.8.0's `make_alphanumeric` panics on any other character
+    /// (spec 01, External evidence).
     const SET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:";
 
     const MASK: u64 = {
@@ -105,8 +103,8 @@ mod alphanumeric {
     pub(super) struct Alphanumeric<'a>(&'a str);
 
     impl<'a> Alphanumeric<'a> {
-        pub(super) const fn as_bytes(self) -> &'a [u8] {
-            self.0.as_bytes()
+        pub(super) const fn as_str(self) -> &'a str {
+            self.0
         }
 
         pub(super) const fn len(self) -> usize {
@@ -153,8 +151,8 @@ enum Unencodable {
     Long,
     #[error("has the byte {byte:#04x}, outside a QR code's alphanumeric set")]
     Outside { byte: u8 },
-    #[error("cannot be drawn as a QR code")]
-    Qr(#[source] QrError),
+    #[error("needs {bits} bits, over the {capacity} its QR version holds at level M")]
+    Over { bits: usize, capacity: usize },
     #[error("does not fit above the button with its {rows} rows of text")]
     Tall { rows: usize },
 }
@@ -437,8 +435,7 @@ fn encode_fitted(
     let version =
         min_version(prefix.len(), payload.len(), query.map(str::len)).ok_or(Unencodable::Long)?;
     let scale = scale(modules(version), under).ok_or(Unencodable::Tall { rows: under.lines })?;
-    let bits = bits_parts(prefix, payload, query, version).ok_or(Unencodable::Long)?;
-    Ok((coded(version, bits)?, scale))
+    Ok((coded(version, &segments(prefix, payload, query))?, scale))
 }
 
 /// Draws `address` (with `amount`) using `frame`'s single-entry QR cache, returning the row under it.
@@ -517,8 +514,7 @@ fn address_lines(address: &Address) -> Vec<String> {
     wrap(&grouped(address), columns(BODY_FONT, LINE), usize::MAX)
 }
 
-/// Level-M data bit capacities for QR versions 1 to 40 (ISO/IEC 18004:2006 §6.4.10 Table 7;
-/// qrcode 0.15.0 `src/bits.rs`, `DATA_LENGTHS`).
+/// Level-M data bit capacities for QR versions 1 to 40 (ISO/IEC 18004:2006 §6.4.10 Table 7).
 const LEVEL_M_BITS: [usize; 40] = [
     128, 224, 352, 512, 688, 864, 992, 1_232, 1_456, 1_728, 2_032, 2_320, 2_672, 2_920, 3_320,
     3_624, 4_056, 4_504, 5_016, 5_352, 5_712, 6_256, 6_880, 7_312, 8_000, 8_496, 9_024, 9_544,
@@ -547,8 +543,8 @@ fn encoded_bits(
 }
 
 /// Smallest QR version (1..=40) that fits byte `prefix`, alphanumeric `payload`, and `query`.
-fn min_version(prefix_len: usize, payload_len: usize, query_len: Option<usize>) -> Option<i16> {
-    // Version bands where Mode::length_bits_count changes (qrcode 0.15.0 `src/types.rs`).
+fn min_version(prefix_len: usize, payload_len: usize, query_len: Option<usize>) -> Option<u8> {
+    // Version bands where the character-count width changes (ISO/IEC 18004:2006 §6.4.1 Table 3).
     const BANDS: [(usize, usize, usize, usize); 3] =
         [(0, 9, 8, 9), (9, 26, 16, 11), (26, 40, 16, 13)];
     BANDS
@@ -558,42 +554,50 @@ fn min_version(prefix_len: usize, payload_len: usize, query_len: Option<usize>) 
             let slice = LEVEL_M_BITS.get(start..end)?;
             let offset = slice.partition_point(|&cap| cap < needed);
             if offset < slice.len() {
-                i16::try_from(start + offset + 1).ok()
+                u8::try_from(start + offset + 1).ok()
             } else {
                 None
             }
         })
 }
 
-/// The code of `bits` at `version`.
-fn coded(version: i16, bits: Bits) -> Result<Code, Unencodable> {
-    let code = QrCode::with_bits(bits, EcLevel::M).map_err(Unencodable::Qr)?;
+/// The code of `segments` at `version`, 1 to 40, at level M.
+fn coded(version: u8, segments: &[QrSegment]) -> Result<Code, Unencodable> {
+    // `Version::new` panics outside 1 to 40.
+    let only = Version::new(version);
+    let code =
+        QrCode::encode_segments_advanced(segments, QrCodeEcc::Medium, only, only, None, false)
+            .map_err(|error| match error {
+                DataTooLong::DataOverCapacity(bits, capacity) => {
+                    Unencodable::Over { bits, capacity }
+                }
+                DataTooLong::SegmentTooLong => Unencodable::Long,
+            })?;
+    let side = code.size();
     Ok(Code {
-        colors: code.into_colors(),
+        colors: (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .map(|(x, y)| code.get_module(x, y))
+            .collect(),
         modules: modules(version),
     })
 }
 
 /// Modules on a side of a code at `version`, without the quiet zone.
-fn modules(version: i16) -> u32 {
-    u32::from(Version::Normal(version).width().unsigned_abs())
+fn modules(version: u8) -> u32 {
+    4 * u32::from(version) + 17
 }
 
-/// Encodes byte `prefix`, alphanumeric `payload`, and optional byte `query` at `version` level M.
-fn bits_parts(
-    prefix: &str,
-    payload: Alphanumeric<'_>,
-    query: Option<&str>,
-    version: i16,
-) -> Option<Bits> {
-    let mut bits = Bits::new(Version::Normal(version));
-    bits.push_byte_data(prefix.as_bytes()).ok()?;
-    bits.push_alphanumeric_data(payload.as_bytes()).ok()?;
-    if let Some(query) = query {
-        bits.push_byte_data(query.as_bytes()).ok()?;
-    }
-    bits.push_terminator(EcLevel::M).ok()?;
-    Some(bits)
+/// Byte `prefix`, alphanumeric `payload`, and optional byte `query`.
+fn segments(prefix: &str, payload: Alphanumeric<'_>, query: Option<&str>) -> Vec<QrSegment> {
+    [
+        Some(QrSegment::make_bytes(prefix.as_bytes())),
+        Some(QrSegment::make_alphanumeric(payload.as_str())),
+        query.map(|query| QrSegment::make_bytes(query.as_bytes())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// What is drawn under a code, which bounds the code's size.
@@ -680,6 +684,7 @@ mod tests {
     use bech32::Fe32;
     use bech32::segwit::{self, VERSION_0, VERSION_1};
     use proptest::prelude::*;
+    use qrcodegen::{Mask, QrSegmentMode};
 
     use super::*;
     use crate::amount::Msat;
@@ -783,27 +788,18 @@ mod tests {
         let address = Address::new(P2WPKH, Network::Mutinynet)?;
         let uri = address.uri();
         let (prefix, payload) = split_uri(&uri);
-        let checked = alphanumeric::checked(payload)?;
-        let segment = || bits_parts(prefix, checked, None, 3).ok_or("the URI does not fit v3");
-        let bytes = segment()?.into_bytes();
-        let ([first, second, ..], Some([tenth, eleventh, twelfth])) =
-            (bytes.as_slice(), bytes.get(9..12))
-        else {
-            return Err("fewer than twelve bytes".into());
-        };
-        // Each segment's 4 bits of mode, then its count, 8 bits for bytes and 9 for alphanumeric
-        // at versions 1 to 9 (qrcode 0.15.0 `src/types.rs`, `Mode::length_bits_count`).
-        let scheme = (first >> 4, (first & 0x0F) << 4 | second >> 4);
-        assert_eq!(scheme, (0b0100, 8));
-        let address = (
-            tenth & 0x0F,
-            u16::from(*eleventh) << 1 | u16::from(twelfth >> 7),
-        );
-        assert_eq!(address, (0b0010, 42));
-        let code = QrCode::with_bits(segment()?, EcLevel::M).map_err(|error| error.to_string())?;
+        let parts = segments(prefix, alphanumeric::checked(payload)?, None);
+        let shape: Vec<_> = parts
+            .iter()
+            .map(|part| (part.mode(), part.num_chars()))
+            .collect();
+        assert!(matches!(
+            shape.as_slice(),
+            [(QrSegmentMode::Byte, 8), (QrSegmentMode::Alphanumeric, 42)]
+        ));
         assert_eq!(
             encode_parts(prefix, payload, None)?.colors,
-            code.into_colors()
+            coded(3, &parts)?.colors
         );
         Ok(())
     }
@@ -926,24 +922,16 @@ mod tests {
     }
 
     #[test]
-    fn a_non_alphanumeric_address_byte_is_refused_not_zeroed() {
+    fn a_non_alphanumeric_address_byte_is_refused_before_encoding() {
         let text = "TB1Q?A=1";
         assert_eq!(
             alphanumeric::checked(text),
             Err(Unencodable::Outside { byte: b'?' })
         );
         assert_eq!(
-            alphanumeric::checked("TB1QGHFH").map(Alphanumeric::as_bytes),
-            Ok(b"TB1QGHFH".as_slice())
+            alphanumeric::checked("TB1QGHFH").map(Alphanumeric::as_str),
+            Ok("TB1QGHFH")
         );
-        // What the check stands in front of: qrcode pushes `?` and `=` as `0`, without an error.
-        let pushed = |text: &str| {
-            let mut bits = Bits::new(Version::Normal(1));
-            bits.push_alphanumeric_data(text.as_bytes())
-                .map(|()| bits.into_bytes())
-        };
-        assert_eq!(pushed(text), pushed("TB1Q0A01"));
-        assert!(pushed(text).is_ok());
     }
 
     #[test]
@@ -1313,12 +1301,22 @@ mod tests {
         prefix_len: usize,
         payload_len: usize,
         query_len: Option<usize>,
-    ) -> Option<i16> {
+    ) -> Option<u8> {
         let prefix = "a".repeat(prefix_len);
         let payload = "Q".repeat(payload_len);
         let checked = alphanumeric::checked(&payload).ok()?;
         let query = query_len.map(|len| "b".repeat(len));
-        (1..=40).find(|&version| bits_parts(&prefix, checked, query.as_deref(), version).is_some())
+        // A fixed mask skips the mask search, which does not affect the version.
+        QrCode::encode_segments_advanced(
+            &segments(&prefix, checked, query.as_deref()),
+            QrCodeEcc::Medium,
+            Version::MIN,
+            Version::MAX,
+            Some(Mask::new(0)),
+            false,
+        )
+        .ok()
+        .map(|code| code.version().value())
     }
 
     #[test]
@@ -1371,7 +1369,7 @@ mod tests {
         (0..)
             .flat_map(|y| (0..modules).map(move |x| Point::new(x, y)))
             .zip(&code.colors)
-            .filter(|(_, color)| **color == Color::Dark)
+            .filter(|(_, dark)| **dark)
             .for_each(|(at, _)| {
                 let module =
                     Rectangle::new(origin + at * scale.cast_signed(), Size::new_equal(scale));
