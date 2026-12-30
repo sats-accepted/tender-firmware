@@ -199,7 +199,9 @@ to the typed path and cannot replace it.
   letters typed, or the entropy. A type holding any of them prints through
   `Debug` as its count only. Errors name a word's position, a count or a
   length, never a word. `bip39`'s `Mnemonic` prints its words through
-  `Display` (External evidence), so it is never formatted.
+  `Display` (External evidence), so it is never formatted. The one exception is
+  a regtest image's shot of a seed screen, which sends its pixels over the
+  console (spec 05).
 - Only the backup, word and review screens draw words (spec 01). Samples,
   goldens and the fake use a published BIP 39 test vector.
 - The console logs whether a seed is stored, its backup state, and the word

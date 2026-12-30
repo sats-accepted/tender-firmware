@@ -31,14 +31,14 @@ impl Model {
                 ..
             } => on_network(self.network),
             Phase::Running { screen, .. } => capture_running(self.network, screen),
-            Phase::Seed(_) | Phase::Setup(_) | Phase::SetupLocked(_) | Phase::Starting { .. } => {
-                Permission::Withheld
-            }
+            Phase::Seed(_) | Phase::SetupLocked(_) => on_regtest(self.network),
+            Phase::Setup(Setup { networks: _, view }) => setup_view(self.network, view),
+            Phase::Starting { .. } => Permission::Withheld,
         }
     }
 
-    /// Whether a script may give this model a scanned payload: on the send flow's camera screen
-    /// alone.
+    /// Whether a script may give this model a scanned payload: on the send flow's camera screen,
+    /// and on regtest on setup's.
     #[must_use]
     pub const fn scan_permission(&self) -> Permission {
         match &self.phase {
@@ -50,6 +50,22 @@ impl Model {
                     },
                 ..
             } => on_network(self.network),
+            Phase::Running {
+                screen:
+                    Screen::Setup {
+                        setup:
+                            Setup {
+                                networks: _,
+                                view: View::Camera,
+                            },
+                        kept: _,
+                    },
+                ..
+            }
+            | Phase::Setup(Setup {
+                networks: _,
+                view: View::Camera,
+            }) => on_regtest(self.network),
             Phase::Halted { .. }
             | Phase::Running { .. }
             | Phase::Seed(_)
@@ -68,11 +84,15 @@ impl Model {
                     .map_or(Permission::Open, |target| on(self.network, screen, target)),
                 Permission::Withheld => Permission::Withheld,
             },
-            Phase::Halted { .. }
-            | Phase::Seed(_)
-            | Phase::Setup(_)
-            | Phase::SetupLocked(_)
-            | Phase::Starting { .. } => Permission::Withheld,
+            Phase::Seed(_) | Phase::Setup(_) | Phase::SetupLocked(_) => {
+                match on_regtest(self.network) {
+                    Permission::Open => {
+                        Target::at(self, point).map_or(Permission::Open, onboarding)
+                    }
+                    Permission::Withheld => Permission::Withheld,
+                }
+            }
+            Phase::Halted { .. } | Phase::Starting { .. } => Permission::Withheld,
         }
     }
 }
@@ -83,6 +103,14 @@ const fn on_network(network: Option<Network>) -> Permission {
     match network {
         None => Permission::Withheld,
         Some(Network::Mutinynet | Network::Regtest) => Permission::Open,
+    }
+}
+
+/// What only a regtest script may do, such as set up a seed or a network.
+const fn on_regtest(network: Option<Network>) -> Permission {
+    match network {
+        None | Some(Network::Mutinynet) => Permission::Withheld,
+        Some(Network::Regtest) => Permission::Open,
     }
 }
 
@@ -167,7 +195,17 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
             | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
-        Screen::Setup { setup, kept: _ } => wifi(setup),
+        Screen::Setup {
+            setup: Setup { networks, view },
+            kept: _,
+        } => match view {
+            View::Networks => network_list(networks),
+            View::Camera
+            | View::CameraFailed { reason: _ }
+            | View::Joining(_)
+            | View::Name(_)
+            | View::Password(_) => setup_view(network, view),
+        },
     }
 }
 
@@ -250,7 +288,17 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
-        Screen::Setup { setup, kept: _ } => wifi(setup),
+        Screen::Setup {
+            setup: Setup { networks, view },
+            kept: _,
+        } => match view {
+            View::Networks => network_list(networks),
+            View::Camera
+            | View::CameraFailed { reason: _ }
+            | View::Joining(_)
+            | View::Name(_)
+            | View::Password(_) => on_regtest(network),
+        },
         Screen::Update { update: _, kept: _ } => Permission::Withheld,
     }
 }
@@ -291,23 +339,84 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
     }
 }
 
-/// Wi-Fi opened from the menu screen: its list is open, what a choice or Scan QR leads to is not.
-const fn wifi(Setup { networks, view }: &Setup) -> Permission {
+/// The network list opened from the menu screen, open on any network.
+const fn network_list(networks: &Networks) -> Permission {
+    match networks {
+        Networks::Asking {
+            since: _,
+            spinner: _,
+        }
+        | Networks::Failed { error: _ }
+        | Networks::Found(_)
+        | Networks::Unanswered => Permission::Open,
+    }
+}
+
+/// Capture of a setup screen on regtest: never the live viewfinder.
+const fn setup_view(network: Option<Network>, view: &View) -> Permission {
     match view {
-        View::Networks => match networks {
-            Networks::Asking {
-                since: _,
-                spinner: _,
-            }
-            | Networks::Failed { error: _ }
-            | Networks::Found(_)
-            | Networks::Unanswered => Permission::Open,
-        },
-        View::Camera
-        | View::CameraFailed { reason: _ }
+        View::Camera => Permission::Withheld,
+        View::CameraFailed { reason: _ }
         | View::Joining(_)
         | View::Name(_)
-        | View::Password(_) => Permission::Withheld,
+        | View::Networks
+        | View::Password(_) => on_regtest(network),
+    }
+}
+
+/// The targets of setup and seed setup, which a regtest script may tap.
+const fn onboarding(target: Target) -> Permission {
+    match target {
+        Target::Button(
+            Button::Back
+            | Button::Create
+            | Button::Import
+            | Button::Join
+            | Button::More
+            | Button::Networks
+            | Button::Next
+            | Button::Restore
+            | Button::Scan
+            | Button::ScanAgain
+            | Button::ScanQr
+            | Button::TwelveWords
+            | Button::TwentyFourWords
+            | Button::Written,
+        )
+        | Target::Key(
+            Key::Backspace | Key::Char(_) | Key::Layer | Key::Shift | Key::Show | Key::Space,
+        )
+        | Target::Letter(_)
+        | Target::Offered(_)
+        | Target::Other
+        | Target::Row(_)
+        | Target::Word(_) => Permission::Open,
+        Target::ActivityRow(_)
+        | Target::Button(
+            Button::Activity
+            | Button::Address
+            | Button::Cancel
+            | Button::ChangePin
+            | Button::Code
+            | Button::Install
+            | Button::Invoice
+            | Button::Pay
+            | Button::PayRate(_)
+            | Button::Pin
+            | Button::Prev
+            | Button::Receive
+            | Button::Remove
+            | Button::RemovePin
+            | Button::Send
+            | Button::SendAll
+            | Button::SendAnyway
+            | Button::Settings
+            | Button::TryAgain
+            | Button::Update
+            | Button::Wifi,
+        )
+        | Target::Fee
+        | Target::TimeFormat => Permission::Withheld,
     }
 }
 
@@ -317,6 +426,9 @@ const fn wifi(Setup { networks, view }: &Setup) -> Permission {
 )]
 const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permission {
     match (screen, target) {
+        (Screen::Setup { .. }, target) if matches!(on_regtest(network), Permission::Open) => {
+            onboarding(target)
+        }
         // The sixth digit here restarts into the updater, which a script may not do (spec 05).
         (Screen::Pin { pin, .. }, Target::Key(_))
             if matches!(
@@ -881,6 +993,179 @@ mod tests {
             }
         ));
         assert!(points().all(|point| model.act(point) == Withheld));
+    }
+
+    /// Every onboarding screen: seed setup, setup at boot and behind the PIN, and setup opened
+    /// by hand.
+    fn onboarding_screens(network: Option<Network>) -> Vec<(&'static str, Model)> {
+        let locked = |name, buttons: &str| {
+            let mut model = sample("status-running");
+            model.phase = Phase::SetupLocked(Box::new(SetupGate::new(&PinSession::default())));
+            let model = buttons.chars().fold(model, |model, digit| {
+                model
+                    .tapped(Target::Key(Key::Char(digit)), crate::sample::NOW)
+                    .0
+            });
+            (name, model)
+        };
+        samples()
+            .into_iter()
+            .filter(|sample| matches!(sample.model.phase, Phase::Seed(_) | Phase::Setup(_)))
+            .map(|sample| (sample.name, sample.model))
+            .chain(opened_by_hand())
+            .chain([
+                locked("setup-locked", ""),
+                locked("setup-locked-typed", "12"),
+            ])
+            .map(|(name, mut model)| {
+                model.network = network;
+                (name, model)
+            })
+            .collect()
+    }
+
+    fn targets(model: &Model) -> impl Iterator<Item = (Point, Option<Target>)> {
+        points().map(|point| (point, Target::at(model, point)))
+    }
+
+    #[test]
+    fn on_regtest_onboarding_is_captured_but_for_the_viewfinder() {
+        let screens = onboarding_screens(Some(Network::Regtest));
+        for (name, model) in &screens {
+            let expected = if model.is_camera_open() {
+                Withheld
+            } else {
+                Open
+            };
+            assert_eq!(model.capture(), expected, "{name}");
+        }
+        let cameras: Vec<_> = screens
+            .iter()
+            .filter(|(_, model)| model.is_camera_open())
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(cameras, ["setup-camera", "setup-camera"]);
+    }
+
+    #[test]
+    fn on_regtest_every_onboarding_target_is_tapped() {
+        for (name, model) in onboarding_screens(Some(Network::Regtest)) {
+            for (point, target) in targets(&model) {
+                assert_eq!(model.act(point), Open, "{name} {target:?} {point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn on_regtest_the_onboarding_samples_reach_each_kind_of_target() {
+        let reached: BTreeSet<_> = onboarding_screens(Some(Network::Regtest))
+            .iter()
+            .flat_map(|(_, model)| targets(model))
+            .filter_map(|(_, target)| target)
+            .map(|target| match target {
+                Target::Button(button) => format!("{button:?}"),
+                Target::Key(_) => "key".to_owned(),
+                Target::Letter(_) => "letter".to_owned(),
+                Target::Offered(_) => "offered".to_owned(),
+                Target::Row(_) => "row".to_owned(),
+                Target::Word(_) => "word".to_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let expected = [
+            "Back",
+            "Create",
+            "Import",
+            "Join",
+            "More",
+            "Networks",
+            "Next",
+            "Other",
+            "Restore",
+            "Scan",
+            "ScanAgain",
+            "ScanQr",
+            "TwelveWords",
+            "TwentyFourWords",
+            "Written",
+            "key",
+            "letter",
+            "offered",
+            "row",
+            "word",
+        ]
+        .map(str::to_owned);
+        assert_eq!(reached, BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn off_regtest_onboarding_stays_as_it_was() {
+        for network in [None, Some(Network::Mutinynet)] {
+            for (name, model) in onboarding_screens(network) {
+                assert_eq!(model.scan_permission(), Withheld, "{name} {network:?}");
+                let by_hand_list = matches!(
+                    &model.phase,
+                    Phase::Running { screen: Screen::Setup { setup, .. }, .. }
+                        if setup.view == View::Networks
+                );
+                let capture = if by_hand_list { Open } else { Withheld };
+                assert_eq!(model.capture(), capture, "{name} {network:?}");
+                for (point, target) in targets(&model) {
+                    let listed = matches!(
+                        target,
+                        None | Some(Target::Button(Button::Back | Button::More | Button::Scan))
+                    );
+                    let act = if by_hand_list && listed {
+                        Open
+                    } else {
+                        Withheld
+                    };
+                    assert_eq!(model.act(point), act, "{name} {network:?} {target:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_regtest_script_scans_into_both_camera_screens() {
+        for (name, model) in onboarding_screens(Some(Network::Regtest)) {
+            let expected = if model.is_camera_open() {
+                Open
+            } else {
+                Withheld
+            };
+            assert_eq!(model.scan_permission(), expected, "{name}");
+        }
+        let mut pay = sample("pay-camera");
+        pay.network = Some(Network::Regtest);
+        assert_eq!(pay.scan_permission(), Open);
+        assert_eq!(pay.capture(), Withheld);
+    }
+
+    #[test]
+    fn no_script_taps_update_or_sees_a_viewfinder() {
+        let update = Target::Button(Button::Update);
+        assert_eq!(onboarding(update), Withheld);
+        for network in [None, Some(Network::Mutinynet), Some(Network::Regtest)] {
+            let screens = samples()
+                .into_iter()
+                .map(|sample| (sample.name, sample.model))
+                .chain(onboarding_screens(network));
+            for (name, mut model) in screens {
+                model.network = network;
+                if model.is_camera_open() {
+                    assert_eq!(model.capture(), Withheld, "{name} {network:?}");
+                }
+                if let Phase::Running { screen, .. } = &model.phase {
+                    assert_eq!(on(network, screen, update), Withheld, "{name} {network:?}");
+                }
+                for (point, target) in targets(&model) {
+                    if target == Some(update) {
+                        assert_eq!(model.act(point), Withheld, "{name} {network:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

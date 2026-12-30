@@ -60,10 +60,11 @@ node, and `espflash` locks that node already (External evidence).
     staging buffer replies `TENDER-FW-REMOTE - error syntax <length>`.
   - Any command other than `scan+` or `scan`, any bad line (`error`), or any
     resync (`?`) clears the staging buffer.
-  - The UI accepts `scan` only on the send flow's camera screen on mutinynet or
-    regtest, never on setup's. It answers `withheld` elsewhere (`no-frame` before the first
-    frame, `stopped` if the UI stopped). On acceptance, it signals camera stop
-    without blocking, submits the text to the parse flow (spec 01), and
+  - The UI accepts `scan` only on the send flow's camera screen, on mutinynet
+    or regtest, and on setup's camera screen, on regtest alone. It answers
+    `withheld` elsewhere (`no-frame` before the first frame, `stopped` if the UI
+    stopped). On acceptance, it signals camera stop without blocking, hands the
+    text to the parse flow (spec 01) or reads it as a Wi-Fi code (spec 02), and
     answers `ok`.
   - Scan chunks and assembled text are wrapped in redacting types, so `Debug`
     output never prints raw QR contents.
@@ -115,6 +116,8 @@ node, and `espflash` locks that node already (External evidence).
     `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
     mutinynet and regtest
   - a halt
+  - on regtest alone, seed setup, the PIN prompt the boot shows before setup,
+    and every setup screen but the camera
 
   Both camera screens, the send flow's `Camera` and setup's, are withheld from
   capture, so a shot never dumps a live viewfinder over UART.
@@ -140,20 +143,32 @@ node, and `espflash` locks that node already (External evidence).
     `SendAll`, `SendAnyway`, `TryAgain`, and the amount keypad keys
     (`Key::Char(_)` and `Key::Backspace`)
 
-  A point that lands on nothing is allowed on open screens. `Cancel` and `Next`
-  stay strictly withheld on all setup, seed setup, and update screens.
+  - on regtest alone, on seed setup, on setup opened by the boot or from the
+    menu screen, and on the boot's PIN prompt: every button, key, letter,
+    offered word, network row, Other network and review word they show,
+    including `Scan QR` and the camera screens' buttons
+
+  A point that lands on nothing is allowed on open screens. Off regtest, `Next`
+  stays withheld on all setup and seed setup screens; `Cancel` and `Next` stay
+  withheld on Update's screen on every network.
 - The network list is open while it scans, lists, and has failed, so a script
   can trigger a scan on a running node without storing anything (a running node
   stores a network only on Join). A scan while the link is down stops the
   pending rejoin and re-requests it after the scan, so continuous scanning can
   keep the node offline.
+- Regtest opens onboarding so that a script can take a board with no seed and no
+  network to a running node. Its coins are worthless, but a shot of the review
+  screens carries the seed words to the host's log, and a shot of a password
+  screen with Show on carries the Wi-Fi password, which may be that of a real
+  network.
 - Everything else is withheld:
-  - choosing a network or Other network (leads to Join, past a password screen)
-  - `Scan QR`, and setup's camera and camera failure screens
-  - the name and password screens, and what follows Join
-  - setup opened by the boot (can start on the password screen with the stored
-    password filled in), and its PIN prompt
-  - all of seed setup (shows seed words and can store a seed)
+  - off regtest, choosing a network or Other network (leads to Join, past a
+    password screen)
+  - off regtest, `Scan QR`, and setup's camera and camera failure screens
+  - off regtest, the name and password screens, and what follows Join
+  - off regtest, setup opened by the boot (can start on the password screen with
+    the stored password filled in), and its PIN prompt
+  - off regtest, all of seed setup (shows seed words and can store a seed)
   - a boot step
   - capture of the live camera viewfinder
   - `Update` on the menu screen and every tap on Update's screen (erases
@@ -355,8 +370,10 @@ Assumes: whoever holds the USB port can already flash any image and read NVS
 (spec 04), so permissions are not a defence against a USB attacker. A port
 holder may inspect and drive everything the two permissions allow (balances,
 invoices, activity history, network names, Wi-Fi scans, and sends and PIN
-changes on mutinynet or regtest); permissions keep seed words, Wi-Fi passwords, setup/seed flows,
-update actions, and capture of the live camera viewfinder withheld, while
+changes on mutinynet or regtest, and on regtest seed words, Wi-Fi passwords and
+the setup and seed flows); permissions keep update actions and capture of the
+live camera viewfinder withheld on every network, and the rest of those off
+regtest, while
 release-image isolation (`just guard`, `TENDER-FW-REMOTE` mark, updater
 `tender-fw-node` check, and compile-time network check) ensures remote control
 never ships in a release or mainnet image. Remote control does not test the

@@ -86,7 +86,8 @@ cannot enter any of these well.
   value for any reason but its absence, because setup could not store what it
   entered.
 - No log, panic message or `Debug` impl carries the password, and only the
-  password screen draws it, while Show is on. A password type prints as
+  password screen draws it, while Show is on; a regtest image's shot of that
+  screen sends the drawing over the console (spec 05). A password type prints as
   redacted through `Debug`. The console logs the SSID of the network being
   joined or stored, except in an image built for remote control, which names
   none (spec 05). Of a scan, the console logs only how many networks the scan

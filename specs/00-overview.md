@@ -82,7 +82,7 @@ would save nothing and make desktop and device measurements incomparable.
 ## Behaviour
 
 - No log, panic message, `Debug` impl, or console output carries the node's
-  keys.
+  keys, but for a regtest image's shots of the seed screens (spec 05).
 - The node's keys come from a BIP 39 seed set up on the screen (generated or
   imported) and stored in NVS (spec 03), so every boot of a board is the same
   node. A node image is built without any network or service endpoint: it takes
