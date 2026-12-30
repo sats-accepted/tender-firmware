@@ -8,6 +8,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     flake-utils.url = "github:numtide/flake-utils";
+    crane.url = "github:ipetkov/crane";
     # Not following nixpkgs: its Python environment is built and tested against its own pin.
     esp-dev = {
       url = "github:mirrexagon/nixpkgs-esp-dev";
@@ -89,6 +90,10 @@
         };
       in
       {
+        packages.esp-idf-components = pkgs.callPackage ./nix/esp-idf-components.nix {
+          espIdf = esp-idf;
+        };
+
         devShells.default = pkgs.mkShell {
           packages = [
             toolchain
