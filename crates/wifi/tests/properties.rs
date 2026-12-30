@@ -5,12 +5,12 @@
 use core::error::Error;
 use core::iter::successors;
 
-use emlit_wifi::{
+use proptest::prelude::*;
+use tender_fw_wifi::{
     AccessPoint, Auth, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password,
     PasswordError, Proof, SCAN_MAX, SSID_MAX, STORED_MAX, Scan, Setup, Ssid, SsidError, Stored,
     TooMany, Unreadable,
 };
-use proptest::prelude::*;
 
 /// Lengths at and one byte outside each bound: SSID, passphrase and hex key.
 const EDGES: [usize; 9] = [

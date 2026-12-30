@@ -1,6 +1,6 @@
 //! Spec 05, The host program: the QR codes a shot holds.
 
-use emlit_ui::{Frame, HEIGHT, WIDTH};
+use tender_fw_ui::{Frame, HEIGHT, WIDTH};
 
 /// Every QR code found in the frame's green channel, decoded or why not.
 #[must_use]
@@ -25,7 +25,7 @@ fn green(rgb565: u16) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use emlit_ui::{draw, samples};
+    use tender_fw_ui::{draw, samples};
 
     use super::*;
 
@@ -66,7 +66,7 @@ mod tests {
             *slot = raw;
         }
         let frame = Frame::try_from(pixels).unwrap();
-        let rgb = emlit_ui_png::to_rgb888(&frame);
+        let rgb = tender_fw_ui_png::to_rgb888(&frame);
         for raw in 0..=u16::MAX {
             let expected = rgb[usize::from(raw) * 3 + 1];
             assert_eq!(green(raw), expected, "rgb565=0x{raw:04x}");

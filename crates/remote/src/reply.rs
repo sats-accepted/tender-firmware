@@ -6,7 +6,7 @@ use core::str::FromStr;
 use crate::command::{Bad, Cause, Id, number};
 
 /// What starts an answer. These bytes also mark the remote image (spec 05, Image).
-const MARK: &str = "EMLIT-REMOTE";
+const MARK: &str = "TENDER-FW-REMOTE";
 
 /// How a command ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,15 +142,15 @@ mod tests {
         assert_eq!(
             written,
             [
-                "EMLIT-REMOTE 5 busy",
-                "EMLIT-REMOTE 5 ok",
-                "EMLIT-REMOTE 5 no-frame",
-                "EMLIT-REMOTE 5 stopped",
-                "EMLIT-REMOTE 5 withheld",
-                "EMLIT-REMOTE - error checksum 12",
-                "EMLIT-REMOTE - error length 12",
-                "EMLIT-REMOTE - error point 12",
-                "EMLIT-REMOTE - error syntax 12",
+                "TENDER-FW-REMOTE 5 busy",
+                "TENDER-FW-REMOTE 5 ok",
+                "TENDER-FW-REMOTE 5 no-frame",
+                "TENDER-FW-REMOTE 5 stopped",
+                "TENDER-FW-REMOTE 5 withheld",
+                "TENDER-FW-REMOTE - error checksum 12",
+                "TENDER-FW-REMOTE - error length 12",
+                "TENDER-FW-REMOTE - error point 12",
+                "TENDER-FW-REMOTE - error syntax 12",
             ]
         );
     }
@@ -160,15 +160,15 @@ mod tests {
         let lines = [
             "",
             "I (12) emlit: a log line",
-            "EMLIT-FRAME END",
-            "EMLIT-REMOTE",
-            "EMLIT-REMOTE 5",
-            "EMLIT-REMOTE 5 okay",
-            "EMLIT-REMOTE +5 ok",
-            "EMLIT-REMOTE - ok",
-            "EMLIT-REMOTE 5 ok I (12) emlit: a log line",
-            "EMLIT-REMOTE - error cut 12",
-            "EMLIT-REMOTE - error syntax",
+            "TENDER-FW-FRAME END",
+            "TENDER-FW-REMOTE",
+            "TENDER-FW-REMOTE 5",
+            "TENDER-FW-REMOTE 5 okay",
+            "TENDER-FW-REMOTE +5 ok",
+            "TENDER-FW-REMOTE - ok",
+            "TENDER-FW-REMOTE 5 ok I (12) emlit: a log line",
+            "TENDER-FW-REMOTE - error cut 12",
+            "TENDER-FW-REMOTE - error syntax",
         ];
         for line in lines {
             assert_eq!(

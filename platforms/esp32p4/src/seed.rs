@@ -3,19 +3,19 @@
 
 use core::ffi::CStr;
 
-use emlit_esp32p4::ui::{Backer, Stopped};
-use emlit_seed::slot::{self, Create, Refusal, Store, Storing};
-use emlit_seed::words::Count;
-use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
-use emlit_ui::{
-    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request, chain,
-};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
+use tender_fw_esp32p4::ui::{Backer, Stopped};
+use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing};
+use tender_fw_seed::words::Count;
+use tender_fw_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
+use tender_fw_ui::{
+    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
+    NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request, chain,
+};
 
-use emlit_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE};
 
 use crate::entropy;
 

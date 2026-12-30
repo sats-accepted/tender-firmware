@@ -3,8 +3,8 @@
 use core::num::NonZeroU64;
 use core::time::Duration;
 
-use emlit_seed::Entropy;
-use emlit_wifi::{AccessPoint, Auth, Credentials, Scan};
+use tender_fw_seed::Entropy;
+use tender_fw_wifi::{AccessPoint, Auth, Credentials, Scan};
 
 use crate::activity::{
     ActivityCursor, ActivityItem, ActivityPage, ActivityScreen, ActivityStatus, ActivityTap,
@@ -14,7 +14,7 @@ use crate::address::Address;
 use crate::amount::{Msat, Sats};
 use crate::amount_entry::Typed;
 use crate::battery::{Battery, BatteryPercent, ChargeState};
-use emlit_seed::words::Letter;
+use tender_fw_seed::words::Letter;
 
 use crate::boundary::{
     Answer, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, NoUpdate,

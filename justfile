@@ -1,5 +1,5 @@
-# EMLIT_VSS_URL, EMLIT_ESPLORA_URL, EMLIT_RGS_URL, EMLIT_LSP_NODE_ID and
-# EMLIT_LSP_ADDRESS, compiled into the firmware; gitignored. The seed is set
+# TENDER_FW_VSS_URL, TENDER_FW_ESPLORA_URL, TENDER_FW_RGS_URL, TENDER_FW_LSP_NODE_ID and
+# TENDER_FW_LSP_ADDRESS, compiled into the firmware; gitignored. The seed is set
 # up and Wi-Fi credentials entered on the board (specs 02 and 03).
 # Single-quote the values: unquoted and double-quoted ones expand `$`.
 set dotenv-filename := ".env.local"
@@ -9,15 +9,15 @@ target := "riscv32imafc-esp-espidf"
 build_std_base := "-Zbuild-std=std,panic_abort -Zbuild-std-features=backtrace-trace-only -Zpanic-immediate-abort"
 build_std := build_std_base + " --config 'profile.firmware.panic=\"immediate-abort\"'"
 build_std_dev := build_std_base + " --config 'profile.firmware-dev.panic=\"immediate-abort\"'"
-firmware := "--profile firmware -p emlit-esp32p4 --target " + target + " " + build_std
-firmware_dev := "--profile firmware-dev -p emlit-esp32p4 --target " + target + " " + build_std_dev
+firmware := "--profile firmware -p tender-fw-esp32p4 --target " + target + " " + build_std
+firmware_dev := "--profile firmware-dev -p tender-fw-esp32p4 --target " + target + " " + build_std_dev
 out := "target/" + target + "/firmware"
 out_dev := "target/" + target + "/firmware-dev"
-host := "--workspace --exclude emlit-board --exclude emlit-esp32p4 --exclude emlit-updater"
+host := "--workspace --exclude tender-fw-board --exclude tender-fw-esp32p4 --exclude tender-fw-updater"
 # Without CARGO_WORKSPACE_DIR the build under target/updater drops sdkconfig.defaults unsaid (spec
 # 04, Evidence)
-updater_env := "ESP_IDF_SYS_ROOT_CRATE=emlit-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
-updater := "--profile firmware -p emlit-updater --target " + target + " " + build_std + " --target-dir target/updater"
+updater_env := "ESP_IDF_SYS_ROOT_CRATE=tender-fw-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
+updater := "--profile firmware -p tender-fw-updater --target " + target + " " + build_std + " --target-dir target/updater"
 updater_out := "target/updater/" + target + "/firmware"
 # As for updater_env; the remote and regtest images never share a directory with the node's (spec 05, Image)
 remote_env := "CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
@@ -104,10 +104,10 @@ build:
 
 # Build the node image with the fast dev profile (no LTO, 16 CGUs); skips stack-frame gate
 build-fast:
-    cargo build {{firmware_dev}} --bin emlit-esp32p4
+    cargo build {{firmware_dev}} --bin tender-fw-esp32p4
 
 # A node or remote image's largest stack frames; fails when one of emlit's own passes its limit
-frames elf=(out + "/emlit-esp32p4"):
+frames elf=(out + "/tender-fw-esp32p4"):
     #!/usr/bin/env bash
     set -euo pipefail
     tmp="$(mktemp -d)"
@@ -115,10 +115,10 @@ frames elf=(out + "/emlit-esp32p4"):
     riscv32-esp-elf-objcopy --dump-section .stack_sizes="$tmp/sizes" {{quote(elf)}} /dev/null
     # objcopy reports a missing section and still exits 0
     [ -e "$tmp/sizes" ] || { echo "no .stack_sizes section: was it built with -Zemit-stack-sizes?" >&2; exit 1; }
-    riscv32-esp-elf-nm -C --defined-only {{quote(elf)}} | cargo run -q --release -p emlit-frames -- "$tmp/sizes"
+    riscv32-esp-elf-nm -C --defined-only {{quote(elf)}} | cargo run -q --release -p tender-fw-frames -- "$tmp/sizes"
 
 # An ELF's loaded code and data by crate and slot budget, or its change from base; approximate, as LTO inlines
-size elf=(out + "/emlit-esp32p4") base="":
+size elf=(out + "/tender-fw-esp32p4") base="":
     #!/usr/bin/env bash
     set -euo pipefail
     tmp="$(mktemp -d)"
@@ -210,7 +210,7 @@ size elf=(out + "/emlit-esp32p4") base="":
     slot_name="node"
     slot_hex="0"
     if [ -z {{quote(base)}} ]; then
-        if [ "$(basename {{quote(elf)}})" = "emlit-updater" ]; then slot_name="updater"; fi
+        if [ "$(basename {{quote(elf)}})" = "tender-fw-updater" ]; then slot_name="updater"; fi
         slot_hex=$(awk -F ',' -v name="$slot_name" '$1 == name { gsub(/[[:space:]]/, "", $5); print $5 }' {{quote(partitions)}})
         [ -n "$slot_hex" ] || { echo "no $slot_name partition in {{partitions}}" >&2; exit 1; }
     fi
@@ -253,7 +253,7 @@ lint:
     ( {{updater_env}} cargo clippy {{updater}} -- --deny warnings ) >"$tmp/updater.log" 2>&1 &
     updater_pid=$!
     status=0
-    # Clippy links no firmware image, so remote/regtest share target/ without writing emlit-esp32p4 (spec 05).
+    # Clippy links no firmware image, so remote/regtest share target/ without writing tender-fw-esp32p4 (spec 05).
     cargo clippy {{firmware}} -- --deny warnings || status=$?
     cargo clippy {{firmware}} --features remote -- --deny warnings || status=$?
     cargo clippy {{firmware}} --features regtest -- --deny warnings || status=$?
@@ -281,11 +281,11 @@ test-explore cases="4096":
 
 # Write every sample screen as a PNG into dir, as the host renders it
 screens dir="target/screens":
-    cargo run --release -p emlit-ui-png --bin emlit-screens -- {{quote(dir)}}
+    cargo run --release -p tender-fw-ui-png --bin tender-fw-screens -- {{quote(dir)}}
 
 # Benchmark UI screen drawing and frame diffing on the host
 bench-ui runs="200" warmup="20":
-    cargo run --release -p emlit-ui-png --bin emlit-bench-ui -- {{quote(runs)}} {{quote(warmup)}}
+    cargo run --release -p tender-fw-ui-png --bin tender-fw-bench-ui -- {{quote(runs)}} {{quote(warmup)}}
 
 # Rewrite the golden PNGs the UI's tests compare against, for a screen change that is meant
 golden:
@@ -307,15 +307,15 @@ board-info port="/dev/ttyACM0":
 
 # Flash the node's image with the bootloader ESP-IDF built for it and emlit's partition table
 flash port="/dev/ttyACM0" *flags: build
-    scripts/remote-mark.sh absent {{out}}/emlit-esp32p4
+    scripts/remote-mark.sh absent {{out}}/tender-fw-esp32p4
     {{port_lock}} {{quote(port)}}
-    {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4
+    {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/tender-fw-esp32p4
 
 # Flash the fast dev node image; verifies remote control is absent (spec 05)
 flash-fast port="/dev/ttyACM0" *flags: build-fast
-    scripts/remote-mark.sh absent {{out_dev}}/emlit-esp32p4
+    scripts/remote-mark.sh absent {{out_dev}}/tender-fw-esp32p4
     {{port_lock}} {{quote(port)}}
-    {{flash_node_dev}} {{flags}} --port {{quote(port)}} {{out_dev}}/emlit-esp32p4
+    {{flash_node_dev}} {{flags}} --port {{quote(port)}} {{out_dev}}/tender-fw-esp32p4
 
 # Flash, then print the console from the first boot until interrupted
 run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
@@ -324,42 +324,42 @@ run port="/dev/ttyACM0": (flash port "--monitor" headless_after_flash)
 build-remote:
     #!/usr/bin/env bash
     set -euo pipefail
-    built="$({{remote_env}} cargo build {{remote}} --bin emlit-esp32p4 --message-format=json-render-diagnostics)"
+    built="$({{remote_env}} cargo build {{remote}} --bin tender-fw-esp32p4 --message-format=json-render-diagnostics)"
     # The directory this build's ESP-IDF is in, as stale ones stay beside it
     idf="$(jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("esp-idf-sys"))) | .out_dir' <<< "$built")"
     scripts/sdkconfig-holds.sh "$idf/sdkconfig" platforms/esp32p4/sdkconfig.defaults
-    scripts/remote-mark.sh present {{remote_out}}/emlit-esp32p4
-    just frames {{remote_out}}/emlit-esp32p4
+    scripts/remote-mark.sh present {{remote_out}}/tender-fw-esp32p4
+    just frames {{remote_out}}/tender-fw-esp32p4
 
 # Flash the remote image into the node's slot, with its own bootloader; just flash puts the node back
 flash-remote port="/dev/ttyACM0" *flags: build-remote
     {{port_lock}} {{quote(port)}}
-    {{flash_remote}} {{flags}} --port {{quote(port)}} {{remote_out}}/emlit-esp32p4
+    {{flash_remote}} {{flags}} --port {{quote(port)}} {{remote_out}}/tender-fw-esp32p4
 
 [private]
 _build-regtest profile:
     #!/usr/bin/env bash
     set -euo pipefail
-    unset EMLIT_VSS_URL EMLIT_ESPLORA_URL EMLIT_RGS_URL EMLIT_LSP_NODE_ID EMLIT_LSP_ADDRESS
+    unset TENDER_FW_VSS_URL TENDER_FW_ESPLORA_URL TENDER_FW_RGS_URL TENDER_FW_LSP_NODE_ID TENDER_FW_LSP_ADDRESS
     regtest_exports="$(scripts/regtest-env.sh .env.regtest .env.local)"
     set -a
     eval "$regtest_exports"
     set +a
     profile={{quote(profile)}}
     out="target/regtest/{{target}}/$profile"
-    built="$({{regtest_env}} cargo build --profile "$profile" -p emlit-esp32p4 --target {{target}} {{build_std_base}} --config "profile.${profile}.panic=\"immediate-abort\"" --features regtest --target-dir target/regtest --bin emlit-esp32p4 --message-format=json-render-diagnostics)"
+    built="$({{regtest_env}} cargo build --profile "$profile" -p tender-fw-esp32p4 --target {{target}} {{build_std_base}} --config "profile.${profile}.panic=\"immediate-abort\"" --features regtest --target-dir target/regtest --bin tender-fw-esp32p4 --message-format=json-render-diagnostics)"
     idf="$(jq -r 'select(.reason == "build-script-executed" and (.package_id | contains("esp-idf-sys"))) | .out_dir' <<< "$built")"
     scripts/sdkconfig-holds.sh "$idf/sdkconfig" platforms/esp32p4/sdkconfig.defaults
-    scripts/remote-mark.sh present "$out/emlit-esp32p4"
+    scripts/remote-mark.sh present "$out/tender-fw-esp32p4"
 
 # Build the regtest image (implies remote control), validated from .env.regtest against .env.local (spec 05)
 build-regtest: (_build-regtest "firmware")
-    just frames {{regtest_out}}/emlit-esp32p4
+    just frames {{regtest_out}}/tender-fw-esp32p4
 
 # Flash the regtest image into the node's slot, with its own bootloader; just flash puts the node back
 flash-regtest port="/dev/ttyACM0" *flags: build-regtest
     {{port_lock}} {{quote(port)}}
-    {{flash_regtest}} {{flags}} --port {{quote(port)}} {{regtest_out}}/emlit-esp32p4
+    {{flash_regtest}} {{flags}} --port {{quote(port)}} {{regtest_out}}/tender-fw-esp32p4
 
 # Build the regtest image with the fast dev profile (no LTO, 16 CGUs); skips stack-frame gate (spec 05)
 build-regtest-fast: (_build-regtest "firmware-dev")
@@ -367,7 +367,7 @@ build-regtest-fast: (_build-regtest "firmware-dev")
 # Flash the fast dev regtest image into the node's slot; just flash puts the node back
 flash-regtest-fast port="/dev/ttyACM0" *flags: build-regtest-fast
     {{port_lock}} {{quote(port)}}
-    {{flash_regtest_dev}} {{flags}} --port {{quote(port)}} {{regtest_dev_out}}/emlit-esp32p4
+    {{flash_regtest_dev}} {{flags}} --port {{quote(port)}} {{regtest_dev_out}}/tender-fw-esp32p4
 
 # Build the updater (spec 04)
 build-updater:
@@ -376,7 +376,7 @@ build-updater:
 # Flash the updater's image into its slot, with the bootloader and partition table as flash does
 flash-updater port="/dev/ttyACM0" *flags: build-updater
     {{port_lock}} {{quote(port)}}
-    {{flash_updater}} {{flags}} --port {{quote(port)}} {{updater_out}}/emlit-updater
+    {{flash_updater}} {{flags}} --port {{quote(port)}} {{updater_out}}/tender-fw-updater
 
 # Flash the updater, then print the console from the first boot until interrupted
 run-updater port="/dev/ttyACM0": (flash-updater port "--monitor" headless_after_flash)
@@ -418,12 +418,12 @@ erase-partition name port="/dev/ttyACM0":
 # Build only the UI-only image, without relinking the node's, behind a fake node following
 # scenario (boot, halted, address-fails, seed, setup), or showing each sample once (samples)
 build-ui scenario="boot":
-    EMLIT_UI_SCENARIO={{quote(scenario)}} cargo build {{firmware}} --bin emlit-esp32p4-ui
+    TENDER_FW_UI_SCENARIO={{quote(scenario)}} cargo build {{firmware}} --bin tender-fw-esp32p4-ui
 
 # Flash the UI-only image for scenario: no node, no Wi-Fi, nothing secret
 flash-ui scenario="boot" port="/dev/ttyACM0" *flags: (build-ui scenario)
     {{port_lock}} {{quote(port)}}
-    {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/emlit-esp32p4-ui
+    {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/tender-fw-esp32p4-ui
 
 # Flash the UI-only image for scenario, then print the console from the first boot until
 # interrupted
@@ -434,7 +434,7 @@ run-ui scenario="boot" port="/dev/ttyACM0": (flash-ui scenario port "--monitor" 
 dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
     #!/usr/bin/env bash
     set -eu
-    cargo build --release -p emlit-ui-png --bin emlit-dump
+    cargo build --release -p tender-fw-ui-png --bin tender-fw-dump
     {{port_lock}} {{quote(port)}}
     tmp="$(mktemp -d)"
     trap 'kill ${monitor:-} 2>/dev/null; rm -rf "$tmp"' EXIT
@@ -444,7 +444,7 @@ dump count="9" dir="target/dumps" port="/dev/ttyACM0": (flash-ui "samples" port)
     # terminal in raw mode, which staircases this recipe's output.
     setsid espflash monitor --non-interactive --port {{quote(port)}} >"$tmp/console" 2>"$tmp/log" &
     monitor=$!
-    if ! cargo run -q --release -p emlit-ui-png --bin emlit-dump -- {{quote(dir)}} {{quote(count)}} \
+    if ! cargo run -q --release -p tender-fw-ui-png --bin tender-fw-dump -- {{quote(dir)}} {{quote(count)}} \
         <"$tmp/console"; then
         cat "$tmp/log" >&2
         exit 1
@@ -463,7 +463,7 @@ sign-update key file="target/UPDATE.BIN" image="":
             || { echo "$image is not an app image: its first byte is not 0xE9" >&2; exit 1; }
     else
         {{just_executable()}} --justfile {{quote(justfile())}} build
-        espflash save-image --chip esp32p4 --flash-size 16mb --flash-freq 80mhz --bootloader {{out}}/build/bootloader.bin {{out}}/emlit-esp32p4 "$tmp/image"
+        espflash save-image --chip esp32p4 --flash-size 16mb --flash-freq 80mhz --bootloader {{out}}/build/bootloader.bin {{out}}/tender-fw-esp32p4 "$tmp/image"
     fi
     scripts/remote-mark.sh absent "$tmp/image"
     { printf 'emlit update v1'; openssl dgst -sha256 -binary "$tmp/image"; } > "$tmp/message"
@@ -474,7 +474,7 @@ sign-update key file="target/UPDATE.BIN" image="":
     sha256sum < "$tmp/image" | grep -oE '[0-9a-f]{4}' | paste -sd ' ' | fold -sw 20
 
 # Reset the board and print its console until interrupted, symbolising with the image's ELF
-monitor port="/dev/ttyACM0" image="emlit-esp32p4":
+monitor port="/dev/ttyACM0" image="tender-fw-esp32p4":
     {{port_lock}} {{quote(port)}}
     espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/{{image}}
 
@@ -484,7 +484,7 @@ console port="/dev/ttyACM0":
 
 # Hold the board's port for one run: log its console and take stdin's steps (spec 05)
 remote port="/dev/ttyACM0" log="target/remote.log":
-    cargo run -q --release -p emlit-remote-host -- {{quote(port)}} {{quote(log)}}
+    cargo run -q --release -p tender-fw-remote-host -- {{quote(port)}} {{quote(log)}}
 
 # The receive test on the board, paid by mutinynet's faucet; a fee_amount above the room adds the case with an LSP fee (spec 05)
 receive-test amount="1000" fee_amount="0" port="/dev/ttyACM0" log="target/remote.log":

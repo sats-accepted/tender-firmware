@@ -1,10 +1,10 @@
 //! Spec 04, Versions: this image's version against the floor.
 
-use emlit_board::floor::{self, KEY, NAME, Unread};
-use emlit_board::nvs::{self, NAMESPACE};
-use emlit_update::{Floor, ParseVersionError, Version};
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
+use tender_fw_board::floor::{self, KEY, NAME, Unread};
+use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_update::{Floor, ParseVersionError, Version};
 
 /// Why this version may not run.
 #[derive(Debug, thiserror::Error)]

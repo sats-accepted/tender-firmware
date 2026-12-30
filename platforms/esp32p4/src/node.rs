@@ -11,20 +11,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use emlit_boot::activity::{
+use tender_fw_boot::activity::{
     PageOutcome, RawEntry, RawKind, RawLnSendStatus, RawOnchainSendStatus, RawOnchainStatus,
     RawPage, RawPageError, RawSpliceStatus, classify_page,
 };
-use emlit_boot::asks::take_ended;
-use emlit_boot::follow::{FollowStep, Followed, follow_step};
-use emlit_boot::locks::lock_warning;
-use emlit_boot::node::{
+use tender_fw_boot::asks::take_ended;
+use tender_fw_boot::follow::{FollowStep, Followed, follow_step};
+use tender_fw_boot::locks::lock_warning;
+use tender_fw_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, FailStopLatch, Running,
     StatusSample, StopReason, Stopped, leak_runtime, offline, until_fail_stop,
 };
-use emlit_boot::outbox::{Issued, Offered, Outbox, Sent};
-use emlit_boot::pending::{PendingParts, PendingReason};
-use emlit_boot::send::{
+use tender_fw_boot::outbox::{Issued, Offered, Outbox, Sent};
+use tender_fw_boot::pending::{PendingParts, PendingReason};
+use tender_fw_boot::send::{
     EstimateOutcome, FollowOutcome, IntentId, OnchainPollOutcome, ParseOutcome, PayOutcome,
     RawFeeError, RawFeeEstimate, RawFollowError, RawFollowOutcome, RawOnchainFailReason,
     RawOnchainNodeError, RawOnchainPayment, RawOnchainReadError, RawOnchainRefused,
@@ -34,10 +34,10 @@ use emlit_boot::send::{
     fail_reason_tag, fee_error_tag, parse_refusal_tag, reject_zero_amount,
     send_fail_reason_from_code, send_refusal_tag,
 };
-use emlit_boot::single_flight::{SingleFlight, Submit, collect_latest};
-use emlit_boot::stacks::Thread;
-use emlit_seed::Entropy;
-use emlit_ui::{
+use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
+use tender_fw_boot::stacks::Thread;
+use tender_fw_seed::Entropy;
+use tender_fw_ui::{
     Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice,
     NoParse, NoPayment, NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder,
     Paid, ParsedDestination, ParsedInvoice, ParsedOnchain, Reason, Report, Sats, ScanText, SendFee,
@@ -72,34 +72,34 @@ use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
 
-use emlit_board::psram;
-use emlit_esp32p4::heap;
-use emlit_esp32p4::ui::{Answerer, Reporter};
+use tender_fw_board::psram;
+use tender_fw_esp32p4::heap;
+use tender_fw_esp32p4::ui::{Answerer, Reporter};
 
 use crate::asks::Asks;
 use crate::stacks;
 
-const VSS_URL: Option<&str> = non_empty(option_env!("EMLIT_VSS_URL"));
-const ESPLORA_URL: Option<&str> = non_empty(option_env!("EMLIT_ESPLORA_URL"));
+const VSS_URL: Option<&str> = non_empty(option_env!("TENDER_FW_VSS_URL"));
+const ESPLORA_URL: Option<&str> = non_empty(option_env!("TENDER_FW_ESPLORA_URL"));
 /// ldk-node appends `/<timestamp>` (ldk-node 175cd67 `src/gossip.rs:130`).
-const RGS_URL: Option<&str> = non_empty(option_env!("EMLIT_RGS_URL"));
-const LSP_NODE_ID: Option<&str> = non_empty(option_env!("EMLIT_LSP_NODE_ID"));
-const LSP_ADDRESS: Option<&str> = non_empty(option_env!("EMLIT_LSP_ADDRESS"));
+const RGS_URL: Option<&str> = non_empty(option_env!("TENDER_FW_RGS_URL"));
+const LSP_NODE_ID: Option<&str> = non_empty(option_env!("TENDER_FW_LSP_NODE_ID"));
+const LSP_ADDRESS: Option<&str> = non_empty(option_env!("TENDER_FW_LSP_ADDRESS"));
 
 /// Mutinynet shares signet's genesis block (spec 00, External evidence).
 #[cfg(not(feature = "regtest"))]
 const NETWORK: Network = Network::Signet;
 #[cfg(not(feature = "regtest"))]
-pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Mutinynet;
+pub const SCREEN_NETWORK: tender_fw_ui::Network = tender_fw_ui::Network::Mutinynet;
 #[cfg(feature = "regtest")]
 const NETWORK: Network = Network::Regtest;
 #[cfg(feature = "regtest")]
-pub const SCREEN_NETWORK: emlit_ui::Network = emlit_ui::Network::Regtest;
+pub const SCREEN_NETWORK: tender_fw_ui::Network = tender_fw_ui::Network::Regtest;
 const _: () = assert!(
     matches!(
         (NETWORK, SCREEN_NETWORK),
-        (Network::Signet, emlit_ui::Network::Mutinynet)
-            | (Network::Regtest, emlit_ui::Network::Regtest)
+        (Network::Signet, tender_fw_ui::Network::Mutinynet)
+            | (Network::Regtest, tender_fw_ui::Network::Regtest)
     ),
     "node and screen networks must match and stay on mutinynet or regtest (spec 05, Image)"
 );
@@ -137,7 +137,7 @@ const ONCHAIN_REPOLL: Duration = Duration::from_secs(3);
 /// What main forwards from the UI to the node.
 pub enum NodeAsk {
     Activity {
-        cursor: Option<emlit_ui::ActivityCursor>,
+        cursor: Option<tender_fw_ui::ActivityCursor>,
         ticket: Ticket,
     },
     Address,
@@ -187,7 +187,7 @@ enum LoopEnd {
     Update,
 }
 
-pub type RunEnd = emlit_boot::update::RunEnd<Reported>;
+pub type RunEnd = tender_fw_boot::update::RunEnd<Reported>;
 
 /// Why a receive gave no invoice.
 #[derive(Debug, thiserror::Error)]
@@ -258,23 +258,23 @@ pub enum ProvisionError {
     },
     #[error("setting the Esplora response limits")]
     EsploraLimits(#[source] SettingsError),
-    #[error("parsing EMLIT_ESPLORA_URL: not a valid http:// or https:// base URL")]
+    #[error("parsing TENDER_FW_ESPLORA_URL: not a valid http:// or https:// base URL")]
     EsploraUrl,
-    #[error("parsing EMLIT_LSP_ADDRESS")]
+    #[error("parsing TENDER_FW_LSP_ADDRESS")]
     LspAddress(#[source] SocketAddressParseError),
-    #[error("parsing EMLIT_LSP_NODE_ID")]
+    #[error("parsing TENDER_FW_LSP_NODE_ID")]
     LspNodeId(#[source] secp256k1::Error),
-    #[error("no EMLIT_ESPLORA_URL in the build environment")]
+    #[error("no TENDER_FW_ESPLORA_URL in the build environment")]
     NoEsploraUrl,
-    #[error("no EMLIT_LSP_ADDRESS in the build environment")]
+    #[error("no TENDER_FW_LSP_ADDRESS in the build environment")]
     NoLspAddress,
-    #[error("no EMLIT_LSP_NODE_ID in the build environment")]
+    #[error("no TENDER_FW_LSP_NODE_ID in the build environment")]
     NoLspNodeId,
-    #[error("no EMLIT_RGS_URL in the build environment")]
+    #[error("no TENDER_FW_RGS_URL in the build environment")]
     NoRgsUrl,
-    #[error("no EMLIT_VSS_URL in the build environment")]
+    #[error("no TENDER_FW_VSS_URL in the build environment")]
     NoVssUrl,
-    #[error("parsing EMLIT_RGS_URL: not a valid http:// or https:// base URL")]
+    #[error("parsing TENDER_FW_RGS_URL: not a valid http:// or https:// base URL")]
     RgsUrl,
     #[error("deriving the VSS store id from the seed")]
     StoreId(#[source] VssStoreIdError),
@@ -944,7 +944,7 @@ fn drain_receive(runtime: &Runtime, receive: Option<Receiving>, within: Duration
         (Err(error @ ReceiveFailed::Joined(_)), Drained::Abandoned) => log::warn!(
             "abandoned the receive of {} for ticket {} after {HALT_DRAIN:?}, which Tender may \
              still record: {}",
-            emlit_ui::Sats::from(amount),
+            tender_fw_ui::Sats::from(amount),
             ticket.0,
             chain(&error)
         ),
@@ -1400,7 +1400,7 @@ fn finish_start(
     starting: AwaitingStart,
     started: impl FnOnce() -> bool,
     fail_stop: &FailStopCell,
-) -> Result<(Running, emlit_ui::Readings, WalletStatus), Stop> {
+) -> Result<(Running, tender_fw_ui::Readings, WalletStatus), Stop> {
     if let Some(cause) = fail_stop.check() {
         return Err(starting.on_fail_stopped(cause));
     }
@@ -1735,7 +1735,7 @@ fn warn_of_locks(runtime: &Runtime, wallet: &Wallet, fail_stop: &FailStopCell) {
         Ok(report) => lock_warning(
             report.rebuilt.as_ref(),
             report.held.len(),
-            emlit_ui::Sats(report.held_total().0),
+            tender_fw_ui::Sats(report.held_total().0),
         ),
     };
     if let Some(warning) = warning {
@@ -2031,7 +2031,7 @@ fn ask_activity(
     tasks: &mut WalletTasks,
     activity: &mut ActivityLoop,
     fail_stop: &FailStopCell,
-    cursor: Option<emlit_ui::ActivityCursor>,
+    cursor: Option<tender_fw_ui::ActivityCursor>,
     ticket: Ticket,
 ) -> Result<(), FailStopReason> {
     if let Some(cause) = fail_stop.check() {
@@ -2876,7 +2876,7 @@ fn finish_receive(
 fn offer_page(
     outbox: &mut Outbox<Answer>,
     ticket: Ticket,
-    page: Result<emlit_ui::ActivityPage, NoActivity>,
+    page: Result<tender_fw_ui::ActivityPage, NoActivity>,
 ) {
     match outbox.offer(ticket, Answer::Activity { page, ticket }) {
         Err(error) => log::warn!("holding an activity page: {error}"),
@@ -3275,8 +3275,8 @@ fn raw_entry(entry: &ActivityPageEntry) -> RawEntry {
 #[expect(clippy::too_many_lines, reason = "one arm per kind")]
 fn raw_kind(kind: &ActivityKind) -> RawKind {
     let msat = |amount: tender_node::Msat| Msat(amount.0);
-    let txid = |id: tender_node::bitcoin::Txid| emlit_ui::Txid(id.to_byte_array());
-    let hash = |hash: PaymentHash| emlit_ui::PaymentHash(hash.0);
+    let txid = |id: tender_node::bitcoin::Txid| tender_fw_ui::Txid(id.to_byte_array());
+    let hash = |hash: PaymentHash| tender_fw_ui::PaymentHash(hash.0);
     match *kind {
         ActivityKind::AnchorBump {
             confirmations,
@@ -3298,18 +3298,18 @@ fn raw_kind(kind: &ActivityKind) -> RawKind {
             unlock_height,
             ..
         } => RawKind::ChannelClose {
-            claimed: emlit_ui::SignedMsat(claimed.0),
+            claimed: tender_fw_ui::SignedMsat(claimed.0),
             closing: match closing_type {
-                ClosingType::Cooperative { .. } => emlit_ui::Closing::Cooperative,
-                ClosingType::LocalForce => emlit_ui::Closing::LocalForce,
-                ClosingType::Other => emlit_ui::Closing::Other,
-                ClosingType::RemoteForce => emlit_ui::Closing::RemoteForce,
-                ClosingType::Revoked => emlit_ui::Closing::Revoked,
+                ClosingType::Cooperative { .. } => tender_fw_ui::Closing::Cooperative,
+                ClosingType::LocalForce => tender_fw_ui::Closing::LocalForce,
+                ClosingType::Other => tender_fw_ui::Closing::Other,
+                ClosingType::RemoteForce => tender_fw_ui::Closing::RemoteForce,
+                ClosingType::Revoked => tender_fw_ui::Closing::Revoked,
             },
             fee: fee.map(msat),
             state: match status {
-                CloseActivityStatus::Closing => emlit_ui::CloseState::Closing,
-                CloseActivityStatus::Settled => emlit_ui::CloseState::Settled,
+                CloseActivityStatus::Closing => tender_fw_ui::CloseState::Closing,
+                CloseActivityStatus::Settled => tender_fw_ui::CloseState::Settled,
             },
             unlock_height,
         },
@@ -3392,7 +3392,7 @@ fn raw_kind(kind: &ActivityKind) -> RawKind {
             txid: id.map(txid),
         },
         ActivityKind::Unattributed { delta, .. } => RawKind::Unattributed {
-            delta: emlit_ui::SignedMsat(delta.0),
+            delta: tender_fw_ui::SignedMsat(delta.0),
         },
     }
 }
@@ -3608,7 +3608,7 @@ fn raw_onchain_payment(payment: &OnchainPayment) -> RawOnchainPayment {
             },
             amount: payment.built_amount.map(|sat| Sats(sat.0)),
             fee: version.cost.map(|cost| Sats(cost.fee.0)),
-            txid: emlit_ui::Txid(version.txid.to_byte_array()),
+            txid: tender_fw_ui::Txid(version.txid.to_byte_array()),
         },
     }
 }
@@ -3816,7 +3816,7 @@ fn end(
     });
     Answer::Invoiced {
         ticket,
-        payment_hash: emlit_ui::PaymentHash(payment_hash.0),
+        payment_hash: tender_fw_ui::PaymentHash(payment_hash.0),
         end,
     }
 }
@@ -3858,7 +3858,7 @@ fn log_recorded(Receivable { invoice, lsp_fee }: &Receivable, amount: Typed) {
     log::info!(
         "invoice {} recorded: {}, LSP fee {}, {} characters",
         invoice.payment_hash(),
-        emlit_ui::Sats::from(amount),
+        tender_fw_ui::Sats::from(amount),
         Msat(lsp_fee.0),
         invoice.to_string().len()
     );
@@ -3869,7 +3869,7 @@ fn invoice(
     made: Result<Receivable, ReceiveFailed>,
     amount: Typed,
     ticket: Ticket,
-) -> Result<emlit_ui::Invoice, NoInvoice> {
+) -> Result<tender_fw_ui::Invoice, NoInvoice> {
     let made = made.map_err(|error| {
         let reason = chain(&error);
         log::warn!("receive for ticket {}: {reason}", ticket.0);
@@ -3886,7 +3886,7 @@ fn invoice(
     let Receivable { invoice, lsp_fee } = made;
     let expires = invoice.expires_at().unwrap_or(Duration::MAX);
     let bolt11 = invoice.to_string();
-    emlit_ui::Invoice::new(
+    tender_fw_ui::Invoice::new(
         InvoiceText {
             bolt11: &bolt11,
             qr: &receive_qr(&bolt11),
@@ -3895,7 +3895,7 @@ fn invoice(
         amount,
         Msat(lsp_fee.0),
         Time(expires),
-        emlit_ui::PaymentHash(invoice.payment_hash().0),
+        tender_fw_ui::PaymentHash(invoice.payment_hash().0),
         SCREEN_NETWORK,
     )
 }
@@ -3904,7 +3904,7 @@ fn address(
     runtime: &Runtime,
     wallet: &Wallet,
     fail_stop: &FailStopCell,
-) -> Result<Result<emlit_ui::Address, NoAddress>, FailStopReason> {
+) -> Result<Result<tender_fw_ui::Address, NoAddress>, FailStopReason> {
     let address = match block_on_or_fail_stop(runtime, fail_stop, wallet.new_address()) {
         Err(Stopped { cause, finished }) => {
             if let Some(Err(error)) = finished {
@@ -3920,7 +3920,8 @@ fn address(
         })
         .and_then(|address| {
             log::info!("new on-chain address {address}");
-            emlit_ui::Address::new(&address.to_string(), SCREEN_NETWORK).map_err(NoAddress::Invalid)
+            tender_fw_ui::Address::new(&address.to_string(), SCREEN_NETWORK)
+                .map_err(NoAddress::Invalid)
         });
     Ok(result)
 }

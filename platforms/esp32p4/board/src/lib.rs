@@ -13,10 +13,10 @@ pub mod pmic;
 pub mod psram;
 pub mod touch;
 
-use emlit_ui::chain;
 use esp_idf_svc::hal::gpio;
 use esp_idf_svc::hal::i2c::I2C0;
 use esp_idf_svc::hal::spi::SPI2;
+use tender_fw_ui::chain;
 
 use display::Panel;
 use touch::Controller;

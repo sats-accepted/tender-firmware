@@ -1,4 +1,4 @@
-# Checking a signature (emlit-update's `Key::check`) overflows an 8 KiB main task stack
+# Checking a signature (tender-fw-update's `Key::check`) overflows an 8 KiB main task stack
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536
 # The node's setting would gain the updater little (inferred; spec 04, Boundaries & constraints)
 CONFIG_SPIRAM_XIP_FROM_PSRAM=n

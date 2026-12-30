@@ -1,5 +1,5 @@
 [package]
-name = "emlit-updater"
+name = "tender-fw-updater"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "emlit-updater"
+name = "tender-fw-updater"
 harness = false
 
 # The node's sdkconfig, and none of its components: no ESP-Hosted (spec 04, Boundaries).
@@ -20,9 +20,9 @@ esp_idf_sdkconfig_defaults = [
 ]
 
 [dependencies]
-emlit-board = { path = "../board" }
-emlit-ui = { path = "../../../crates/ui" }
-emlit-update = { path = "../../../crates/update" }
+tender-fw-board = { path = "../board" }
+tender-fw-ui = { path = "../../../crates/ui" }
+tender-fw-update = { path = "../../../crates/update" }
 esp-idf-svc = "0.53"
 log = { version = "0.4", features = ["release_max_level_info"] }
 thiserror = "2"

@@ -1,5 +1,5 @@
 [package]
-name = "emlit-update"
+name = "tender-fw-update"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

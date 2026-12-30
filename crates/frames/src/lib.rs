@@ -213,7 +213,7 @@ mod tests {
     const RULES: Rules = Rules {
         limit: 2_048,
         allowed: &[Allowed {
-            function: "emlit_esp32p4::bring_up",
+            function: "tender_fw_esp32p4::bring_up",
             limit: 3_072,
             reason: "it is large",
         }],
@@ -230,10 +230,10 @@ mod tests {
     fn a_frame_fails_past_its_own_limit_and_no_librarys_does() {
         let report = check(
             [
-                function("emlit_esp32p4::setup::scan", 4_192),
-                function("emlit_esp32p4::at_the_limit", 2_048),
-                function("emlit_esp32p4::bring_up", 3_072),
-                function("emlit_esp32p4::main", None),
+                function("tender_fw_esp32p4::setup::scan", 4_192),
+                function("tender_fw_esp32p4::at_the_limit", 2_048),
+                function("tender_fw_esp32p4::bring_up", 3_072),
+                function("tender_fw_esp32p4::main", None),
                 function("lightning::big", 100_000),
                 function("app_main", None),
             ],
@@ -242,19 +242,19 @@ mod tests {
         assert_eq!(
             report.map(|report| report.failures()),
             Ok(vec![
-                "emlit_esp32p4::main: rustc recorded no frame for it".to_owned(),
-                "emlit_esp32p4::setup::scan: frame of 4192 B, over its 2048 B limit".to_owned(),
+                "tender_fw_esp32p4::main: rustc recorded no frame for it".to_owned(),
+                "tender_fw_esp32p4::setup::scan: frame of 4192 B, over its 2048 B limit".to_owned(),
             ])
         );
     }
 
     #[test]
     fn an_allowed_function_fails_past_its_allowance() {
-        let report = check([function("emlit_esp32p4::bring_up", 3_073)], RULES);
+        let report = check([function("tender_fw_esp32p4::bring_up", 3_073)], RULES);
         assert_eq!(
             report.map(|report| report.failures()),
             Ok(vec![
-                "emlit_esp32p4::bring_up: frame of 3073 B, over its 3072 B limit".to_owned()
+                "tender_fw_esp32p4::bring_up: frame of 3073 B, over its 3072 B limit".to_owned()
             ])
         );
     }
@@ -263,10 +263,10 @@ mod tests {
     fn a_report_lists_both_sides_an_unneeded_allowance_and_the_largest_library_frame() {
         let report = check(
             [
-                function("emlit_esp32p4::main", 16),
-                function("emlit_esp32p4::main", 848),
+                function("tender_fw_esp32p4::main", 16),
+                function("tender_fw_esp32p4::main", 848),
                 function(
-                    "tender_node::start::<emlit_esp32p4::node::handler::{closure#0}>",
+                    "tender_node::start::<tender_fw_esp32p4::node::handler::{closure#0}>",
                     6_192,
                 ),
                 function("lightning::big", 100_000),
@@ -277,8 +277,8 @@ mod tests {
         assert_eq!(
             report.map(|report| report.to_string()),
             Ok("emlit's largest stack frames, limit 2048 B:\n       \
-                848 B  emlit_esp32p4::main\n\
-                allowed, but not needed: emlit_esp32p4::bring_up\n\
+                848 B  tender_fw_esp32p4::main\n\
+                allowed, but not needed: tender_fw_esp32p4::bring_up\n\
                 libraries' frames past the limit, over emlit's types (not failed):\n      \
                 6192 B  tender_node::start\n\
                 libraries' largest (not failed):\n    \

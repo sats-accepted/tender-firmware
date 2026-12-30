@@ -6,9 +6,9 @@ use core::time::Duration;
 use embedded_graphics::Drawable;
 use embedded_graphics::prelude::{Point, Primitive};
 use embedded_graphics::primitives::{Circle, PrimitiveStyle};
-use emlit_pin::PIN_LEN;
-pub use emlit_pin::{Pin, PinEntry, PinEpoch, PinStatus};
-use emlit_wifi::Scan;
+use tender_fw_pin::PIN_LEN;
+pub use tender_fw_pin::{Pin, PinEntry, PinEpoch, PinStatus};
+use tender_fw_wifi::Scan;
 
 use crate::amount_entry;
 use crate::boundary::{Answer, Elsewhere, Filled, NoScan, Request, Ticket, Unsent};
@@ -1256,7 +1256,7 @@ mod tests {
         assert_eq!(epoch, unlocking.session.epoch);
         let outcome = Ok(Box::new(Unlocked {
             filled: None,
-            scan: Ok(emlit_wifi::Scan::default()),
+            scan: Ok(tender_fw_wifi::Scan::default()),
         }));
         let (mut open, _) = unlocking
             .clone()
@@ -1271,7 +1271,7 @@ mod tests {
         assert!(late.session.epoch > epoch);
         let outcome = Ok(Box::new(Unlocked {
             filled: None,
-            scan: Ok(emlit_wifi::Scan::default()),
+            scan: Ok(tender_fw_wifi::Scan::default()),
         }));
         let (after, _) = late
             .clone()

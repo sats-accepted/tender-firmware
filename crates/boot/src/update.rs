@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use emlit_ui::{
+use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
     NoPin, NoScan, NoSend, NoStore, PinOutcome, Request,
 };
@@ -158,13 +158,13 @@ fn refuse(request: &Request) -> Option<Answer> {
 
 #[cfg(test)]
 mod tests {
-    use emlit_seed::Entropy;
-    use emlit_seed::words::Count;
-    use emlit_ui::PinEpoch;
-    use emlit_ui::{
+    use tender_fw_seed::Entropy;
+    use tender_fw_seed::words::Count;
+    use tender_fw_ui::PinEpoch;
+    use tender_fw_ui::{
         Msat, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, Sats, ScanText, Ticket, Typed,
     };
-    use emlit_wifi::Credentials;
+    use tender_fw_wifi::Credentials;
 
     use super::*;
     use crate::HaltCause;

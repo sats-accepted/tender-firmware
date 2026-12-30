@@ -3,9 +3,6 @@
 
 use core::ops::Range;
 
-use emlit_board::partition::{Flash, Partition, Unfound};
-use emlit_ui::chain;
-use emlit_update::{HEAD, Version, node};
 use esp_idf_svc::sys::{
     ESP_ERR_IMAGE_INVALID, ESP_ERR_NOT_FOUND, EspError, esp,
     esp_image_load_mode_t_ESP_IMAGE_VERIFY, esp_image_metadata_t, esp_image_verify,
@@ -13,6 +10,9 @@ use esp_idf_svc::sys::{
     esp_ota_img_states_t_ESP_OTA_IMG_INVALID, esp_ota_img_states_t_ESP_OTA_IMG_UNDEFINED,
     esp_ota_set_boot_partition, esp_partition_pos_t,
 };
+use tender_fw_board::partition::{Flash, Partition, Unfound};
+use tender_fw_ui::chain;
+use tender_fw_update::{HEAD, Version, node};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

@@ -4,9 +4,9 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::time::Instant;
 
-use emlit_board::card;
-use emlit_board::dma::{self, DmaBuf};
-use emlit_update::{
+use tender_fw_board::card;
+use tender_fw_board::dma::{self, DmaBuf};
+use tender_fw_update::{
     FileError, HEAD, HEADER, ImageBuffer, ImageError, Key, PREFIX, Refused, SIGNATURE, Signed,
     Untrusted, Version, check_prefix, image_length, node,
 };
@@ -19,10 +19,10 @@ pub const CHUNK: usize = 64 * 1024;
 /// The card's sector, which FAT reads fast only from the start of.
 const CARD_SECTOR: usize = 512;
 
-const DER: &[u8] = include_bytes!(env!("EMLIT_UPDATE_KEY_FILE"));
+const DER: &[u8] = include_bytes!(env!("TENDER_FW_UPDATE_KEY_FILE"));
 const KEY: Option<Key> = match (DER, Key::from_der(DER)) {
     ([], _) => None,
-    (_, None) => panic!("EMLIT_UPDATE_KEY names no SLH-DSA-SHA2-128s public key in DER"),
+    (_, None) => panic!("TENDER_FW_UPDATE_KEY names no SLH-DSA-SHA2-128s public key in DER"),
     (_, key) => key,
 };
 

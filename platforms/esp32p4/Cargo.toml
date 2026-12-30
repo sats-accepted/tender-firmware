@@ -1,5 +1,5 @@
 [package]
-name = "emlit-esp32p4"
+name = "tender-fw-esp32p4"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,12 +15,12 @@ doctest = false
 
 # The node's image.
 [[bin]]
-name = "emlit-esp32p4"
+name = "tender-fw-esp32p4"
 harness = false
 
 # The UI-only image: sample screens, no node, Wi-Fi or secrets, quick to flash.
 [[bin]]
-name = "emlit-esp32p4-ui"
+name = "tender-fw-esp32p4-ui"
 path = "src/bin/ui.rs"
 harness = false
 
@@ -28,7 +28,7 @@ harness = false
 # Regtest build with remote control: never in a release (spec 05).
 regtest = ["remote"]
 # The remote image: a script on the console sees and taps the screen (spec 05). Never in a release.
-remote = ["dep:emlit-remote"]
+remote = ["dep:tender-fw-remote"]
 
 [package.metadata.esp-idf-sys]
 esp_idf_sdkconfig_defaults = ["platforms/esp32p4/sdkconfig.defaults"]
@@ -53,14 +53,14 @@ bindings_header = "camera_bindings.h"
 remote_component = { name = "espressif/quirc", version = "1.2.*" }
 
 [dependencies]
-emlit-board = { path = "board" }
-emlit-boot = { path = "../../crates/boot" }
-emlit-pin = { path = "../../crates/pin" }
-emlit-remote = { path = "../../crates/remote", optional = true }
-emlit-seed = { path = "../../crates/seed" }
-emlit-ui = { path = "../../crates/ui" }
-emlit-update = { path = "../../crates/update" }
-emlit-wifi = { path = "../../crates/wifi" }
+tender-fw-board = { path = "board" }
+tender-fw-boot = { path = "../../crates/boot" }
+tender-fw-pin = { path = "../../crates/pin" }
+tender-fw-remote = { path = "../../crates/remote", optional = true }
+tender-fw-seed = { path = "../../crates/seed" }
+tender-fw-ui = { path = "../../crates/ui" }
+tender-fw-update = { path = "../../crates/update" }
+tender-fw-wifi = { path = "../../crates/wifi" }
 esp-idf-svc = "0.53"
 log = { version = "0.4", features = ["release_max_level_info"] }
 # ring still links, through rustls-webpki and the provider bitreq and reqwest turn on; it trusts

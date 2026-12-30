@@ -4,7 +4,7 @@
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
-use emlit_ui::{ROOM, Unsent};
+use tender_fw_ui::{ROOM, Unsent};
 
 const _: () = assert!(ROOM == 1, "Waiting has one ask's place");
 

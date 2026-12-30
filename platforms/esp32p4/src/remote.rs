@@ -5,11 +5,13 @@ use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
-use emlit_board::touch::Controller;
-use emlit_remote::{Act, Answer, Ask, Id, Inbox, Order, PanelState, Reply, Script, Status, Unread};
-use emlit_ui::{Frame, Model, Point, PowerTransition, Request, ScreenPower, Time, chain, dump};
 use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::EspError;
+use tender_fw_board::touch::Controller;
+use tender_fw_remote::{
+    Act, Answer, Ask, Id, Inbox, Order, PanelState, Reply, Script, Status, Unread,
+};
+use tender_fw_ui::{Frame, Model, Point, PowerTransition, Request, ScreenPower, Time, chain, dump};
 
 /// In PSRAM, so this thread may not call the flash API (spec 00, Boundaries & constraints).
 const STACK: usize = 16 * 1024;

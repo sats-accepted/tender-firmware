@@ -37,7 +37,7 @@ pub fn owner(name: &str) -> Owner {
         Some(ran) => Owner::Emlit(ran),
         None if impl_names_emlit(name) => Owner::Emlit(name.to_owned()),
         None => Owner::Library {
-            over_emlits: name.contains("emlit_"),
+            over_emlits: name.contains("tender_fw_"),
             path,
         },
     }
@@ -47,7 +47,7 @@ pub fn owner(name: &str) -> Owner {
 /// written that impl, and one in doubt counts as emlit's.
 fn impl_names_emlit(name: &str) -> bool {
     qualified(name)
-        .is_some_and(|(inside, _)| self_type(inside) != inside && inside.contains("emlit_"))
+        .is_some_and(|(inside, _)| self_type(inside) != inside && inside.contains("tender_fw_"))
 }
 
 /// What is inside the `<...>` that a name such as `<Type>::method` opens with, and what follows.
@@ -58,7 +58,7 @@ fn qualified(name: &str) -> Option<(&str, &str)> {
 }
 
 fn is_emlits(path: &str) -> bool {
-    path.starts_with("emlit_")
+    path.starts_with("tender_fw_")
 }
 
 /// The index of the `>` that closes the `<` which `text` follows.
@@ -153,20 +153,22 @@ mod tests {
     #[test]
     fn emlits_functions_and_methods_are_named_without_generics() {
         assert_eq!(
-            owner("emlit_esp32p4::bring_up"),
-            emlits("emlit_esp32p4::bring_up")
+            owner("tender_fw_esp32p4::bring_up"),
+            emlits("tender_fw_esp32p4::bring_up")
         );
         assert_eq!(
-            owner("emlit_esp32p4::node::run::<emlit_esp32p4::run::{closure#0}>"),
-            emlits("emlit_esp32p4::node::run")
+            owner("tender_fw_esp32p4::node::run::<tender_fw_esp32p4::run::{closure#0}>"),
+            emlits("tender_fw_esp32p4::node::run")
         );
         assert_eq!(
-            owner("<emlit_ui::setup::Networks as core::convert::From<emlit_wifi::Scan>>::from"),
-            emlits("emlit_ui::setup::Networks::from")
+            owner(
+                "<tender_fw_ui::setup::Networks as core::convert::From<tender_fw_wifi::Scan>>::from"
+            ),
+            emlits("tender_fw_ui::setup::Networks::from")
         );
         assert_eq!(
-            owner("<emlit_ui::model::Model>::answered"),
-            emlits("emlit_ui::model::Model::answered")
+            owner("<tender_fw_ui::model::Model>::answered"),
+            emlits("tender_fw_ui::model::Model::answered")
         );
     }
 
@@ -174,42 +176,42 @@ mod tests {
     fn a_runners_frame_is_the_closure_or_future_of_emlits_it_runs() {
         assert_eq!(
             owner(
-                "<std::thread::lifecycle::spawn_unchecked<emlit_esp32p4::start_ui::{closure#0}, ()>\
+                "<std::thread::lifecycle::spawn_unchecked<tender_fw_esp32p4::start_ui::{closure#0}, ()>\
                  ::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}"
             ),
-            emlits("emlit_esp32p4::start_ui::{closure#0}")
+            emlits("tender_fw_esp32p4::start_ui::{closure#0}")
         );
         assert_eq!(
             owner(
-                "tokio::runtime::task::raw::poll::<emlit_esp32p4::node::follow::{closure#0}, \
+                "tokio::runtime::task::raw::poll::<tender_fw_esp32p4::node::follow::{closure#0}, \
                  alloc::sync::Arc<tokio::Handle>>"
             ),
-            emlits("emlit_esp32p4::node::follow::{closure#0}")
+            emlits("tender_fw_esp32p4::node::follow::{closure#0}")
         );
         assert_eq!(
             owner(
-                "<tokio::runtime::runtime::Runtime>::block_on::<emlit_esp32p4::node::f::{closure#0}>"
+                "<tokio::runtime::runtime::Runtime>::block_on::<tender_fw_esp32p4::node::f::{closure#0}>"
             ),
-            emlits("emlit_esp32p4::node::f::{closure#0}")
+            emlits("tender_fw_esp32p4::node::f::{closure#0}")
         );
     }
 
     #[test]
     fn an_impl_naming_emlit_is_emlits_whatever_its_self_type() {
         let impls = [
-            "<alloc::vec::Vec<u8> as core::convert::From<&emlit_seed::Stored>>::from",
-            "<core::option::Option<u8> as emlit_ui::setup::Show>::show",
-            "<&emlit_ui::setup::Networks as core::iter::IntoIterator>::into_iter",
-            "<[emlit_wifi::AccessPoint] as emlit_ui::T>::f",
+            "<alloc::vec::Vec<u8> as core::convert::From<&tender_fw_seed::Stored>>::from",
+            "<core::option::Option<u8> as tender_fw_ui::setup::Show>::show",
+            "<&tender_fw_ui::setup::Networks as core::iter::IntoIterator>::into_iter",
+            "<[tender_fw_wifi::AccessPoint] as tender_fw_ui::T>::f",
         ];
         let owners: Vec<Owner> = impls
             .into_iter()
-            .chain(["<dyn emlit_ui::T>::f"])
+            .chain(["<dyn tender_fw_ui::T>::f"])
             .map(owner)
             .collect();
         let expected: Vec<Owner> = impls
             .into_iter()
-            .chain(["emlit_ui::T::f"])
+            .chain(["tender_fw_ui::T::f"])
             .map(emlits)
             .collect();
         assert_eq!(owners, expected);
@@ -220,20 +222,20 @@ mod tests {
         assert_eq!(
             owner(
                 "tender_node::build_and_start::<ldk_node::VssStore, \
-                 <emlit_esp32p4::node::FailStopCell>::handler::{closure#0}>"
+                 <tender_fw_esp32p4::node::FailStopCell>::handler::{closure#0}>"
             ),
             library("tender_node::build_and_start", true)
         );
         assert_eq!(
             owner(
                 "tokio::runtime::task::raw::poll::<tokio::Blocking<<tender_node::Wallet>\
-                 ::launched<emlit_esp32p4::F>>, fn(u8) -> u8>"
+                 ::launched<tender_fw_esp32p4::F>>, fn(u8) -> u8>"
             ),
             library("tokio::runtime::task::raw::poll", true)
         );
         assert_eq!(
-            owner("<[emlit_wifi::AccessPoint]>::sort_by_key::<i8, fn(&u8) -> i8>"),
-            library("[emlit_wifi::AccessPoint]::sort_by_key", true)
+            owner("<[tender_fw_wifi::AccessPoint]>::sort_by_key::<i8, fn(&u8) -> i8>"),
+            library("[tender_fw_wifi::AccessPoint]::sort_by_key", true)
         );
         assert_eq!(
             owner("<lightning::PeerManager<fn() -> u8> as core::Drop>::drop"),

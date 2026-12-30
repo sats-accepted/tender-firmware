@@ -6,7 +6,7 @@ use std::error::Error;
 
 use bech32::segwit::{self, VERSION_1};
 use embedded_graphics::pixelcolor::RgbColor;
-use emlit_ui::{
+use tender_fw_ui::{
     Address, Button, Frame, HEIGHT, INVOICE_MAX, Invoice, InvoiceText, Invoicing, Kept, Model,
     Msat, Network, NoAddress, NoInvoice, Paid, ParseAddressError, PaymentHash, Pending, Phase,
     PinStatus, Readings, Receive, Report, Request, Sats, Screen, Step, Synced, Ticket, Time, Typed,

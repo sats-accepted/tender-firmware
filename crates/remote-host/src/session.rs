@@ -2,8 +2,8 @@
 
 use core::time::Duration;
 
-use emlit_remote::{Bad, Command, Id, RESYNC, Reply, ScanChunk, Status, Verb};
-use emlit_ui::{Frame, dump};
+use tender_fw_remote::{Bad, Command, Id, RESYNC, Reply, ScanChunk, Status, Verb};
+use tender_fw_ui::{Frame, dump};
 
 use crate::console::{Joiner, LineRef, Stepped, lossy_text};
 use crate::script::{BadStep, Since, Step};
@@ -719,8 +719,8 @@ fn may_be(error: &dump::Error, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use emlit_remote::Cause;
-    use emlit_ui::{Point, draw, samples};
+    use tender_fw_remote::Cause;
+    use tender_fw_ui::{Point, draw, samples};
 
     use super::*;
 
@@ -745,7 +745,7 @@ mod tests {
                     Ok(Done::Shot(_)) => "done shot".to_owned(),
                     Ok(Done::Tap) => "done tap".to_owned(),
                     Ok(Done::Waited { line, next }) => format!("done wait {next} {line}"),
-                    Err(failure) => format!("failed {}", emlit_ui::chain(&failure)),
+                    Err(failure) => format!("failed {}", tender_fw_ui::chain(&failure)),
                 },
                 Effect::Note(note) => format!("note {note:?}"),
                 Effect::Replay { from } => format!("replay {from}"),
@@ -787,19 +787,22 @@ mod tests {
         assert_eq!(effects(opening), ["send ?"]);
         tapped(&mut session, FIRST);
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE - error syntax 1\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE - error syntax 1\r\n"),
             Vec::<String>::new()
         );
-        assert_eq!(read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"), ["done tap"]);
+        assert_eq!(
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
+            ["done tap"]
+        );
     }
 
     #[test]
     fn an_error_while_nothing_is_under_way_still_answers_the_resync() {
         let mut session = session();
-        read(&mut session, "EMLIT-REMOTE - error syntax 1\r\n");
+        read(&mut session, "TENDER-FW-REMOTE - error syntax 1\r\n");
         tapped(&mut session, FIRST);
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE - error point 23\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE - error point 23\r\n"),
             ["failed the board refused the line: a line of 23 B is no command: point"]
         );
     }
@@ -808,7 +811,7 @@ mod tests {
     fn an_answer_under_its_id_ends_the_wait_for_the_resync() {
         let mut session = session();
         tapped(&mut session, FIRST);
-        read(&mut session, "EMLIT-REMOTE 1000 ok\r\n");
+        read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n");
         tapped(&mut session, FIRST + 1);
         let refused = Bad {
             cause: Cause::Checksum,
@@ -825,7 +828,7 @@ mod tests {
         let mut session = session();
         tapped(&mut session, FIRST);
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1000 withheld\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1000 withheld\r\n"),
             ["failed the board answered withheld"]
         );
     }
@@ -841,11 +844,11 @@ mod tests {
         );
         tapped(&mut session, FIRST + 1);
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
             Vec::<String>::new()
         );
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1001 busy\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1001 busy\r\n"),
             ["failed the board answered busy"]
         );
     }
@@ -863,15 +866,15 @@ mod tests {
         let mut session = session();
         assert_eq!(start(&mut session, &scan(25)), [sent(FIRST, chunk(24))]);
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
             [sent(FIRST + 1, chunk(1))]
         );
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1001 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1001 ok\r\n"),
             [sent(FIRST + 2, Verb::Scan)]
         );
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1002 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1002 ok\r\n"),
             ["done scan"]
         );
     }
@@ -880,11 +883,11 @@ mod tests {
     fn a_scan_stops_at_the_first_answer_that_is_not_ok() {
         for (answer, failure) in [
             (
-                "EMLIT-REMOTE 1000 withheld",
+                "TENDER-FW-REMOTE 1000 withheld",
                 "failed the board answered withheld",
             ),
             (
-                "EMLIT-REMOTE - error length 45",
+                "TENDER-FW-REMOTE - error length 45",
                 "failed the board refused the line: a line of 45 B is no command: length",
             ),
         ] {
@@ -899,7 +902,7 @@ mod tests {
     fn each_chunk_has_a_deadline_of_its_own() {
         let mut session = session();
         start(&mut session, &scan(25));
-        session.read(at(4000), b"EMLIT-REMOTE 1000 ok\r\n");
+        session.read(at(4000), b"TENDER-FW-REMOTE 1000 ok\r\n");
         assert_eq!(effects(session.tick(at(8999))), Vec::<String>::new());
         assert_eq!(
             effects(session.tick(at(9000))),
@@ -915,7 +918,7 @@ mod tests {
         for line in &lines {
             assert_eq!(read(&mut session, line), Vec::<String>::new());
         }
-        let done = session.read(at(200), b"EMLIT-REMOTE 1000 ok\r\n");
+        let done = session.read(at(200), b"TENDER-FW-REMOTE 1000 ok\r\n");
         assert!(
             matches!(
                 done.as_slice(),
@@ -934,7 +937,7 @@ mod tests {
         let (_, lines) = shot();
         read(&mut session, &lines[..lines.len() - 1].concat());
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
             ["failed the board answered ok, but no whole dump of this shot came"]
         );
     }
@@ -945,11 +948,14 @@ mod tests {
         start(&mut session, "shot a.png");
         let (_, lines) = shot();
         assert_eq!(
-            read(&mut session, &format!("{}EMLIT-FRAME END\r\n", lines[0])),
+            read(
+                &mut session,
+                &format!("{}TENDER-FW-FRAME END\r\n", lines[0])
+            ),
             Vec::<String>::new()
         );
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
             ["failed the shot was damaged: the dump of shot-1000 ended at 0 of 153600 pixels"]
         );
     }
@@ -959,7 +965,10 @@ mod tests {
         let mut session = session();
         start(&mut session, "shot a.png");
         let (_, lines) = shot();
-        read(&mut session, &format!("{}EMLIT-FRAME END\r\n", lines[0]));
+        read(
+            &mut session,
+            &format!("{}TENDER-FW-FRAME END\r\n", lines[0]),
+        );
         assert_eq!(
             effects(session.tick(at(30_000))),
             [
@@ -977,9 +986,9 @@ mod tests {
         start(&mut session, "shot b.png");
         let (_, lines) = shot();
         read(&mut session, &lines.concat());
-        read(&mut session, "EMLIT-REMOTE 1000 ok\r\n");
+        read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n");
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1001 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1001 ok\r\n"),
             ["failed the board answered ok, but no whole dump of this shot came"]
         );
     }
@@ -1039,7 +1048,7 @@ mod tests {
     /// A session whose opening resync has been answered.
     fn answered_session() -> Session {
         let mut session = session();
-        read(&mut session, "EMLIT-REMOTE - error syntax 1\r\n");
+        read(&mut session, "TENDER-FW-REMOTE - error syntax 1\r\n");
         session
     }
 
@@ -1081,8 +1090,8 @@ mod tests {
         let mut session = session();
         read(&mut session, "I (1) node: ");
         tapped(&mut session, FIRST);
-        read(&mut session, "recorded OLD\r\nEMLIT-REMOTE 1000 ok\r\n");
-        let logged = "I (1) node: recorded OLD\r\nEMLIT-REMOTE 1000 ok\r\n";
+        read(&mut session, "recorded OLD\r\nTENDER-FW-REMOTE 1000 ok\r\n");
+        let logged = "I (1) node: recorded OLD\r\nTENDER-FW-REMOTE 1000 ok\r\n";
         assert_eq!(
             waited(&mut session, "-", "recorded", logged),
             Vec::<String>::new()
@@ -1102,10 +1111,11 @@ mod tests {
     #[test]
     fn a_log_line_cut_by_the_boards_began_with_its_first_piece() {
         let mut session = session();
-        read(&mut session, "I (1) node: EMLIT-REMOTE 9 ok\r\n");
+        read(&mut session, "I (1) node: TENDER-FW-REMOTE 9 ok\r\n");
         tapped(&mut session, FIRST);
-        read(&mut session, "recorded OLD\r\nEMLIT-REMOTE 1000 ok\r\n");
-        let logged = "I (1) node: EMLIT-REMOTE 9 ok\r\nrecorded OLD\r\nEMLIT-REMOTE 1000 ok\r\n";
+        read(&mut session, "recorded OLD\r\nTENDER-FW-REMOTE 1000 ok\r\n");
+        let logged =
+            "I (1) node: TENDER-FW-REMOTE 9 ok\r\nrecorded OLD\r\nTENDER-FW-REMOTE 1000 ok\r\n";
         assert_eq!(
             waited(&mut session, "-", "recorded", logged),
             Vec::<String>::new()
@@ -1115,20 +1125,23 @@ mod tests {
     #[test]
     fn an_error_begun_before_a_command_does_not_refuse_it() {
         let mut session = answered_session();
-        read(&mut session, "EMLIT-REMOTE - error syn");
+        read(&mut session, "TENDER-FW-REMOTE - error syn");
         tapped(&mut session, FIRST);
         assert_eq!(read(&mut session, "tax 4\r\n"), Vec::<String>::new());
-        assert_eq!(read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"), ["done tap"]);
+        assert_eq!(
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
+            ["done tap"]
+        );
     }
 
     #[test]
     fn a_dump_line_begun_before_a_shot_is_not_its_dump() {
         let mut session = answered_session();
-        read(&mut session, "EMLIT-FRAME BEGIN ");
+        read(&mut session, "TENDER-FW-FRAME BEGIN ");
         start(&mut session, "shot a.png");
         read(&mut session, "x\r\n");
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"),
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
             ["failed the board answered ok, but no whole dump of this shot came"]
         );
     }
@@ -1140,9 +1153,12 @@ mod tests {
         tapped(&mut session, FIRST);
         assert_eq!(
             read(&mut session, "ERON)\r\n"),
-            ["note Reset { at: 50 }", "send ?"]
+            ["note Reset { at: 54 }", "send ?"]
         );
-        assert_eq!(read(&mut session, "EMLIT-REMOTE 1000 ok\r\n"), ["done tap"]);
+        assert_eq!(
+            read(&mut session, "TENDER-FW-REMOTE 1000 ok\r\n"),
+            ["done tap"]
+        );
     }
 
     /// The shell reads what waits while the board is held, and only then lets it go.
@@ -1177,10 +1193,13 @@ mod tests {
         let mut session = session();
         read(&mut session, "old wanted line\r\n");
         tapped(&mut session, FIRST);
-        read(&mut session, "a wanted line\r\nEMLIT-REMOTE 1000 ok\r\n");
+        read(
+            &mut session,
+            "a wanted line\r\nTENDER-FW-REMOTE 1000 ok\r\n",
+        );
         assert_eq!(start(&mut session, "wait 1 - wanted"), ["replay 17"]);
         assert_eq!(
-            effects(session.replayed(at(0), b"a wanted line\r\nEMLIT-REMOTE 1000 ok\r\n")),
+            effects(session.replayed(at(0), b"a wanted line\r\nTENDER-FW-REMOTE 1000 ok\r\n")),
             ["done wait 32 a wanted line"]
         );
     }
@@ -1195,8 +1214,8 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(
-            read(&mut session, "EMLIT-REMOTE 7 ok\r\nted line\r\n"),
-            ["done wait 34 a wanted line"]
+            read(&mut session, "TENDER-FW-REMOTE 7 ok\r\nted line\r\n"),
+            ["done wait 38 a wanted line"]
         );
     }
 
@@ -1249,15 +1268,15 @@ mod tests {
     #[test]
     fn an_unsynced_mid_line_wait_matches_and_resyncs_cleanly() {
         let mut session = session();
-        read(&mut session, "hello EMLIT-REMOTE 1 ok\n");
+        read(&mut session, "hello TENDER-FW-REMOTE 1 ok\n");
         assert_eq!(start(&mut session, "wait 2 6 world"), ["replay 6"]);
         assert_eq!(
-            effects(session.replayed(at(0), b"EMLIT-REMOTE 1 ok\n")),
+            effects(session.replayed(at(0), b"TENDER-FW-REMOTE 1 ok\n")),
             Vec::<String>::new()
         );
         assert_eq!(
             read(&mut session, "world\r\nnext line\r\n"),
-            ["done wait 31 world"]
+            ["done wait 35 world"]
         );
     }
 
@@ -1294,7 +1313,7 @@ mod tests {
                 stream.extend_from_slice(b"log tail\r\n");
             }
         }
-        stream.extend_from_slice(b"EMLIT-REMOTE 1000 ok\r\n");
+        stream.extend_from_slice(b"TENDER-FW-REMOTE 1000 ok\r\n");
         let mut got_shot = false;
         for chunk in stream.chunks(512) {
             for effect in session.read(at(200), chunk) {
@@ -1306,7 +1325,7 @@ mod tests {
             }
         }
         assert!(got_shot);
-        let replay_from = "EMLIT-REMOTE - error syntax 1\r\n".len() + log.len();
+        let replay_from = "TENDER-FW-REMOTE - error syntax 1\r\n".len() + log.len();
         assert_eq!(
             start(&mut session, "wait 5 - never_seen"),
             [format!("replay {replay_from}")]

@@ -2,9 +2,9 @@
 //! sequences of boots; and spec 02, When setup opens: what the boot's station does with the
 //! credentials NVS holds, over any stored value.
 
-use emlit_boot::{Deadline, HaltAction, HaltCause, LIMIT, Next, Phase, Reset, Station, after};
-use emlit_wifi::{Credentials, Proof, Setup, Stored};
 use proptest::prelude::*;
+use tender_fw_boot::{Deadline, HaltAction, HaltCause, LIMIT, Next, Phase, Reset, Station, after};
+use tender_fw_wifi::{Credentials, Proof, Setup, Stored};
 
 /// A count, near the limit as often as not.
 fn count() -> impl Strategy<Value = u8> {

@@ -1,6 +1,6 @@
 //! Spec 05, Order: what the UI's thread does with a script's commands, one pass at a time.
 
-use emlit_ui::{Frame, Model, Permission, Point, ScanText, Target};
+use tender_fw_ui::{Frame, Model, Permission, Point, ScanText, Target};
 
 use crate::command::Id;
 use crate::press::{PanelState, Pointer, Tap};
@@ -167,7 +167,7 @@ impl Script {
 
 #[cfg(test)]
 mod tests {
-    use emlit_ui::{Button, Sample, draw, samples};
+    use tender_fw_ui::{Button, Sample, draw, samples};
 
     use super::*;
 

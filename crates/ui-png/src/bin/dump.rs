@@ -8,9 +8,9 @@ use std::io::{self, BufRead, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use emlit_ui::dump::Decoder;
-use emlit_ui::{Frame, chain, draw, samples};
-use emlit_ui_png::write_png;
+use tender_fw_ui::dump::Decoder;
+use tender_fw_ui::{Frame, chain, draw, samples};
+use tender_fw_ui_png::write_png;
 
 /// The longest console line read; a longer one is an error.
 const MAX_LINE: u64 = 4096;
@@ -39,7 +39,7 @@ enum Error {
     LongLine,
     #[error("reading the console from stdin")]
     Read(#[source] io::Error),
-    #[error("usage: emlit-dump <dir> <count>")]
+    #[error("usage: tender-fw-dump <dir> <count>")]
     Usage,
 }
 

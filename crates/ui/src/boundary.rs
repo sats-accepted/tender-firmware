@@ -1,8 +1,8 @@
 //! Spec 01, Rendering and backer boundary: what the UI and its backer exchange.
 
-use emlit_seed::Entropy;
-use emlit_seed::words::Count;
-use emlit_wifi::{Credentials, Scan};
+use tender_fw_seed::Entropy;
+use tender_fw_seed::words::Count;
+use tender_fw_wifi::{Credentials, Scan};
 
 use core::fmt;
 

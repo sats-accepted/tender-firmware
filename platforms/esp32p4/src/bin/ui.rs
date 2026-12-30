@@ -6,16 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use emlit_board::display::{self, Panel};
-use emlit_esp32p4::ui::{self, Backer, Redraw};
-use emlit_esp32p4::{heap, trial};
-use emlit_ui::{
-    Fake, Frame, Model, Network, PIXELS, Report, Scenario, Time, Update, draw, dump, same, samples,
-};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::sys::EspError;
+use tender_fw_board::display::{self, Panel};
+use tender_fw_esp32p4::ui::{self, Backer, Redraw};
+use tender_fw_esp32p4::{heap, trial};
+use tender_fw_ui::{
+    Fake, Frame, Model, Network, PIXELS, Report, Scenario, Time, Update, draw, dump, same, samples,
+};
 
-emlit_board::describe!("emlit-ui");
+tender_fw_board::describe!("emlit-ui");
 
 #[derive(Clone, Copy)]
 enum Image {
@@ -23,7 +23,7 @@ enum Image {
     Samples,
 }
 
-const NAME: &str = match option_env!("EMLIT_UI_SCENARIO") {
+const NAME: &str = match option_env!("TENDER_FW_UI_SCENARIO") {
     Some(name) => name,
     None => "boot",
 };
@@ -32,7 +32,9 @@ const IMAGE: Image = match Scenario::named(NAME) {
     Some(scenario) => Image::Fake(scenario),
     None if same(NAME, "samples") => Image::Samples,
     None => {
-        panic!("EMLIT_UI_SCENARIO names no scenario: samples, boot, halted, address-fails, setup")
+        panic!(
+            "TENDER_FW_UI_SCENARIO names no scenario: samples, boot, halted, address-fails, setup"
+        )
     }
 };
 const SAMPLE_PERIOD: Duration = Duration::from_secs(5);
@@ -71,9 +73,9 @@ fn main() -> Result<(), Error> {
     log::info!("emlit {} UI-only, {NAME}", env!("CARGO_PKG_VERSION"));
 
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
-    let pins = emlit_board::Pins::from(peripherals.pins);
+    let pins = tender_fw_board::Pins::from(peripherals.pins);
     let (panel, controller) =
-        emlit_board::devices(peripherals.spi2, peripherals.i2c0, pins.display, pins.touch)
+        tender_fw_board::devices(peripherals.spi2, peripherals.i2c0, pins.display, pins.touch)
             .map_err(Error::Panel)?;
     heap::log();
 

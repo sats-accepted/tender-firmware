@@ -11,15 +11,15 @@ import sys
 from urllib.parse import urlsplit
 
 REQUIRED = (
-    "EMLIT_ESPLORA_URL",
-    "EMLIT_LSP_ADDRESS",
-    "EMLIT_LSP_NODE_ID",
-    "EMLIT_RGS_URL",
-    "EMLIT_VSS_URL",
+    "TENDER_FW_ESPLORA_URL",
+    "TENDER_FW_LSP_ADDRESS",
+    "TENDER_FW_LSP_NODE_ID",
+    "TENDER_FW_RGS_URL",
+    "TENDER_FW_VSS_URL",
 )
-BASE_URLS = ("EMLIT_ESPLORA_URL", "EMLIT_RGS_URL")
-URLS = ("EMLIT_ESPLORA_URL", "EMLIT_RGS_URL", "EMLIT_VSS_URL")
-ENDPOINTS = ("EMLIT_ESPLORA_URL", "EMLIT_LSP_ADDRESS", "EMLIT_RGS_URL", "EMLIT_VSS_URL")
+BASE_URLS = ("TENDER_FW_ESPLORA_URL", "TENDER_FW_RGS_URL")
+URLS = ("TENDER_FW_ESPLORA_URL", "TENDER_FW_RGS_URL", "TENDER_FW_VSS_URL")
+ENDPOINTS = ("TENDER_FW_ESPLORA_URL", "TENDER_FW_LSP_ADDRESS", "TENDER_FW_RGS_URL", "TENDER_FW_VSS_URL")
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PORT_RE = re.compile(r"^[0-9]{1,5}$")
 PUBKEY_RE = re.compile(r"^(02|03)[0-9a-fA-F]{64}$")
@@ -101,7 +101,7 @@ def parse_dotenv(path, reject_duplicates):
         if not KEY_RE.fullmatch(key):
             raise ValidationError(f"{path}:{lineno}: invalid variable name")
         val, quote_kind = parse_value(rest, path, lineno)
-        if key.startswith("EMLIT_") and quote_kind != "single" and "$" in val:
+        if key.startswith("TENDER_FW_") and quote_kind != "single" and "$" in val:
             raise ValidationError(
                 f"{path}:{lineno}: {key} contains '$' outside single quotes (use single quotes per justfile)"
             )
@@ -213,9 +213,9 @@ def main(argv):
     regtest_authorities = {
         key: parse_endpoint(key, regtest_env[key], "regtest") for key in ENDPOINTS
     }
-    if not PUBKEY_RE.fullmatch(regtest_env["EMLIT_LSP_NODE_ID"]):
+    if not PUBKEY_RE.fullmatch(regtest_env["TENDER_FW_LSP_NODE_ID"]):
         raise ValidationError(
-            "EMLIT_LSP_NODE_ID in regtest must be 66 hex digits starting with 02 or 03"
+            "TENDER_FW_LSP_NODE_ID in regtest must be 66 hex digits starting with 02 or 03"
         )
 
     if local_path is not None and os.path.lexists(local_path):
@@ -231,10 +231,10 @@ def main(argv):
                     raise ValidationError(
                         f"regtest {reg_key} shares host:port with {local_path}'s {loc_key}"
                     )
-        local_node = local_env.get("EMLIT_LSP_NODE_ID", "")
-        if local_node and regtest_env["EMLIT_LSP_NODE_ID"].lower() == local_node.lower():
+        local_node = local_env.get("TENDER_FW_LSP_NODE_ID", "")
+        if local_node and regtest_env["TENDER_FW_LSP_NODE_ID"].lower() == local_node.lower():
             raise ValidationError(
-                f"regtest EMLIT_LSP_NODE_ID matches {local_path}'s EMLIT_LSP_NODE_ID"
+                f"regtest TENDER_FW_LSP_NODE_ID matches {local_path}'s TENDER_FW_LSP_NODE_ID"
             )
 
     for key in REQUIRED:

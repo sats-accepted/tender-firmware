@@ -5,12 +5,12 @@ use core::time::Duration;
 use std::time::Instant;
 
 use embedded_hal::i2c::I2c as _;
-use emlit_ui::{HEIGHT, Point, WIDTH, chain};
 use esp_idf_svc::hal::gpio::{
     Gpio7, Gpio8, Gpio29, Gpio50, Input, InterruptType, Output, PinDriver, Pull,
 };
 use esp_idf_svc::sys::EspError;
 use ft6x36::{Dimension, Ft6x36, TouchType};
+use tender_fw_ui::{HEIGHT, Point, WIDTH, chain};
 
 use crate::i2c::{self, Bus, Device, I2C_TIMEOUT_MS};
 

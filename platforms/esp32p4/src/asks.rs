@@ -6,8 +6,8 @@ use core::time::Duration;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::Wake;
 
-use emlit_boot::asks::Waiting;
-use emlit_ui::Unsent;
+use tender_fw_boot::asks::Waiting;
+use tender_fw_ui::Unsent;
 
 struct Line<A> {
     ready: Condvar,

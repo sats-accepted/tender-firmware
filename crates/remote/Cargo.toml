@@ -1,5 +1,5 @@
 [package]
-name = "emlit-remote"
+name = "tender-fw-remote"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 crc32fast = "1"
-emlit-ui = { path = "../ui" }
+tender-fw-ui = { path = "../ui" }
 thiserror = "2"
 
 [dev-dependencies]

@@ -6,11 +6,11 @@ use core::time::Duration;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use emlit_ui::{
+use tender_fw_ui::{
     Frame, Frames, Installing, Model, PREVIEW_PIXELS, PREVIEW_TOP, Region, Stage, Time, Update,
     Updater, chain, draw, draw_roi_guide, draw_updater, render, samples, update_updater,
 };
-use emlit_update::Version;
+use tender_fw_update::Version;
 
 const DEFAULT_RUNS: usize = 200;
 const DEFAULT_WARMUP: usize = 20;
@@ -29,13 +29,13 @@ const DRAW_SAMPLES: [&str; 6] = [
 enum Error {
     #[error("measuring produced no samples")]
     Empty,
-    #[error("sample {name:?} is missing from emlit_ui::samples")]
+    #[error("sample {name:?} is missing from tender_fw_ui::samples")]
     MissingSample { name: &'static str },
     #[error("spinner tick produced no changed region")]
     NoSpinnerDiff,
     #[error("identical frames reported a changed region: {region:?}")]
     UnexpectedDiff { region: Region },
-    #[error("usage: emlit-bench-ui [runs [warmup]] (runs >= 1)")]
+    #[error("usage: tender-fw-bench-ui [runs [warmup]] (runs >= 1)")]
     Usage,
 }
 

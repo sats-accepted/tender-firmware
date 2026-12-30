@@ -5,7 +5,7 @@ use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
     PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, StrokeAlignment,
 };
-use emlit_wifi::{
+use tender_fw_wifi::{
     AccessPoint, Credentials, KEY_LEN, PASSPHRASE_MAX, PASSPHRASE_MIN, Password, SSID_MAX, Scan,
     Ssid,
 };
@@ -719,7 +719,7 @@ fn bars(rssi: i8) -> u8 {
 mod tests {
     use super::*;
     use crate::pin::PinEpoch;
-    use emlit_wifi::Auth;
+    use tender_fw_wifi::Auth;
 
     fn point(ssid: &str, rssi: i8) -> Option<AccessPoint> {
         ssid.parse().ok().map(|ssid| AccessPoint {

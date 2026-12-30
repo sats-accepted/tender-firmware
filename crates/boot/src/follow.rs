@@ -2,7 +2,7 @@
 
 use core::time::Duration;
 
-use emlit_ui::{NoPayment, Paid, Reason};
+use tender_fw_ui::{NoPayment, Paid, Reason};
 
 /// The longest wait before the node asks again about a claim in progress (spec 01, Screens).
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
@@ -41,7 +41,7 @@ fn backoff(retries: u32) -> Duration {
 
 #[cfg(test)]
 mod tests {
-    use emlit_ui::Msat;
+    use tender_fw_ui::Msat;
 
     use super::*;
 

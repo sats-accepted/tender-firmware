@@ -4,7 +4,9 @@
 use core::time::Duration;
 use std::error::Error;
 
-use emlit_ui::{Answer, Frame, Model, Point, Request, Time, Touch, draw, sample_address, samples};
+use tender_fw_ui::{
+    Answer, Frame, Model, Point, Request, Time, Touch, draw, sample_address, samples,
+};
 
 mod common;
 

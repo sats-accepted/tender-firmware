@@ -6,24 +6,24 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use emlit_frames::{Allowed, Malformed, NoneOfEmlits, Report, Rules, Sizes, Unreadable, check};
+use tender_fw_frames::{Allowed, Malformed, NoneOfEmlits, Report, Rules, Sizes, Unreadable, check};
 
 const RULES: Rules = Rules {
     // An eighth of the main task's stack and of the UI thread's.
     limit: 2 * 1024,
     allowed: &[
         Allowed {
-            function: "emlit_esp32p4::bring_up",
+            function: "tender_fw_esp32p4::bring_up",
             limit: 3 * 1024,
             reason: "the boot's steps inline into one frame, on main's 16 KiB",
         },
         Allowed {
-            function: "emlit_esp32p4::node::run",
+            function: "tender_fw_esp32p4::node::run",
             limit: 3 * 1024 + 512,
             reason: "the node's start and serve loop, on its own 160 KiB",
         },
         Allowed {
-            function: "emlit_esp32p4::start_ui::{closure#0}",
+            function: "tender_fw_esp32p4::start_ui::{closure#0}",
             limit: 3 * 1024 + 512,
             reason: "the UI's loop, the outermost frame of its own 16 KiB",
         },

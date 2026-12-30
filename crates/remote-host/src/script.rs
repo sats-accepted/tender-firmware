@@ -4,8 +4,8 @@ use core::str::FromStr;
 use core::time::Duration;
 use std::path::PathBuf;
 
-use emlit_remote::ScanChunk;
-use emlit_ui::{HEIGHT, Point, ScanText, ScanTextError, WIDTH};
+use tender_fw_remote::ScanChunk;
+use tender_fw_ui::{HEIGHT, Point, ScanText, ScanTextError, WIDTH};
 
 /// The most bytes of one script line, its line feed aside.
 pub const SCRIPT_LINE_MAX: usize = 2096;

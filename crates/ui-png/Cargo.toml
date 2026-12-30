@@ -1,5 +1,5 @@
 [package]
-name = "emlit-ui-png"
+name = "tender-fw-ui-png"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,20 +9,20 @@ publish.workspace = true
 workspace = true
 
 [[bin]]
-name = "emlit-bench-ui"
+name = "tender-fw-bench-ui"
 path = "src/bin/bench.rs"
 
 [[bin]]
-name = "emlit-dump"
+name = "tender-fw-dump"
 path = "src/bin/dump.rs"
 
 [[bin]]
-name = "emlit-screens"
+name = "tender-fw-screens"
 path = "src/bin/screens.rs"
 
 [dependencies]
 embedded-graphics = "0.8"
-emlit-ui = { path = "../ui" }
-emlit-update = { path = "../update" }
+tender-fw-ui = { path = "../ui" }
+tender-fw-update = { path = "../update" }
 png = "0.18"
 thiserror = "2"

@@ -7,15 +7,15 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use emlit_board::display::{self, Panel};
-use emlit_board::i2c::Bus;
-use emlit_board::pmic::Pmic;
-use emlit_board::touch::Controller;
+use tender_fw_board::display::{self, Panel};
+use tender_fw_board::i2c::Bus;
+use tender_fw_board::pmic::Pmic;
+use tender_fw_board::touch::Controller;
 #[cfg(not(feature = "remote"))]
-use emlit_ui::Touch;
+use tender_fw_ui::Touch;
 #[cfg(feature = "remote")]
-use emlit_ui::draw;
-use emlit_ui::{
+use tender_fw_ui::draw;
+use tender_fw_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
     NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus, PollFailure,
     PowerPoll, PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time, Unsent,

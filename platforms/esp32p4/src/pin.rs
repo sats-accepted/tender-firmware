@@ -4,18 +4,18 @@ use core::ffi::CStr;
 use core::time::Duration;
 use std::time::Instant;
 
-use emlit_pin::{
+use esp_idf_svc::nvs::{EspNvs, NvsDefault};
+use esp_idf_svc::sys::EspError;
+use tender_fw_pin::{
     FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
     Unreadable, VerifyStep,
 };
-use emlit_ui::{
+use tender_fw_ui::{
     Answer, FeeEstimate, NoJoin, NoParse, NoPin, NoScan, NoSend, NoUpdate, Pin, PinEpoch,
     PinOutcome, PinStatus, Request, chain,
 };
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
-use esp_idf_svc::sys::EspError;
 
-use emlit_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE};
 
 use crate::{entropy, seed};
 

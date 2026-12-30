@@ -2,9 +2,9 @@
 
 use core::ffi::CStr;
 
-use emlit_update::{ParseVersionError, TEXT_MAX, Version};
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
+use tender_fw_update::{ParseVersionError, TEXT_MAX, Version};
 
 use crate::nvs::{self, NAMESPACE};
 

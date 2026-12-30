@@ -4,7 +4,7 @@
 //! threads have had free, when Wi-Fi setup opens, the station's power save, and main's update-stop
 //! state.
 
-use emlit_wifi::{Credentials, Proof, Setup, Stored};
+use tender_fw_wifi::{Credentials, Proof, Setup, Stored};
 
 pub mod activity;
 pub mod asks;
@@ -360,7 +360,7 @@ mod tests {
     fn stored(setup: Setup) -> Option<Stored> {
         let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
         credentials.map(|(ssid, password)| Stored {
-            credentials: emlit_wifi::Credentials { ssid, password },
+            credentials: tender_fw_wifi::Credentials { ssid, password },
             proof: Proof::Proven,
             setup,
         })

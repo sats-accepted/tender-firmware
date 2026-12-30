@@ -10,27 +10,27 @@ use core::ops::ControlFlow;
 use core::time::Duration;
 use std::time::Instant;
 
-use emlit_board::card::{self, Card};
-use emlit_board::display::{self, Panel};
-use emlit_board::floor;
-use emlit_board::nvs::NAMESPACE;
-use emlit_board::partition;
-use emlit_board::touch::{self, Controller};
-use emlit_ui::{
-    CONFIRM_WITHIN, Choice, Confirm, Found, Frames, Read, Touch, Updater, chain, update_updater,
-};
-use emlit_update::{Version, may_install};
 use esp_idf_svc::hal::ldo::{Adjustable, LDO4};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::hal::sd::mmc::SDMMC0;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp_idf_svc::sys::{ESP_ERR_NVS_NOT_FOUND, EspError};
+use tender_fw_board::card::{self, Card};
+use tender_fw_board::display::{self, Panel};
+use tender_fw_board::floor;
+use tender_fw_board::nvs::NAMESPACE;
+use tender_fw_board::partition;
+use tender_fw_board::touch::{self, Controller};
+use tender_fw_ui::{
+    CONFIRM_WITHIN, Choice, Confirm, Found, Frames, Read, Touch, Updater, chain, update_updater,
+};
+use tender_fw_update::{Version, may_install};
 
 use install::Install;
 use slot::Slot;
 
-emlit_board::describe!("emlit-updater");
+tender_fw_board::describe!("emlit-updater");
 
 /// How long a person has to read why nothing is installed (spec 04, The update).
 const SHOWN: Duration = Duration::from_secs(30);
@@ -85,8 +85,8 @@ fn main() -> Result<Infallible, Error> {
     esp_idf_svc::log::EspLogger::initialize_default();
     log::info!("emlit updater {}", env!("CARGO_PKG_VERSION"));
     let peripherals = Peripherals::take().map_err(Error::Peripherals)?;
-    let pins = emlit_board::Pins::from(peripherals.pins);
-    let mut screen = Screen::new(emlit_board::devices(
+    let pins = tender_fw_board::Pins::from(peripherals.pins);
+    let mut screen = Screen::new(tender_fw_board::devices(
         peripherals.spi2,
         peripherals.i2c0,
         pins.display,

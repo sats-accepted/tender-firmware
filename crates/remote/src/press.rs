@@ -1,6 +1,6 @@
 //! Spec 05, Order: a script's tap and the finger on one panel.
 
-use emlit_ui::{Model, Permission, Point, Target, Touch};
+use tender_fw_ui::{Model, Permission, Point, Target, Touch};
 
 use crate::command::Id;
 use crate::reply::{Reply, Status};
@@ -186,8 +186,8 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::LazyLock;
 
-    use emlit_ui::{Answer, Button, Halt, NoInvoice, Report, Sample, Ticket, Time, samples};
     use proptest::prelude::*;
+    use tender_fw_ui::{Answer, Button, Halt, NoInvoice, Report, Sample, Ticket, Time, samples};
 
     use super::*;
 

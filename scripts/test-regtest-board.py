@@ -437,7 +437,7 @@ class TestPollingAndCommands(unittest.TestCase):
             "StaticPaymentOutput 0000:2 marked for spending, spendable at height 130"
         )
         status_line = (
-            "I (170000) emlit_esp32p4::node: node "
+            "I (170000) tender_fw_esp32p4::node: node "
             + "02"
             + "a" * 64
             + ": running true, lsp_connected true, graph 2 nodes and 1 channels, "
@@ -472,7 +472,7 @@ HASH = "ab" * 32
 
 class TestSendHelpers(unittest.TestCase):
     def test_log_lines_are_parsed(self):
-        prefix = "I (1234) emlit_esp32p4::node: "
+        prefix = "I (1234) tender_fw_esp32p4::node: "
         self.assertEqual(MOD.parse_parse_ok_line(prefix + "send parse ok: amount=500000 msat"), 500_000)
         self.assertIsNone(MOD.parse_parse_ok_line(prefix + "send parse ok: amount=none msat\r"))
         self.assertEqual(
@@ -1003,7 +1003,7 @@ class TestRunOnchainSend(unittest.TestCase):
                     MOD.check_splice_out_balance(100_000_000, 100_000_000 - spent, 50_000, 300)
 
     def test_onchain_lines_are_parsed(self):
-        prefix = "I (1) emlit_esp32p4::node: "
+        prefix = "I (1) tender_fw_esp32p4::node: "
         self.assertIsNone(
             MOD.parse_onchain_parse_ok_line(prefix + "onchain parse ok: asked=none sat\r")
         )
@@ -1463,7 +1463,7 @@ class TestRunPin(unittest.TestCase):
                 self.assertEqual(board.steps, ["reset"])
 
     def test_pin_lines_are_parsed(self):
-        prefix = "I (1) emlit_esp32p4::pin: "
+        prefix = "I (1) tender_fw_esp32p4::pin: "
         self.assertEqual(MOD.parse_pin_state_line(prefix + "owner PIN: unset\r"), "unset")
         self.assertEqual(MOD.parse_pin_stored_line(prefix + "pin stored (412 ms)\r"), 412)
         self.assertEqual(MOD.parse_pin_verified_line(prefix + "pin verified (398 ms)"), 398)

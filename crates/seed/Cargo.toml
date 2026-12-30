@@ -1,5 +1,5 @@
 [package]
-name = "emlit-seed"
+name = "tender-fw-seed"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

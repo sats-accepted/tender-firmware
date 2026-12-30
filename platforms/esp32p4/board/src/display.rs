@@ -2,7 +2,6 @@
 
 use core::ptr;
 
-use emlit_ui::{BePacker, Slot, TransferQueue, Update, stream_double_buffered};
 use esp_idf_svc::hal::delay::{BLOCK, Delay};
 use esp_idf_svc::hal::gpio::{
     Gpio20, Gpio21, Gpio23, Gpio26, Gpio27, Gpio28, GpioError, Output, PinDriver,
@@ -19,6 +18,7 @@ use mipidsi::interface::{SpiError, SpiInterface};
 use mipidsi::models::ST7796;
 use mipidsi::options::{ColorInversion, ColorOrder, Orientation, Rotation};
 use mipidsi::{Builder, InitError};
+use tender_fw_ui::{BePacker, Slot, TransferQueue, Update, stream_double_buffered};
 
 use crate::dma::{self, DmaBuf};
 

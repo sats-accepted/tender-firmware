@@ -131,17 +131,17 @@ for config in crates/{boot,pin,remote,seed,ui,update,wifi}/clippy.toml; do
     [ "$blob" = "$shared" ] || fail "$config differs from $reference"
 done
 
-# remote_crate <target> [cargo tree args]: whether the firmware's dependencies hold emlit-remote.
+# remote_crate <target> [cargo tree args]: whether the firmware's dependencies hold tender-fw-remote.
 remote_crate() {
     local tree
-    tree=$(cargo tree --locked --offline -p emlit-esp32p4 --target "$1" --prefix none "${@:2}") || exit
-    grep -q '^emlit-remote ' <<< "$tree"
+    tree=$(cargo tree --locked --offline -p tender-fw-esp32p4 --target "$1" --prefix none "${@:2}") || exit
+    grep -q '^tender-fw-remote ' <<< "$tree"
 }
-# firmware_features <target> [cargo tree args]: comma-wrapped resolved feature list of emlit-esp32p4.
+# firmware_features <target> [cargo tree args]: comma-wrapped resolved feature list of tender-fw-esp32p4.
 firmware_features() {
     local target=$1 line
     shift
-    line=$(cargo tree --locked --offline -p emlit-esp32p4 --target "$target" --depth 0 --edges normal -f "{f}" "$@" | sed -n 1p) || exit
+    line=$(cargo tree --locked --offline -p tender-fw-esp32p4 --target "$target" --depth 0 --edges normal -f "{f}" "$@" | sed -n 1p) || exit
     printf ',%s,\n' "$line"
 }
 default_features=$(firmware_features "$target")
@@ -149,14 +149,14 @@ if [[ $default_features == *,remote,* || $default_features == *,regtest,* ]]; th
     fail "the node's default build enables remote or regtest ($default_features) (spec 05, Image)"
 fi
 if remote_crate "$target"; then
-    fail "the node's image links emlit-remote (spec 05, Image)"
+    fail "the node's image links tender-fw-remote (spec 05, Image)"
 fi
 # The same look with the features on, so a renamed crate or dropped implication cannot pass unseen.
-remote_crate "$target" --features remote || fail "emlit-remote not found behind the remote feature"
+remote_crate "$target" --features remote || fail "tender-fw-remote not found behind the remote feature"
 regtest_features=$(firmware_features "$target" --features regtest)
 if [[ $regtest_features != *,regtest,* || $regtest_features != *,remote,* ]]; then
     fail "the regtest feature does not enable both regtest and remote ($regtest_features) (spec 05, Image)"
 fi
-remote_crate "$target" --features regtest || fail "emlit-remote not found behind the regtest feature"
+remote_crate "$target" --features regtest || fail "tender-fw-remote not found behind the regtest feature"
 
 exit "$status"

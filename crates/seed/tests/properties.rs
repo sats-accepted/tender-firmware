@@ -3,10 +3,12 @@
 //! over arbitrary entropy, letters, bytes and requests.
 
 use bip39::{Language, Mnemonic};
-use emlit_seed::slot::{self, Create, Found, Refusal, Store, Storing};
-use emlit_seed::words::{LONGEST, Letter, Letters, OFFERED, Offer, Phrase, Pool, Word};
-use emlit_seed::{Backup, Entropy, STORED_MAX, Stored, TWELVE, TWENTY_FOUR, Unreadable, VERSION};
 use proptest::prelude::*;
+use tender_fw_seed::slot::{self, Create, Found, Refusal, Store, Storing};
+use tender_fw_seed::words::{LONGEST, Letter, Letters, OFFERED, Offer, Phrase, Pool, Word};
+use tender_fw_seed::{
+    Backup, Entropy, STORED_MAX, Stored, TWELVE, TWENTY_FOUR, Unreadable, VERSION,
+};
 
 fn entropy() -> impl Strategy<Value = Entropy> {
     prop_oneof![

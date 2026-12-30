@@ -6,7 +6,7 @@ use core::time::Duration;
 use embedded_graphics::Drawable;
 use embedded_graphics::prelude::{DrawTarget, Point, Primitive, Size};
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use emlit_update::Version;
+use tender_fw_update::Version;
 
 use crate::button::{Bar, Button};
 use crate::frame::{Frame, Region};

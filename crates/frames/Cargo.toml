@@ -1,5 +1,5 @@
 [package]
-name = "emlit-frames"
+name = "tender-fw-frames"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

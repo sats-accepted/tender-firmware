@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use crate::frame::{Frame, PIXELS};
 
 /// Every line of a dump starts with this.
-const PREFIX: &str = "EMLIT-FRAME ";
+const PREFIX: &str = "TENDER-FW-FRAME ";
 const BEGIN: &str = "BEGIN";
 const END: &str = "END";
 /// A full frame as raw RGB565: the only length a dump may carry.

@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
-use emlit_ui::{Frame, HEIGHT, WIDTH};
+use tender_fw_ui::{Frame, HEIGHT, WIDTH};
 
 /// Writes the frame as an 8-bit RGB PNG.
 pub fn write_png<W: Write>(frame: &Frame, out: W) -> Result<(), png::EncodingError> {

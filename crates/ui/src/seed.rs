@@ -8,8 +8,8 @@ use embedded_graphics::primitives::{
     PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
 use embedded_graphics::text::{Alignment, Baseline};
-use emlit_seed::Entropy;
-use emlit_seed::words::{
+use tender_fw_seed::Entropy;
+use tender_fw_seed::words::{
     At, Count, Leading, Letter, Letters, Live, OFFERED, Offer, Partial, Phrase, Pool, Progress,
     Word,
 };
@@ -804,7 +804,7 @@ fn centred(
 
 #[cfg(test)]
 mod tests {
-    use emlit_seed::words::LONGEST;
+    use tender_fw_seed::words::LONGEST;
 
     use super::*;
 

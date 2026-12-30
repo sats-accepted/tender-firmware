@@ -1,5 +1,5 @@
 [package]
-name = "emlit-boot"
+name = "tender-fw-boot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,11 +9,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-emlit-ui = { path = "../ui" }
-emlit-wifi = { path = "../wifi" }
+tender-fw-ui = { path = "../ui" }
+tender-fw-wifi = { path = "../wifi" }
 thiserror = "2"
 
 [dev-dependencies]
-emlit-seed = { path = "../seed" }
+tender-fw-seed = { path = "../seed" }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["rt", "sync"] }

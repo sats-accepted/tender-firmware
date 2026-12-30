@@ -1,6 +1,6 @@
 //! Spec 05, Protocol: what the board makes of the console's bytes, a scan's chunks staged.
 
-use emlit_ui::{SCAN_TEXT_MAX, ScanText, ScanTextError};
+use tender_fw_ui::{SCAN_TEXT_MAX, ScanText, ScanTextError};
 
 use crate::command::{Bad, Cause, Command, Id, Reader, Verb};
 use crate::press::Tap;
@@ -65,8 +65,8 @@ impl Inbox {
 
 #[cfg(test)]
 mod tests {
-    use emlit_ui::Point;
     use proptest::prelude::*;
+    use tender_fw_ui::Point;
 
     use super::*;
     use crate::command::{RESYNC, ScanChunk};

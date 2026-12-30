@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::LazyLock;
 
-use emlit_ui::{Button, Point, Sample, Target, Touch, samples};
+use tender_fw_ui::{Button, Point, Sample, Target, Touch, samples};
 
 static SAMPLES: LazyLock<Vec<Sample>> = LazyLock::new(samples);
 
@@ -153,7 +153,7 @@ fn checked(script: &str, aims: &[Aim], keypads: &[&str]) -> Result<(), Box<dyn E
     );
     for &sample in keypads {
         for (&digit, &at) in &keys {
-            // `emlit_ui` exports no `Key` to build one of, so its `Debug` names it.
+            // `tender_fw_ui` exports no `Key` to build one of, so its `Debug` names it.
             assert_eq!(
                 format!("{:?}", landed(sample, at)?),
                 format!("Some(Key(Char({digit:?})))"),

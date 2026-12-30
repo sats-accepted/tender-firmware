@@ -73,8 +73,8 @@ pub fn collect_latest<S, Req, T, C>(
 
 #[cfg(test)]
 mod tests {
-    use emlit_ui::Ticket;
     use proptest::prelude::*;
+    use tender_fw_ui::Ticket;
 
     use super::*;
     use crate::outbox::{Offered, Outbox};

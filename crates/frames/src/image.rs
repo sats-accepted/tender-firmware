@@ -124,9 +124,9 @@ mod tests {
     fn a_code_symbol_is_a_function_with_the_frame_at_its_address() {
         let sizes = Sizes(HashMap::from([(0x4000_587a, 848)]));
         assert_eq!(
-            sizes.function("4000587a t <emlit_ui::model::Model>::answered"),
+            sizes.function("4000587a t <tender_fw_ui::model::Model>::answered"),
             Ok(Some(Function {
-                name: "<emlit_ui::model::Model>::answered".to_owned(),
+                name: "<tender_fw_ui::model::Model>::answered".to_owned(),
                 frame: Some(848),
             }))
         );
@@ -137,6 +137,6 @@ mod tests {
                 frame: None,
             }))
         );
-        assert_eq!(sizes.function("4000587a r emlit_ui::TABLE"), Ok(None));
+        assert_eq!(sizes.function("4000587a r tender_fw_ui::TABLE"), Ok(None));
     }
 }

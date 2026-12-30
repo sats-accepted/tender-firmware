@@ -85,11 +85,11 @@ opt-level = 3
 opt-level = 3
 
 # Framebuffer drawing and pixel packing (spec 00).
-[profile.firmware.package.emlit-ui]
+[profile.firmware.package.tender-fw-ui]
 opt-level = "s"
 
 # Update header/image checks and SLH-DSA verification (spec 04).
-[profile.firmware.package.emlit-update]
+[profile.firmware.package.tender-fw-update]
 opt-level = 3
 
 [profile.firmware.package.fips205]

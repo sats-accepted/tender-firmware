@@ -1,7 +1,7 @@
 //! Spec 01, Boundaries & constraints and Failure modes: the AXP2101 power chip on I2C0, only read.
 
 use embedded_hal::i2c::I2c as _;
-use emlit_ui::{Axp2101Regs, PowerReading, chain};
+use tender_fw_ui::{Axp2101Regs, PowerReading, chain};
 
 use crate::i2c::{self, Bus, Device, I2C_TIMEOUT_MS};
 

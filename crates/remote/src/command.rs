@@ -1,7 +1,7 @@
 //! Spec 05, Protocol: a command line, `<id> tap <x> <y> <crc>`, `<id> shot <crc>`,
 //! `<id> scan+ <chunk> <crc>` or `<id> scan <crc>`.
 
-use emlit_ui::{HEIGHT, Point, WIDTH};
+use tender_fw_ui::{HEIGHT, Point, WIDTH};
 
 /// The most bytes a command line takes, its line feed included.
 pub const LINE_MAX: usize = 64;

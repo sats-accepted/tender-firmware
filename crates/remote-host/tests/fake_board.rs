@@ -12,12 +12,12 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use emlit_remote::{Bad, Command, Id, Reader, Reply, Status, Verb};
-use emlit_ui::{Frame, Point, draw, dump, samples};
-use emlit_ui_png::write_png;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{CWD, FileType, FlockOperation, Mode, OFlags, flock, mknodat};
 use rustix::termios::{ControlModes, LocalModes, OptionalActions, tcgetattr, tcsetattr};
+use tender_fw_remote::{Bad, Command, Id, Reader, Reply, Status, Verb};
+use tender_fw_ui::{Frame, Point, draw, dump, samples};
+use tender_fw_ui_png::write_png;
 
 use crate::common::{Fallible, Pty, Scratch, pty, write};
 
@@ -38,7 +38,7 @@ struct Run {
 }
 
 fn host(pty: &Pty, dir: &Path) -> Fallible<Child> {
-    Ok(Process::new(env!("CARGO_BIN_EXE_emlit-remote-host"))
+    Ok(Process::new(env!("CARGO_BIN_EXE_tender-fw-remote-host"))
         .arg(&pty.path)
         .arg("console.log")
         .current_dir(dir)

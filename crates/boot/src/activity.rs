@@ -1,7 +1,7 @@
 //! Spec 01, Screens: pure projection of the node's activity page, and classification of why
 //! there is none.
 
-use emlit_ui::{
+use tender_fw_ui::{
     ActivityCursor, ActivityItem, ActivityPage, ActivityStatus, CloseState, Closing, LnSendState,
     Msat, NoActivity, PaymentHash, SendFailReason, SignedMsat, Txid,
 };
@@ -293,7 +293,7 @@ impl From<RawSpliceStatus> for ActivityStatus {
 
 #[cfg(test)]
 mod tests {
-    use emlit_ui::{ACTIVITY_PAGE_CAP, CURSOR_MAX, PageTooLarge};
+    use tender_fw_ui::{ACTIVITY_PAGE_CAP, CURSOR_MAX, PageTooLarge};
 
     use super::*;
 

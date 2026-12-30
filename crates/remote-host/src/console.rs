@@ -5,13 +5,13 @@
 pub const LINE_MAX: usize = 16 * 1024;
 
 /// What starts a line of the board's, at any column.
-const MARKS: [&[u8]; 2] = [b"EMLIT-FRAME ", b"EMLIT-REMOTE"];
-const MARK_LEN: usize = 12;
+const MARKS: [&[u8]; 2] = [b"TENDER-FW-FRAME ", b"TENDER-FW-REMOTE"];
+const MARK_LEN: usize = 16;
 
 const _: () = assert!(
     MARKS[0].len() == MARK_LEN
         && MARKS[1].len() == MARK_LEN
-        && matches!(MARKS, [[b'E', ..], [b'E', ..]])
+        && matches!(MARKS, [[b'T', ..], [b'T', ..]])
 );
 
 /// One borrowed line, without its line ending.
@@ -237,7 +237,7 @@ fn marked(raw: &[u8]) -> Option<usize> {
         if rest.len() < MARK_LEN {
             return None;
         }
-        let pos = rest.iter().position(|&byte| byte == b'E')?;
+        let pos = rest.iter().position(|&byte| byte == b'T')?;
         let at = offset + pos;
         if let Some(tail) = raw.get(at..)
             && MARKS.iter().any(|mark| tail.starts_with(mark))
@@ -310,10 +310,10 @@ mod tests {
     #[test]
     fn the_boards_lines_are_taken_out_of_a_log_line() {
         assert_eq!(
-            lines(b"I (1) a: onEMLIT-REMOTE 5 ok\r\nEMLIT-FRAME END\r\ne line\r\n"),
+            lines(b"I (1) a: onTENDER-FW-REMOTE 5 ok\r\nTENDER-FW-FRAME END\r\ne line\r\n"),
             [
-                board("EMLIT-REMOTE 5 ok"),
-                board("EMLIT-FRAME END"),
+                board("TENDER-FW-REMOTE 5 ok"),
+                board("TENDER-FW-FRAME END"),
                 log("I (1) a: one line")
             ]
         );
@@ -331,18 +331,18 @@ mod tests {
         let mut joiner = Joiner::at(100);
         let begun = feed_bytes(
             &mut joiner,
-            b"ab EMLIT-REMOTE 5 ok\ncd\nEMLIT-FRAME END\n\nef",
+            b"ab TENDER-FW-REMOTE 5 ok\ncd\nTENDER-FW-FRAME END\n\nef",
         );
         assert_eq!(
             begun,
             [
-                (103, board("EMLIT-REMOTE 5 ok")),
+                (103, board("TENDER-FW-REMOTE 5 ok")),
                 (100, log("ab cd")),
-                (124, board("EMLIT-FRAME END")),
-                (140, log("")),
+                (128, board("TENDER-FW-FRAME END")),
+                (148, log("")),
             ]
         );
-        assert_eq!(joiner.begun(), Some(141));
+        assert_eq!(joiner.begun(), Some(149));
     }
 
     #[test]
@@ -379,7 +379,7 @@ mod tests {
         ) {
             let mut sent: String = logged.iter().flat_map(|line| [line, "\r\n"]).collect();
             let answers: Vec<String> =
-                cuts.iter().map(|(_, id)| format!("EMLIT-REMOTE {id} ok")).collect();
+                cuts.iter().map(|(_, id)| format!("TENDER-FW-REMOTE {id} ok")).collect();
             for ((at, _), answer) in cuts.iter().zip(&answers) {
                 // Between two of the log's writes: not inside a line ending or another answer.
                 let places: Vec<usize> = (0..sent.len())
@@ -391,7 +391,7 @@ mod tests {
                             .1
                             .split('\n')
                             .next()
-                            .and_then(|line| line.find("EMLIT"));
+                            .and_then(|line| line.find("TENDER-FW"));
                         !before.ends_with('\r')
                             && !after.starts_with('\n')
                             && mark.is_none_or(|mark| at <= start + mark)
@@ -414,9 +414,9 @@ mod tests {
             pieces in proptest::collection::vec(
                 prop_oneof![
                     Just(b"hello ".to_vec()),
-                    Just(b"EMLIT-REMOTE 1 ok\r\n".to_vec()),
-                    Just(b"EMLIT-FRAME END\n".to_vec()),
-                    Just(b"E".to_vec()),
+                    Just(b"TENDER-FW-REMOTE 1 ok\r\n".to_vec()),
+                    Just(b"TENDER-FW-FRAME END\n".to_vec()),
+                    Just(b"T".to_vec()),
                     Just(b"\r".to_vec()),
                     Just(b"\n".to_vec()),
                     proptest::collection::vec(any::<u8>(), 0..32),
@@ -452,14 +452,14 @@ mod tests {
         let mut streams: Vec<Vec<u8>> = Vec::new();
 
         for pad in [LINE_MAX - 2, LINE_MAX - 1, LINE_MAX, LINE_MAX + 1] {
-            for tail in [&b"\r\n"[..], b"\rx\n", b"EMLIT-REMOTE 1 ok\r\ntail\n"] {
+            for tail in [&b"\r\n"[..], b"\rx\n", b"TENDER-FW-REMOTE 1 ok\r\ntail\n"] {
                 let mut stream = vec![b'a'; pad];
                 stream.extend_from_slice(tail);
                 streams.push(stream);
             }
         }
         let mut cut = vec![b'x'; LINE_MAX - 5];
-        cut.extend_from_slice(b"EMLIT-FRAME END\r\n");
+        cut.extend_from_slice(b"TENDER-FW-FRAME END\r\n");
         cut.extend_from_slice(&[b'y'; 20]);
         cut.extend_from_slice(b"\r\n");
         streams.push(cut);

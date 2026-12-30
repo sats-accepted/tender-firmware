@@ -420,7 +420,7 @@ mod tests {
     use core::time::Duration;
     use std::collections::BTreeSet;
 
-    use emlit_seed::words::Letter;
+    use tender_fw_seed::words::Letter;
 
     use super::Permission::{Open, Withheld};
     use super::*;

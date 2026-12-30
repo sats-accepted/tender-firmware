@@ -1,7 +1,7 @@
-I (21012) emlit_esp32p4::node: balance read: pending 0 msat in 0 parts: none
-EMLIT-REMOTE - error syntax 16
-EMLIT-REMOTE - error syntax 1
-EMLIT-REMOTE - error syntax 5
-EMLIT-REMOTE - error checksum 22
-EMLIT-REMOTE 31 withheld
-EMLIT-REMOTE - error point 23
+I (21012) tender_fw_esp32p4::node: balance read: pending 0 msat in 0 parts: none
+TENDER-FW-REMOTE - error syntax 16
+TENDER-FW-REMOTE - error syntax 1
+TENDER-FW-REMOTE - error syntax 5
+TENDER-FW-REMOTE - error checksum 22
+TENDER-FW-REMOTE 31 withheld
+TENDER-FW-REMOTE - error point 23

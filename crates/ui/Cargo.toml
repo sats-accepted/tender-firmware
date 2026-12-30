@@ -1,5 +1,5 @@
 [package]
-name = "emlit-ui"
+name = "tender-fw-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,10 +13,10 @@ base64 = "0.22"
 bech32 = "0.11"
 crc32fast = "1"
 embedded-graphics = "0.8"
-emlit-pin = { path = "../pin" }
-emlit-seed = { path = "../seed" }
-emlit-update = { path = "../update" }
-emlit-wifi = { path = "../wifi" }
+tender-fw-pin = { path = "../pin" }
+tender-fw-seed = { path = "../seed" }
+tender-fw-update = { path = "../update" }
+tender-fw-wifi = { path = "../wifi" }
 profont = "0.7"
 qrcodegen = "1.8"
 thiserror = "2"

@@ -890,170 +890,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "emlit-board"
-version = "0.0.1"
-dependencies = [
- "embedded-hal 1.0.0",
- "emlit-ui",
- "emlit-update",
- "esp-idf-svc",
- "ft6x36",
- "log",
- "mipidsi",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-boot"
-version = "0.0.1"
-dependencies = [
- "emlit-seed",
- "emlit-ui",
- "emlit-wifi",
- "proptest",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "emlit-esp32p4"
-version = "0.0.1"
-dependencies = [
- "embuild",
- "emlit-board",
- "emlit-boot",
- "emlit-pin",
- "emlit-remote",
- "emlit-seed",
- "emlit-ui",
- "emlit-update",
- "emlit-wifi",
- "esp-idf-svc",
- "log",
- "ring",
- "secp256k1",
- "tender-core",
- "tender-node",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "emlit-frames"
-version = "0.0.1"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-pin"
-version = "0.0.1"
-dependencies = [
- "proptest",
- "sha2",
- "subtle",
- "thiserror 2.0.21",
- "zeroize",
-]
-
-[[package]]
-name = "emlit-remote"
-version = "0.0.1"
-dependencies = [
- "crc32fast",
- "emlit-ui",
- "proptest",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-remote-host"
-version = "0.0.1"
-dependencies = [
- "bech32",
- "embedded-graphics",
- "emlit-remote",
- "emlit-ui",
- "emlit-ui-png",
- "png",
- "proptest",
- "rqrr",
- "rustix 1.1.6",
- "serial2",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-seed"
-version = "0.0.1"
-dependencies = [
- "bip39",
- "bitcoin_hashes",
- "proptest",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-ui"
-version = "0.0.1"
-dependencies = [
- "base64 0.22.1",
- "bech32",
- "crc32fast",
- "embedded-graphics",
- "emlit-pin",
- "emlit-seed",
- "emlit-update",
- "emlit-wifi",
- "profont",
- "proptest",
- "qrcodegen",
- "rqrr",
- "tender-core",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-ui-png"
-version = "0.0.1"
-dependencies = [
- "embedded-graphics",
- "emlit-ui",
- "emlit-update",
- "png",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-update"
-version = "0.0.1"
-dependencies = [
- "fips205",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-updater"
-version = "0.0.1"
-dependencies = [
- "embuild",
- "emlit-board",
- "emlit-ui",
- "emlit-update",
- "esp-idf-svc",
- "log",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "emlit-wifi"
-version = "0.0.1"
-dependencies = [
- "proptest",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "enumset"
 version = "1.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3130,6 +2966,170 @@ dependencies = [
  "lightning",
  "lightning-invoice",
  "tender-workspace-hack",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-board"
+version = "0.0.1"
+dependencies = [
+ "embedded-hal 1.0.0",
+ "esp-idf-svc",
+ "ft6x36",
+ "log",
+ "mipidsi",
+ "tender-fw-ui",
+ "tender-fw-update",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-boot"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "tender-fw-seed",
+ "tender-fw-ui",
+ "tender-fw-wifi",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "tender-fw-esp32p4"
+version = "0.0.1"
+dependencies = [
+ "embuild",
+ "esp-idf-svc",
+ "log",
+ "ring",
+ "secp256k1",
+ "tender-core",
+ "tender-fw-board",
+ "tender-fw-boot",
+ "tender-fw-pin",
+ "tender-fw-remote",
+ "tender-fw-seed",
+ "tender-fw-ui",
+ "tender-fw-update",
+ "tender-fw-wifi",
+ "tender-node",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "tender-fw-frames"
+version = "0.0.1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-pin"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "tender-fw-remote"
+version = "0.0.1"
+dependencies = [
+ "crc32fast",
+ "proptest",
+ "tender-fw-ui",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-remote-host"
+version = "0.0.1"
+dependencies = [
+ "bech32",
+ "embedded-graphics",
+ "png",
+ "proptest",
+ "rqrr",
+ "rustix 1.1.6",
+ "serial2",
+ "tender-fw-remote",
+ "tender-fw-ui",
+ "tender-fw-ui-png",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-seed"
+version = "0.0.1"
+dependencies = [
+ "bip39",
+ "bitcoin_hashes",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-ui"
+version = "0.0.1"
+dependencies = [
+ "base64 0.22.1",
+ "bech32",
+ "crc32fast",
+ "embedded-graphics",
+ "profont",
+ "proptest",
+ "qrcodegen",
+ "rqrr",
+ "tender-core",
+ "tender-fw-pin",
+ "tender-fw-seed",
+ "tender-fw-update",
+ "tender-fw-wifi",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-ui-png"
+version = "0.0.1"
+dependencies = [
+ "embedded-graphics",
+ "png",
+ "tender-fw-ui",
+ "tender-fw-update",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-update"
+version = "0.0.1"
+dependencies = [
+ "fips205",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-updater"
+version = "0.0.1"
+dependencies = [
+ "embuild",
+ "esp-idf-svc",
+ "log",
+ "tender-fw-board",
+ "tender-fw-ui",
+ "tender-fw-update",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-wifi"
+version = "0.0.1"
+dependencies = [
+ "proptest",
  "thiserror 2.0.21",
 ]
 

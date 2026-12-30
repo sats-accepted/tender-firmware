@@ -1,7 +1,7 @@
 //! Spec 01, Screens: the invoice answers the node holds until they cross to the screen, for the
 //! latest ticket only, and the count of invoices made this boot.
 
-use emlit_ui::{INVOICES_PER_BOOT, NoInvoice, Ticket, Unsent};
+use tender_fw_ui::{INVOICES_PER_BOOT, NoInvoice, Ticket, Unsent};
 
 /// The most answers the outbox holds for one ticket: the invoice, then how it ended.
 const ROOM: usize = 2;

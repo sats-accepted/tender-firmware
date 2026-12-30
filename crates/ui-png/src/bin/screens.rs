@@ -5,8 +5,8 @@ use std::io::BufWriter;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use emlit_ui::{Frame, chain, draw, draw_updater, samples, updater_samples};
-use emlit_ui_png::write_png;
+use tender_fw_ui::{Frame, chain, draw, draw_updater, samples, updater_samples};
+use tender_fw_ui_png::write_png;
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -28,7 +28,7 @@ enum Error {
         #[source]
         source: png::EncodingError,
     },
-    #[error("usage: emlit-screens <dir>")]
+    #[error("usage: tender-fw-screens <dir>")]
     Usage,
 }
 

@@ -1,7 +1,7 @@
 //! Specs 01, 02, 03 and 04: what a tap lands on, a button, a key, a row, a word or a fee.
 
 use embedded_graphics::prelude::Point;
-use emlit_seed::words::Letter;
+use tender_fw_seed::words::Letter;
 
 use crate::amount_entry;
 use crate::button::{Bar, Button};

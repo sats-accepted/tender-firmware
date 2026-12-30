@@ -2,14 +2,6 @@
 
 use core::ffi::CStr;
 
-use emlit_boot::stacks::Thread;
-use emlit_esp32p4::ui::Stopped;
-use emlit_pin::PinGate;
-use emlit_ui::{
-    Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
-};
-use emlit_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::{
@@ -23,8 +15,16 @@ use esp_idf_svc::sys::{
 };
 use esp_idf_svc::wifi::EspWifi;
 use esp_idf_svc::wifi::config::ScanConfig;
+use tender_fw_boot::stacks::Thread;
+use tender_fw_esp32p4::ui::Stopped;
+use tender_fw_pin::PinGate;
+use tender_fw_ui::{
+    Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
+    NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
+};
+use tender_fw_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 
-use emlit_board::nvs;
+use tender_fw_board::nvs;
 
 use crate::{Outboxes, Waiting, pin, stacks};
 

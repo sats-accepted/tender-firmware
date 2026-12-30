@@ -3,7 +3,7 @@
 use core::fmt;
 use core::num::NonZeroU64;
 
-use emlit_ui::{
+use tender_fw_ui::{
     FeeEstimate, Msat, NoParse, NoSend, OnchainFailReason, OnchainFeeChoice, Sats, SendFailReason,
     SendFee, SentPayment, Ticket, Txid, Typed, UnsupportedMethod, default_routing_fee,
 };
@@ -955,8 +955,8 @@ impl<P> SendSlot<P> {
 
 #[cfg(test)]
 mod tests {
-    use emlit_ui::{PositiveSats, Sats, Unsent};
     use proptest::prelude::*;
+    use tender_fw_ui::{PositiveSats, Sats, Unsent};
 
     use super::*;
 

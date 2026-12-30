@@ -6,7 +6,7 @@ use core::time::Duration;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use emlit_ui::{Msat, PositiveSats, Readings, Sats, Time};
+use tender_fw_ui::{Msat, PositiveSats, Readings, Sats, Time};
 
 use crate::pending::PendingParts;
 
@@ -351,7 +351,7 @@ mod tests {
 
     use super::*;
     use crate::pending::PendingReason;
-    use emlit_ui::Pending;
+    use tender_fw_ui::Pending;
 
     fn incoming(msat: u64) -> PendingParts {
         [(PendingReason::NoChannel, Msat(msat))]

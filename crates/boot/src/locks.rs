@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use emlit_ui::Sats;
+use tender_fw_ui::Sats;
 
 /// The one line for a record rebuilt because of `rebuilt` and `held` coins worth `total`; `None`
 /// if neither applies.

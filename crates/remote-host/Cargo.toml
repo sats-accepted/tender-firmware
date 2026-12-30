@@ -1,5 +1,5 @@
 [package]
-name = "emlit-remote-host"
+name = "tender-fw-remote-host"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,9 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-emlit-remote = { path = "../remote" }
-emlit-ui = { path = "../ui" }
-emlit-ui-png = { path = "../ui-png" }
+tender-fw-remote = { path = "../remote" }
+tender-fw-ui = { path = "../ui" }
+tender-fw-ui-png = { path = "../ui-png" }
 png = "0.18"
 rqrr = { version = "0.11", default-features = false }
 rustix = { version = "1.1", features = ["event", "fs", "termios"] }

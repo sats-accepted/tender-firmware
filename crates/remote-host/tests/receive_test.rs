@@ -19,21 +19,21 @@ use bech32::{Bech32, Fe32, Hrp};
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Drawable, Primitive, RgbColor, Size};
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use emlit_remote::{
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, Signal, kill_process_group};
+use tender_fw_remote::{
     Answer, Ask, Command, Id, PanelState, Pointer, Reader, Reply, Script, Status, Tap, Verb,
 };
-use emlit_ui::{
+use tender_fw_ui::{
     Answer as Node, Button, Frame, Invoice, InvoiceText, Model, Msat, Network, Paid, PaymentHash,
     Pending, Point, Readings, Report, Request, Sats, Target, Ticket, Time, Typed, draw, dump,
     sample_address,
 };
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, Signal, kill_process_group};
 
 use crate::common::{Fallible, Pty, Scratch, pty, write};
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../scripts/receive-test.py");
-const HOST: &str = env!("CARGO_BIN_EXE_emlit-remote-host");
+const HOST: &str = env!("CARGO_BIN_EXE_tender-fw-remote-host");
 /// Loads the script as a module, so a test can shorten a deadline, named in `argv[2]`.
 const LOAD: &str = "
 import importlib.util, sys
@@ -49,7 +49,7 @@ const START_MSAT: u64 = 100_000_000;
 const ROOM_SATS: u64 = 20_000;
 const BOLT11_TARGET: &str = "ldk_node::payment::bolt11";
 const LSPS2_TARGET: &str = "ldk_node::liquidity::client::lsps2";
-const NODE_TARGET: &str = "emlit_esp32p4::node";
+const NODE_TARGET: &str = "tender_fw_esp32p4::node";
 const ROM_LINE: &str = "rst:0x1 (POWERON),boot:0x10f (SPI_FAST_FLASH_BOOT)\r\n";
 const NO_ROUTE: &str = "Payment failed: FailureReasonNoRoute";
 const NOW: Time = Time(Duration::from_hours(490_032));
@@ -233,7 +233,7 @@ impl Board<'_> {
         format!("{ROM_LINE}{}", self.status_line())
     }
 
-    fn heard(&mut self, line: Result<Command, emlit_remote::Bad>) -> Fallible {
+    fn heard(&mut self, line: Result<Command, tender_fw_remote::Bad>) -> Fallible {
         match line {
             Err(bad) => self.reply(Reply::Error(bad)),
             Ok(Command {

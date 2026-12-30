@@ -1730,7 +1730,7 @@ mod tests {
     use crate::setup::{Joining, Networks, View};
     use crate::spinner::STEP;
     use embedded_graphics::prelude::Point;
-    use emlit_wifi::Scan;
+    use tender_fw_wifi::Scan;
 
     fn status() -> Model {
         samples().swap_remove(1).model

@@ -4,9 +4,9 @@ use core::num::NonZeroU32;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use emlit_boot::stacks::{LowWater, SampleGates, Thread};
-use emlit_esp32p4::ui;
 use esp_idf_svc::sys::{ESP_TASK_MAIN_STACK, uxTaskGetStackHighWaterMark};
+use tender_fw_boot::stacks::{LowWater, SampleGates, Thread};
+use tender_fw_esp32p4::ui;
 
 use crate::{NODE_STACK, node};
 

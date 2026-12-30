@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use emlit_ui::{Msat, Pending, Sats};
+use tender_fw_ui::{Msat, Pending, Sats};
 
 /// The status screen's line an amount is summed into.
 #[derive(Clone, Copy, Eq, PartialEq)]

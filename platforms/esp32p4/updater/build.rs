@@ -6,18 +6,21 @@ use std::{fs, io};
 
 fn main() -> io::Result<()> {
     embuild::espidf::sysenv::output();
-    println!("cargo:rerun-if-env-changed=EMLIT_UPDATE_KEY");
+    println!("cargo:rerun-if-env-changed=TENDER_FW_UPDATE_KEY");
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let release = here.join("release-key.der");
     println!("cargo:rerun-if-changed={}", release.display());
-    let file = match env::var_os("EMLIT_UPDATE_KEY") {
+    let file = match env::var_os("TENDER_FW_UPDATE_KEY") {
         // A relative path is from the workspace's root.
         Some(key) => here.join("../../..").join(key),
         None if release.exists() => release,
         None => unkeyed()?,
     };
     println!("cargo:rerun-if-changed={}", file.display());
-    println!("cargo:rustc-env=EMLIT_UPDATE_KEY_FILE={}", file.display());
+    println!(
+        "cargo:rustc-env=TENDER_FW_UPDATE_KEY_FILE={}",
+        file.display()
+    );
     Ok(())
 }
 

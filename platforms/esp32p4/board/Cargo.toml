@@ -1,5 +1,5 @@
 [package]
-name = "emlit-board"
+name = "tender-fw-board"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,8 +15,8 @@ doctest = false
 
 [dependencies]
 embedded-hal = "1"
-emlit-ui = { path = "../../../crates/ui" }
-emlit-update = { path = "../../../crates/update" }
+tender-fw-ui = { path = "../../../crates/ui" }
+tender-fw-update = { path = "../../../crates/update" }
 esp-idf-svc = "0.53"
 ft6x36 = { version = "0.6", default-features = false }
 log = { version = "0.4", features = ["release_max_level_info"] }

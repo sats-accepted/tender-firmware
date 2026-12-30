@@ -5,9 +5,9 @@
 use core::num::NonZeroU64;
 use core::time::Duration;
 
-use emlit_seed::Entropy;
-use emlit_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 use proptest::prelude::*;
+use tender_fw_seed::Entropy;
+use tender_fw_wifi::{AccessPoint, Auth, Credentials, Password, Scan, Ssid};
 
 use crate::activity::{ActivityCursor, ActivityPage, ActivityScreen};
 use crate::amount_entry;

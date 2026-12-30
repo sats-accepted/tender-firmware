@@ -2,10 +2,10 @@
 
 use std::time::Instant;
 
-use emlit_board::dma;
-use emlit_board::partition::{self, Flash, Otadata};
-use emlit_ui::{Installing, Stage};
-use emlit_update::{
+use tender_fw_board::dma;
+use tender_fw_board::partition::{self, Flash, Otadata};
+use tender_fw_ui::{Installing, Stage};
+use tender_fw_update::{
     HEADER, Miswritten, Refused, SECTOR, Signed, Version, erased, keep, rechecked, stage_buffered,
 };
 

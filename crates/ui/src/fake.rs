@@ -5,8 +5,8 @@
 
 use core::time::Duration;
 
-use emlit_seed::Entropy;
-use emlit_seed::words::Count;
+use tender_fw_seed::Entropy;
+use tender_fw_seed::words::Count;
 
 use crate::activity::ActivityPage;
 use crate::amount::{Msat, Sats};
@@ -1446,7 +1446,7 @@ mod tests {
         let joined = SCANNED + ms(30_000);
         let credentials = "Larkspur".parse().ok().zip("correct horse".parse().ok());
         let fake = credentials.map(|(ssid, password)| {
-            let credentials = emlit_wifi::Credentials { ssid, password };
+            let credentials = tender_fw_wifi::Credentials { ssid, password };
             Fake::new(Scenario::Setup, BOOT).asked(
                 &Request::Join {
                     credentials,
@@ -1473,7 +1473,7 @@ mod tests {
     fn an_import_restarts_into_the_boot_of_a_board_that_stored_it() {
         let imported = ms(60_000);
         let fake = Fake::new(Scenario::Seed, BOOT).asked(
-            &Request::Import(emlit_seed::Entropy::Twelve([0; 16])),
+            &Request::Import(tender_fw_seed::Entropy::Twelve([0; 16])),
             imported,
         );
         let restart = imported + RESTARTED;

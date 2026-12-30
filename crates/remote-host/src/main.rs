@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use emlit_remote_host::{
-    Done, Effect, Finished, Note, Script, Session, Step, codes, report, while_held,
-};
-use emlit_ui::{Frame, chain};
-use emlit_ui_png::write_png;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
+use tender_fw_remote_host::{
+    Done, Effect, Finished, Note, Script, Session, Step, codes, report, while_held,
+};
+use tender_fw_ui::{Frame, chain};
+use tender_fw_ui_png::write_png;
 
 use crate::port::Port;
 
@@ -64,7 +64,7 @@ enum Error {
     ReadScript(#[source] Errno),
     #[error("writing a report to stdout")]
     Report(#[source] io::Error),
-    #[error("usage: emlit-remote-host <port> <log>, with the script on stdin")]
+    #[error("usage: tender-fw-remote-host <port> <log>, with the script on stdin")]
     Usage,
 }
 

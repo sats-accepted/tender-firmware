@@ -16,20 +16,6 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use emlit_boot::node::ProbeLimit;
-use emlit_boot::outbox::{Outbox, Sent};
-use emlit_boot::power::{WifiPower, WifiPowerSync, wifi_power};
-use emlit_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
-use emlit_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
-use emlit_pin::PinGate;
-use emlit_seed::Entropy;
-use emlit_seed::slot::Found;
-use emlit_ui::{
-    Answer, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, PinOutcome, PinStatus,
-    Report, Request, Step, Ticket, chain,
-};
-use emlit_wifi::{Credentials, Stored, Unreadable};
 use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::gpio::Pins;
 use esp_idf_svc::hal::i2c::I2C0;
@@ -43,25 +29,39 @@ use esp_idf_svc::sys::{
     EspError, esp, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_MIN_MODEM, wifi_ps_type_t_WIFI_PS_NONE,
 };
 use esp_idf_svc::wifi::{ClientConfiguration, Configuration, EspWifi, WifiEvent};
+use tender_fw_boot::node::ProbeLimit;
+use tender_fw_boot::outbox::{Outbox, Sent};
+use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
+use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
+use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
+use tender_fw_pin::PinGate;
+use tender_fw_seed::Entropy;
+use tender_fw_seed::slot::Found;
+use tender_fw_ui::{
+    Answer, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice,
+    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, PinOutcome, PinStatus,
+    Report, Request, Step, Ticket, chain,
+};
+use tender_fw_wifi::{Credentials, Stored, Unreadable};
 
-use emlit_board::nvs::{self, NAMESPACE};
-use emlit_board::partition::Otadata;
-use emlit_board::pmic::Pmic;
-use emlit_board::psram;
-use emlit_boot::stacks::Thread;
+use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_board::partition::Otadata;
+use tender_fw_board::pmic::Pmic;
+use tender_fw_board::psram;
+use tender_fw_boot::stacks::Thread;
 #[cfg(feature = "remote")]
-use emlit_esp32p4::remote;
-use emlit_esp32p4::ui::{self, Backer, Reporter, Ui};
-use emlit_esp32p4::{heap, trial};
+use tender_fw_esp32p4::remote;
+use tender_fw_esp32p4::ui::{self, Backer, Reporter, Ui};
+use tender_fw_esp32p4::{heap, trial};
 
 use crate::asks::Asker;
 
 #[cfg(not(feature = "remote"))]
-emlit_board::describe!("emlit-node");
+tender_fw_board::describe!("emlit-node");
 #[cfg(all(feature = "remote", not(feature = "regtest")))]
-emlit_board::describe!("emlit-remote");
+tender_fw_board::describe!("emlit-remote");
 #[cfg(feature = "regtest")]
-emlit_board::describe!("emlit-regtest-remote");
+tender_fw_board::describe!("emlit-regtest-remote");
 
 const NODE_STACK: usize = 160 * 1024;
 const DEADLINE_STACK: usize = 8 * 1024;
@@ -133,11 +133,11 @@ enum Error {
     Reported(node::Reported),
     #[error("reading the count of boot restarts from NVS key {RESTARTS_KEY:?}")]
     RestartsRead(#[source] EspError),
-    #[error("still failing after {} restarts in a row", emlit_boot::LIMIT)]
+    #[error("still failing after {} restarts in a row", tender_fw_boot::LIMIT)]
     RestartsSpent(#[source] Box<Error>),
     #[error(
         "recording restart {taken} of {} in NVS key {RESTARTS_KEY:?}, after {}",
-        emlit_boot::LIMIT,
+        tender_fw_boot::LIMIT,
         chain(failure.as_ref())
     )]
     RestartsWrite {
@@ -235,7 +235,7 @@ fn station(credentials: &Credentials) -> Result<ClientConfiguration, Error> {
 /// None if NVS holds none, or none that reads, the console saying why for the latter; an error
 /// if NVS cannot be read (spec 02).
 fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
-    let mut buffer = [0; emlit_wifi::STORED_MAX];
+    let mut buffer = [0; tender_fw_wifi::STORED_MAX];
     let read = nvs::blob(nvs, WIFI_KEY, &mut buffer)
         .map_err(Error::WifiRead)?
         .map(|bytes| {
@@ -435,7 +435,7 @@ impl Boot {
     }
 
     /// Restarts the board, once it has stored the count, while the count was read, the boot has
-    /// not halted and [`emlit_boot::after`] allows.
+    /// not halted and [`tender_fw_boot::after`] allows.
     fn fail(&self, failure: Error) -> Error {
         self.fail_in(*self.phase(), failure)
     }
@@ -564,9 +564,9 @@ fn start_ui(
     first_shown: SyncSender<()>,
     battery_asleep: Arc<AtomicBool>,
 ) -> Taps {
-    let pins = emlit_board::Pins::from(pins);
+    let pins = tender_fw_board::Pins::from(pins);
     let (panel, controller, bus) =
-        match emlit_board::devices_with_bus(spi, i2c, pins.display, pins.touch) {
+        match tender_fw_board::devices_with_bus(spi, i2c, pins.display, pins.touch) {
             Ok(devices) => devices,
             Err(error) => {
                 log::warn!("no screen: {}", chain(&error));
@@ -634,10 +634,12 @@ const fn halted_on(error: &Error) -> Halt {
     }
 }
 
-const fn failure(error: &Error) -> emlit_boot::Failure {
+const fn failure(error: &Error) -> tender_fw_boot::Failure {
     match error {
-        Error::WifiConnect(_) | Error::WifiUnassociated { .. } => emlit_boot::Failure::Associate,
-        _ => emlit_boot::Failure::Other,
+        Error::WifiConnect(_) | Error::WifiUnassociated { .. } => {
+            tender_fw_boot::Failure::Associate
+        }
+        _ => tender_fw_boot::Failure::Other,
     }
 }
 
@@ -707,7 +709,7 @@ fn join(
     let join = connect(wifi).and_then(|()| wait_for_address(wifi));
     // Must stay before the node starts, or a passing Wi-Fi fault would restart a running node.
     if let Err(error) = join {
-        if !emlit_boot::opens_setup(joining.proof, failure(&error)) {
+        if !tender_fw_boot::opens_setup(joining.proof, failure(&error)) {
             return Err(setup.boot.fail(error));
         }
         log::warn!(
@@ -1426,9 +1428,9 @@ impl Count {
             .set_u8(RESTARTS_KEY, count)
     }
 
-    /// Restarts the board, once it has stored the count, while [`emlit_boot::after`] allows.
+    /// Restarts the board, once it has stored the count, while [`tender_fw_boot::after`] allows.
     fn follow(&self, failure: Error) -> Error {
-        match emlit_boot::after(self.stored, this_boot(), failure) {
+        match tender_fw_boot::after(self.stored, this_boot(), failure) {
             Next::Halt(error) => Error::RestartsSpent(Box::new(error)),
             Next::Restart { taken, error } => {
                 if let Err(cause) = self.set(taken) {
@@ -1441,7 +1443,7 @@ impl Count {
                 log::error!(
                     "{}; restarting, {taken} of {}",
                     chain(&error),
-                    emlit_boot::LIMIT
+                    tender_fw_boot::LIMIT
                 );
                 reset::restart()
             }

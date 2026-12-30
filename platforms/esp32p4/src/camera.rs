@@ -10,11 +10,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-use emlit_board::i2c::Bus;
-use emlit_ui::{
-    CameraError, DecodedPayload, Frame, PREVIEW_PIXELS, PREVIEW_TOP, ROI_SIZE, SCAN_TEXT_MAX,
-    ScanText, classify_qr_payload, copy_center_roi_y, downscale_preview_y,
-};
 use esp_idf_svc::hal::task::thread::{MallocCap, ThreadSpawnConfiguration};
 use esp_idf_svc::sys::{
     MALLOC_CAP_8BIT, MALLOC_CAP_SPIRAM, UBaseType_t, cam_ctlr_color_t_CAM_CTLR_COLOR_YUV422,
@@ -50,6 +45,11 @@ use esp_idf_svc::sys::{
     quirc_extract, quirc_new, quirc_resize, sccb_i2c_config_t, sccb_new_i2c_io,
     soc_periph_mipi_csi_phy_clk_src_t_MIPI_CSI_PHY_CLK_SRC_DEFAULT, uxTaskGetStackHighWaterMark,
     vTaskPrioritySet,
+};
+use tender_fw_board::i2c::Bus;
+use tender_fw_ui::{
+    CameraError, DecodedPayload, Frame, PREVIEW_PIXELS, PREVIEW_TOP, ROI_SIZE, SCAN_TEXT_MAX,
+    ScanText, classify_qr_payload, copy_center_roi_y, downscale_preview_y,
 };
 
 const STACK: usize = 64 * 1024;

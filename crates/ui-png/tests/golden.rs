@@ -2,7 +2,7 @@
 
 use std::error::Error;
 
-use emlit_ui::{Frame, draw, draw_updater, samples, updater_samples};
+use tender_fw_ui::{Frame, draw, draw_updater, samples, updater_samples};
 
 mod common;
 
