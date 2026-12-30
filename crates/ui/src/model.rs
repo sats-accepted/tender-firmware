@@ -40,7 +40,8 @@ pub const INVOICE_WITHIN: Duration = Duration::from_secs(90);
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Model {
     pub battery: Option<Battery>,
-    pub network: Network,
+    /// `None` if the boot never learned it.
+    pub network: Option<Network>,
     pub phase: Phase,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
     pub tickets: Ticket,
@@ -51,7 +52,7 @@ pub struct Model {
 impl Model {
     /// The model from the backer's first report, on `network`.
     #[must_use]
-    pub fn new(network: Network, report: Report, now: Time) -> Self {
+    pub fn new(network: Option<Network>, report: Report, now: Time) -> Self {
         let session = Box::<PinSession>::default();
         Self {
             battery: None,
@@ -885,14 +886,14 @@ impl Restart {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Wifi {
     Offered,
-    /// No Wi-Fi button, so no request for setup (specs 03 and 04).
+    /// No Wi-Fi button, so no request for setup (specs 02, 03 and 04).
     Withheld,
 }
 
 impl From<Halt> for Wifi {
     fn from(on: Halt) -> Self {
         match on {
-            Halt::Floor | Halt::Seed => Self::Withheld,
+            Halt::Config | Halt::Floor | Halt::Seed => Self::Withheld,
             Halt::Other => Self::Offered,
         }
     }
@@ -2258,7 +2259,7 @@ mod tests {
     #[test]
     fn a_repeated_halt_report_keeps_a_request_for_the_updater() {
         let (asking, _) = sample("status-halted").unwrap().tapped(Button::Update, NOW);
-        for on in [Halt::Floor, Halt::Other, Halt::Seed] {
+        for on in [Halt::Config, Halt::Floor, Halt::Other, Halt::Seed] {
             let report = Report::Halted {
                 error: String::new(),
                 on,
@@ -2278,13 +2279,13 @@ mod tests {
     }
 
     #[test]
-    fn a_halt_on_the_seed_or_the_version_withholds_wi_fi_but_offers_update() {
-        for on in [Halt::Floor, Halt::Seed] {
+    fn a_halt_on_the_config_seed_or_version_withholds_wi_fi_but_offers_update() {
+        for on in [Halt::Config, Halt::Floor, Halt::Seed] {
             let report = Report::Halted {
                 error: "halted".to_owned(),
                 on,
             };
-            let halted = Model::new(Network::Mutinynet, report, NOW);
+            let halted = Model::new(Some(Network::Mutinynet), report, NOW);
             assert_eq!(Bar::on(&halted), Bar::one(Button::Update));
             assert_eq!(
                 halted.clone().tapped(Button::Wifi, NOW),
@@ -2406,7 +2407,7 @@ mod tests {
     fn the_first_report_gives_the_model_and_a_running_one_the_status_screen() {
         let starting = sample("status-starting").unwrap();
         let running = sample("status-running").unwrap();
-        let network = Network::Mutinynet;
+        let network = Some(Network::Mutinynet);
         let heard = |mut model: Model| {
             model.pin_status(PinStatus::Unset, Duration::ZERO);
             model
@@ -3354,7 +3355,7 @@ mod tests {
         assert_eq!(Network::Regtest.to_string(), "regtest");
         let mutinynet = sample("status-running").unwrap();
         let regtest = Model {
-            network: Network::Regtest,
+            network: Some(Network::Regtest),
             ..mutinynet.clone()
         };
         assert!(!mutinynet.same_shown(&regtest));

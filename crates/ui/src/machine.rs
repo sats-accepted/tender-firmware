@@ -394,7 +394,10 @@ fn report() -> BoxedStrategy<Report> {
         });
     let step = prop_oneof![Just(Step::Clock), Just(Step::Node), Just(Step::Wifi)];
     prop_oneof![
-        (text(), prop_oneof![Just(Halt::Other), Just(Halt::Seed)])
+        (
+            text(),
+            prop_oneof![Just(Halt::Config), Just(Halt::Other), Just(Halt::Seed)]
+        )
             .prop_map(|(error, on)| Report::Halted { error, on }),
         readings.prop_map(Report::Running),
         prop::option::of(entropy()).prop_map(|backup| Report::Seed { backup }),
@@ -1359,7 +1362,7 @@ fn monotonic(now: Time) -> Duration {
 }
 
 fn first(report: Report) -> Ui {
-    let mut model = Model::new(Network::Mutinynet, report, BOOT);
+    let mut model = Model::new(Some(Network::Mutinynet), report, BOOT);
     model.pin_status(PinStatus::Unset, Duration::ZERO);
     Ui {
         model,

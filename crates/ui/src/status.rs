@@ -215,7 +215,7 @@ mod tests {
         let drawn = |step| {
             let model = Model {
                 battery: None,
-                network: Network::Mutinynet,
+                network: Some(Network::Mutinynet),
                 tickets: crate::Ticket::default(),
                 session: Box::default(),
                 phase: Phase::Starting {

@@ -100,7 +100,9 @@ use setup::Joining;
 
 /// Draws the model's screen, and its button, over the whole frame.
 pub fn draw(model: &Model, frame: &mut Frame) {
-    let network = model.network.to_string();
+    let network = model
+        .network
+        .map_or_else(String::new, |network| network.to_string());
     let body = layout::screen(&network, Bar::on(model), frame);
     if let Some(battery) = model.battery {
         layout::draw_battery(battery, &network, frame);

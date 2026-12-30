@@ -37,7 +37,11 @@ fn scanned(frame: &Frame) -> Vec<Result<(usize, u16, String), rqrr::DeQRError>> 
 
 /// A model showing `phase`, on a board with no PIN.
 fn running(network: Network, phase: Phase) -> Model {
-    let mut model = Model::new(network, Report::Starting(Step::Wifi), Time(Duration::ZERO));
+    let mut model = Model::new(
+        Some(network),
+        Report::Starting(Step::Wifi),
+        Time(Duration::ZERO),
+    );
     model.pin_status(PinStatus::Unset, Duration::ZERO);
     model.phase = phase;
     model
@@ -45,7 +49,7 @@ fn running(network: Network, phase: Phase) -> Model {
 
 /// `model` on regtest.
 fn regtest(mut model: Model) -> Model {
-    model.network = Network::Regtest;
+    model.network = Some(Network::Regtest);
     model
 }
 

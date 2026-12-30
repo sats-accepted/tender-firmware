@@ -105,7 +105,7 @@ fn main() -> Result<(), Error> {
                         panel,
                         devices,
                         &ui,
-                        Network::Mutinynet,
+                        Some(Network::Mutinynet),
                         Arc::new(AtomicBool::new(false)),
                         trial::pass,
                         log_redraw,

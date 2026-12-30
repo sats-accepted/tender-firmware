@@ -47,6 +47,8 @@ pub enum Report {
 /// What the boot halted on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Halt {
+    /// Reading or validating the config partition, before Wi-Fi (spec 00).
+    Config,
     /// Checking the image's version, before Wi-Fi (spec 04).
     Floor,
     Other,

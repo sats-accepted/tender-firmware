@@ -1424,7 +1424,7 @@ mod tests {
     fn running_pay(pay: PayScreen) -> Model {
         Model {
             battery: None,
-            network: Network::Mutinynet,
+            network: Some(Network::Mutinynet),
             phase: Phase::Running {
                 age: crate::model::Synced::at(None, T0),
                 readings: crate::sample::running(),

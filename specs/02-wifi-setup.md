@@ -169,8 +169,9 @@ cannot enter any of these well.
   node runs. Setup opened this way has Back on the networks screen, returning
   to the menu screen with nothing stored. Its Join restarts the board, which
   stops the node as any reset does (spec 00, Failure modes).
-- The halted screen has a Wi-Fi button, except on a halt on the seed
-  (spec 03) or the version floor (spec 04). The button marks the stored value
+- The halted screen has a Wi-Fi button, except on a halt on the config
+  partition (spec 00), the seed (spec 03) or the version floor (spec 04). The
+  button marks the stored value
   as asking for setup and restarts the board, because a halt has no station to
   scan with (spec 00, Failure modes). A request unanswered for 15 s fails, as
   a scan does, and the halted screen says so.

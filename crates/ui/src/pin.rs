@@ -1241,7 +1241,11 @@ mod tests {
 
     #[test]
     fn setup_at_boot_opens_only_once_the_pin_is_entered_and_idling_closes_it() {
-        let mut model = Model::new(crate::model::Network::Mutinynet, Report::SetupLocked, NOW);
+        let mut model = Model::new(
+            Some(crate::model::Network::Mutinynet),
+            Report::SetupLocked,
+            NOW,
+        );
         model.pin_status(
             PinStatus::Set {
                 locked_for: Duration::ZERO,

@@ -532,7 +532,7 @@ impl CameraState {
 #[inline(never)]
 fn take_report(
     ui: &Ui,
-    network: Network,
+    network: Option<Network>,
     model: Option<Model>,
     now: Time,
     at: Duration,
@@ -667,7 +667,7 @@ pub fn run_observed(
     mut panel: Panel,
     devices: I2cDevices,
     ui: &Ui,
-    network: Network,
+    network: Option<Network>,
     asleep_on_battery: Arc<AtomicBool>,
     first_shown: impl FnOnce(),
     mut on_redraw: impl FnMut(Redraw),

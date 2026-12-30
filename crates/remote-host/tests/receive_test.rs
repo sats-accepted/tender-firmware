@@ -225,7 +225,7 @@ impl Board<'_> {
 
     /// Reboots, giving what the console says of it.
     fn boot(&mut self) -> String {
-        self.model = Model::new(Network::Mutinynet, running(self.balance_msat), NOW);
+        self.model = Model::new(Some(Network::Mutinynet), running(self.balance_msat), NOW);
         // A reset ends every following (spec 01).
         for issued in &mut self.issued {
             issued.followed = false;
@@ -609,7 +609,7 @@ fn run(test: &str, setup: &Setup) -> Fallible<Ran> {
     let board = Mutex::new(Board {
         master: &master,
         fault: setup.fault,
-        model: Model::new(Network::Mutinynet, running(START_MSAT), NOW),
+        model: Model::new(Some(Network::Mutinynet), running(START_MSAT), NOW),
         balance_msat: START_MSAT,
         issued: Vec::new(),
         invoice_shot: Frame::new(),

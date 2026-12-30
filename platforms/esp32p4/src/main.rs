@@ -597,7 +597,7 @@ fn start_ui(
                 panel,
                 devices,
                 &ui,
-                node::SCREEN_NETWORK,
+                Some(node::SCREEN_NETWORK),
                 battery_asleep,
                 first_shown,
                 measured,

@@ -498,6 +498,7 @@ mod tests {
                 ("seed-backup", Bar::one(Button::Written)),
                 ("seed-backup-more", Bar::two(Button::More, Button::Written)),
                 ("seed-halted", Bar::one(Button::Update)),
+                ("halted-config", Bar::one(Button::Update)),
             ]
         );
     }

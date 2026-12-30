@@ -77,15 +77,17 @@ impl Model {
     }
 }
 
-/// Exhaustive network match so a future network variant fails to compile until decided.
-const fn on_network(network: Network) -> Permission {
+/// Exhaustive network match so a future network variant fails to compile until decided; an unknown
+/// network is not known to be a test one.
+const fn on_network(network: Option<Network>) -> Permission {
     match network {
-        Network::Mutinynet | Network::Regtest => Permission::Open,
+        None => Permission::Withheld,
+        Some(Network::Mutinynet | Network::Regtest) => Permission::Open,
     }
 }
 
 /// Every field is named, so that a new one has to be decided here.
-const fn capture_running(network: Network, screen: &Screen) -> Permission {
+const fn capture_running(network: Option<Network>, screen: &Screen) -> Permission {
     match screen {
         Screen::Activity {
             activity: _,
@@ -169,7 +171,7 @@ const fn capture_running(network: Network, screen: &Screen) -> Permission {
     }
 }
 
-const fn act_running(network: Network, screen: &Screen) -> Permission {
+const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
     match screen {
         Screen::Activity {
             activity: _,
@@ -254,7 +256,7 @@ const fn act_running(network: Network, screen: &Screen) -> Permission {
 }
 
 /// The PIN screens, which only a test network's may be seen or tapped.
-const fn pin_screen(network: Network, pin: &PinScreen) -> Permission {
+const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
     match pin {
         PinScreen::Done {
             kind: PinDone::Failed(_) | PinDone::OutcomeUnknown | PinDone::Removed | PinDone::Set,
@@ -313,7 +315,7 @@ const fn wifi(Setup { networks, view }: &Setup) -> Permission {
     clippy::too_many_lines,
     reason = "one arm per permission, every button listed"
 )]
-const fn on(network: Network, screen: &Screen, target: Target) -> Permission {
+const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permission {
     match (screen, target) {
         // The sixth digit here restarts into the updater, which a script may not do (spec 05).
         (Screen::Pin { pin, .. }, Target::Key(_))
@@ -603,6 +605,7 @@ mod tests {
             ("seed-backup", Withheld, ""),
             ("seed-backup-more", Withheld, ""),
             ("seed-halted", Open, ""),
+            ("halted-config", Open, ""),
         ]
         .map(|(name, capture, open)| (name, capture, open.to_owned()));
         assert_eq!(found, expected);
@@ -702,9 +705,9 @@ mod tests {
             setup: Setup::by_hand(Time(core::time::Duration::ZERO)),
             kept: crate::model::Kept::Nothing,
         };
-        let on_status = |target| on(Network::Mutinynet, &status, target);
-        let on_pay = |target| on(Network::Mutinynet, &pay, target);
-        let on_setup = |target| on(Network::Mutinynet, &setup, target);
+        let on_status = |target| on(Some(Network::Mutinynet), &status, target);
+        let on_pay = |target| on(Some(Network::Mutinynet), &pay, target);
+        let on_setup = |target| on(Some(Network::Mutinynet), &setup, target);
 
         let open_common = [
             Target::Button(Button::Address),
@@ -797,11 +800,11 @@ mod tests {
             panic!("not running");
         };
         let update = Target::Button(Button::Update);
-        assert_eq!(on(Network::Mutinynet, &screen, update), Withheld);
-        assert_eq!(act_running(Network::Mutinynet, &screen), Withheld);
+        assert_eq!(on(Some(Network::Mutinynet), &screen, update), Withheld);
+        assert_eq!(act_running(Some(Network::Mutinynet), &screen), Withheld);
     }
 
-    fn running(network: Network, screen: Screen) -> Model {
+    fn running(network: Option<Network>, screen: Screen) -> Model {
         let mut model = sample("status-running");
         model.network = network;
         let Phase::Running { screen: shown, .. } = &mut model.phase else {
@@ -823,7 +826,7 @@ mod tests {
     fn a_script_may_leave_the_update_prompt_and_not_type_into_it() {
         let session = PinSession::default();
         let screen = prompt(GatedAction::Update, Kept::Nothing, &session);
-        let model = running(Network::Regtest, screen);
+        let model = running(Some(Network::Regtest), screen);
         let acts: BTreeSet<_> = points()
             .filter_map(|point| {
                 let target = Target::at(&model, point)?;
@@ -845,7 +848,10 @@ mod tests {
             panic!("{model:?}");
         };
         for key in [Key::Char('1'), Key::Backspace] {
-            assert_eq!(on(Network::Regtest, screen, Target::Key(key)), Withheld);
+            assert_eq!(
+                on(Some(Network::Regtest), screen, Target::Key(key)),
+                Withheld
+            );
         }
     }
 
@@ -875,5 +881,37 @@ mod tests {
             }
         ));
         assert!(points().all(|point| model.act(point) == Withheld));
+    }
+
+    #[test]
+    fn with_no_network_what_a_test_network_gates_is_withheld() {
+        assert_eq!(on_network(None), Withheld);
+        for name in ["activity-list", "pay-confirm", "pin-manage"] {
+            let mut model = sample(name);
+            model.network = None;
+            assert_eq!(model.capture(), Withheld, "{name}");
+            assert!(points().all(|point| model.act(point) == Withheld), "{name}");
+        }
+        let mut camera = sample("pay-camera");
+        assert_eq!(camera.scan_permission(), Open);
+        camera.network = None;
+        assert_eq!(camera.scan_permission(), Withheld);
+    }
+
+    #[test]
+    fn with_no_network_a_halt_is_captured_and_not_tapped() {
+        let mut model = sample("halted-config");
+        assert_eq!(model.network, None);
+        assert_eq!(model.capture(), Open);
+        assert!(points().all(|point| model.act(point) == Withheld));
+        model.phase = sample("status-halted").phase;
+        model.pin_status(
+            PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+            Duration::ZERO,
+        );
+        let (prompt, _) = model.tapped(Button::Wifi, crate::sample::NOW);
+        assert_eq!(prompt.capture(), Withheld);
     }
 }

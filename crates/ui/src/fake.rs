@@ -1294,7 +1294,7 @@ mod tests {
     fn frame(scenario: Scenario, asked: Duration, elapsed: Duration) -> Frame {
         let now = |elapsed: Duration| Time(BOOT.0 + elapsed);
         let (fake, first, _) = Fake::new(scenario, BOOT).at(asked);
-        let model = Model::new(Network::Mutinynet, first, now(asked));
+        let model = Model::new(Some(Network::Mutinynet), first, now(asked));
         let (model, _) = model.tapped(Button::Receive, now(asked));
         let (model, request) = model.tapped(Button::Address, now(asked));
         let fake = request.map_or(fake.clone(), |request| fake.asked(&request, asked));

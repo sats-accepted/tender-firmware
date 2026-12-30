@@ -59,7 +59,7 @@ pub const NOW: Time = Time(Duration::from_hours(490_032));
 pub fn samples() -> Vec<Sample> {
     let model = |phase| Model {
         battery: None,
-        network: NETWORK,
+        network: Some(NETWORK),
         phase,
         tickets: Ticket::default(),
         session: Box::new(PinSession::unset()),
@@ -737,6 +737,16 @@ pub fn samples() -> Vec<Sample> {
             restart: Restart::Idle(Wifi::Withheld),
         }),
     );
+    push(
+        "halted-config",
+        Model {
+            network: None,
+            ..model(Phase::Halted {
+                error: "reading the config partition: no configuration flashed".to_owned(),
+                restart: Restart::Idle(Wifi::Withheld),
+            })
+        },
+    );
     list
 }
 
@@ -746,7 +756,7 @@ fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
         battery: None,
         tickets: Ticket::default(),
         session: Box::default(),
-        network: NETWORK,
+        network: Some(NETWORK),
         phase: Phase::Running {
             age: Synced::at(running().synced, NOW),
             readings: running(),
@@ -805,7 +815,7 @@ const TWELVE: [Button; 2] = [Button::Restore, Button::TwelveWords];
 /// The backup screen of a published BIP 39 test vector's entropy (spec 03, Secrets).
 fn backup(entropy: Entropy) -> Model {
     Model::new(
-        NETWORK,
+        Some(NETWORK),
         Report::Seed {
             backup: Some(entropy),
         },
@@ -819,7 +829,7 @@ fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
         battery: None,
         tickets: Ticket::default(),
         session: Box::new(PinSession::unset()),
-        network: NETWORK,
+        network: Some(NETWORK),
         phase: Phase::Seed(Seed::Start(None)),
     };
     buttons
@@ -855,7 +865,7 @@ fn halted() -> Model {
         battery: None,
         tickets: Ticket::default(),
         session: Box::new(PinSession::unset()),
-        network: NETWORK,
+        network: Some(NETWORK),
         phase: Phase::Halted {
             error: "building the node with its state in VSS at http://192.0.2.1:8080: \
                     KVStoreSetupFailed"
@@ -878,7 +888,7 @@ fn by_hand() -> Model {
         battery: None,
         tickets: Ticket::default(),
         session: Box::new(PinSession::unset()),
-        network: NETWORK,
+        network: Some(NETWORK),
         phase: Phase::Running {
             age: Synced::at(running().synced, NOW),
             readings: running(),

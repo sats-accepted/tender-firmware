@@ -162,7 +162,8 @@ node, and `espflash` locks that node already (External evidence).
 - Both permissions are exhaustive matches naming every network, phase, screen,
   setup view, list state, button, and key kind. The networks are mutinynet and
   regtest, with no catch-all, so a future mainnet variant fails to compile
-  until decided explicitly.
+  until decided explicitly. An unknown network, as on a config halt, counts as
+  neither: whatever needs mutinynet or regtest is withheld.
 - A halt's error is already logged on the console, so capturing it adds only
   why a setup or update request failed.
 - The remote image's console names no Wi-Fi network in text (spec 02), because
