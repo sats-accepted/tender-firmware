@@ -672,7 +672,8 @@ halts with both errors.
   board's XMC flash takes ~25 ms. Under `CONFIG_SPIRAM_XIP_FROM_PSRAM=n`, a
   peer-core timer probe observed ~23 ms stalls matching the erase; under
   `CONFIG_SPIRAM_XIP_FROM_PSRAM=y`, the peer core did not stall beyond the
-  10 ms FreeRTOS tick (inferred). Checked 2026-12-25: board probe on XMC flash.
+  10 ms FreeRTOS tick active during that probe (inferred). Checked 2026-12-25:
+  board probe on XMC flash.
 
 ### ESP-IDF & esp-idf-svc
 
@@ -734,8 +735,17 @@ halts with both errors.
   `components/esp_mm/esp_mmu_map.c:379,445,642`,
   `components/spi_flash/spi_flash_os_func_app.c:234-245`,
   `components/spi_flash/cache_utils.c:57,141`.
-- **FreeRTOS scheduler, priorities, and stack measurement:** time-slicing is
-  best-effort round-robin; idle tasks run `esp_cpu_wait_for_intr` with
+- **FreeRTOS scheduler, tick rate, priorities, and stack measurement:**
+  `CONFIG_FREERTOS_HZ = 1000` (`portTICK_PERIOD_MS = 1`) sets a 1 ms tick across
+  node and updater: `esp_vfs_select` (`vfs/vfs.c:1644`) and `sys_arch_sem_wait`
+  (`lwip/port/freertos/sys_arch.c:174`) have a 2-tick minimum timeout floor,
+  `usleep` busy-waits below 1 ms (`newlib/src/time.c:206-209`), and priority-0
+  idle wakeup latency is bounded at <= 1 ms (`prvIsYieldRequiredSMP`,
+  `tasks.c:815-866`, yields only when
+  `uxTaskPriority > pxCurrentTCBs[core]->uxPriority`). `pdMS_TO_TICKS` uses
+  32-bit arithmetic (`projdefs.h:46`), overflowing above ~71.6 min at 1 kHz
+  (pthread condvars and `select` divide directly). Time-slicing is best-effort
+  round-robin; idle tasks run `esp_cpu_wait_for_intr` with
   `configIDLE_SHOULD_YIELD = 0` (so a busy priority-0 thread shares its core
   roughly half-and-half with the idle task; inferred). Task watchdog defaults
   to 5 s on both cores' idle tasks. `pthread_create` treats priority 0 as unset
@@ -747,8 +757,18 @@ halts with both errors.
   instructions/byte, >= 5.4 ms for 384 KiB at 360 MHz plus PSRAM misses;
   `tasks.c:4807-4888`), whereas `uxTaskGetSystemState` masks interrupts across
   all walks. FreeRTOS TCB is 340 B in internal RAM. Checked 2026-11-30,
-  2026-12-23, and 2026-12-29: ESP-IDF v5.5.6 `FreeRTOSConfig.h`, `tasks.c`,
-  `pthread.c`, `esp_idf_hal` `src/task.rs:451`.
+  2026-12-23, 2026-12-29, and 2026-12-30: ESP-IDF v5.5.6 `FreeRTOSConfig.h`,
+  `projdefs.h:46`, `tasks.c`, `pthread.c`, `pthread_cond_var.c:139`,
+  `vfs/vfs.c:1644`, `lwip/port/freertos/sys_arch.c:174`,
+  `newlib/src/time.c:206-209`, `esp_idf_hal` `src/task.rs:451`.
+- **ESP-Hosted 1.4.7 SDIO TX backpressure:** when the ESP32-C6 reports no free
+  write buffers, the host TX task retries 50 times and calls `_h_msleep(1)`
+  (`vTaskDelay(pdMS_TO_TICKS(1))`, `os_wrapper.c:216`) for the last 25 retries
+  while holding `SDIO_DRV_LOCK()` (shared with the RX task at line 811). At
+  1 kHz, `pdMS_TO_TICKS(1) == 1` (up to ~25 ms wait holding the bus lock before
+  dropping at verbose log level). Checked 2026-12-30: `espressif__esp_hosted`
+  1.4.7 `host/drivers/transport/sdio/sdio_drv.c:309-337,446-451,811`,
+  `host/port/src/os_wrapper.c:216`.
 - **eventfd VFS:** `mio` 1.2.5 uses `eventfd(0, 0)` on `espidf`, requiring
   `MountedEventfs::mount`. Unregistering eventfd VFS frees its table without
   checking for open descriptors. Checked 2026-11-17 and 2026-12-22: `mio` 1.2.5

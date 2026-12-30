@@ -539,8 +539,12 @@ Constraints:
   chunk (`esp_flash_api.c:1155-1160`) whether time since the last yield exceeds
   `CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS` (default 20 ms), resetting the
   counter if cache was enabled for at least
-  `CONFIG_SPI_FLASH_ERASE_YIELD_TICKS` (default 1 tick = 10 ms) between
-  operations, and sleeps that many ticks when exceeded. The generic flash
+  `CONFIG_SPI_FLASH_ERASE_YIELD_TICKS` ticks between operations, and sleeps that
+  many ticks when exceeded. At `CONFIG_FREERTOS_HZ = 1000`, the updater sets
+  `CONFIG_SPI_FLASH_ERASE_YIELD_TICKS = 10` so it yields up to 10 ms (at least
+  9 ms, `spi_flash_os_func_app.c:340`) and keeps its 10 ms reset threshold
+  (`:570-572`) across 9+ MiB slot erases/writes; the node keeps the default `1`
+  (1 ms yield and reset threshold for short NVS writes). The generic flash
   driver allows `200 ms` idle wait plus `4,100 ms` per block erase
   (`spi_flash_chip_generic.c:64,67,248`), writes check yield once per 8 KiB
   chunk (`esp_flash_api.c:1155`, each 256 B page program carrying a `500 ms`

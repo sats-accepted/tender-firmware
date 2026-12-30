@@ -15,8 +15,8 @@ use esp_idf_svc::sys::{
     soc_periph_i2c_clk_src_t_I2C_CLK_SRC_DEFAULT,
 };
 
-/// Limit on each driver wait: 10 `FreeRTOS` ticks at ESP-IDF's 100 Hz default
-/// (`i2c_master.c:1012`, `components/freertos/Kconfig:37`).
+/// Limit on each driver wait: 100 `FreeRTOS` ticks at `CONFIG_FREERTOS_HZ=1000`
+/// (`i2c_master.c:1012`).
 pub(crate) const I2C_TIMEOUT_MS: i32 = 100;
 const SDA_PIN: i32 = 7;
 const SCL_PIN: i32 = 8;

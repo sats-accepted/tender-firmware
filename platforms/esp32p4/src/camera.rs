@@ -61,7 +61,7 @@ const ISP_CLK_HZ: u32 = 80_000_000;
 const FRAME_ALIGN: usize = 64;
 const RECEIVE_TIMEOUT_MS: u32 = 1_000;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
-/// One `FreeRTOS` tick at 100 Hz; shorter sleeps busy-spin (`components/newlib/src/time.c:207`).
+/// Sleeps under 1 ms busy-spin (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
 const POLL_WAIT: Duration = Duration::from_millis(10);
 const AE_TARGETS: [c_int; 3] = [20, 45, 80];
 const FRAMES_PER_AE: u32 = 2;

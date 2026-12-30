@@ -15,9 +15,9 @@ use esp_idf_svc::sys::EspError;
 const STACK: usize = 16 * 1024;
 /// Below ESP-IDF's pthread default of 5, which the UI's thread runs at.
 const PRIORITY: u8 = 4;
-/// One scheduler tick: a shorter sleep busy-waits (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
+/// Sleeps under 1 ms busy-wait (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
 const TICK: Duration = Duration::from_millis(10);
-/// Elapsed time after which console I/O yields one tick to idle tasks (TWDT is 5 s, spec 00).
+/// Elapsed time after which console I/O yields for `TICK` to idle tasks (TWDT is 5 s, spec 00).
 const YIELD_INTERVAL: Duration = Duration::from_millis(250);
 /// The most bytes read per call, the UART's FIFO.
 const READ_MAX: usize = 128;

@@ -86,8 +86,7 @@ const CLOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const FIRST_FRAME: Duration = Duration::from_secs(5);
 
 const POLL: Duration = Duration::from_millis(100);
-// One FreeRTOS tick (`CONFIG_FREERTOS_HZ=100`); shorter sleeps busy-wait in `usleep`
-// (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
+// Sleeps under 1 ms busy-wait in `usleep` (ESP-IDF v5.5.6 `components/newlib/src/time.c:207`).
 const WAIT_POLL: Duration = Duration::from_millis(10);
 
 #[derive(Debug, thiserror::Error)]
