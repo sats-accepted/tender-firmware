@@ -410,9 +410,6 @@ pub enum NoAddress {
     Unsent(#[source] Unsent),
 }
 
-/// The most invoices the node makes in a boot; refusals do not count (spec 01, Screens).
-pub const INVOICES_PER_BOOT: u8 = 16;
-
 /// Why an invoice request got no invoice.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoInvoice {
@@ -428,7 +425,7 @@ pub enum NoInvoice {
     Node { reason: Reason },
     #[error("an invoice of {length} characters, more than the {INVOICE_MAX} the screen shows")]
     TooLong { length: usize },
-    #[error("{INVOICES_PER_BOOT} invoices made this boot, the most there can be")]
+    #[error("too many unpaid invoices replaced recently, wait a few minutes")]
     TooMany,
     #[error("asking for an invoice")]
     Unsent(#[source] Unsent),

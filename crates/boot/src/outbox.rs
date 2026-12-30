@@ -1,7 +1,9 @@
 //! Spec 01, Screens: the invoice answers the node holds until they cross to the screen, for the
-//! latest ticket only, and the count of invoices made this boot.
+//! latest ticket only, and the bound on invoice followers abandoned lately.
 
-use tender_fw_ui::{INVOICES_PER_BOOT, NoInvoice, Ticket, Unsent};
+use std::time::Duration;
+
+use tender_fw_ui::{NoInvoice, Ticket, Unsent};
 
 /// The most answers the outbox holds for one ticket: the invoice, then how it ended.
 const ROOM: usize = 2;
@@ -121,27 +123,45 @@ impl<A> Outbox<A> {
     }
 }
 
-/// Invoices made this boot, in memory, so a reset starts the count over (spec 01, Failure modes).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Issued(u8);
+/// Abandoning this many running followers within [`ABANDONED_TTL`] refuses new invoices.
+pub const ABANDONED_MAX: usize = 16;
 
-impl Issued {
-    /// Why a request now gets no invoice, once [`INVOICES_PER_BOOT`] were made.
+/// How long an abandoned follower's blocking lookup is taken to hold its thread.
+pub const ABANDONED_TTL: Duration = Duration::from_secs(300);
+
+/// What the invoice follower being replaced was doing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Follower {
+    Ended,
+    Running,
+}
+
+/// When each follower lately abandoned while still running was stopped, as time since a fixed
+/// monotonic origin.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Abandoned([Option<Duration>; ABANDONED_MAX]);
+
+impl Abandoned {
+    /// Why a request at `now` gets no invoice, while [`ABANDONED_MAX`] abandonments are each
+    /// younger than [`ABANDONED_TTL`].
     #[must_use]
-    pub const fn refusal(self) -> Option<NoInvoice> {
-        if self.0 < INVOICES_PER_BOOT {
-            None
-        } else {
-            Some(NoInvoice::TooMany)
-        }
+    pub fn refusal(&self, now: Duration) -> Option<NoInvoice> {
+        self.0
+            .iter()
+            .all(|at| at.is_some_and(|at| now.saturating_sub(at) < ABANDONED_TTL))
+            .then_some(NoInvoice::TooMany)
     }
 
-    /// The count once a receive returned `made`: only an invoice made counts.
-    #[must_use]
-    pub const fn after<T, E>(self, made: &Result<T, E>) -> Self {
-        match made {
-            Ok(_) => Self(self.0.saturating_add(1)),
-            Err(_) => self,
+    /// Records the replacing of `follower` at `now`: only a running one is abandoned.
+    pub fn replace(&mut self, follower: Follower, now: Duration) {
+        match follower {
+            Follower::Ended => {}
+            // Overwriting the oldest loses nothing: `refusal` depends on the newest ones only.
+            Follower::Running => {
+                if let Some(oldest) = self.0.iter_mut().min() {
+                    *oldest = Some(now);
+                }
+            }
         }
     }
 }
@@ -294,19 +314,74 @@ mod tests {
         );
     }
 
+    fn abandoned(times: impl IntoIterator<Item = u64>) -> Abandoned {
+        times
+            .into_iter()
+            .fold(Abandoned::default(), |mut abandoned, secs| {
+                abandoned.replace(Follower::Running, Duration::from_secs(secs));
+                abandoned
+            })
+    }
+
+    fn refusal_at(abandoned: &Abandoned, secs: u64) -> Option<NoInvoice> {
+        abandoned.refusal(Duration::from_secs(secs))
+    }
+
     #[test]
-    fn the_request_after_16_successes_is_too_many_and_refusals_do_not_count() {
-        let made: Result<(), ()> = Ok(());
-        let refused: Result<(), ()> = Err(());
-        let issued = (0..INVOICES_PER_BOOT - 1).fold(Issued::default(), |issued, _| {
-            assert_eq!(issued.refusal(), None);
-            issued.after(&made).after(&refused)
+    fn the_17th_request_after_16_abandonments_within_300_s_is_too_many() {
+        let fifteen = abandoned(0..15);
+        assert_eq!(refusal_at(&fifteen, 15), None);
+        let sixteen = abandoned(0..16);
+        assert_eq!(refusal_at(&sixteen, 16), Some(NoInvoice::TooMany));
+    }
+
+    #[test]
+    fn an_abandonment_is_reclaimed_at_exactly_300_s() {
+        let full = abandoned([10; ABANDONED_MAX]);
+        assert_eq!(refusal_at(&full, 10), Some(NoInvoice::TooMany));
+        assert_eq!(refusal_at(&full, 309), Some(NoInvoice::TooMany));
+        assert_eq!(
+            full.refusal(Duration::from_secs(310) - Duration::from_nanos(1)),
+            Some(NoInvoice::TooMany)
+        );
+        assert_eq!(refusal_at(&full, 310), None);
+    }
+
+    #[test]
+    fn slots_are_reclaimed_one_at_a_time_oldest_first() {
+        let full = abandoned(0..16);
+        assert_eq!(refusal_at(&full, 299), Some(NoInvoice::TooMany));
+        assert_eq!(refusal_at(&full, 300), None);
+        let mut again = full;
+        again.replace(Follower::Running, Duration::from_secs(300));
+        assert_eq!(refusal_at(&again, 300), Some(NoInvoice::TooMany));
+        assert_eq!(refusal_at(&again, 301), None);
+    }
+
+    #[test]
+    fn past_the_bound_the_newest_16_are_kept() {
+        let over = abandoned(0..40);
+        assert_eq!(refusal_at(&over, 323), Some(NoInvoice::TooMany));
+        assert_eq!(refusal_at(&over, 324), None);
+    }
+
+    #[test]
+    fn replacing_ended_followers_never_refuses_an_invoice() {
+        let ended = (0..200).fold(Abandoned::default(), |mut abandoned, secs| {
+            let now = Duration::from_secs(secs);
+            assert_eq!(abandoned.refusal(now), None);
+            abandoned.replace(Follower::Ended, now);
+            abandoned
         });
-        assert_eq!(issued.refusal(), None);
-        let issued = issued.after(&made);
-        assert_eq!(issued.refusal(), Some(NoInvoice::TooMany));
-        assert_eq!(issued.after(&made).refusal(), Some(NoInvoice::TooMany));
-        assert_eq!(Issued(u8::MAX).after(&made), Issued(u8::MAX));
+        assert_eq!(ended, Abandoned::default());
+    }
+
+    #[test]
+    fn a_time_before_an_abandonment_counts_it_as_fresh() {
+        assert_eq!(
+            refusal_at(&abandoned([1_000; ABANDONED_MAX]), 0),
+            Some(NoInvoice::TooMany)
+        );
     }
 
     #[test]

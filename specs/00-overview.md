@@ -472,11 +472,20 @@ has not yet delivered to the LSP.
 
 To prevent deadlock from invoice and send lookups waiting on `ldk-node` locks
 during a VSS stall (while `event_handled` holds the worker), the blocking pool
-has 25 threads (`9 + 16`): 16 for the maximum invoices per boot (one stranded
-lookup per aborted follower), 4 baseline, 3 for the send path (single-slot QR
+has 25 threads (`9 + 16`): 16 for abandoned invoice followers (one stranded
+lookup each), 4 baseline, 3 for the send path (single-slot QR
 parse, in-flight send, aborted send follower), 1 for the activity-page read and
 1 for the fee estimate. QR parse refuses concurrent scans as busy instead of
 aborting.
+
+A new invoice aborts the follower of the one before it if that follower is still
+running, and the aborted follower's lookup keeps its thread until it returns. A
+new invoice is refused while 16 followers have been aborted within the last
+300 s. A follower that ended (paid, expired or failed) holds no thread and does
+not count, so paid and expired invoices are unlimited. The 300 s is the
+approximate worst case of one VSS request with its retries (External evidence),
+not a limit on the lookup: one queued behind several stalled writes can outlast
+it.
 
 The activity-page read (`Wallet::activity`) and the fee-estimate dry run (spec
 01) are single-flight: aborting one would leave its blocking call running, so at

@@ -52,9 +52,9 @@ pub use battery::{
     PowerReading, battery_asleep,
 };
 pub use boundary::{
-    Answer, Elsewhere, Filled, Halt, INVOICES_PER_BOOT, InvalidInvoice, NoActivity, NoAddress,
-    NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM,
-    Readings, Reason, Report, Request, Ticket, Unsent, Withheld,
+    Answer, Elsewhere, Filled, Halt, InvalidInvoice, NoActivity, NoAddress, NoCreate, NoInvoice,
+    NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings, Reason, Report,
+    Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{

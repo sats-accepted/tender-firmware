@@ -22,7 +22,7 @@ use tender_fw_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, FailStopLatch, Running,
     StatusSample, StopReason, Stopped, leak_runtime, offline, until_fail_stop,
 };
-use tender_fw_boot::outbox::{Issued, Offered, Outbox, Sent};
+use tender_fw_boot::outbox::{ABANDONED_MAX, Abandoned, Follower, Offered, Outbox, Sent};
 use tender_fw_boot::pending::{PendingParts, PendingReason};
 use tender_fw_boot::send::{
     EstimateOutcome, FollowOutcome, IntentId, OnchainPollOutcome, ParseOutcome, PayOutcome,
@@ -38,9 +38,9 @@ use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
 use tender_fw_boot::stacks::Thread;
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{
-    Answer, FeeEstimate, INVOICES_PER_BOOT, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice,
-    NoParse, NoPayment, NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder,
-    Paid, ParsedDestination, ParsedInvoice, ParsedOnchain, Reason, Report, Sats, ScanText, SendFee,
+    Answer, FeeEstimate, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice, NoParse, NoPayment,
+    NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, Paid,
+    ParsedDestination, ParsedInvoice, ParsedOnchain, Reason, Report, Sats, ScanText, SendFee,
     SentPayment, Ticket, Time, Typed, UnsupportedMethod, chain,
 };
 
@@ -94,7 +94,7 @@ const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
 
 const WORKERS: usize = 1;
 /// Fewer lets stopped followers' lookups, send work, a page read and a fee estimate fill the pool.
-const BLOCKING_THREADS: usize = 9 + INVOICES_PER_BOOT as usize;
+const BLOCKING_THREADS: usize = 9 + ABANDONED_MAX;
 /// One frame of LDK's peer handler takes 166,176 B (spec 00, External evidence).
 pub const WORKER_STACK: usize = 384 * 1024;
 /// ESP-IDF eventfd VFS descriptors, needed by tokio's I/O driver (spec 00, External evidence).
@@ -109,6 +109,21 @@ const HALT_DRAIN: Duration = Duration::from_secs(60);
 /// How often a follower re-reads a send still negotiating, so none waits on an event alone (spec
 /// 01, On-chain send flow).
 const ONCHAIN_REPOLL: Duration = Duration::from_secs(3);
+
+/// The abandoned followers and the instant their times count from.
+struct AbandonedClock {
+    abandoned: Abandoned,
+    origin: Instant,
+}
+
+impl AbandonedClock {
+    fn since(origin: Instant) -> Self {
+        Self {
+            abandoned: Abandoned::default(),
+            origin,
+        }
+    }
+}
 
 /// What main forwards from the UI to the node.
 pub enum NodeAsk {
@@ -1724,7 +1739,7 @@ fn serve_loop(
     let mut outbox = Outbox::default();
     let mut activity = ActivityLoop::default();
     let mut send_loop = SendLoop::default();
-    let mut issued = Issued::default();
+    let mut abandoned = AbandonedClock::since(running_since);
     let waker = asks.waker();
     loop {
         if update_stop.load(Ordering::Acquire) {
@@ -1739,7 +1754,7 @@ fn serve_loop(
             wallet,
             tasks,
             &mut outbox,
-            &mut issued,
+            &mut abandoned,
             &waker,
             fail_stop,
             network,
@@ -1811,7 +1826,7 @@ fn serve_loop(
                 &mut outbox,
                 &mut activity,
                 &mut send_loop,
-                &mut issued,
+                &abandoned,
                 answerer,
                 fail_stop,
                 ask,
@@ -1870,7 +1885,7 @@ fn handle_ask(
     outbox: &mut Outbox<Answer>,
     activity: &mut ActivityLoop,
     send_loop: &mut SendLoop,
-    issued: &mut Issued,
+    abandoned: &AbandonedClock,
     answerer: &Answerer,
     fail_stop: &FailStopCell,
     ask: NodeAsk,
@@ -1917,7 +1932,7 @@ fn handle_ask(
             let refusal = if tasks.receive.is_some() {
                 Some(NoInvoice::Busy)
             } else {
-                issued.refusal()
+                abandoned.abandoned.refusal(abandoned.origin.elapsed())
             };
             match refusal {
                 Some(refusal) => {
@@ -2806,7 +2821,7 @@ fn finish_receive(
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     outbox: &mut Outbox<Answer>,
-    issued: &mut Issued,
+    abandoned: &mut AbandonedClock,
     waker: &Waker,
     fail_stop: &FailStopCell,
     network: tender_fw_config::Network,
@@ -2817,12 +2832,20 @@ fn finish_receive(
         return Ok(());
     };
     let made = flattened(joined);
-    *issued = issued.after(&made);
     let payment_hash = made.as_ref().ok().map(|made| made.invoice.payment_hash());
     let invoice = invoice(made, amount, ticket, network);
     let shows = payment_hash.filter(|_| invoice.is_ok());
     let offered = offer(outbox, ticket, Answer::Invoice { ticket, invoice });
     if let (Some(payment_hash), Some(Offered::Held)) = (shows, offered) {
+        if let Some(following) = &tasks.follow {
+            let follower = if following.handle.is_finished() {
+                Follower::Ended
+            } else {
+                Follower::Running
+            };
+            let now = abandoned.origin.elapsed();
+            abandoned.abandoned.replace(follower, now);
+        }
         unfollow_or_fail_stop(
             runtime,
             &mut tasks.follow,
