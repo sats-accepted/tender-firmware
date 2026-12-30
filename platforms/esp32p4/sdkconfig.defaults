@@ -1,6 +1,8 @@
 # Rust's main task needs more than ESP-IDF's 3 KiB default (spec 02, External evidence)
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# Takes effect on cache reads only after a USB bootloader reflash (spec 00)
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 # The board's P4 is v1.3; a v3 image does not boot on it
 CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y
 # Without it Kconfig takes v0.0, which caps the flash at 40 MHz (spec 00, External evidence)

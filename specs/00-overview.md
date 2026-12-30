@@ -558,8 +558,13 @@ halts with both errors.
   v3.x). ESP-IDF v5.5.6+ defaults to v3.x, so v1.x requires
   `CONFIG_ESP32P4_SELECTS_REV_LESS_V3=y` and a minimum revision of v0.1 or v1.0
   (`CONFIG_ESP32P4_REV_MIN_1=y`) to keep 80 MHz flash (v0.0 caps flash at 40
-  MHz); `espflash` requires `--flash-freq 80mhz`. Secure boot and flash
-  encryption are off; only the maintainer burns eFuses.
+  MHz); `espflash` requires `--flash-freq 80mhz`. `CONFIG_ESPTOOLPY_FLASHMODE_QIO=y`
+  switches MSPI cache reads and flash-to-PSRAM copy to 4-bit QIO at 80 MHz once
+  a USB flash writes the bootloader (a card update keeps the existing
+  bootloader, leaving cache reads in its mode; spec 04). `bootloader.bin` stays
+  in DIO for the ROM loader, then sets XMC `0x204018` QE in SR2 bit 1 and
+  enables QIO (External evidence). Secure boot and flash encryption are off;
+  only the maintainer burns eFuses.
 - **RAM & cache:** 768 KB HP L2 SRAM and 32 MB PSRAM (CPU 360 MHz, PSRAM 200
   MHz). `CONFIG_CACHE_L2_CACHE_256KB=y` (128 KB above default) reserves 256 KiB
   of HP L2 SRAM for cache, leaving 512 KiB of HP SRAM before static
@@ -680,6 +685,20 @@ halts with both errors.
   `components/esp_hw_support/port/esp32p4/Kconfig.hw_support:4-15`,
   `components/spi_flash/esp32p4/Kconfig.flash_freq:3-12`; ESP-IDF v6.0 release
   notes.
+- **4-bit QIO flash mode on XMC `0x204018`:** `CONFIG_ESPTOOLPY_FLASHMODE_QIO=y`
+  keeps `CONFIG_ESPTOOLPY_FLASHMODE="dio"` so `bootloader.bin` boots from ROM
+  in DIO mode before the second-stage bootloader calls
+  `bootloader_enable_qio_mode()`. XMC `0x204018` falls through to the default
+  QE table entry (SR2 bit 1 via `bootloader_read_status_8b_rdsr2` /
+  `bootloader_write_status_8b_wrsr2`), then switches MSPI to QIO; app startup
+  initialises `default_chip.read_mode` to `SPI_FLASH_QIO` (`flash io: qio`)
+  without reconfiguring MSPI cache reads, so cache reads switch to QIO only
+  once a USB flash writes this bootloader. Checked 2026-12-30: ESP-IDF v5.5.6
+  `components/esptool_py/Kconfig.projbuild:39-84`,
+  `components/bootloader_support/bootloader_flash/src/bootloader_flash_config_esp32p4.c:242-244`,
+  `components/bootloader_support/bootloader_flash/src/flash_qio_mode.c:38-55,71-110,131-172`,
+  `components/spi_flash/esp_flash_spi_init.c:85-87,473-477`,
+  `components/spi_flash/esp_flash_api.c:437-450`.
 - **L2 cache & heap placement:** `CONFIG_CACHE_L2_CACHE_256KB=y` shrinks
   `SRAM_HIGH_SIZE` from 384 KiB to 256 KiB. `SPIRAM_MALLOC_ALWAYSINTERNAL` defaults to 16,384 B; with
   `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP` off, lwIP uses plain `malloc` and
@@ -1225,3 +1244,10 @@ halts with both errors.
 - **Provisioning & flash encryption:** how runtime service URLs and LSP config
   reach the device, and enabling flash encryption so NVS seed and Wi-Fi
   credentials are no longer plaintext in flash.
+- **QIO app on a DIO bootloader (card update):** card updates do not overwrite
+  `bootloader.bin` (spec 04), so an already-flashed board updated from microSD
+  runs a QIO-built app under its older DIO bootloader. Cache reads stay in DIO
+  while `esp_flash` still enables QIO via a 16-bit WRSR
+  (`spi_flash_chip_generic.c:558-567,831-899`), asserting at startup if the QE
+  write fails (`startup_funcs.c:117-118`). Untested on hardware (settled by
+  testing a card update on a board whose flash QE bit is cleared).
