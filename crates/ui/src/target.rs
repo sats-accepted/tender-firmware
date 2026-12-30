@@ -12,6 +12,7 @@ use crate::pay::PayScreen;
 use crate::receive;
 use crate::settings;
 use crate::status;
+use crate::time_zone;
 
 /// What a tap on the model's screen acts on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -105,6 +106,10 @@ impl Target {
                     screen: Screen::Settings(_),
                     ..
                 } => settings::at(point).map(Self::Button),
+                Phase::Running {
+                    screen: Screen::TimeZone { offset, .. },
+                    ..
+                } => time_zone::at(*offset, point).map(Self::Button),
                 Phase::Running {
                     screen: Screen::Status(_),
                     ..

@@ -35,6 +35,7 @@ mod status;
 mod style;
 mod target;
 mod text;
+mod time_zone;
 mod touch;
 mod update;
 mod updater;
@@ -87,6 +88,7 @@ pub use sample::{Sample, address as sample_address, samples};
 pub use sleep::{PowerTransition, ScreenPower, TouchStep};
 pub use spinner::Spinner;
 pub use target::Target;
+pub use time_zone::{TzOffset, TzRefused};
 pub use touch::Touch;
 pub use update::{Frames, Slot, TransferQueue, Update, stream_double_buffered};
 pub use updater::{
@@ -150,7 +152,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Running {
             screen: Screen::Activity { activity, .. },
             ..
-        } => activity.draw(body, frame),
+        } => activity.draw(body, model.time_zone, frame),
         Phase::Running {
             screen: Screen::Amount { amount, .. },
             ..
@@ -186,6 +188,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             screen: Screen::Settings(_),
             ..
         } => settings::draw(frame),
+        Phase::Running {
+            screen: Screen::TimeZone { offset, now, .. },
+            ..
+        } => time_zone::draw(*offset, *now, frame),
         Phase::Running {
             age,
             readings,

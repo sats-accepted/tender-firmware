@@ -174,6 +174,8 @@ pub(crate) fn wait(
                 outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
                 ticket,
             },
+            // Only the running node's screens ask for it.
+            Request::SaveTimeZone { .. } => continue,
             Request::Scan { .. } => Answer::Scan(scan(wifi)),
             Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
                 outcome: Err(NoSend::NotServing),

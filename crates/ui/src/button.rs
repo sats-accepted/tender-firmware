@@ -33,6 +33,8 @@ pub enum Button {
     Code,
     /// Draws a new seed (spec 03).
     Create,
+    /// Moves the time zone offset half an hour west.
+    Earlier,
     /// Stores the restored seed and restarts (spec 03).
     Import,
     /// Installs the update shown (spec 04).
@@ -40,6 +42,8 @@ pub enum Button {
     /// Shows the invoice screen and asks for an invoice for the amount typed.
     Invoice,
     Join,
+    /// Moves the time zone offset half an hour east.
+    Later,
     More,
     /// Back to the networks screen.
     Networks,
@@ -60,6 +64,8 @@ pub enum Button {
     RemovePin,
     /// Restores a seed from its words (spec 03).
     Restore,
+    /// Keeps the time zone offset shown.
+    Save,
     Scan,
     /// Reopens the camera scan screen after a scan or parse failure.
     ScanAgain,
@@ -73,6 +79,8 @@ pub enum Button {
     SendAnyway,
     /// Opens the menu screen.
     Settings,
+    /// Opens the time zone screen from the menu screen.
+    TimeZone,
     /// Retries a retryable definitive send failure.
     TryAgain,
     TwelveWords,
@@ -172,6 +180,10 @@ impl Bar {
                 screen: Screen::Why { .. },
                 ..
             } => Self::one(Button::Code),
+            Phase::Running {
+                screen: Screen::TimeZone { .. },
+                ..
+            } => Self::two(Button::Back, Button::Save),
             Phase::Running {
                 screen: Screen::Invoice { .. } | Screen::Receive { .. } | Screen::Settings(_),
                 ..
@@ -289,10 +301,12 @@ impl Button {
             Self::ChangePin => "Change PIN",
             Self::Code => "Back to code",
             Self::Create => "Create",
+            Self::Earlier => "-30 min",
             Self::Import => "Import",
             Self::Install => "Install",
             Self::Invoice => "Invoice",
             Self::Join => "Join",
+            Self::Later => "+30 min",
             Self::More => "More",
             Self::Networks => "Networks",
             Self::Next => "Next",
@@ -304,6 +318,7 @@ impl Button {
             Self::Remove => "Remove",
             Self::RemovePin => "Remove PIN",
             Self::Restore => "Restore",
+            Self::Save => "Save",
             Self::Scan => "Scan",
             Self::ScanAgain => "Scan again",
             Self::ScanQr => "Scan QR",
@@ -311,6 +326,7 @@ impl Button {
             Self::SendAll => "Send all",
             Self::SendAnyway => "Send anyway",
             Self::Settings => "Settings",
+            Self::TimeZone => "Time zone",
             Self::TryAgain => "Try again",
             Self::TwelveWords => "12 words",
             Self::TwentyFourWords => "24 words",
@@ -380,9 +396,14 @@ mod tests {
                 ("receive-asking", back),
                 ("receive-unanswered", back),
                 ("settings", back),
+                ("time-zone", Bar::two(Button::Back, Button::Save)),
+                ("time-zone-east-most", Bar::two(Button::Back, Button::Save)),
                 ("activity-asking", back),
                 ("activity-list", activity_first),
                 ("activity-list-utc", activity_first),
+                ("activity-list-local-age", activity_first),
+                ("activity-list-local", activity_first),
+                ("activity-detail-local", back),
                 (
                     "activity-list-next",
                     Bar::three(Button::Back, Button::Prev, Button::Next)

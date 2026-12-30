@@ -15,11 +15,12 @@ use crate::status::SPINNER;
 use crate::style::{ACCENT, BODY_FONT, MUTED, TEXT, WAIT};
 
 /// Where the menu screen draws its buttons, one under the other below its title.
-pub(crate) const BUTTONS: [(Button, Rectangle); 4] = [
+pub(crate) const BUTTONS: [(Button, Rectangle); 5] = [
     (Button::Activity, row(0)),
     (Button::Wifi, row(1)),
     (Button::Update, row(2)),
     (Button::Pin, row(3)),
+    (Button::TimeZone, row(4)),
 ];
 
 /// The area of the menu screen's button in row `index`, from the top.
@@ -147,16 +148,18 @@ mod tests {
 
     #[test]
     fn the_menu_buttons_sit_below_the_title_and_above_the_bar() {
-        let [(_, activity), (_, wifi), (_, update), (_, pin)] = BUTTONS;
+        let [(_, activity), (_, wifi), (_, update), (_, pin), (_, zone)] = BUTTONS;
         assert!(activity.top_left.y >= SUBTITLE);
         assert!(activity.top_left.y + activity.size.height.cast_signed() < wifi.top_left.y);
         assert!(wifi.top_left.y + wifi.size.height.cast_signed() < update.top_left.y);
         assert!(update.top_left.y + update.size.height.cast_signed() < pin.top_left.y);
-        assert!(pin.top_left.y + pin.size.height.cast_signed() < AREA.top_left.y);
+        assert!(pin.top_left.y + pin.size.height.cast_signed() < zone.top_left.y);
+        assert!(zone.top_left.y + zone.size.height.cast_signed() < AREA.top_left.y);
         assert_eq!(at(activity.center()), Some(Button::Activity));
         assert_eq!(at(wifi.center()), Some(Button::Wifi));
         assert_eq!(at(update.center()), Some(Button::Update));
         assert_eq!(at(pin.center()), Some(Button::Pin));
+        assert_eq!(at(zone.center()), Some(Button::TimeZone));
         assert_eq!(at(AREA.center()), None);
     }
 }

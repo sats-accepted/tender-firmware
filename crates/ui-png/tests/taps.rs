@@ -41,6 +41,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::Join { .. }
                     | Request::ParseInvoice { .. }
                     | Request::RemovePin { .. }
+                    | Request::SaveTimeZone { .. }
                     | Request::Scan { .. }
                     | Request::Send { .. }
                     | Request::SendOnchain { .. }

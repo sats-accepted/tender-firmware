@@ -132,6 +132,11 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
         }
         | Screen::Settings(_)
         | Screen::Status(_)
+        | Screen::TimeZone {
+            offset: _,
+            now: _,
+            kept: _,
+        }
         | Screen::Update { update: _, kept: _ }
         | Screen::Why {
             ticket: _,
@@ -226,6 +231,11 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
         }
         | Screen::Settings(_)
         | Screen::Status(_)
+        | Screen::TimeZone {
+            offset: _,
+            now: _,
+            kept: _,
+        }
         | Screen::Why {
             ticket: _,
             invoice: _,
@@ -398,8 +408,10 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Cancel
             | Button::ChangePin
             | Button::Code
+            | Button::Earlier
             | Button::Install
             | Button::Invoice
+            | Button::Later
             | Button::Pay
             | Button::PayRate(_)
             | Button::Pin
@@ -407,10 +419,12 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Receive
             | Button::Remove
             | Button::RemovePin
+            | Button::Save
             | Button::Send
             | Button::SendAll
             | Button::SendAnyway
             | Button::Settings
+            | Button::TimeZone
             | Button::TryAgain
             | Button::Update
             | Button::Wifi,
@@ -473,8 +487,15 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             )
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
-        | (Screen::Settings(_), Target::Button(Button::Activity | Button::Pin))
-        | (Screen::Status(_), Target::Button(Button::Send)) => on_network(network),
+        | (
+            Screen::Settings(_),
+            Target::Button(Button::Activity | Button::Pin | Button::TimeZone),
+        )
+        | (Screen::Status(_), Target::Button(Button::Send))
+        | (
+            Screen::TimeZone { .. },
+            Target::Button(Button::Earlier | Button::Later | Button::Save),
+        ) => on_network(network),
         (Screen::Settings(_), Target::Button(Button::Wifi))
         | (Screen::Status(_), Target::Button(Button::Settings))
         | (
@@ -499,9 +520,11 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Cancel
                 | Button::ChangePin
                 | Button::Create
+                | Button::Earlier
                 | Button::Import
                 | Button::Install
                 | Button::Join
+                | Button::Later
                 | Button::Networks
                 | Button::Next
                 | Button::Pay
@@ -511,12 +534,14 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Remove
                 | Button::RemovePin
                 | Button::Restore
+                | Button::Save
                 | Button::ScanAgain
                 | Button::ScanQr
                 | Button::Send
                 | Button::SendAll
                 | Button::SendAnyway
                 | Button::Settings
+                | Button::TimeZone
                 | Button::TryAgain
                 | Button::TwelveWords
                 | Button::TwentyFourWords
@@ -622,10 +647,15 @@ mod tests {
             ("receive-failed", Open, "Back blank"),
             ("receive-asking", Open, "Back blank"),
             ("receive-unanswered", Open, "Back blank"),
-            ("settings", Open, "Activity Back Pin Wifi blank"),
+            ("settings", Open, "Activity Back Pin TimeZone Wifi blank"),
+            ("time-zone", Open, "Back Earlier Later Save blank"),
+            ("time-zone-east-most", Open, "Back Earlier Save blank"),
             ("activity-asking", Open, "Back blank"),
             ("activity-list", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
             ("activity-list-utc", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
+            ("activity-list-local-age", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
+            ("activity-list-local", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(3) ActivityRow(4) Back Next TimeFormat blank"),
+            ("activity-detail-local", Open, "Back blank"),
             ("activity-list-next", Open, "ActivityRow(0) ActivityRow(1) ActivityRow(2) ActivityRow(3) Back Next Prev TimeFormat blank"),
             ("activity-list-short", Open, "ActivityRow(0) ActivityRow(1) Back TimeFormat blank"),
             ("activity-empty", Open, "Back blank"),
@@ -762,6 +792,7 @@ mod tests {
             Request::Join { .. } => "join",
             Request::ParseInvoice { .. } => "parse",
             Request::RemovePin { .. } => "remove-pin",
+            Request::SaveTimeZone { .. } => "save-time-zone",
             Request::Scan { .. } => "scan",
             Request::Send { .. } => "send",
             Request::SendOnchain { .. } => "send-onchain",
@@ -775,7 +806,7 @@ mod tests {
 
     /// None of these stores a seed or a network, or asks for the updater.
     #[test]
-    fn a_scripts_taps_ask_only_to_read_and_for_an_address_an_invoice_and_a_send() {
+    fn a_scripts_taps_ask_only_to_read_keep_a_time_zone_and_for_an_address_invoice_and_send() {
         let models = samples()
             .into_iter()
             .map(|sample| sample.model)
@@ -797,6 +828,7 @@ mod tests {
                 "address",
                 "estimate",
                 "invoice",
+                "save-time-zone",
                 "scan",
                 "send",
                 "send-onchain"

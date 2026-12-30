@@ -93,6 +93,8 @@ pub fn wait(
                 outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
                 ticket,
             },
+            // Only the running node's screens ask for it.
+            Request::SaveTimeZone { .. } => continue,
             Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::SeedSetup))),
             Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
                 outcome: Err(NoSend::NotServing),

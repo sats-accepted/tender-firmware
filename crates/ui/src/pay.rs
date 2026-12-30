@@ -173,7 +173,7 @@ pub enum NoParse {
     Inconsistent,
     #[error("Locked: enter the PIN again")]
     Locked,
-    #[error("Not a Lightning invoice")]
+    #[error("Not a Bitcoin or Lightning QR")]
     Malformed,
     #[error("No funds ready to send yet")]
     NoChannel,
@@ -1425,6 +1425,7 @@ mod tests {
         Model {
             battery: None,
             network: Some(Network::Mutinynet),
+            time_zone: crate::time_zone::TzOffset::default(),
             phase: Phase::Running {
                 age: crate::model::Synced::at(None, T0),
                 readings: crate::sample::running(),

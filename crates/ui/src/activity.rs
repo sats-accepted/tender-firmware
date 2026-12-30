@@ -22,6 +22,7 @@ use crate::status::SPINNER;
 use crate::style::{BAD, BODY_FONT, FAINT, MUTED, SMALL_FONT, TEXT, WAIT};
 use crate::target::Target;
 use crate::text::{columns, fitting, wrap};
+use crate::time_zone::TzOffset;
 
 /// The most entries a fetched page holds.
 pub const ACTIVITY_PAGE_CAP: usize = 50;
@@ -410,74 +411,26 @@ fn age(at: u64, now: Time) -> String {
     }
 }
 
-/// The UTC calendar date and time of day of `secs` since the Unix epoch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Utc {
-    year: u64,
-    month: u64,
-    day: u64,
-    hour: u64,
-    minute: u64,
-}
-
-impl From<u64> for Utc {
-    // Howard Hinnant's civil_from_days: https://howardhinnant.github.io/date_algorithms.html
-    fn from(secs: u64) -> Self {
-        let z = secs / 86_400 + 719_468;
-        let era = z / 146_097;
-        let doe = z % 146_097;
-        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let month = if mp < 10 { mp + 3 } else { mp - 9 };
-        Self {
-            year: yoe + era * 400 + u64::from(month <= 2),
-            month,
-            day: doy - (153 * mp + 2) / 5 + 1,
-            hour: secs % 86_400 / 3_600,
-            minute: secs % 3_600 / 60,
-        }
-    }
-}
-
-impl Utc {
-    fn full(self) -> String {
-        let Self { year, .. } = self;
-        format!("{year:04}-{}", self.compact())
-    }
-
-    fn compact(self) -> String {
-        let Self {
-            month,
-            day,
-            hour,
-            minute,
-            ..
-        } = self;
-        format!("{month:02}-{day:02} {hour:02}:{minute:02} UTC")
-    }
-}
-
 /// How the list's rows tell when an entry was made.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum TimeFormat {
     #[default]
     Age,
-    Utc,
+    Date,
 }
 
 impl TimeFormat {
     const fn toggled(self) -> Self {
         match self {
-            Self::Age => Self::Utc,
-            Self::Utc => Self::Age,
+            Self::Age => Self::Date,
+            Self::Date => Self::Age,
         }
     }
 
-    fn of(self, at: u64, now: Time) -> String {
+    fn of(self, at: u64, now: Time, offset: TzOffset) -> String {
         match self {
             Self::Age => age(at, now),
-            Self::Utc => Utc::from(at).compact(),
+            Self::Date => offset.compact(at),
         }
     }
 }
@@ -592,9 +545,9 @@ impl List {
     }
 
     /// The times the rows show.
-    fn times(&self) -> impl Iterator<Item = Option<String>> {
+    fn times(&self, offset: TzOffset) -> impl Iterator<Item = Option<String>> {
         self.visible()
-            .map(|item| item.created().map(|at| self.time.of(at, self.now)))
+            .map(move |item| item.created().map(|at| self.time.of(at, self.now, offset)))
     }
 
     const fn has_prev(&self) -> bool {
@@ -814,7 +767,7 @@ impl ActivityScreen {
                             item.created()
                                 .is_none_or(|at| Age::of(at, left.now) == Age::of(at, right.now))
                         }),
-                        TimeFormat::Utc => true,
+                        TimeFormat::Date => true,
                     }
             }
             (left, right) => left == right,
@@ -873,16 +826,16 @@ impl ActivityScreen {
             .map(|(row, _)| Target::ActivityRow(row))
     }
 
-    pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
+    pub(crate) fn draw(&self, body: Body, offset: TzOffset, frame: &mut Frame) {
         match self {
             Self::Asking { spinner, .. } => {
                 title(TITLE, TEXT, frame);
-                text("reading the activity", BODY_FONT, MUTED, SUBTITLE, frame);
+                text("Loading activity...", BODY_FONT, MUTED, SUBTITLE, frame);
                 spinner.draw(SPINNER, frame);
             }
             Self::Detail { list, row } => {
                 if let Some(item) = list.item(*row) {
-                    detail(item, list.now, frame);
+                    detail(item, list.now, offset, frame);
                 }
             }
             Self::Empty => {
@@ -890,7 +843,7 @@ impl ActivityScreen {
                 text("no activity yet", BODY_FONT, MUTED, SUBTITLE, frame);
             }
             Self::Failed { error } => body.failure("No activity", &chain(error), frame),
-            Self::List(list) => draw_list(list, frame),
+            Self::List(list) => draw_list(list, offset, frame),
             Self::Unanswered => body.failure(
                 "No activity",
                 &format!("no answer from the board in {} s", ANSWER_WITHIN.as_secs()),
@@ -902,26 +855,27 @@ impl ActivityScreen {
 
 const TITLE: &str = "Activity";
 
-fn draw_list(list: &List, frame: &mut Frame) {
+fn draw_list(list: &List, offset: TzOffset, frame: &mut Frame) {
     title(TITLE, TEXT, frame);
-    toggle(list.time, frame);
+    toggle(list.time, offset, frame);
     if list.page.items.is_empty() {
         text("no entries on this page", BODY_FONT, MUTED, ROWS_TOP, frame);
     }
     list.visible()
-        .zip(list.times())
+        .zip(list.times(offset))
         .enumerate()
         .for_each(|(index, (item, time))| row(item, time.as_deref(), row_area(index), frame));
 }
 
 /// The toggle's outline, naming the format a tap switches to.
-fn toggle(time: TimeFormat, frame: &mut Frame) {
+fn toggle(time: TimeFormat, offset: TzOffset, frame: &mut Frame) {
     let Ok(()) = TOGGLE
         .into_styled(PrimitiveStyle::with_stroke(FAINT, 1))
         .draw(frame);
     let label = match time {
-        TimeFormat::Age => "UTC",
-        TimeFormat::Utc => "Age",
+        TimeFormat::Age if offset == TzOffset::UTC => "UTC",
+        TimeFormat::Age => "Local",
+        TimeFormat::Date => "Age",
     };
     frame.draw_text(
         label,
@@ -985,7 +939,7 @@ const fn color(status: ActivityStatus) -> Rgb565 {
     }
 }
 
-fn detail(item: &ActivityItem, now: Time, frame: &mut Frame) {
+fn detail(item: &ActivityItem, now: Time, offset: TzOffset, frame: &mut Frame) {
     title(item.kind(), TEXT, frame);
     figure(&item.amount(), TEXT, SUBTITLE, frame);
     let status = item.status();
@@ -995,7 +949,7 @@ fn detail(item: &ActivityItem, now: Time, frame: &mut Frame) {
         .chain(
             item.created()
                 .into_iter()
-                .flat_map(|at| [age(at, now), Utc::from(at).full()])
+                .flat_map(|at| [age(at, now), offset.full(at)])
                 .map(|line| (line, MUTED)),
         );
     lines
@@ -1147,7 +1101,7 @@ mod tests {
         );
         assert_eq!(
             [0, 951_782_399, 951_782_400, 1_764_115_200, 4_107_542_399]
-                .map(|secs| Utc::from(secs).full()),
+                .map(|secs| TzOffset::UTC.full(secs)),
             [
                 "1970-01-01 00:00 UTC",
                 "2000-02-28 23:59 UTC",
@@ -1363,7 +1317,7 @@ mod tests {
                 };
                 assert_eq!(
                     a1.same_shown(&a2),
-                    l1.times().eq(l2.times()),
+                    l1.times(TzOffset::UTC).eq(l2.times(TzOffset::UTC)),
                     "age {s1} vs {s2}"
                 );
 
@@ -1376,7 +1330,7 @@ mod tests {
                     u1.same_shown(&u2),
                     "utc never changes with now ({s1} vs {s2})"
                 );
-                assert!(ul1.times().eq(ul2.times()));
+                assert!(ul1.times(TzOffset::UTC).eq(ul2.times(TzOffset::UTC)));
 
                 let d1 = detail_screen.clone().ticked(t1);
                 let d2 = detail_screen.clone().ticked(t2);

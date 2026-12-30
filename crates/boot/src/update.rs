@@ -148,7 +148,7 @@ fn refuse(request: &Request) -> Option<Answer> {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
         }),
-        Request::Update { .. } => None,
+        Request::SaveTimeZone { .. } | Request::Update { .. } => None,
         Request::VerifyPin { ticket, .. } => Some(Answer::PinVerified {
             outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
@@ -163,6 +163,7 @@ mod tests {
     use tender_fw_ui::PinEpoch;
     use tender_fw_ui::{
         Msat, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, Sats, ScanText, Ticket, Typed,
+        TzOffset,
     };
     use tender_fw_wifi::Credentials;
 
@@ -197,6 +198,9 @@ mod tests {
                 epoch: PinEpoch::default(),
                 raw,
                 ticket: Ticket(5),
+            },
+            Request::SaveTimeZone {
+                offset: TzOffset::UTC,
             },
             Request::Scan {
                 epoch: PinEpoch::default(),
@@ -345,6 +349,12 @@ mod tests {
                     parsed: Err(NoParse::NotServing),
                     ticket: Ticket(5),
                 })),
+            ),
+            (
+                Request::SaveTimeZone {
+                    offset: TzOffset::UTC,
+                },
+                Incoming::Refuse(None),
             ),
             (
                 Request::Scan {

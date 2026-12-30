@@ -26,6 +26,7 @@ use crate::settings::Updating;
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
 use crate::target::Target;
+use crate::time_zone::{TzOffset, preview};
 use crate::{receive, status};
 
 /// How long the receive screen waits for an address before giving up on it.
@@ -45,6 +46,8 @@ pub struct Model {
     pub phase: Phase,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
     pub tickets: Ticket,
+    /// The offset dates show in.
+    pub time_zone: TzOffset,
     /// The owner PIN as the UI knows it, boxed to keep the model small.
     pub(crate) session: Box<PinSession>,
 }
@@ -59,12 +62,17 @@ impl Model {
             network,
             phase: Phase::after(report, now, None, &session),
             tickets: Ticket::default(),
+            time_zone: TzOffset::default(),
             session,
         }
     }
 
     pub fn set_battery(&mut self, battery: Option<Battery>) {
         self.battery = battery;
+    }
+
+    pub fn set_time_zone(&mut self, time_zone: TzOffset) {
+        self.time_zone = time_zone;
     }
 
     /// Takes the gate's status, heard at the monotonic time `at`; its lockout runs from then.
@@ -176,9 +184,11 @@ impl Model {
             network,
             phase,
             tickets,
+            time_zone,
             mut session,
         } = self;
         let showed_status = phase.shows_status();
+        let mut time_zone = time_zone;
         let (phase, mut request) = match (target.into(), phase) {
             (Target::Button(Button::Update), Phase::Halted { error, restart })
                 if !restart.asking() && !restart.prompting() =>
@@ -217,7 +227,12 @@ impl Model {
                     screen,
                 },
             ) => {
-                let (screen, request) = screen.tapped(target, now, tickets, &mut session);
+                let (screen, request) = match target {
+                    Target::Button(button @ (Button::Save | Button::TimeZone)) => {
+                        screen.zone_tapped(button, now, &mut time_zone)
+                    }
+                    target => screen.tapped(target, now, tickets, &mut session),
+                };
                 let phase = Phase::Running {
                     age,
                     readings,
@@ -254,6 +269,7 @@ impl Model {
             network,
             phase,
             tickets,
+            time_zone,
             session,
         };
         (model, request)
@@ -268,6 +284,7 @@ impl Model {
             network,
             phase,
             tickets,
+            time_zone,
             session,
         } = self;
         match phase {
@@ -304,6 +321,7 @@ impl Model {
                         network,
                         phase,
                         tickets: tickets.next(),
+                        time_zone,
                         session,
                     },
                     Some(request),
@@ -326,6 +344,7 @@ impl Model {
                         network,
                         phase,
                         tickets,
+                        time_zone,
                         session,
                     },
                     None,
@@ -339,6 +358,7 @@ impl Model {
                         network,
                         phase: Phase::Setup(setup),
                         tickets,
+                        time_zone,
                         session,
                     },
                     None,
@@ -350,6 +370,7 @@ impl Model {
                     network,
                     phase,
                     tickets,
+                    time_zone,
                     session,
                 },
                 None,
@@ -365,6 +386,7 @@ impl Model {
             network,
             phase,
             tickets,
+            time_zone,
             session,
         } = self;
         let phase = match phase {
@@ -409,6 +431,7 @@ impl Model {
             network,
             phase,
             tickets,
+            time_zone,
             session,
         }
     }
@@ -426,6 +449,7 @@ impl Model {
             network,
             phase,
             tickets,
+            time_zone,
             mut session,
         } = self;
         let mut request = None;
@@ -514,6 +538,7 @@ impl Model {
             network,
             phase,
             tickets,
+            time_zone,
             session,
         };
         (model, request)
@@ -622,7 +647,10 @@ impl Model {
     /// Whether `self` and `other` draw the same pixels, ignoring unrendered running state.
     #[must_use]
     pub fn same_shown(&self, other: &Self) -> bool {
-        if self.battery != other.battery || self.network != other.network {
+        if self.battery != other.battery
+            || self.network != other.network
+            || self.time_zone != other.time_zone
+        {
             return false;
         }
         match (&self.phase, &other.phase) {
@@ -718,6 +746,7 @@ impl Model {
                 Screen::Amount { .. }
                 | Screen::Settings(_)
                 | Screen::Status(_)
+                | Screen::TimeZone { .. }
                 | Screen::Why { .. } => None,
                 Screen::Invoice { invoicing, .. } => match invoicing {
                     Invoicing::Asking { spinner, .. } => Some((receive::SPINNER, spinner)),
@@ -1017,6 +1046,13 @@ pub enum Screen {
     Setup { setup: Setup, kept: Kept },
     /// The status screen, and what it keeps of the receive screen for the next visit.
     Status(Kept),
+    /// The time zone screen, the offset it shows before Save, the clock at the last tick, and what
+    /// the status screen kept.
+    TimeZone {
+        offset: TzOffset,
+        now: Time,
+        kept: Kept,
+    },
     /// The updater asked for from the menu screen, which Back returns to once it failed.
     Update { update: Updating, kept: Kept },
     /// Why `invoice` costs `fee`, its own, in place of its code. The invoice is still followed.
@@ -1064,6 +1100,16 @@ impl Screen {
             ) => left_amount == right_amount && left == right,
             (Self::Settings(_), Self::Settings(_)) => true,
             (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
+            (
+                Self::TimeZone {
+                    offset: left,
+                    now: then,
+                    ..
+                },
+                Self::TimeZone {
+                    offset: right, now, ..
+                },
+            ) => left == right && preview(*left, *then) == preview(*right, *now),
             (Self::Update { update: left, .. }, Self::Update { update: right, .. }) => {
                 left == right
             }
@@ -1220,6 +1266,15 @@ impl Screen {
             Self::Status(Kept::Asking { since }) if waiting(since, now) => {
                 Self::Status(address.map_or(Kept::Nothing, Kept::Address))
             }
+            Self::TimeZone {
+                offset,
+                now: shown,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::TimeZone {
+                offset,
+                now: shown,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
             Self::Update {
                 update,
                 kept: Kept::Asking { since },
@@ -1256,6 +1311,32 @@ impl Screen {
                 kept,
             },
             screen => screen,
+        }
+    }
+
+    /// A tap on the menu screen's time zone button, or on Save, which keeps the offset shown in
+    /// `time_zone` and asks for it to be stored if it changed.
+    fn zone_tapped(
+        self,
+        button: Button,
+        now: Time,
+        time_zone: &mut TzOffset,
+    ) -> (Self, Option<Request>) {
+        match (button, self) {
+            (Button::Save, Self::TimeZone { offset, kept, .. }) => {
+                let request = (offset != *time_zone).then_some(Request::SaveTimeZone { offset });
+                *time_zone = offset;
+                (Self::Settings(kept), request)
+            }
+            (Button::TimeZone, Self::Settings(kept)) => (
+                Self::TimeZone {
+                    offset: *time_zone,
+                    now,
+                    kept,
+                },
+                None,
+            ),
+            (_, screen) => (screen, None),
         }
     }
 
@@ -1299,6 +1380,21 @@ impl Screen {
                 Target::Button(Button::Back),
                 Self::Amount { kept, .. } | Self::Invoice { kept, .. } | Self::Settings(kept),
             ) => (Self::Status(kept), None),
+            (Target::Button(Button::Back), Self::TimeZone { kept, .. }) => {
+                (Self::Settings(kept), None)
+            }
+            (
+                Target::Button(button @ (Button::Earlier | Button::Later)),
+                Self::TimeZone { offset, kept, .. },
+            ) => {
+                let stepped = if button == Button::Earlier {
+                    offset.earlier()
+                } else {
+                    offset.later()
+                };
+                let offset = stepped.unwrap_or(offset);
+                (Self::TimeZone { offset, now, kept }, None)
+            }
             (Target::Button(Button::Back), Self::Receive { receive, .. }) => {
                 (Self::Status(receive.kept()), None)
             }
@@ -1438,7 +1534,11 @@ impl Screen {
             Self::Receive { receive, .. } => matches!(receive, Receive::Asking { .. }),
             Self::Setup { setup, .. } => setup.in_flight(),
             Self::Update { update, .. } => update.asking(),
-            Self::Amount { .. } | Self::Settings(_) | Self::Status(_) | Self::Why { .. } => false,
+            Self::Amount { .. }
+            | Self::Settings(_)
+            | Self::Status(_)
+            | Self::TimeZone { .. }
+            | Self::Why { .. } => false,
         }
     }
 
@@ -1454,6 +1554,7 @@ impl Screen {
             | Self::Settings(kept)
             | Self::Setup { kept, .. }
             | Self::Status(kept)
+            | Self::TimeZone { kept, .. }
             | Self::Update { kept, .. }
             | Self::Why { kept, .. } => kept,
             Self::Receive { receive, .. } => receive.kept(),
@@ -1499,6 +1600,11 @@ impl Screen {
                 kept: kept.ticked(now),
             },
             Self::Status(kept) => Self::Status(kept.ticked(now)),
+            Self::TimeZone { offset, kept, .. } => Self::TimeZone {
+                offset,
+                now,
+                kept: kept.ticked(now),
+            },
             Self::Update { update, kept } => Self::Update {
                 update: update.ticked(now),
                 kept: kept.ticked(now),
@@ -1833,6 +1939,55 @@ mod tests {
     fn visit(model: Model, now: Time) -> (Model, Option<Request>) {
         let (amount, _) = model.tapped(Button::Receive, now);
         amount.tapped(Button::Address, now)
+    }
+
+    /// The offset the time zone screen shows before Save, if it shows.
+    fn draft(model: &Model) -> Option<TzOffset> {
+        match &model.phase {
+            Phase::Running {
+                screen: Screen::TimeZone { offset, .. },
+                ..
+            } => Some(*offset),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn save_keeps_the_offset_shown_and_asks_to_store_it_once() {
+        let (zone, _) = taps(status(), &[Button::Settings, Button::TimeZone]);
+        assert_eq!(draft(&zone), Some(TzOffset::UTC));
+        let (stepped, requests) = taps(zone, &[Button::Later, Button::Later, Button::Earlier]);
+        let half_past = TzOffset::new(30).unwrap();
+        assert_eq!(
+            (draft(&stepped), stepped.time_zone, requests),
+            (Some(half_past), TzOffset::UTC, vec![])
+        );
+        let (saved, requests) = taps(stepped, &[Button::Save]);
+        assert_eq!(
+            (saved.time_zone, requests),
+            (half_past, vec![Request::SaveTimeZone { offset: half_past }])
+        );
+        let (again, requests) = taps(saved, &[Button::TimeZone, Button::Save]);
+        assert_eq!((again.time_zone, requests), (half_past, vec![]));
+    }
+
+    #[test]
+    fn back_from_the_time_zone_screen_drops_the_offset_shown() {
+        let (menu, _) = taps(status(), &[Button::Settings]);
+        let (back, requests) = taps(
+            menu.clone(),
+            &[Button::TimeZone, Button::Earlier, Button::Back],
+        );
+        assert_eq!((back, requests), (menu, vec![]));
+    }
+
+    #[test]
+    fn the_time_zone_screen_redraws_when_its_preview_reads_differently() {
+        let (zone, _) = taps(status(), &[Button::Settings, Button::TimeZone]);
+        let after = |secs| zone.clone().ticked(Time(NOW.0 + Duration::from_secs(secs)));
+        assert!(zone.same_shown(&after(1)));
+        assert!(!zone.same_shown(&after(60)));
+        assert_ne!(rendered(&zone), rendered(&after(60)));
     }
 
     #[test]
@@ -2491,7 +2646,12 @@ mod tests {
                         ..
                     })
             ),
-            Phase::Starting { .. } => true,
+            // The time zone screen's preview follows the clock.
+            Phase::Running {
+                screen: Screen::TimeZone { .. },
+                ..
+            }
+            | Phase::Starting { .. } => true,
         };
         let (away, _) = taps(status(), &[Button::Receive, Button::Address, Button::Back]);
         let (amount_asking, _) = taps(away.clone(), &[Button::Receive]);

@@ -196,7 +196,8 @@ fn allows_sleep(model: &Model) -> bool {
             Screen::Activity { .. }
             | Screen::Amount { .. }
             | Screen::Settings(_)
-            | Screen::Status(_) => true,
+            | Screen::Status(_)
+            | Screen::TimeZone { .. } => true,
             Screen::Invoice { invoicing, .. } => match invoicing {
                 Invoicing::Asking { .. } | Invoicing::Lapsed { .. } | Invoicing::Shown { .. } => {
                     false
@@ -533,6 +534,7 @@ mod tests {
         let halted = |restart| Model {
             battery: None,
             network: status().network,
+            time_zone: crate::time_zone::TzOffset::default(),
             phase: Phase::Halted {
                 error: "halted".to_owned(),
                 restart,

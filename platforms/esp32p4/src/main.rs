@@ -9,6 +9,7 @@ mod pin;
 mod seed;
 mod setup;
 mod stacks;
+mod time_zone;
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -854,6 +855,7 @@ fn read(
         config.lsp,
     );
     let found = found(&namespace, &config)?;
+    boot.reporter.time_zone(time_zone::read(&namespace));
     let gate = pin::read(&namespace, boot.mono());
     boot.publish_pin(&gate);
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
@@ -1087,8 +1089,8 @@ impl Outboxes {
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
 /// activity page, address, invoice, parse, or send from the node, the rest from main, which owns
 /// Wi-Fi, NVS and `otadata` (specs 02, 04 and 07). While stopping for an update, refuses requests
-/// without forwarding; after a halt, answers as [`halted_answer`] does (serving PIN verify, Setup,
-/// and Update only).
+/// without forwarding; after a halt, answers as [`halted_answer`] does (serving PIN verify,
+/// `SaveTimeZone`, Setup, and Update only).
 #[inline(never)]
 #[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn serve(
@@ -1119,8 +1121,9 @@ fn serve(
         Incoming::Serve => {}
     }
     if !boot.goes_on() {
-        let answer = halted_answer(&request, Some(held), boot);
-        outboxes.answer(backer, boot.fail_stop.is_set(), answer);
+        if let Some(answer) = halted_answer(&request, Some(held), boot) {
+            outboxes.answer(backer, boot.fail_stop.is_set(), answer);
+        }
         return;
     }
     if let Some(refused) = pin::refusal(&held.gate, &request) {
@@ -1183,6 +1186,10 @@ fn serve(
             let outcome = pin::remove(namespace, &mut held.gate, epoch);
             boot.publish_pin(&held.gate);
             Some(Answer::PinRemoved { outcome, ticket })
+        }
+        Request::SaveTimeZone { offset } => {
+            time_zone::save(namespace, offset);
+            None
         }
         Request::Scan { .. } => {
             // ESP-IDF refuses a scan while the station connects (spec 02, External evidence).
@@ -1286,7 +1293,7 @@ fn forward_send(
 }
 
 /// Answers the UI after a halt: the halted screen's Wi-Fi and Update buttons, the PIN that
-/// guards the former, and nothing else (specs 02, 04 and 07).
+/// guards the former, `SaveTimeZone`, and nothing else (specs 02, 04 and 07).
 fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot, outboxes: &mut Outboxes) -> ! {
     loop {
         outboxes.flush(backer, boot.fail_stop.is_set());
@@ -1300,21 +1307,23 @@ fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot, outboxes: &
         if let Some(held) = held.as_deref_mut() {
             pin::heard(&mut held.gate, &request);
         }
-        let answer = halted_answer(&request, held.as_deref_mut(), boot);
-        outboxes.answer(backer, boot.fail_stop.is_set(), answer);
+        if let Some(answer) = halted_answer(&request, held.as_deref_mut(), boot) {
+            outboxes.answer(backer, boot.fail_stop.is_set(), answer);
+        }
     }
 }
 
 /// The halted screen's Wi-Fi button gets the stored credentials, if `held`, Update restarts into
-/// the updater, a PIN is checked, and every other request gets the halt (specs 02, 04 and 07).
-fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Answer {
+/// the updater, a PIN is checked, a time zone saved before the halt is kept without an answer, and
+/// every other request gets the halt (specs 01, 02, 04 and 07).
+fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Option<Answer> {
     if let Some(refused) = held
         .as_ref()
         .and_then(|held| pin::halted_refusal(&held.gate, request))
     {
-        return refused;
+        return Some(refused);
     }
-    match request {
+    Some(match request {
         Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::Halted)),
         Request::Activity { ticket, .. } => Answer::Activity {
             page: Err(NoActivity::Elsewhere(Elsewhere::Halted)),
@@ -1340,6 +1349,12 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Ans
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
         },
+        Request::SaveTimeZone { offset } => {
+            if let Some(held) = held {
+                time_zone::save(&held.namespace, *offset);
+            }
+            return None;
+        }
         Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::NotServing),
@@ -1380,7 +1395,7 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Ans
                 ticket: *ticket,
             }
         }
-    }
+    })
 }
 
 fn start_update(

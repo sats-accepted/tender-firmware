@@ -18,8 +18,8 @@ use tender_fw_ui::draw;
 use tender_fw_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
     NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus, PollFailure,
-    PowerPoll, PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time, Unsent,
-    battery_asleep, chain, render,
+    PowerPoll, PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time,
+    TzOffset, Unsent, battery_asleep, chain, render,
 };
 
 use crate::camera::{self, CameraHandle};
@@ -62,6 +62,7 @@ impl<T> Slot<T> {
 struct Slots {
     pin: Slot<PinStatus>,
     report: Slot<Report>,
+    time_zone: Slot<TzOffset>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,6 +104,11 @@ impl Reporter {
     /// Replaces the report the UI has not read yet, if any.
     pub fn report(&self, report: Report) {
         self.0.report.put(report);
+    }
+
+    /// Replaces the stored time zone offset the UI has not read yet, if any.
+    pub fn time_zone(&self, offset: TzOffset) {
+        self.0.time_zone.put(offset);
     }
 
     /// Replaces the PIN status the UI has not read yet, if any.
@@ -189,8 +195,9 @@ pub fn now() -> Time {
     )
 }
 
-const fn unanswerable(request: &Request, error: Unsent) -> Answer {
-    match request {
+/// None for a request that takes no answer.
+const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
+    Some(match request {
         Request::Acknowledge(_) => Answer::Acknowledge(NoStore::Unsent(error)),
         Request::Activity { ticket, .. } => Answer::Activity {
             page: Err(NoActivity::Unsent(error)),
@@ -216,6 +223,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
             outcome: Err(NoPin::Unsent(error)),
             ticket: *ticket,
         },
+        Request::SaveTimeZone { .. } => return None,
         Request::Scan { .. } => Answer::Scan(Err(NoScan::Unsent(error))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::Unsent(error)),
@@ -235,7 +243,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Answer {
             outcome: PinOutcome::Refused(NoPin::Unsent(error)),
             ticket: *ticket,
         },
-    }
+    })
 }
 
 #[cfg(not(feature = "remote"))]
@@ -365,12 +373,14 @@ fn send_request(ui: &Ui, model: Model, request: Option<Request>, now: Time) -> M
             Err(error) => {
                 let unsent = unsent(&error);
                 let (TrySendError::Disconnected(request) | TrySendError::Full(request)) = error;
-                let answer = unanswerable(&request, unsent);
-                if suppressed(ui, &answer) {
-                    model
-                } else {
+                match unanswerable(&request, unsent) {
+                    Some(answer) if suppressed(ui, &answer) => model,
                     // An `Err` answer or an estimate never asks for more.
-                    model.answered(answer, now).0
+                    Some(answer) => model.answered(answer, now).0,
+                    None => {
+                        log::warn!("asking to keep {request:?}: {unsent}");
+                        model
+                    }
                 }
             }
         },
@@ -548,6 +558,11 @@ fn take_report(
         && let Some(status) = ui.slots.pin.take()
     {
         model.pin_status(status, at);
+    }
+    if let Some(model) = &mut model
+        && let Some(offset) = ui.slots.time_zone.take()
+    {
+        model.set_time_zone(offset);
     }
     model
 }

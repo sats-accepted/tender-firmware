@@ -380,7 +380,7 @@ impl Fake {
                     },
                 }
             }
-            Request::Invoice { .. } => self,
+            Request::Invoice { .. } | Request::SaveTimeZone { .. } => self,
             Request::Join { .. } => self.restarting(setup, elapsed, Scenario::Boot),
             Request::ParseInvoice { raw, ticket, .. } => match self.parsing {
                 None => Self {

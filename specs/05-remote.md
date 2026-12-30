@@ -112,6 +112,7 @@ node, and `espflash` locks that node already (External evidence).
   - Update's screen
   - a fee's explanation
   - the network list opened from the menu screen
+  - the time zone screen
   - the activity screen and the send screens (`Parsing`, `SendAmount`,
     `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
     mutinynet and regtest
@@ -125,8 +126,10 @@ node, and `espflash` locks that node already (External evidence).
   are allowed:
   - on the running status screen: `Receive`, `Settings` (the menu icon), and
     `Send`
-  - on the menu screen: `Back`, `Activity`, and `Wi-Fi`, and `PIN` on
-    mutinynet and regtest
+  - on the menu screen: `Back`, `Activity`, and `Wi-Fi`, and `PIN` and
+    `Time zone` on mutinynet and regtest
+  - on the time zone screen: `Back`, and on mutinynet and regtest `-30 min`,
+    `+30 min`, and `Save`
   - on the running node's PIN screens, on mutinynet and regtest: `Back`,
     `Cancel`, `Change PIN`, `Remove PIN`, `Remove` and the digit pad, except the
     digit pad of the prompt that leads to an update

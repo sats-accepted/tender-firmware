@@ -605,6 +605,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             } if matches!(**pin, PinScreen::RemoveConfirm { .. })
         ),
+        Request::SaveTimeZone { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::TimeZone { .. },
+                ..
+            }
+        ),
         Request::Scan { .. } => matches!(
             phase,
             Phase::Running {
@@ -1086,6 +1093,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::Join { .. }
                 | Request::ParseInvoice { .. }
                 | Request::RemovePin { .. }
+                | Request::SaveTimeZone { .. }
                 | Request::Scan { .. }
                 | Request::Send { .. }
                 | Request::SendOnchain { .. }

@@ -94,7 +94,8 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::Address
         | Request::Create(_)
         | Request::Import(_)
-        | Request::Invoice { .. } => None,
+        | Request::Invoice { .. }
+        | Request::SaveTimeZone { .. } => None,
         Request::EstimateFee { epoch, .. }
         | Request::Join { epoch, .. }
         | Request::ParseInvoice { epoch, .. }
@@ -153,6 +154,7 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::Import(_)
         | Request::Invoice { .. }
         | Request::RemovePin { .. }
+        | Request::SaveTimeZone { .. }
         | Request::SetPin { .. }
         | Request::VerifyPin { .. } => None,
         Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {

@@ -41,6 +41,7 @@ use crate::settings::Updating;
 use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
 use crate::target::Target;
+use crate::time_zone::TzOffset;
 
 /// A model with the name its golden PNG goes by.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,6 +63,7 @@ pub fn samples() -> Vec<Sample> {
         network: Some(NETWORK),
         phase,
         tickets: Ticket::default(),
+        time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
     };
     let running_on = |readings: Readings, screen| {
@@ -124,7 +126,7 @@ pub fn samples() -> Vec<Sample> {
     };
 
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(98);
+    let mut list = Vec::with_capacity(103);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -212,6 +214,18 @@ pub fn samples() -> Vec<Sample> {
         "settings",
         running_on(running(), Screen::Settings(Kept::Nothing)),
     );
+    let zone = |offset| {
+        running_on(
+            running(),
+            Screen::TimeZone {
+                offset,
+                now: NOW,
+                kept: Kept::Nothing,
+            },
+        )
+    };
+    push("time-zone", zone(TzOffset::UTC));
+    push("time-zone-east-most", zone(TzOffset::MAX));
     let asked = || ActivityScreen::opened(NOW, Ticket(1)).0;
     let listed = |items, next: Option<ActivityCursor>| {
         ActivityPage::new(items, next).map_or(ActivityScreen::Unanswered, |page| {
@@ -229,6 +243,21 @@ pub fn samples() -> Vec<Sample> {
     push(
         "activity-list-utc",
         activity(after(full(), Target::TimeFormat)),
+    );
+    // UTC+5:30, among the longest labels.
+    let local = TzOffset::new(330).unwrap_or_default();
+    let localised = |mut model: Model| {
+        model.set_time_zone(local);
+        model
+    };
+    push("activity-list-local-age", localised(activity(full())));
+    push(
+        "activity-list-local",
+        localised(activity(after(full(), Target::TimeFormat))),
+    );
+    push(
+        "activity-detail-local",
+        localised(activity(after(full(), Target::ActivityRow(1)))),
     );
     push(
         "activity-list-next",
@@ -755,6 +784,7 @@ fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
     let mut start = Model {
         battery: None,
         tickets: Ticket::default(),
+        time_zone: TzOffset::default(),
         session: Box::default(),
         network: Some(NETWORK),
         phase: Phase::Running {
@@ -828,6 +858,7 @@ fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
         battery: None,
         tickets: Ticket::default(),
+        time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
         network: Some(NETWORK),
         phase: Phase::Seed(Seed::Start(None)),
@@ -864,6 +895,7 @@ fn halted() -> Model {
     Model {
         battery: None,
         tickets: Ticket::default(),
+        time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
         network: Some(NETWORK),
         phase: Phase::Halted {
@@ -887,6 +919,7 @@ fn by_hand() -> Model {
     let status = Model {
         battery: None,
         tickets: Ticket::default(),
+        time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
         network: Some(NETWORK),
         phase: Phase::Running {

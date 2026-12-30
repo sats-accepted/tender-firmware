@@ -216,6 +216,7 @@ mod tests {
             let model = Model {
                 battery: None,
                 network: Some(Network::Mutinynet),
+                time_zone: crate::time_zone::TzOffset::default(),
                 tickets: crate::Ticket::default(),
                 session: Box::default(),
                 phase: Phase::Starting {

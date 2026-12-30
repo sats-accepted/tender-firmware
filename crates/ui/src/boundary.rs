@@ -16,6 +16,7 @@ use crate::onchain::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice};
 use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
 use crate::pin::{NoPin, Pin, PinEpoch, PinOutcome, Unlocked};
 use crate::text;
+use crate::time_zone::TzOffset;
 
 /// What the backer last reported: each report replaces the one before.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -132,6 +133,8 @@ pub enum Request {
     },
     /// Remove the owner PIN, answered with `ticket` (spec 07).
     RemovePin { epoch: PinEpoch, ticket: Ticket },
+    /// Keep `offset` across restarts; no answer comes.
+    SaveTimeZone { offset: TzOffset },
     /// The access points in range (spec 02).
     Scan { epoch: PinEpoch },
     /// Send a payment for the parsed invoice bound to `parse_ticket`, answered with `ticket`.
@@ -183,7 +186,8 @@ impl Request {
             | Self::Address
             | Self::Create(_)
             | Self::Import(_)
-            | Self::Invoice { .. } => {}
+            | Self::Invoice { .. }
+            | Self::SaveTimeZone { .. } => {}
             Self::EstimateFee { epoch, .. }
             | Self::Join { epoch, .. }
             | Self::ParseInvoice { epoch, .. }
@@ -207,6 +211,7 @@ impl Request {
             | Self::Create(_)
             | Self::Import(_)
             | Self::Join { .. }
+            | Self::SaveTimeZone { .. }
             | Self::Scan { .. }
             | Self::Setup { .. }
             | Self::Update { .. } => false,
