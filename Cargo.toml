@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/boot",
+    "crates/config",
+    "crates/config-host",
     "crates/frames",
     "crates/pin",
     "crates/remote",
@@ -15,7 +17,7 @@ members = [
     "platforms/esp32p4/updater",
 ]
 # The firmware builds only for its chip, through the recipes.
-default-members = ["crates/boot", "crates/frames", "crates/pin", "crates/remote", "crates/remote-host", "crates/seed", "crates/ui", "crates/ui-png", "crates/update", "crates/wifi"]
+default-members = ["crates/boot", "crates/config", "crates/config-host", "crates/frames", "crates/pin", "crates/remote", "crates/remote-host", "crates/seed", "crates/ui", "crates/ui-png", "crates/update", "crates/wifi"]
 resolver = "3"
 
 [workspace.package]

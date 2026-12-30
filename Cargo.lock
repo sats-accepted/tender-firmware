@@ -2996,6 +2996,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tender-fw-config"
+version = "0.0.1"
+dependencies = [
+ "crc32fast",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-config-host"
+version = "0.0.1"
+dependencies = [
+ "tender-fw-config",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tender-fw-esp32p4"
 version = "0.0.1"
 dependencies = [

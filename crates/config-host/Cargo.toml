@@ -1,0 +1,15 @@
+[package]
+name = "tender-fw-config-host"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tender-fw-config = { path = "../config" }
+thiserror = "2"
