@@ -107,6 +107,14 @@ impl Target {
                     ..
                 } => settings::at(point).map(Self::Button),
                 Phase::Running {
+                    screen: Screen::More(_),
+                    ..
+                } => settings::more_at(model.preferences, point).map(Self::Button),
+                Phase::Running {
+                    screen: Screen::Choosing { choosing, .. },
+                    ..
+                } => choosing.at(point).map(Self::Button),
+                Phase::Running {
                     screen: Screen::TimeZone { offset, .. },
                     ..
                 } => time_zone::at(*offset, point).map(Self::Button),

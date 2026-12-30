@@ -17,13 +17,14 @@ use crate::battery::{Battery, BatteryPercent, ChargeState};
 use tender_fw_seed::words::Letter;
 
 use crate::boundary::{
-    Answer, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoScan, NoStore, NoUpdate,
-    Paid, Pending, Readings, Report, Ticket,
+    Answer, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoSave, NoScan, NoStore,
+    NoUpdate, Paid, Pending, Readings, Report, Ticket,
 };
 use crate::button::Button;
 use crate::fake::{Route, made, paid};
 use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
+use crate::mode::Preferences;
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
 };
@@ -37,7 +38,7 @@ use crate::pay::{
 };
 use crate::pin::{PinOutcome, PinSession, PinStatus};
 use crate::seed::Seed;
-use crate::settings::Updating;
+use crate::settings::{Choosing, Pick, Updating};
 use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
 use crate::target::Target;
@@ -62,6 +63,7 @@ pub fn samples() -> Vec<Sample> {
         battery: None,
         network: Some(NETWORK),
         phase,
+        preferences: Preferences::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
@@ -126,7 +128,7 @@ pub fn samples() -> Vec<Sample> {
     };
 
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(103);
+    let mut list = Vec::with_capacity(107);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -213,6 +215,26 @@ pub fn samples() -> Vec<Sample> {
     push(
         "settings",
         running_on(running(), Screen::Settings(Kept::Nothing)),
+    );
+    push("more", running_on(running(), Screen::More(Kept::Nothing)));
+    let choose = |choosing| {
+        running_on(
+            running(),
+            Screen::Choosing {
+                choosing,
+                kept: Kept::Nothing,
+            },
+        )
+    };
+    push("mode", choose(Choosing::Picking(Pick::Mode)));
+    push("currency", choose(Choosing::Picking(Pick::Currency)));
+    push(
+        "currency-not-saved",
+        choose(Choosing::Failed {
+            error: NoSave::Write {
+                reason: "ESP_ERR_NVS_NOT_ENOUGH_SPACE".to_owned(),
+            },
+        }),
     );
     let zone = |offset| {
         running_on(
@@ -783,6 +805,7 @@ pub fn samples() -> Vec<Sample> {
 fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
     let mut start = Model {
         battery: None,
+        preferences: Preferences::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::default(),
@@ -857,6 +880,7 @@ fn backup(entropy: Entropy) -> Model {
 fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
         battery: None,
+        preferences: Preferences::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
@@ -894,6 +918,7 @@ fn words(words: &[&str]) -> Vec<Target> {
 fn halted() -> Model {
     Model {
         battery: None,
+        preferences: Preferences::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
@@ -918,6 +943,7 @@ fn erase() -> NoUpdate {
 fn by_hand() -> Model {
     let status = Model {
         battery: None,
+        preferences: Preferences::default(),
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),

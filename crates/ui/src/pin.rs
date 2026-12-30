@@ -19,7 +19,7 @@ use crate::keyboard::Key;
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, centred, text, title};
 use crate::model::{ANSWER_WITHIN, Kept, Screen, Time, waiting, within};
 use crate::pay::{PayScreen, guard_elapsed};
-use crate::settings::{self, Updating};
+use crate::settings::{self, Choosing, Pick, Updating};
 use crate::setup::{Setup, live_if};
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
@@ -527,7 +527,9 @@ impl SetupGate {
 /// What the PIN was asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatedAction {
+    Currency,
     ManagePin,
+    Mode,
     Send,
     Update,
     Wifi,
@@ -537,7 +539,9 @@ impl GatedAction {
     /// The screen the unlock was asked for.
     fn opened(self, kept: Kept, now: Time) -> (Screen, Option<Request>) {
         match self {
+            Self::Currency => (choosing(Pick::Currency, kept), None),
             Self::ManagePin => (screen(PinScreen::Manage, kept), None),
+            Self::Mode => (choosing(Pick::Mode, kept), None),
             Self::Send => {
                 let pay = PayScreen::Camera { started: now };
                 (Screen::Pay { pay, kept }, None)
@@ -566,9 +570,18 @@ impl GatedAction {
     /// The screen it was asked from.
     fn left(self, kept: Kept) -> Screen {
         match self {
+            Self::Currency | Self::Mode => Screen::More(kept),
             Self::ManagePin | Self::Update | Self::Wifi => Screen::Settings(kept),
             Self::Send => Screen::Status(kept),
         }
+    }
+}
+
+/// The screen that chooses `pick`, unpicked.
+pub(crate) const fn choosing(pick: Pick, kept: Kept) -> Screen {
+    Screen::Choosing {
+        choosing: Choosing::Picking(pick),
+        kept,
     }
 }
 
@@ -1054,6 +1067,7 @@ mod tests {
 
     use super::*;
     use crate::boundary::{Halt, Report};
+    use crate::mode::{Currency, DeviceMode, Preference};
     use crate::model::{Model, Phase};
     use crate::pay::ScanText;
     use crate::sample::{NOW, address, samples};
@@ -1400,5 +1414,57 @@ mod tests {
         };
         assert!(shown(&differed));
         assert!(!shown(&differed.tapped(Target::Key(Key::Char('1')), NOW).0));
+    }
+
+    #[test]
+    fn a_set_pin_is_asked_for_before_either_setting_and_then_opens_it() {
+        for (row, pick) in [(0, Pick::Mode), (1, Pick::Currency)] {
+            let more = tap(
+                tap(set("status-running", Duration::ZERO), Button::Settings),
+                Button::More,
+            );
+            let target = Target::at(&more, settings::row(row).center()).unwrap();
+            let asked = more.tapped(target, NOW).0;
+            assert!(prompted(&asked).is_some());
+            let (checking, request) = enter(asked);
+            let (opened, _) = verified(checking, request.as_ref());
+            assert!(
+                matches!(
+                    screen_of(&opened),
+                    Screen::Choosing { choosing: Choosing::Picking(shown), .. } if *shown == pick
+                ),
+                "{opened:?}"
+            );
+            let unlocked = opened.session.epoch;
+            let mut locked = opened.clone();
+            locked.lock_now();
+            assert!(shows_status(&locked));
+            assert!(locked.session.epoch > unlocked);
+            let button = match pick {
+                Pick::Currency => Button::PickCurrency(Currency::Eur),
+                Pick::Mode => Button::PickMode(DeviceMode::Merchant),
+            };
+            let (_, request) = opened.tapped(button, NOW);
+            assert!(
+                matches!(
+                    request,
+                    Some(Request::SetCurrency { epoch, .. } | Request::SetMode { epoch, .. })
+                        if epoch == unlocked
+                ),
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stored_setting_is_shown_on_the_menu_whichever_screen_hears_of_it() {
+        let saved = Answer::Saved(Ok(Preference::Currency(Currency::Eur)));
+        let picking = sample("currency");
+        let (saving, _) = picking.tapped(Button::PickCurrency(Currency::Eur), NOW);
+        let (more, _) = saving.answered(saved.clone(), NOW);
+        assert!(matches!(screen_of(&more), Screen::More(_)));
+        assert_eq!(more.preferences.currency, Currency::Eur);
+        let (status, _) = sample("status-running").answered(saved, NOW);
+        assert_eq!(status.preferences.currency, Currency::Eur);
     }
 }

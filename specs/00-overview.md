@@ -116,6 +116,12 @@ would save nothing and make desktop and device measurements incomparable.
   1,440 (LDK and `lnd` cap peer delays at 2,016; External evidence).
 - The device reaches the network through the C6 on 2.4 GHz Wi-Fi only, with
   credentials entered on screen and kept in NVS (spec 02).
+- NVS also keeps the device's mode (a shop's till or a personal wallet) under
+  `mode` and its local currency under `currency`, in the `tender` namespace,
+  each one byte, chosen on screen (spec 01). Main alone reads and writes them.
+  A key that is absent, unreadable or holds no known choice reads as Personal
+  or as sats, the console saying why if it did not read, so a damaged setting
+  never halts the boot.
 - The firmware runs on chip revision v1.x; v3.x requires a separate build.
 - The node starts and syncs the graph only once the wall clock is set. LDK's
   `KeysManager` keys its random stream for handshake keys and signing nonces

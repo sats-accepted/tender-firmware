@@ -11,7 +11,7 @@ use tender_fw_pin::{
     Unreadable, VerifyStep,
 };
 use tender_fw_ui::{
-    Answer, FeeEstimate, NoJoin, NoParse, NoPin, NoScan, NoSend, NoUpdate, Pin, PinEpoch,
+    Answer, FeeEstimate, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoUpdate, Pin, PinEpoch,
     PinOutcome, PinStatus, Request, chain,
 };
 
@@ -103,6 +103,8 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::Scan { epoch }
         | Request::Send { epoch, .. }
         | Request::SendOnchain { epoch, .. }
+        | Request::SetCurrency { epoch, .. }
+        | Request::SetMode { epoch, .. }
         | Request::SetPin { epoch, .. }
         | Request::Setup { epoch }
         | Request::UnlockSetup { epoch, .. }
@@ -180,6 +182,12 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
             }),
             ticket: *ticket,
         }),
+        Request::SetCurrency { .. } | Request::SetMode { .. } => {
+            Some(Answer::Saved(Err(match refused {
+                GateRefusal::Damaged => NoSave::PinDamaged,
+                GateRefusal::Locked => NoSave::Locked,
+            })))
+        }
         Request::Setup { .. } => Some(Answer::Setup(no_join(refused))),
         Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
             outcome: Err(no_pin(refused)),

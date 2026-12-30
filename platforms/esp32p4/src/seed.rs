@@ -12,7 +12,7 @@ use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request, chain,
+    NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, Request, chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
@@ -100,6 +100,9 @@ pub fn wait(
                 outcome: Err(NoSend::NotServing),
                 ticket,
             },
+            Request::SetCurrency { .. } | Request::SetMode { .. } => {
+                Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::SeedSetup)))
+            }
             Request::SetPin { ticket, .. } => Answer::PinSet {
                 outcome: Err(NoPin::Elsewhere(Elsewhere::SeedSetup)),
                 ticket,

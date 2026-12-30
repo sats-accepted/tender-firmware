@@ -1424,6 +1424,7 @@ mod tests {
     fn running_pay(pay: PayScreen) -> Model {
         Model {
             battery: None,
+            preferences: crate::mode::Preferences::default(),
             network: Some(Network::Mutinynet),
             time_zone: crate::time_zone::TzOffset::default(),
             phase: Phase::Running {

@@ -106,7 +106,8 @@ node, and `espflash` locks that node already (External evidence).
 ### Permissions
 
 - **Capture** depends on the screen last shown. These can be captured:
-  - the running status, menu, amount, receive, and invoice screens
+  - the running status, menu, amount, receive, and invoice screens, the
+    menu's second page, and the mode and currency screens
   - the menu's PIN screens and the PIN prompts, on mutinynet and regtest; they
     draw a mark per digit, never the digit (spec 07)
   - Update's screen
@@ -126,10 +127,12 @@ node, and `espflash` locks that node already (External evidence).
   are allowed:
   - on the running status screen: `Receive`, `Settings` (the menu icon), and
     `Send`
-  - on the menu screen: `Back`, `Activity`, and `Wi-Fi`, and `PIN` and
-    `Time zone` on mutinynet and regtest
-  - on the time zone screen: `Back`, and on mutinynet and regtest `-30 min`,
-    `+30 min`, and `Save`
+  - on the menu screen: `Back`, `Activity`, and `Wi-Fi`, and `PIN` on
+    mutinynet and regtest, and `More`
+  - on the menu's second page and the mode, currency, and time zone screens:
+    `Back`, and, on mutinynet and regtest, `Mode`, `Currency`, every choice
+    they offer, `Time zone`, `-30 min`, `+30 min`, and `Save`, none of which is
+    secret
   - on the running node's PIN screens, on mutinynet and regtest: `Back`,
     `Cancel`, `Change PIN`, `Remove PIN`, `Remove` and the digit pad, except the
     digit pad of the prompt that leads to an update

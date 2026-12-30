@@ -451,6 +451,7 @@ impl Setup {
             | Answer::PinRemoved { .. }
             | Answer::PinSet { .. }
             | Answer::PinVerified { .. }
+            | Answer::Saved(_)
             | Answer::Sent { .. }
             | Answer::Setup(_)
             | Answer::SetupUnlocked { .. }

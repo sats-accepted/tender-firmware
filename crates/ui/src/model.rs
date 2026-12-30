@@ -16,13 +16,14 @@ use crate::boundary::{
 };
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
+use crate::mode::Preferences;
 use crate::onchain::OnchainStage;
 use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
 use crate::pin::{
     self, GatedAction, PinEpoch, PinScreen, PinSession, PinStatus, PinUnlock, SetupGate,
 };
 use crate::seed::{Backup, Seed};
-use crate::settings::Updating;
+use crate::settings::{Choosing, Pick, Updating};
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
 use crate::target::Target;
@@ -44,6 +45,8 @@ pub struct Model {
     /// `None` if the boot never learned it.
     pub network: Option<Network>,
     pub phase: Phase,
+    /// The settings as the board last reported or stored them.
+    pub preferences: Preferences,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
     pub tickets: Ticket,
     /// The offset dates show in.
@@ -61,6 +64,7 @@ impl Model {
             battery: None,
             network,
             phase: Phase::after(report, now, None, &session),
+            preferences: Preferences::default(),
             tickets: Ticket::default(),
             time_zone: TzOffset::default(),
             session,
@@ -69,6 +73,10 @@ impl Model {
 
     pub fn set_battery(&mut self, battery: Option<Battery>) {
         self.battery = battery;
+    }
+
+    pub const fn set_preferences(&mut self, preferences: Preferences) {
+        self.preferences = preferences;
     }
 
     pub fn set_time_zone(&mut self, time_zone: TzOffset) {
@@ -107,7 +115,8 @@ impl Model {
             Phase::Halted { restart, .. } => matches!(restart, Restart::PinUnlock(_)),
             Phase::Running { screen, .. } => matches!(
                 screen,
-                Screen::Pay { .. }
+                Screen::Choosing { .. }
+                    | Screen::Pay { .. }
                     | Screen::Pin { .. }
                     | Screen::Setup { .. }
                     | Screen::Update { .. }
@@ -183,6 +192,7 @@ impl Model {
             battery,
             network,
             phase,
+            preferences,
             tickets,
             time_zone,
             mut session,
@@ -268,6 +278,7 @@ impl Model {
             battery,
             network,
             phase,
+            preferences,
             tickets,
             time_zone,
             session,
@@ -283,6 +294,7 @@ impl Model {
             battery,
             network,
             phase,
+            preferences,
             tickets,
             time_zone,
             session,
@@ -320,6 +332,7 @@ impl Model {
                         battery,
                         network,
                         phase,
+                        preferences,
                         tickets: tickets.next(),
                         time_zone,
                         session,
@@ -343,6 +356,7 @@ impl Model {
                         battery,
                         network,
                         phase,
+                        preferences,
                         tickets,
                         time_zone,
                         session,
@@ -357,6 +371,7 @@ impl Model {
                         battery,
                         network,
                         phase: Phase::Setup(setup),
+                        preferences,
                         tickets,
                         time_zone,
                         session,
@@ -369,6 +384,7 @@ impl Model {
                     battery,
                     network,
                     phase,
+                    preferences,
                     tickets,
                     time_zone,
                     session,
@@ -385,6 +401,7 @@ impl Model {
             battery,
             network,
             phase,
+            preferences,
             tickets,
             time_zone,
             session,
@@ -430,6 +447,7 @@ impl Model {
             battery,
             network,
             phase,
+            preferences,
             tickets,
             time_zone,
             session,
@@ -443,16 +461,23 @@ impl Model {
     /// [`ANSWER_WITHIN`], and the update's until [`RESTART_WITHIN`]. Any other answer changes nothing, but a seed or a refusal to create still
     /// shows after the give-up (spec 03, Generating).
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one arm per answer a phase takes")]
     pub fn answered(self, answer: Answer, now: Time) -> (Self, Option<Request>) {
         let Self {
             battery,
             network,
             phase,
+            preferences,
             tickets,
             time_zone,
             mut session,
         } = self;
         let mut request = None;
+        // Stored is stored, whatever screen the answer finds.
+        let preferences = match &answer {
+            Answer::Saved(Ok(saved)) => preferences.with(*saved),
+            _ => preferences,
+        };
         let phase = match (answer, phase) {
             (
                 Answer::PinVerified { outcome, ticket },
@@ -537,6 +562,7 @@ impl Model {
             battery,
             network,
             phase,
+            preferences,
             tickets,
             time_zone,
             session,
@@ -649,6 +675,7 @@ impl Model {
     pub fn same_shown(&self, other: &Self) -> bool {
         if self.battery != other.battery
             || self.network != other.network
+            || self.preferences != other.preferences
             || self.time_zone != other.time_zone
         {
             return false;
@@ -744,10 +771,12 @@ impl Model {
             Phase::Running { screen, .. } => match screen {
                 Screen::Activity { activity, .. } => activity.spinner_mut(),
                 Screen::Amount { .. }
+                | Screen::More(_)
                 | Screen::Settings(_)
                 | Screen::Status(_)
                 | Screen::TimeZone { .. }
                 | Screen::Why { .. } => None,
+                Screen::Choosing { choosing, .. } => choosing.spinner_mut(),
                 Screen::Invoice { invoicing, .. } => match invoicing {
                     Invoicing::Asking { spinner, .. } => Some((receive::SPINNER, spinner)),
                     Invoicing::Expired
@@ -1028,8 +1057,12 @@ pub enum Screen {
     },
     /// The amount screen: the amount typed so far, and what the status screen kept.
     Amount { amount: Option<Typed>, kept: Kept },
+    /// A screen that chooses a setting, and what the status screen kept.
+    Choosing { choosing: Choosing, kept: Kept },
     /// The invoice screen, and what the status screen kept, for Back.
     Invoice { invoicing: Invoicing, kept: Kept },
+    /// The menu's second page, and what the status screen kept.
+    More(Kept),
     /// The Lightning send flow, and what the status screen kept, for Back.
     Pay { pay: PayScreen, kept: Kept },
     /// An owner PIN screen (spec 07), boxed to keep the screen small, and what the status screen
@@ -1079,6 +1112,12 @@ impl Screen {
                 left == right
             }
             (
+                Self::Choosing { choosing: left, .. },
+                Self::Choosing {
+                    choosing: right, ..
+                },
+            ) => left == right,
+            (
                 Self::Invoice {
                     invoicing: left, ..
                 },
@@ -1098,7 +1137,7 @@ impl Screen {
                     receive: right,
                 },
             ) => left_amount == right_amount && left == right,
-            (Self::Settings(_), Self::Settings(_)) => true,
+            (Self::More(_), Self::More(_)) | (Self::Settings(_), Self::Settings(_)) => true,
             (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
             (
                 Self::TimeZone {
@@ -1173,6 +1212,12 @@ impl Screen {
             ) => {
                 let (pay, request) = pay.answered(answer, now, next_ticket);
                 return (Self::Pay { pay, kept }, request);
+            }
+            (Answer::Saved(outcome), Self::Choosing { choosing, kept }) => {
+                match choosing.answered(outcome, now) {
+                    Some(choosing) => Self::Choosing { choosing, kept },
+                    None => Self::More(kept),
+                }
             }
             (answer @ (Answer::Join(_) | Answer::Scan(_)), Self::Setup { setup, kept }) => {
                 Self::Setup {
@@ -1256,6 +1301,16 @@ impl Screen {
             Self::Settings(Kept::Asking { since }) if waiting(since, now) => {
                 Self::Settings(address.map_or(Kept::Nothing, Kept::Address))
             }
+            Self::More(Kept::Asking { since }) if waiting(since, now) => {
+                Self::More(address.map_or(Kept::Nothing, Kept::Address))
+            }
+            Self::Choosing {
+                choosing,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Choosing {
+                choosing,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
             Self::Setup {
                 setup,
                 kept: Kept::Asking { since },
@@ -1326,9 +1381,9 @@ impl Screen {
             (Button::Save, Self::TimeZone { offset, kept, .. }) => {
                 let request = (offset != *time_zone).then_some(Request::SaveTimeZone { offset });
                 *time_zone = offset;
-                (Self::Settings(kept), request)
+                (Self::More(kept), request)
             }
-            (Button::TimeZone, Self::Settings(kept)) => (
+            (Button::TimeZone, Self::More(kept)) => (
                 Self::TimeZone {
                     offset: *time_zone,
                     now,
@@ -1354,6 +1409,11 @@ impl Screen {
             (target, Self::Pin { pin, kept }) => {
                 pin::tapped(pin, kept, target, now, ticket, session)
             }
+            (target, Self::More(kept)) => Self::more_tapped(kept, target, session),
+            (target, Self::Choosing { choosing, kept }) => {
+                Self::choosing_tapped(choosing, kept, target, now)
+            }
+            (Target::Button(Button::More), Self::Settings(kept)) => (Self::More(kept), None),
             (Target::Button(Button::Pin), Self::Settings(kept)) => {
                 (pin::manage(kept, session), None)
             }
@@ -1380,9 +1440,7 @@ impl Screen {
                 Target::Button(Button::Back),
                 Self::Amount { kept, .. } | Self::Invoice { kept, .. } | Self::Settings(kept),
             ) => (Self::Status(kept), None),
-            (Target::Button(Button::Back), Self::TimeZone { kept, .. }) => {
-                (Self::Settings(kept), None)
-            }
+            (Target::Button(Button::Back), Self::TimeZone { kept, .. }) => (Self::More(kept), None),
             (
                 Target::Button(button @ (Button::Earlier | Button::Later)),
                 Self::TimeZone { offset, kept, .. },
@@ -1483,6 +1541,42 @@ impl Screen {
         }
     }
 
+    /// A tap on the menu's second page, whose settings a set PIN guards.
+    // Out of line as `activity` is.
+    #[inline(never)]
+    fn more_tapped(kept: Kept, target: Target, session: &PinSession) -> (Self, Option<Request>) {
+        let (action, pick) = match target {
+            Target::Button(Button::Back) => return (Self::Settings(kept), None),
+            Target::Button(Button::Currency(_)) => (GatedAction::Currency, Pick::Currency),
+            Target::Button(Button::Mode(_)) => (GatedAction::Mode, Pick::Mode),
+            _ => return (Self::More(kept), None),
+        };
+        let screen = if session.gated() {
+            pin::prompt(action, kept, session)
+        } else {
+            pin::choosing(pick, kept)
+        };
+        (screen, None)
+    }
+
+    // Out of line as `activity` is.
+    #[inline(never)]
+    fn choosing_tapped(
+        choosing: Choosing,
+        kept: Kept,
+        target: Target,
+        now: Time,
+    ) -> (Self, Option<Request>) {
+        match target {
+            Target::Button(Button::Back) if !choosing.saving() => (Self::More(kept), None),
+            Target::Button(button) => {
+                let (choosing, request) = choosing.tapped(button, now);
+                (Self::Choosing { choosing, kept }, request)
+            }
+            _ => (Self::Choosing { choosing, kept }, None),
+        }
+    }
+
     // Out of line as `activity` is.
     #[inline(never)]
     fn open_activity(kept: Kept, now: Time, ticket: Ticket) -> (Self, Option<Request>) {
@@ -1517,6 +1611,7 @@ impl Screen {
             Self::Activity { activity, .. } => {
                 matches!(**activity, ActivityScreen::Asking { .. })
             }
+            Self::Choosing { choosing, .. } => choosing.saving(),
             Self::Invoice { invoicing, .. } => matches!(invoicing, Invoicing::Asking { .. }),
             Self::Pay { pay, .. } => match pay {
                 PayScreen::Onchain(onchain) => {
@@ -1535,6 +1630,7 @@ impl Screen {
             Self::Setup { setup, .. } => setup.in_flight(),
             Self::Update { update, .. } => update.asking(),
             Self::Amount { .. }
+            | Self::More(_)
             | Self::Settings(_)
             | Self::Status(_)
             | Self::TimeZone { .. }
@@ -1548,7 +1644,9 @@ impl Screen {
         let kept = match screen {
             Self::Activity { kept, .. }
             | Self::Amount { kept, .. }
+            | Self::Choosing { kept, .. }
             | Self::Invoice { kept, .. }
+            | Self::More(kept)
             | Self::Pay { kept, .. }
             | Self::Pin { kept, .. }
             | Self::Settings(kept)
@@ -1575,10 +1673,15 @@ impl Screen {
                 amount,
                 kept: kept.ticked(now),
             },
+            Self::Choosing { choosing, kept } => Self::Choosing {
+                choosing: choosing.ticked(now),
+                kept: kept.ticked(now),
+            },
             Self::Invoice { invoicing, kept } => Self::Invoice {
                 invoicing: invoicing.ticked(now),
                 kept: kept.ticked(now),
             },
+            Self::More(kept) => Self::More(kept.ticked(now)),
             Self::Pay { pay, kept } => Self::Pay {
                 pay: pay.ticked(now),
                 kept: kept.ticked(now),
@@ -1954,7 +2057,7 @@ mod tests {
 
     #[test]
     fn save_keeps_the_offset_shown_and_asks_to_store_it_once() {
-        let (zone, _) = taps(status(), &[Button::Settings, Button::TimeZone]);
+        let (zone, _) = taps(status(), &[Button::Settings, Button::More, Button::TimeZone]);
         assert_eq!(draft(&zone), Some(TzOffset::UTC));
         let (stepped, requests) = taps(zone, &[Button::Later, Button::Later, Button::Earlier]);
         let half_past = TzOffset::new(30).unwrap();
@@ -1973,17 +2076,17 @@ mod tests {
 
     #[test]
     fn back_from_the_time_zone_screen_drops_the_offset_shown() {
-        let (menu, _) = taps(status(), &[Button::Settings]);
+        let (more, _) = taps(status(), &[Button::Settings, Button::More]);
         let (back, requests) = taps(
-            menu.clone(),
+            more.clone(),
             &[Button::TimeZone, Button::Earlier, Button::Back],
         );
-        assert_eq!((back, requests), (menu, vec![]));
+        assert_eq!((back, requests), (more, vec![]));
     }
 
     #[test]
     fn the_time_zone_screen_redraws_when_its_preview_reads_differently() {
-        let (zone, _) = taps(status(), &[Button::Settings, Button::TimeZone]);
+        let (zone, _) = taps(status(), &[Button::Settings, Button::More, Button::TimeZone]);
         let after = |secs| zone.clone().ticked(Time(NOW.0 + Duration::from_secs(secs)));
         assert!(zone.same_shown(&after(1)));
         assert!(!zone.same_shown(&after(60)));
@@ -2626,9 +2729,17 @@ mod tests {
             | Phase::Setup(setup) => setup_waits(setup),
             Phase::Running {
                 screen:
-                    Screen::Amount { .. } | Screen::Settings(_) | Screen::Status(_) | Screen::Why { .. },
+                    Screen::Amount { .. }
+                    | Screen::More(_)
+                    | Screen::Settings(_)
+                    | Screen::Status(_)
+                    | Screen::Why { .. },
                 ..
             } => false,
+            Phase::Running {
+                screen: Screen::Choosing { choosing, .. },
+                ..
+            } => choosing.saving(),
             Phase::Running {
                 screen: Screen::Update { update, .. },
                 ..

@@ -20,7 +20,7 @@ use tender_fw_esp32p4::ui::Stopped;
 use tender_fw_pin::PinGate;
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
+    NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
 };
 use tender_fw_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 
@@ -181,6 +181,9 @@ pub(crate) fn wait(
                 outcome: Err(NoSend::NotServing),
                 ticket,
             },
+            Request::SetCurrency { .. } | Request::SetMode { .. } => {
+                Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup)))
+            }
             Request::SetPin { ticket, .. } => Answer::PinSet {
                 outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
                 ticket,

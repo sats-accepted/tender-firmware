@@ -18,6 +18,7 @@ mod keyboard;
 mod layout;
 #[cfg(test)]
 mod machine;
+mod mode;
 mod model;
 mod onchain;
 mod pay;
@@ -54,8 +55,8 @@ pub use battery::{
 };
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, InvalidInvoice, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings, Reason, Report,
-    Request, Ticket, Unsent, Withheld,
+    NoJoin, NoPayment, NoSave, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings, Reason,
+    Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{
@@ -67,6 +68,7 @@ pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{BePacker, Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
+pub use mode::{Currency, DeviceMode, Preference, Preferences, UnknownCode};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use onchain::{
     Onchain, OnchainAmount, OnchainDuplicate, OnchainFailReason, OnchainFeeChoice, OnchainOrder,
@@ -101,6 +103,7 @@ use settings::Updating;
 use setup::Joining;
 
 /// Draws the model's screen, and its button, over the whole frame.
+#[expect(clippy::too_many_lines, reason = "one arm per screen")]
 pub fn draw(model: &Model, frame: &mut Frame) {
     let network = model
         .network
@@ -188,6 +191,14 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             screen: Screen::Settings(_),
             ..
         } => settings::draw(frame),
+        Phase::Running {
+            screen: Screen::More(_),
+            ..
+        } => settings::draw_more(model.preferences, frame),
+        Phase::Running {
+            screen: Screen::Choosing { choosing, .. },
+            ..
+        } => choosing.draw(body, frame),
         Phase::Running {
             screen: Screen::TimeZone { offset, now, .. },
             ..

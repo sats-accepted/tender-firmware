@@ -54,7 +54,8 @@ an update is how a board that cannot start is repaired.
 With a PIN set, these need it: sending, over Lightning or on chain, including
 reading the destination and estimating the fee; the Wi-Fi screens, on a running
 node, on a halted one and when boot opens setup; an update from a running node;
-and every change under Menu, then PIN.
+changing the device's mode or currency (spec 01); and every change under Menu,
+then PIN.
 
 Status, receiving, past activity, an update from a halted screen and seed setup
 (spec 03) do not need it. With no PIN set, nothing does, and anyone at the

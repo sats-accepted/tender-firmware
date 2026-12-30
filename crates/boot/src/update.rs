@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoScan, NoSend, NoStore, PinOutcome, Request,
+    NoPin, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
 };
 
 use crate::Phase;
@@ -139,6 +139,9 @@ fn refuse(request: &Request) -> Option<Answer> {
             outcome: Err(NoSend::NotServing),
             ticket: *ticket,
         }),
+        Request::SetCurrency { .. } | Request::SetMode { .. } => {
+            Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))))
+        }
         Request::SetPin { ticket, .. } => Some(Answer::PinSet {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
@@ -160,7 +163,7 @@ fn refuse(request: &Request) -> Option<Answer> {
 mod tests {
     use tender_fw_seed::Entropy;
     use tender_fw_seed::words::Count;
-    use tender_fw_ui::PinEpoch;
+    use tender_fw_ui::{Currency, DeviceMode, PinEpoch};
     use tender_fw_ui::{
         Msat, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, Sats, ScanText, Ticket, Typed,
         TzOffset,
@@ -390,6 +393,24 @@ mod tests {
                     outcome: Err(NoSend::NotServing),
                     ticket: Ticket(9),
                 })),
+            ),
+            (
+                Request::SetCurrency {
+                    currency: Currency::Eur,
+                    epoch: PinEpoch::default(),
+                },
+                Incoming::Refuse(Some(Answer::Saved(Err(NoSave::Elsewhere(
+                    Elsewhere::Halted,
+                ))))),
+            ),
+            (
+                Request::SetMode {
+                    mode: DeviceMode::Merchant,
+                    epoch: PinEpoch::default(),
+                },
+                Incoming::Refuse(Some(Answer::Saved(Err(NoSave::Elsewhere(
+                    Elsewhere::Halted,
+                ))))),
             ),
             (
                 Request::Setup {

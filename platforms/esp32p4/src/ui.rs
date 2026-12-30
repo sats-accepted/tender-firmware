@@ -17,9 +17,9 @@ use tender_fw_ui::Touch;
 use tender_fw_ui::draw;
 use tender_fw_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus, PollFailure,
-    PowerPoll, PowerTransition, ROOM, Region, Rendered, Report, Request, ScreenPower, Time,
-    TzOffset, Unsent, battery_asleep, chain, render,
+    NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, PinOutcome, PinStatus,
+    PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, Region, Rendered, Report, Request,
+    ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain, render,
 };
 
 use crate::camera::{self, CameraHandle};
@@ -61,6 +61,7 @@ impl<T> Slot<T> {
 #[derive(Default)]
 struct Slots {
     pin: Slot<PinStatus>,
+    preferences: Slot<Preferences>,
     report: Slot<Report>,
     time_zone: Slot<TzOffset>,
 }
@@ -104,6 +105,11 @@ impl Reporter {
     /// Replaces the report the UI has not read yet, if any.
     pub fn report(&self, report: Report) {
         self.0.report.put(report);
+    }
+
+    /// Replaces the settings the UI has not read yet, if any.
+    pub fn preferences(&self, preferences: Preferences) {
+        self.0.preferences.put(preferences);
     }
 
     /// Replaces the stored time zone offset the UI has not read yet, if any.
@@ -229,6 +235,9 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             outcome: Err(NoSend::Unsent(error)),
             ticket: *ticket,
         },
+        Request::SetCurrency { .. } | Request::SetMode { .. } => {
+            Answer::Saved(Err(NoSave::Unsent(error)))
+        }
         Request::SetPin { ticket, .. } => Answer::PinSet {
             outcome: Err(NoPin::Unsent(error)),
             ticket: *ticket,
@@ -553,11 +562,14 @@ fn take_report(
         (Some(model), None) => Some(model),
         (Some(model), Some(report)) => Some(model.reported(report, now)),
     };
-    // Left in its slot until there is a model to take it.
-    if let Some(model) = &mut model
-        && let Some(status) = ui.slots.pin.take()
-    {
-        model.pin_status(status, at);
+    // Left in their slots until there is a model to take them.
+    if let Some(model) = &mut model {
+        if let Some(status) = ui.slots.pin.take() {
+            model.pin_status(status, at);
+        }
+        if let Some(preferences) = ui.slots.preferences.take() {
+            model.set_preferences(preferences);
+        }
     }
     if let Some(model) = &mut model
         && let Some(offset) = ui.slots.time_zone.take()

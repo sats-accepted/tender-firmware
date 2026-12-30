@@ -215,6 +215,7 @@ mod tests {
         let drawn = |step| {
             let model = Model {
                 battery: None,
+                preferences: crate::mode::Preferences::default(),
                 network: Some(Network::Mutinynet),
                 time_zone: crate::time_zone::TzOffset::default(),
                 tickets: crate::Ticket::default(),

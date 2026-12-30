@@ -6,6 +6,7 @@ use core::num::NonZeroU64;
 
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
+use crate::mode::{Currency, DeviceMode};
 use crate::model::{Model, Phase, Restart, Screen, Wifi};
 use crate::setup::Opened;
 use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED};
@@ -33,6 +34,8 @@ pub enum Button {
     Code,
     /// Draws a new seed (spec 03).
     Create,
+    /// Opens the currency screen, naming the currency chosen.
+    Currency(Currency),
     /// Moves the time zone offset half an hour west.
     Earlier,
     /// Stores the restored seed and restarts (spec 03).
@@ -44,6 +47,8 @@ pub enum Button {
     Join,
     /// Moves the time zone offset half an hour east.
     Later,
+    /// Opens the mode screen, naming the mode chosen.
+    Mode(DeviceMode),
     More,
     /// Back to the networks screen.
     Networks,
@@ -53,6 +58,10 @@ pub enum Button {
     Pay,
     /// Repeats an on-chain send at this many sat/vB.
     PayRate(NonZeroU64),
+    /// Chooses this currency.
+    PickCurrency(Currency),
+    /// Chooses this mode.
+    PickMode(DeviceMode),
     /// Opens the owner PIN from the menu screen (spec 07).
     Pin,
     /// The activity list's screen before.
@@ -185,9 +194,23 @@ impl Bar {
                 ..
             } => Self::two(Button::Back, Button::Save),
             Phase::Running {
-                screen: Screen::Invoice { .. } | Screen::Receive { .. } | Screen::Settings(_),
+                screen:
+                    Screen::Invoice { .. }
+                    | Screen::More(_)
+                    | Screen::Receive { .. }
+                    | Screen::Settings(_),
                 ..
             } => Self::one(Button::Back),
+            Phase::Running {
+                screen: Screen::Choosing { choosing, .. },
+                ..
+            } => {
+                if choosing.saving() {
+                    Self::Empty
+                } else {
+                    Self::one(Button::Back)
+                }
+            }
             Phase::Running {
                 screen: Screen::Pay { pay, .. },
                 ..
@@ -301,17 +324,23 @@ impl Button {
             Self::ChangePin => "Change PIN",
             Self::Code => "Back to code",
             Self::Create => "Create",
+            Self::Currency(currency) => return Cow::Owned(format!("Currency: {currency}")),
             Self::Earlier => "-30 min",
             Self::Import => "Import",
             Self::Install => "Install",
             Self::Invoice => "Invoice",
             Self::Join => "Join",
             Self::Later => "+30 min",
+            Self::Mode(mode) => return Cow::Owned(format!("Mode: {mode}")),
             Self::More => "More",
             Self::Networks => "Networks",
             Self::Next => "Next",
             Self::Pay => "Pay",
             Self::PayRate(rate) => return Cow::Owned(format!("Pay {rate} sat/vB")),
+            Self::PickCurrency(Currency::Sats) => "Sats only",
+            Self::PickCurrency(currency) => return Cow::Owned(currency.to_string()),
+            Self::PickMode(DeviceMode::Merchant) => "Shop Till",
+            Self::PickMode(DeviceMode::Personal) => "Personal Wallet",
             Self::Pin => "PIN",
             Self::Prev => "Prev",
             Self::Receive => "Receive",
@@ -396,6 +425,10 @@ mod tests {
                 ("receive-asking", back),
                 ("receive-unanswered", back),
                 ("settings", back),
+                ("more", back),
+                ("mode", back),
+                ("currency", back),
+                ("currency-not-saved", back),
                 ("time-zone", Bar::two(Button::Back, Button::Save)),
                 ("time-zone-east-most", Bar::two(Button::Back, Button::Save)),
                 ("activity-asking", back),

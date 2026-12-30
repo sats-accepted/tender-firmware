@@ -1,15 +1,17 @@
-//! Specs 01 and 04, Screens and The update: the menu screen, and Update's wait for the
-//! restart into the updater.
+//! Specs 01, 04 and 07, Screens, The update and What is gated: the menu's two pages, the
+//! screens that choose a setting, and Update's wait for the restart into the updater.
 
 use embedded_graphics::prelude::{Point, Size};
 use embedded_graphics::primitives::Rectangle;
 
-use crate::boundary::NoUpdate;
+use crate::boundary::{NoSave, NoUpdate, Request};
 use crate::button::{self, Button};
 use crate::causes::chain;
 use crate::frame::Frame;
 use crate::layout::{Body, LINE, MARGIN, SUBTITLE, text, title};
-use crate::model::{RESTART_WITHIN, Time, within};
+use crate::mode::{Currency, DeviceMode, Preference, Preferences};
+use crate::model::{RESTART_WITHIN, Time, waiting, within};
+use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
 use crate::style::{ACCENT, BODY_FONT, MUTED, TEXT, WAIT};
@@ -20,8 +22,63 @@ pub(crate) const BUTTONS: [(Button, Rectangle); 5] = [
     (Button::Wifi, row(1)),
     (Button::Update, row(2)),
     (Button::Pin, row(3)),
-    (Button::TimeZone, row(4)),
+    (Button::More, row(4)),
 ];
+
+/// The buttons of the menu's second page, each naming what is chosen.
+const fn more_buttons(preferences: Preferences) -> [(Button, Rectangle); 3] {
+    [
+        (Button::Mode(preferences.mode), row(0)),
+        (Button::Currency(preferences.currency), row(1)),
+        (Button::TimeZone, row(2)),
+    ]
+}
+
+/// The currencies offered, two to a row, left to right.
+const CURRENCIES: [Currency; 8] = [
+    Currency::Usd,
+    Currency::Eur,
+    Currency::Krw,
+    Currency::Gbp,
+    Currency::Jpy,
+    Currency::Cad,
+    Currency::Aud,
+    Currency::Sats,
+];
+
+/// Half of the area of row `index`, the left half if `column` is 0 and the right if 1.
+const fn half(index: i32, column: i32) -> Rectangle {
+    let whole = row(index);
+    let width = (LINE - MARGIN.unsigned_abs()) / 2;
+    Rectangle::new(
+        Point::new(
+            whole.top_left.x + column * (width.cast_signed() + MARGIN),
+            whole.top_left.y,
+        ),
+        Size::new(width, button::HEIGHT),
+    )
+}
+
+fn options(pick: Pick) -> impl Iterator<Item = (Button, Rectangle)> {
+    let (modes, currencies): (&[DeviceMode], &[Currency]) = match pick {
+        Pick::Currency => (&[], &CURRENCIES),
+        Pick::Mode => (&[DeviceMode::Merchant, DeviceMode::Personal], &[]),
+    };
+    let modes = (0..)
+        .zip(modes)
+        .map(|(index, &mode)| (Button::PickMode(mode), row(index)));
+    let currencies = (0..)
+        .zip(currencies)
+        .map(|(index, &currency)| (Button::PickCurrency(currency), half(index / 2, index % 2)));
+    modes.chain(currencies)
+}
+
+fn hit(buttons: impl IntoIterator<Item = (Button, Rectangle)>, point: Point) -> Option<Button> {
+    buttons
+        .into_iter()
+        .find(|(_, area)| area.contains(point))
+        .map(|(button, _)| button)
+}
 
 /// The area of the menu screen's button in row `index`, from the top.
 pub(crate) const fn row(index: i32) -> Rectangle {
@@ -36,16 +93,152 @@ pub(crate) const fn row(index: i32) -> Rectangle {
 
 /// The menu screen's button at `point`, if any.
 pub(crate) fn at(point: Point) -> Option<Button> {
-    BUTTONS
-        .into_iter()
-        .find(|(_, area)| area.contains(point))
-        .map(|(button, _)| button)
+    hit(BUTTONS, point)
+}
+
+/// The button of the menu's second page at `point`, if any.
+pub(crate) fn more_at(preferences: Preferences, point: Point) -> Option<Button> {
+    hit(more_buttons(preferences), point)
 }
 
 pub(crate) fn draw(frame: &mut Frame) {
     title("Menu", TEXT, frame);
     for (button, area) in BUTTONS {
         button.draw(area, ACCENT, frame);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn draw_more(preferences: Preferences, frame: &mut Frame) {
+    title("More", TEXT, frame);
+    for (button, area) in more_buttons(preferences) {
+        button.draw(area, ACCENT, frame);
+    }
+}
+
+/// The setting a screen chooses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Pick {
+    Currency,
+    Mode,
+}
+
+impl Pick {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Currency => "Currency",
+            Self::Mode => "Mode",
+        }
+    }
+}
+
+/// A screen that chooses one setting, and the save of the choice.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Choosing {
+    Failed {
+        error: NoSave,
+    },
+    Picking(Pick),
+    /// Waiting since `since` for `preference` to be stored.
+    Saving {
+        preference: Preference,
+        since: Time,
+        spinner: Spinner,
+    },
+    /// No answer within [`crate::model::ANSWER_WITHIN`].
+    Unanswered,
+}
+
+impl Choosing {
+    pub(crate) const fn saving(&self) -> bool {
+        matches!(self, Self::Saving { .. })
+    }
+
+    /// The screen after a tap on `button` at `now`, and the request to store its choice.
+    pub(crate) fn tapped(self, button: Button, now: Time) -> (Self, Option<Request>) {
+        let epoch = PinEpoch::default();
+        let (preference, request) = match (&self, button) {
+            (Self::Picking(Pick::Currency), Button::PickCurrency(currency)) => (
+                Preference::Currency(currency),
+                Request::SetCurrency { currency, epoch },
+            ),
+            (Self::Picking(Pick::Mode), Button::PickMode(mode)) => {
+                (Preference::Mode(mode), Request::SetMode { mode, epoch })
+            }
+            _ => return (self, None),
+        };
+        let saving = Self::Saving {
+            preference,
+            since: now,
+            spinner: Spinner::at(now),
+        };
+        (saving, Some(request))
+    }
+
+    /// The screen once the save is answered at `now`, `None` once the choice is stored.
+    pub(crate) fn answered(self, outcome: Result<Preference, NoSave>, now: Time) -> Option<Self> {
+        match self {
+            Self::Saving {
+                preference, since, ..
+            } if waiting(since, now) => match outcome {
+                Err(error) => Some(Self::Failed { error }),
+                Ok(saved) if saved == preference => None,
+                Ok(_) => Some(self),
+            },
+            Self::Failed { .. } | Self::Picking(_) | Self::Saving { .. } | Self::Unanswered => {
+                Some(self)
+            }
+        }
+    }
+
+    pub(crate) fn ticked(self, now: Time) -> Self {
+        match self {
+            Self::Saving {
+                preference, since, ..
+            } if waiting(since, now) => Self::Saving {
+                preference,
+                since,
+                spinner: Spinner::at(now),
+            },
+            Self::Saving { .. } => Self::Unanswered,
+            Self::Failed { .. } | Self::Picking(_) | Self::Unanswered => self,
+        }
+    }
+
+    pub(crate) const fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
+        match self {
+            Self::Saving { spinner, .. } => Some((SPINNER, spinner)),
+            Self::Failed { .. } | Self::Picking(_) | Self::Unanswered => None,
+        }
+    }
+
+    pub(crate) fn at(&self, point: Point) -> Option<Button> {
+        match self {
+            Self::Picking(pick) => hit(options(*pick), point),
+            Self::Failed { .. } | Self::Saving { .. } | Self::Unanswered => None,
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
+        match self {
+            Self::Failed { error, .. } => body.failure("Not saved", &chain(error), frame),
+            Self::Picking(pick) => {
+                title(pick.title(), TEXT, frame);
+                for (button, area) in options(*pick) {
+                    button.draw(area, ACCENT, frame);
+                }
+            }
+            Self::Saving { spinner, .. } => {
+                title("Saving", WAIT, frame);
+                spinner.draw(SPINNER, frame);
+            }
+            Self::Unanswered => body.failure(
+                "No answer",
+                "the board did not answer; the setting may or may not be saved",
+                frame,
+            ),
+        }
     }
 }
 
@@ -148,18 +341,70 @@ mod tests {
 
     #[test]
     fn the_menu_buttons_sit_below_the_title_and_above_the_bar() {
-        let [(_, activity), (_, wifi), (_, update), (_, pin), (_, zone)] = BUTTONS;
+        let [(_, activity), (_, wifi), (_, update), (_, pin), (_, more)] = BUTTONS;
         assert!(activity.top_left.y >= SUBTITLE);
         assert!(activity.top_left.y + activity.size.height.cast_signed() < wifi.top_left.y);
         assert!(wifi.top_left.y + wifi.size.height.cast_signed() < update.top_left.y);
         assert!(update.top_left.y + update.size.height.cast_signed() < pin.top_left.y);
-        assert!(pin.top_left.y + pin.size.height.cast_signed() < zone.top_left.y);
-        assert!(zone.top_left.y + zone.size.height.cast_signed() < AREA.top_left.y);
+        assert!(pin.top_left.y + pin.size.height.cast_signed() < more.top_left.y);
+        assert!(more.top_left.y + more.size.height.cast_signed() < AREA.top_left.y);
+        assert_eq!(at(more.center()), Some(Button::More));
         assert_eq!(at(activity.center()), Some(Button::Activity));
         assert_eq!(at(wifi.center()), Some(Button::Wifi));
         assert_eq!(at(update.center()), Some(Button::Update));
         assert_eq!(at(pin.center()), Some(Button::Pin));
-        assert_eq!(at(zone.center()), Some(Button::TimeZone));
         assert_eq!(at(AREA.center()), None);
+    }
+
+    #[test]
+    fn each_option_is_a_button_of_its_own_above_the_bar() {
+        for pick in [Pick::Currency, Pick::Mode] {
+            let options: Vec<_> = options(pick).collect();
+            for (button, area) in &options {
+                assert!(area.top_left.y + area.size.height.cast_signed() < AREA.top_left.y);
+                assert_eq!(hit(options.clone(), area.center()), Some(*button));
+            }
+        }
+        assert_eq!(options(Pick::Currency).count(), 8);
+        assert_eq!(options(Pick::Mode).count(), 2);
+    }
+
+    const NOW: Time = Time(core::time::Duration::from_secs(1_000));
+    const EUR: Preference = Preference::Currency(Currency::Eur);
+
+    fn saving() -> Choosing {
+        Choosing::Picking(Pick::Currency)
+            .tapped(Button::PickCurrency(Currency::Eur), NOW)
+            .0
+    }
+
+    #[test]
+    fn a_choice_asks_to_be_stored() {
+        let (_, request) =
+            Choosing::Picking(Pick::Mode).tapped(Button::PickMode(DeviceMode::Merchant), NOW);
+        assert_eq!(
+            request,
+            Some(Request::SetMode {
+                mode: DeviceMode::Merchant,
+                epoch: PinEpoch::default(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_save_leaves_once_stored_and_says_why_it_was_not() {
+        assert_eq!(saving().answered(Ok(EUR), NOW), None);
+        assert_eq!(
+            saving().answered(Err(NoSave::Locked), NOW),
+            Some(Choosing::Failed {
+                error: NoSave::Locked,
+            })
+        );
+    }
+
+    #[test]
+    fn a_save_unanswered_for_too_long_is_given_up_on() {
+        let late = Time(NOW.0 + crate::model::ANSWER_WITHIN);
+        assert_eq!(saving().ticked(late), Choosing::Unanswered);
     }
 }

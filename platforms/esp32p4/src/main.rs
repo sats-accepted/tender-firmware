@@ -4,6 +4,7 @@ mod asks;
 mod config;
 mod entropy;
 mod floor;
+mod mode;
 mod node;
 mod pin;
 mod seed;
@@ -41,8 +42,8 @@ use tender_fw_seed::Entropy;
 use tender_fw_seed::slot::Found;
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, PinOutcome, PinStatus,
-    Report, Request, Step, Ticket, chain,
+    NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnchainOrder, PinOutcome,
+    PinStatus, Preference, Report, Request, Step, Ticket, chain,
 };
 use tender_fw_wifi::{Credentials, Stored, Unreadable};
 
@@ -842,6 +843,7 @@ fn read(
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
     floor::raise(&namespace).map_err(Error::Floor)?;
+    boot.reporter.preferences(mode::read(&namespace));
     boot.step(Step::Wifi)?;
     pass_trial(shown);
     // After the trial mark, so a card-updated image is kept; before the seed and the restart count.
@@ -1063,6 +1065,7 @@ impl Outboxes {
             | Answer::Invoiced { .. }
             | Answer::Join(_)
             | Answer::Parsed { .. }
+            | Answer::Saved(_)
             | Answer::Scan(_)
             | Answer::Setup(_)
             | Answer::Update(_) => None,
@@ -1238,6 +1241,13 @@ fn serve(
                 ticket,
             },
         ),
+        Request::SetCurrency { currency, .. } => Some(Answer::Saved(mode::save(
+            namespace,
+            Preference::Currency(currency),
+        ))),
+        Request::SetMode { mode, .. } => {
+            Some(Answer::Saved(mode::save(namespace, Preference::Mode(mode))))
+        }
         Request::SetPin { epoch, pin, ticket } => {
             let outcome = pin::set(namespace, &mut held.gate, epoch, &pin);
             boot.publish_pin(&held.gate);
@@ -1360,6 +1370,9 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             outcome: Err(NoSend::NotServing),
             ticket: *ticket,
         },
+        Request::SetCurrency { .. } | Request::SetMode { .. } => {
+            Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))
+        }
         Request::SetPin { ticket, .. } => Answer::PinSet {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,

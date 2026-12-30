@@ -11,6 +11,7 @@ use crate::address::{Address, ParseAddressError};
 use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
+use crate::mode::{Currency, DeviceMode, Preference};
 use crate::model::{Network, Step, Time};
 use crate::onchain::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice};
 use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
@@ -154,6 +155,10 @@ pub enum Request {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    /// Store this local currency, answered with [`Answer::Saved`] (spec 07).
+    SetCurrency { currency: Currency, epoch: PinEpoch },
+    /// Store this device mode, answered with [`Answer::Saved`] (spec 07).
+    SetMode { mode: DeviceMode, epoch: PinEpoch },
     /// Store this owner PIN, answered with `ticket` (spec 07).
     SetPin {
         epoch: PinEpoch,
@@ -195,6 +200,8 @@ impl Request {
             | Self::Scan { epoch }
             | Self::Send { epoch, .. }
             | Self::SendOnchain { epoch, .. }
+            | Self::SetCurrency { epoch, .. }
+            | Self::SetMode { epoch, .. }
             | Self::SetPin { epoch, .. }
             | Self::Setup { epoch }
             | Self::UnlockSetup { epoch, .. }
@@ -213,6 +220,8 @@ impl Request {
             | Self::Join { .. }
             | Self::SaveTimeZone { .. }
             | Self::Scan { .. }
+            | Self::SetCurrency { .. }
+            | Self::SetMode { .. }
             | Self::Setup { .. }
             | Self::Update { .. } => false,
             Self::Activity { .. }
@@ -278,6 +287,8 @@ pub enum Answer {
         outcome: PinOutcome,
         ticket: Ticket,
     },
+    /// The setting stored, or why it was not.
+    Saved(Result<Preference, NoSave>),
     Scan(Result<Scan, NoScan>),
     /// The answer to the send request that carried `ticket`.
     Sent {
@@ -305,6 +316,7 @@ impl Answer {
             | Self::PinRemoved { .. }
             | Self::PinSet { .. }
             | Self::PinVerified { .. }
+            | Self::Saved(_)
             | Self::Scan(_)
             | Self::Setup(_)
             | Self::SetupUnlocked { .. }
@@ -589,6 +601,22 @@ pub enum NoUpdate {
     Unsent(#[source] Unsent),
 }
 
+/// Why a setting was not stored, which leaves the one before.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoSave {
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    #[error("locked: enter the PIN again")]
+    Locked,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
+    #[error("asking to save the setting")]
+    Unsent(#[source] Unsent),
+    /// The firmware's account of the write, its key, value and ESP-IDF's error.
+    #[error("saving the setting: {reason}")]
+    Write { reason: String },
+}
+
 /// Why a scan has no result.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum NoScan {
@@ -670,6 +698,7 @@ mod tests {
                 outcome: PinOutcome::Refused(NoPin::Unsent(closed)),
                 ticket,
             },
+            Answer::Saved(Err(NoSave::Unsent(closed))),
             Answer::Scan(Err(NoScan::Unsent(closed))),
             Answer::Setup(NoJoin::Unsent(closed)),
             Answer::SetupUnlocked {

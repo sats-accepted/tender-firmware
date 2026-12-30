@@ -122,10 +122,15 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
             kept: _,
         } => on_network(network),
         Screen::Amount { amount: _, kept: _ }
+        | Screen::Choosing {
+            choosing: _,
+            kept: _,
+        }
         | Screen::Invoice {
             invoicing: _,
             kept: _,
         }
+        | Screen::More(_)
         | Screen::Receive {
             receive: _,
             amount: _,
@@ -221,10 +226,15 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             kept: _,
         } => on_network(network),
         Screen::Amount { amount: _, kept: _ }
+        | Screen::Choosing {
+            choosing: _,
+            kept: _,
+        }
         | Screen::Invoice {
             invoicing: _,
             kept: _,
         }
+        | Screen::More(_)
         | Screen::Receive {
             receive: _,
             amount: _,
@@ -343,9 +353,45 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
         }
         | PinScreen::Unlock {
             action:
-                GatedAction::ManagePin | GatedAction::Send | GatedAction::Update | GatedAction::Wifi,
+                GatedAction::Currency
+                | GatedAction::ManagePin
+                | GatedAction::Mode
+                | GatedAction::Send
+                | GatedAction::Update
+                | GatedAction::Wifi,
             unlock: _,
         } => on_network(network),
+    }
+}
+
+/// Whether a script may type on this PIN screen: not where the sixth digit restarts into the
+/// updater (spec 05).
+const fn pin_keys(pin: &PinScreen) -> Permission {
+    match pin {
+        PinScreen::Done { kind: _ }
+        | PinScreen::Manage
+        | PinScreen::RemoveConfirm {
+            entered_at: _,
+            ready: _,
+        }
+        | PinScreen::Removing {
+            since: _,
+            spinner: _,
+            ticket: _,
+        }
+        | PinScreen::Set {
+            entry: _,
+            mismatched: _,
+            step: _,
+        } => Permission::Open,
+        PinScreen::Unlock { action, unlock: _ } => match action {
+            GatedAction::Currency
+            | GatedAction::ManagePin
+            | GatedAction::Mode
+            | GatedAction::Send
+            | GatedAction::Wifi => Permission::Open,
+            GatedAction::Update => Permission::Withheld,
+        },
     }
 }
 
@@ -408,12 +454,16 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Cancel
             | Button::ChangePin
             | Button::Code
+            | Button::Currency(_)
             | Button::Earlier
             | Button::Install
             | Button::Invoice
             | Button::Later
+            | Button::Mode(_)
             | Button::Pay
             | Button::PayRate(_)
+            | Button::PickCurrency(_)
+            | Button::PickMode(_)
             | Button::Pin
             | Button::Prev
             | Button::Receive
@@ -443,15 +493,8 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
         (Screen::Setup { .. }, target) if matches!(on_regtest(network), Permission::Open) => {
             onboarding(target)
         }
-        // The sixth digit here restarts into the updater, which a script may not do (spec 05).
         (Screen::Pin { pin, .. }, Target::Key(_))
-            if matches!(
-                &**pin,
-                PinScreen::Unlock {
-                    action: GatedAction::Update,
-                    ..
-                }
-            ) =>
+            if matches!(pin_keys(pin), Permission::Withheld) =>
         {
             Permission::Withheld
         }
@@ -460,6 +503,14 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             Target::ActivityRow(_)
             | Target::Button(Button::Next | Button::Prev)
             | Target::TimeFormat,
+        )
+        | (
+            Screen::Choosing { .. },
+            Target::Button(Button::PickCurrency(_) | Button::PickMode(_)),
+        )
+        | (
+            Screen::More(_),
+            Target::Button(Button::Currency(_) | Button::Mode(_) | Button::TimeZone),
         )
         | (
             Screen::Pay { .. },
@@ -489,7 +540,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
         )
         | (
             Screen::Settings(_),
-            Target::Button(Button::Activity | Button::Pin | Button::TimeZone),
+            Target::Button(Button::Activity | Button::Pin),
         )
         | (Screen::Status(_), Target::Button(Button::Send))
         | (
@@ -520,15 +571,19 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Cancel
                 | Button::ChangePin
                 | Button::Create
+                | Button::Currency(_)
                 | Button::Earlier
                 | Button::Import
                 | Button::Install
                 | Button::Join
                 | Button::Later
+                | Button::Mode(_)
                 | Button::Networks
                 | Button::Next
                 | Button::Pay
                 | Button::PayRate(_)
+                | Button::PickCurrency(_)
+                | Button::PickMode(_)
                 | Button::Pin
                 | Button::Prev
                 | Button::Remove
@@ -647,7 +702,11 @@ mod tests {
             ("receive-failed", Open, "Back blank"),
             ("receive-asking", Open, "Back blank"),
             ("receive-unanswered", Open, "Back blank"),
-            ("settings", Open, "Activity Back Pin TimeZone Wifi blank"),
+            ("settings", Open, "Activity Back More Pin Wifi blank"),
+            ("more", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
+            ("mode", Open, "Back PickMode(Merchant) PickMode(Personal) blank"),
+            ("currency", Open, "Back PickCurrency(Aud) PickCurrency(Cad) PickCurrency(Eur) PickCurrency(Gbp) PickCurrency(Jpy) PickCurrency(Krw) PickCurrency(Sats) PickCurrency(Usd) blank"),
+            ("currency-not-saved", Open, "Back blank"),
             ("time-zone", Open, "Back Earlier Later Save blank"),
             ("time-zone-east-most", Open, "Back Earlier Save blank"),
             ("activity-asking", Open, "Back blank"),
@@ -796,6 +855,8 @@ mod tests {
             Request::Scan { .. } => "scan",
             Request::Send { .. } => "send",
             Request::SendOnchain { .. } => "send-onchain",
+            Request::SetCurrency { .. } => "set-currency",
+            Request::SetMode { .. } => "set-mode",
             Request::SetPin { .. } => "set-pin",
             Request::Setup { .. } => "setup",
             Request::UnlockSetup { .. } => "unlock-setup",
@@ -804,7 +865,7 @@ mod tests {
         }
     }
 
-    /// None of these stores a seed or a network, or asks for the updater.
+    /// None of these stores a seed or a network, or asks for the updater; a setting is not secret.
     #[test]
     fn a_scripts_taps_ask_only_to_read_keep_a_time_zone_and_for_an_address_invoice_and_send() {
         let models = samples()
@@ -831,7 +892,9 @@ mod tests {
                 "save-time-zone",
                 "scan",
                 "send",
-                "send-onchain"
+                "send-onchain",
+                "set-currency",
+                "set-mode"
             ])
         );
     }

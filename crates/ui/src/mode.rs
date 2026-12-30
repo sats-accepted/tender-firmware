@@ -1,0 +1,198 @@
+//! Spec 01, Screens: the device's mode and local currency, and the byte NVS keeps each as.
+
+use core::fmt;
+
+/// A byte NVS holds that is no known choice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("unknown code {0}")]
+pub struct UnknownCode(pub u8);
+
+/// Whether the board is a shop's till or one person's wallet.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DeviceMode {
+    Merchant,
+    #[default]
+    Personal,
+}
+
+impl From<DeviceMode> for u8 {
+    fn from(mode: DeviceMode) -> Self {
+        match mode {
+            DeviceMode::Merchant => 1,
+            DeviceMode::Personal => 2,
+        }
+    }
+}
+
+impl TryFrom<u8> for DeviceMode {
+    type Error = UnknownCode;
+
+    fn try_from(code: u8) -> Result<Self, UnknownCode> {
+        match code {
+            1 => Ok(Self::Merchant),
+            2 => Ok(Self::Personal),
+            unknown => Err(UnknownCode(unknown)),
+        }
+    }
+}
+
+impl fmt::Display for DeviceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Merchant => "Shop Till",
+            Self::Personal => "Personal",
+        })
+    }
+}
+
+/// The currency amounts are local to, or none beside sats.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Currency {
+    Aud,
+    Cad,
+    Eur,
+    Gbp,
+    Jpy,
+    Krw,
+    #[default]
+    Sats,
+    Usd,
+}
+
+impl From<Currency> for u8 {
+    fn from(currency: Currency) -> Self {
+        match currency {
+            Currency::Aud => 7,
+            Currency::Cad => 6,
+            Currency::Eur => 2,
+            Currency::Gbp => 4,
+            Currency::Jpy => 5,
+            Currency::Krw => 3,
+            Currency::Sats => 0,
+            Currency::Usd => 1,
+        }
+    }
+}
+
+impl TryFrom<u8> for Currency {
+    type Error = UnknownCode;
+
+    fn try_from(code: u8) -> Result<Self, UnknownCode> {
+        match code {
+            0 => Ok(Self::Sats),
+            1 => Ok(Self::Usd),
+            2 => Ok(Self::Eur),
+            3 => Ok(Self::Krw),
+            4 => Ok(Self::Gbp),
+            5 => Ok(Self::Jpy),
+            6 => Ok(Self::Cad),
+            7 => Ok(Self::Aud),
+            unknown => Err(UnknownCode(unknown)),
+        }
+    }
+}
+
+impl fmt::Display for Currency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Aud => "AUD",
+            Self::Cad => "CAD",
+            Self::Eur => "EUR",
+            Self::Gbp => "GBP",
+            Self::Jpy => "JPY",
+            Self::Krw => "KRW",
+            Self::Sats => "Sats",
+            Self::Usd => "USD",
+        })
+    }
+}
+
+/// One setting a person chose.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Preference {
+    Currency(Currency),
+    Mode(DeviceMode),
+}
+
+/// Every setting as the board holds it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Preferences {
+    pub currency: Currency,
+    pub mode: DeviceMode,
+}
+
+impl Preferences {
+    #[must_use]
+    pub const fn with(self, preference: Preference) -> Self {
+        match preference {
+            Preference::Currency(currency) => Self { currency, ..self },
+            Preference::Mode(mode) => Self { mode, ..self },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_mode_keeps_its_byte() {
+        let codes = [(1, DeviceMode::Merchant), (2, DeviceMode::Personal)];
+        for (code, mode) in codes {
+            assert_eq!(u8::from(mode), code);
+            assert_eq!(DeviceMode::try_from(code), Ok(mode));
+        }
+    }
+
+    #[test]
+    fn each_currency_keeps_its_byte() {
+        let codes = [
+            (0, Currency::Sats),
+            (1, Currency::Usd),
+            (2, Currency::Eur),
+            (3, Currency::Krw),
+            (4, Currency::Gbp),
+            (5, Currency::Jpy),
+            (6, Currency::Cad),
+            (7, Currency::Aud),
+        ];
+        for (code, currency) in codes {
+            assert_eq!(u8::from(currency), code);
+            assert_eq!(Currency::try_from(code), Ok(currency));
+        }
+    }
+
+    #[test]
+    fn a_byte_past_the_choices_is_refused_with_the_byte() {
+        for code in [0, 3, 255] {
+            assert_eq!(DeviceMode::try_from(code), Err(UnknownCode(code)));
+        }
+        for code in [8, 255] {
+            assert_eq!(Currency::try_from(code), Err(UnknownCode(code)));
+        }
+    }
+
+    #[test]
+    fn a_board_that_chose_nothing_is_personal_in_sats() {
+        assert_eq!(
+            Preferences::default(),
+            Preferences {
+                currency: Currency::Sats,
+                mode: DeviceMode::Personal,
+            }
+        );
+    }
+
+    #[test]
+    fn a_preference_changes_only_its_own_setting() {
+        let eur = Preferences::default().with(Preference::Currency(Currency::Eur));
+        let till = eur.with(Preference::Mode(DeviceMode::Merchant));
+        assert_eq!(
+            till,
+            Preferences {
+                currency: Currency::Eur,
+                mode: DeviceMode::Merchant,
+            }
+        );
+    }
+}

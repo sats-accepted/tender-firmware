@@ -195,9 +195,11 @@ fn allows_sleep(model: &Model) -> bool {
         Phase::Running { screen, .. } => match screen {
             Screen::Activity { .. }
             | Screen::Amount { .. }
+            | Screen::More(_)
             | Screen::Settings(_)
             | Screen::Status(_)
             | Screen::TimeZone { .. } => true,
+            Screen::Choosing { choosing, .. } => !choosing.saving(),
             Screen::Invoice { invoicing, .. } => match invoicing {
                 Invoicing::Asking { .. } | Invoicing::Lapsed { .. } | Invoicing::Shown { .. } => {
                     false
@@ -250,8 +252,10 @@ mod tests {
     use super::*;
     use crate::boundary::{Answer, NoJoin, Ticket};
     use crate::button::Button;
+    use crate::mode::Currency;
     use crate::model::{Kept, Restart, Wifi};
     use crate::sample::{NOW, Sample, samples};
+    use crate::settings::Choosing;
     use crate::setup::Joining;
 
     const FINGER: Point = Point::new(100, 200);
@@ -533,6 +537,7 @@ mod tests {
         assert!(allows_sleep(&invoice(Invoicing::Unanswered)));
         let halted = |restart| Model {
             battery: None,
+            preferences: crate::mode::Preferences::default(),
             network: status().network,
             time_zone: crate::time_zone::TzOffset::default(),
             phase: Phase::Halted {
@@ -556,6 +561,18 @@ mod tests {
             }
         ));
         assert!(allows_sleep(&refused));
+        let (saving, _) = named("currency").tapped(Button::PickCurrency(Currency::Eur), NOW);
+        assert!(matches!(
+            saving.phase,
+            Phase::Running {
+                screen: Screen::Choosing {
+                    choosing: Choosing::Saving { .. },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert!(!allows_sleep(&saving));
     }
 
     const INHIBITING: &[&str] = &[

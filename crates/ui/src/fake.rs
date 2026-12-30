@@ -16,6 +16,7 @@ use crate::boundary::{
     Request, Ticket,
 };
 use crate::invoice::{Invoice, InvoiceText, PaymentHash};
+use crate::mode::Preference;
 use crate::model::{Network, Step, Time};
 use crate::pay::{
     FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice, ScanText, SendFee, SentPayment,
@@ -288,6 +289,8 @@ pub struct Fake {
     pin: Option<Pin>,
     /// The latest PIN request not yet answered.
     pin_asked: Option<(Ticket, PinAsk)>,
+    /// The setting not yet answered as saved.
+    saving: Option<Preference>,
 }
 
 impl Fake {
@@ -311,6 +314,7 @@ impl Fake {
             pin: None,
             pin_asked: None,
             restart: None,
+            saving: None,
             scenario,
             scanning: None,
             send_busy: None,
@@ -432,6 +436,14 @@ impl Fake {
             Request::SendOnchain { ticket, .. } => {
                 self.sends(elapsed, *ticket, PendingSend::Refuse(NoSend::Stale))
             }
+            Request::SetCurrency { currency, .. } => Self {
+                saving: Some(Preference::Currency(*currency)),
+                ..self
+            },
+            Request::SetMode { mode, .. } => Self {
+                saving: Some(Preference::Mode(*mode)),
+                ..self
+            },
             Request::SetPin { pin, ticket, .. } => Self {
                 pin: Some(pin.clone()),
                 pin_asked: Some((*ticket, PinAsk::Set)),
@@ -510,6 +522,14 @@ impl Fake {
             };
             let report = fake.report(elapsed);
             return (fake, report, Some(Answer::Create(Ok(created(count)))));
+        }
+        if let Some(saved) = self.saving {
+            let fake = Self {
+                saving: None,
+                ..self
+            };
+            let report = fake.report(elapsed);
+            return (fake, report, Some(Answer::Saved(Ok(saved))));
         }
         if let Some(answer) = self.pin_answer() {
             let fake = Self {

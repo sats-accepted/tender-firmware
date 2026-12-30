@@ -27,15 +27,16 @@ use crate::pin::{
 };
 use crate::render::{Rendered, check, render};
 use crate::seed::{Seed, Stored, Uncreated};
-use crate::settings::{self, Updating};
+use crate::settings::{self, Choosing, Updating};
 use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
 use crate::update::Frames;
 use crate::{
-    Answer, Button, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept, Model, Msat, Network,
-    NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoScan, NoStore, NoUpdate, Paid,
-    Pending, Phase, Point, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step,
-    Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw, sample_address,
+    Answer, Button, Currency, DeviceMode, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept,
+    Model, Msat, Network, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoSave,
+    NoScan, NoStore, NoUpdate, Paid, Pending, Phase, Point, Preference, Readings, Receive, Report,
+    Request, Sats, Scenario, Screen, Step, Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw,
+    sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -344,6 +345,7 @@ fn answer() -> BoxedStrategy<Answer> {
         no_join().prop_map(Answer::Join),
         parsed_answer(),
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
+        saved().prop_map(Answer::Saved),
         sent_answer(),
         estimate_answer(),
         no_join().prop_map(Answer::Setup),
@@ -540,6 +542,15 @@ fn activity_answer() -> impl Strategy<Value = Answer> {
         .prop_map(|(ticket, page)| Answer::Activity { page, ticket })
 }
 
+fn saved() -> impl Strategy<Value = Result<Preference, NoSave>> {
+    prop::sample::select(vec![
+        Ok(Preference::Currency(Currency::Eur)),
+        Ok(Preference::Currency(Currency::Usd)),
+        Ok(Preference::Mode(DeviceMode::Merchant)),
+        Err(NoSave::Locked),
+    ])
+}
+
 /// The phases each request comes from (specs 01, 02, 03 and 04, Screens).
 #[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn asks_from(request: &Request, phase: &Phase) -> bool {
@@ -609,6 +620,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             phase,
             Phase::Running {
                 screen: Screen::TimeZone { .. },
+                ..
+            }
+        ),
+        Request::SetCurrency { .. } | Request::SetMode { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Choosing { .. },
                 ..
             }
         ),
@@ -700,6 +718,20 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
 #[expect(clippy::too_many_lines, reason = "one arm per answer a screen takes")]
 fn takes(answer: &Answer, model: &Model) -> bool {
     match (answer, &model.phase) {
+        (Answer::Saved(Ok(saved)), _) if model.preferences.with(*saved) != model.preferences => {
+            true
+        }
+        (
+            Answer::Saved(outcome),
+            Phase::Running {
+                screen:
+                    Screen::Choosing {
+                        choosing: Choosing::Saving { preference, .. },
+                        ..
+                    },
+                ..
+            },
+        ) => outcome.as_ref().map_or(true, |saved| saved == preference),
         (
             Answer::Activity { ticket, .. },
             Phase::Running {
@@ -852,6 +884,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::PinRemoved { .. }
         | Answer::PinSet { .. }
         | Answer::PinVerified { .. }
+        | Answer::Saved(_)
         | Answer::Sent { .. }
         | Answer::Setup(_)
         | Answer::SetupUnlocked { .. }
@@ -911,6 +944,11 @@ fn waits_for_an_address(model: &Model) -> bool {
                 kept: Kept::Asking { .. },
                 ..
             } | Screen::Settings(Kept::Asking { .. })
+                | Screen::More(Kept::Asking { .. })
+                | Screen::Choosing {
+                    kept: Kept::Asking { .. },
+                    ..
+                }
                 | Screen::Setup {
                     kept: Kept::Asking { .. },
                     ..
@@ -1097,6 +1135,8 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::Scan { .. }
                 | Request::Send { .. }
                 | Request::SendOnchain { .. }
+                | Request::SetCurrency { .. }
+                | Request::SetMode { .. }
                 | Request::SetPin { .. }
                 | Request::UnlockSetup { .. }
                 | Request::VerifyPin { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
