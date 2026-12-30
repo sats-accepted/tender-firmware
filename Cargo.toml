@@ -91,6 +91,10 @@ opt-level = 3
 [profile.firmware.package.fips205]
 opt-level = 3
 
+# ECDSA and ECDH in LDK, Noise handshakes, and VSS auth (spec 00).
+[profile.firmware.package.secp256k1-sys]
+opt-level = 3
+
 # PBKDF2 for the owner PIN (spec 07).
 [profile.firmware.package.sha2]
 opt-level = 3

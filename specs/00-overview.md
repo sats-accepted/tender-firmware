@@ -572,13 +572,15 @@ halts with both errors.
   heap.**
 - **Flash & build optimisation:** 16 MiB SPI NOR flash (too small for two ~9 MB
   node slots). `secp256k1` builds with `lowmemory`, saving ~1 MB flash and 1 MB
-  PSRAM (costing ~64 ms per received payment in PSRAM). The firmware builds
-  with `opt-level = "z"`, except `chacha20-poly1305`, `bitcoin_hashes`, and
-  `bitcoin-io` at `opt-level = 3` (~50 ms faster received payment for ~8 KB;
-  building the whole image at 3 overflows the flash slot), `sha2` at
-  `opt-level = 3` for the owner PIN's key derivation (spec 07), and
-  `emlit-update` and `fips205` at `opt-level = 3` for update checks and
-  SLH-DSA signature verification (spec 04). Rust `std`
+  PSRAM (costing ~64 ms per received payment in PSRAM, measured under `-Os`).
+  The firmware builds with `opt-level = "z"`, except `chacha20-poly1305`,
+  `bitcoin_hashes`, and `bitcoin-io` at `opt-level = 3` (~50 ms faster received
+  payment for ~8 KB; building the whole image at 3 overflows the flash slot),
+  `secp256k1-sys` at `opt-level = 3` (+~65 KB code, inlining `fe_storage_cmov`
+  and `gej_add_ge`'s `memcpy` calls), `sha2` at `opt-level = 3` for the owner
+  PIN's key derivation (spec 07), and `emlit-update` and `fips205` at
+  `opt-level = 3` for update checks and SLH-DSA signature verification (spec
+  04). Rust `std`
   builds with `backtrace-trace-only` and without `optimize_for_size` so
   `slice::sort_unstable` uses `ipnsort` and integer formatting uses digit
   tables instead of per-digit division loops. ESP-IDF C components build at
@@ -1065,11 +1067,12 @@ halts with both errors.
 - `secp256k1` 0.29.100 forwards `lowmemory` to `secp256k1-sys` 0.10.1
   (`ECMULT_WINDOW_SIZE` 15 -> 4, `ECMULT_GEN_PREC_BITS` 4 -> 2), shrinking
   `pre_g`, `pre_g_128`, and `ecmult_gen_prec_table` from 1,088 KiB (1,114,112
-  B) to 33 KiB (saving ~1.08 MB flash and PSRAM). On the P4 at 360 MHz, warm signing is
-  ~1.6–1.7× slower and warm verification ~1.25–1.3× slower; cold from flash,
-  signing is ~12% faster and verification ~1.15× slower; in PSRAM, full tables
-  save ~64 ms on a received payment. Checked 2026-12-07 and 2026-12-24:
-  `secp256k1-sys` 0.10.1 `build.rs:34` and board benchmarks.
+  B) to 33 KiB (saving ~1.08 MB flash and PSRAM). Under `-Os` on the P4 at 360
+  MHz, warm signing measured ~1.6–1.7× slower and warm verification ~1.25–1.3×
+  slower; cold from flash, signing was ~12% faster and verification ~1.15×
+  slower; in PSRAM, full tables saved ~64 ms on a received payment. Checked
+  2026-12-07 and 2026-12-24: `secp256k1-sys` 0.10.1 `build.rs:34` and board
+  benchmarks.
 
 ### bip39
 
