@@ -195,7 +195,14 @@ size elf=(out + "/tender-fw-esp32p4") base="":
                         return m
                     }
                     if (match(p, /\/components\/[^/]+\//)) return "esp-idf/" substr(p, RSTART + 12, RLENGTH - 13)
-                    if (p ~ /\/crosstool-NG\//) return "[toolchain]"
+                    # IDF v5.5.6 prefix_map.cmake maps dirs as string prefixes: esp_driver_sdmmc reads SDM_DIRmc
+                    if (match(p, /^\/COMPONENT_[A-Z0-9_-]+_DIR[a-z0-9_-]*\//)) {
+                        m = substr(p, 12, RLENGTH - 12)
+                        sub(/_DIR/, "", m)
+                        m = tolower(m)
+                        return sub(/__/, "/", m) ? m : "esp-idf/" m
+                    }
+                    if (p ~ /\/crosstool-NG\/|^\/TOOLCHAIN\//) return "[toolchain]"
                     return "[no source]"
                 }
                 { c = source($1); bytes[c, $3] += $2; seen[c] }
