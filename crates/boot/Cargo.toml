@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64 = "0.22"
 tender-fw-seed = { path = "../seed" }
 tender-fw-ui = { path = "../ui" }
 tender-fw-wifi = { path = "../wifi" }

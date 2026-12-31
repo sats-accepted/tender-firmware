@@ -3,15 +3,15 @@
 use core::ffi::CStr;
 
 use esp_idf_svc::handle::RawHandle;
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
-use esp_idf_svc::sys::{EspError, esp, nvs_commit, nvs_set_blob};
+use esp_idf_svc::nvs::{EspNvs, NvsPartitionId};
+use esp_idf_svc::sys::{EspError, esp, nvs_commit, nvs_handle_t, nvs_set_blob};
 
 /// Where every value the firmware keeps in NVS is.
 pub const NAMESPACE: &str = "tender";
 
 /// The value NVS holds under `key`, or its length if `buffer` is too short for it.
-pub fn blob<'b>(
-    nvs: &EspNvs<NvsDefault>,
+pub fn blob<'b, T: NvsPartitionId>(
+    nvs: &EspNvs<T>,
     key: &str,
     buffer: &'b mut [u8],
 ) -> Result<Option<Result<&'b [u8], usize>>, EspError> {
@@ -24,7 +24,10 @@ pub fn blob<'b>(
 
 /// Writes `value` over the value under `key` in one write, so a reset during it leaves the old
 /// value or the new one (spec 02, External evidence).
-pub fn put(nvs: &EspNvs<NvsDefault>, key: &CStr, value: &[u8]) -> Result<(), EspError> {
+pub fn put<T: NvsPartitionId>(nvs: &EspNvs<T>, key: &CStr, value: &[u8]) -> Result<(), EspError>
+where
+    EspNvs<T>: RawHandle<Handle = nvs_handle_t>,
+{
     #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
     // SAFETY: `nvs` holds its handle open while it lives, `key` ends in NUL, and `value` is valid
     // for `value.len()` bytes through the call.

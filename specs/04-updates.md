@@ -95,21 +95,23 @@ leave only USB. The updater changes only by `just flash-updater`.
 
 - Flash holds, by offset:
 
-  | Name       | Type | Subtype   | Offset     | Size       |
-  |------------|------|-----------|------------|------------|
-  | bootloader |      |           | `0x2000`   | `0x6000`   |
-  | table      |      |           | `0x8000`   | `0x1000`   |
-  | `nvs`      | data | nvs       | `0x9000`   | `0x6000`   |
-  | `node`     | app  | ota_0     | `0x10000`  | `0xE00000` |
-  | spare      |      |           | `0xE10000` | `0xEC000`  |
-  | `config`   | data | undefined | `0xEFC000` | `0x2000`   |
-  | `otadata`  | data | ota       | `0xEFE000` | `0x2000`   |
-  | `updater`  | app  | factory   | `0xF00000` | `0x100000` |
+  | Name        | Type | Subtype   | Offset     | Size       |
+  |-------------|------|-----------|------------|------------|
+  | bootloader  |      |           | `0x2000`   | `0x6000`   |
+  | table       |      |           | `0x8000`   | `0x1000`   |
+  | `nvs`       | data | nvs       | `0x9000`   | `0x6000`   |
+  | `node`      | app  | ota_0     | `0x10000`  | `0xE00000` |
+  | spare       |      |           | `0xE10000` | `0xCC000`  |
+  | `freshness` | data | nvs       | `0xEDC000` | `0x20000`  |
+  | `config`    | data | undefined | `0xEFC000` | `0x2000`   |
+  | `otadata`   | data | ota       | `0xEFE000` | `0x2000`   |
+  | `updater`   | app  | factory   | `0xF00000` | `0x100000` |
 
   The bootloader and the table sit where ESP-IDF puts them on the P4. NVS
   keeps the offset and size it had, so the seed (spec 03) and the Wi-Fi
   credentials (spec 02) survive the change of table. `config` holds the network
-  and service endpoints (spec 00, Config partition).
+  and service endpoints (spec 00, Config partition). `freshness` is a second NVS
+  partition (spec 00, Freshness partition), taken from what was spare flash.
 - The updater never writes the partition table. A board whose table has no
   `config` must be flashed over USB with `just flash`, which writes the table
   and the configuration, before it takes a card update built for this table;
@@ -117,7 +119,7 @@ leave only USB. The updater changes only by `just flash-updater`.
 - The node's slot starts where the factory slot did, so an image already on a
   board stays where it is. Neither `otadata` nor the updater's slot overlaps
   it. The node's slot is 14 MiB (14,680,064 B) and can grow into the spare by
-  changing only its size, to at most `0xEEC000`.
+  changing only its size, to at most `0xECC000`.
 - The updater's slot is 1 MiB at the top of flash.
 - The bootloader boots the node when `otadata` selects `ota_0` and the node's
   image verifies. It boots the updater when `otadata` is erased or invalid,

@@ -2987,6 +2987,7 @@ dependencies = [
 name = "tender-fw-boot"
 version = "0.0.1"
 dependencies = [
+ "base64 0.22.1",
  "proptest",
  "tender-fw-seed",
  "tender-fw-ui",

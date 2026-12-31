@@ -149,8 +149,9 @@ would save nothing and make desktop and device measurements incomparable.
   re-enables the RNG's SAR ADC noise source and keeps it on while the node
   runs. Nothing else uses the ADC.
 - Flash holds Tender firmware's partition table: NVS, the node slot, the
-  `config` partition, `otadata`, and an updater app that rewrites the node slot
-  from microSD (spec 04).
+  `freshness` NVS partition (Freshness partition), the `config` partition,
+  `otadata`, and an updater app that rewrites the node slot from microSD
+  (spec 04).
 - Node images execute code from PSRAM (copied with constants from flash at
   boot); the updater executes from flash (spec 04).
 - Every Rust allocation comes from PSRAM; ESP-IDF's C components keep their own
@@ -209,6 +210,25 @@ acts on a failure only after checking the version floor and marking the image
 valid (spec 04), so that flashing a configuration afterwards boots the same
 image, and before reading the seed or the count of boot restarts. The halt
 takes no restart, and its screen has the Update button and no Wi-Fi button.
+
+### Freshness partition
+
+The partition named `freshness` (spec 04, The partition table) is 128 KiB of
+NVS, apart from `nvs`, for the record of the newest state the node has stored.
+A store is named by its 32-byte identity.
+
+- A store's two NVS keys are 15 ASCII characters: `f` for its record, or `s` for
+  its marker that a record was written, then the first 14 characters of the
+  identity's unpadded base64url.
+- A record is 82 bytes: the identity, then 50 bytes of freshness state. The
+  marker is kept in `nvs`, so that losing `freshness` alone does not lose it.
+- Neither marker nor record means the store has none yet. A marker without a
+  record, a record of another length, or one naming another identity is refused.
+- A takeover request is 40 bytes: the identity, then the lease epoch to take
+  over, big-endian and at least 1. A new-store request is the identity alone.
+- A start takes over at that epoch if a takeover request names its store. Else
+  it initialises an empty store if a new-store request names it and it has
+  neither marker nor record. Else it starts normally, creating no store.
 
 ## Failure modes
 
