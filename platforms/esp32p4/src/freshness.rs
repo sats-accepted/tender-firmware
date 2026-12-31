@@ -9,11 +9,11 @@ use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, EspNvsPartition, NvsCusto
 use esp_idf_svc::sys::{EspError, esp, nvs_flash_init_partition, vTaskPrioritySet};
 use tender_fw_board::nvs::{self, NAMESPACE};
 use tender_fw_boot::freshness::{
-    FreshnessCodecError, IDENTITY_LEN, Key, RECORD_LEN, STATE_LEN, StartModeChoice, TAKEOVER_LEN,
-    TakeoverRecord, decode_record, encode_record, resolve_start_mode,
+    FreshnessCodecError, IDENTITY_LEN, Key, RECORD_LEN, STATE_LEN, decode_record, encode_record,
 };
 use tender_fw_boot::stacks::Thread;
-use tender_fw_ui::chain;
+use tender_fw_runtime::start_mode::{self, KvBlob, LeaseKey};
+use tender_fw_ui::{chain, same};
 use tender_node::{
     FreshnessCell, FreshnessCellError, FreshnessCellState, PersistentDeviceId, StoreIdentity,
     VssStartMode,
@@ -22,6 +22,7 @@ use tender_node::{
 use crate::{entropy, seed, stacks};
 
 const _: () = assert!(STATE_LEN == FreshnessCellState::ENCODED_LEN);
+const _: () = assert!(same(NAMESPACE, start_mode::NAMESPACE));
 
 const PARTITION: &CStr = c"freshness";
 const PARTITION_NAME: &str = match PARTITION.to_str() {
@@ -36,22 +37,6 @@ const PRIORITY: u32 = 5;
 const QUEUE: usize = 4;
 
 const MARKER: [u8; 1] = [1];
-
-const DEVICE_ID_KEY: &CStr = c"dev_id";
-const DEVICE_ID_NAME: &str = match DEVICE_ID_KEY.to_str() {
-    Ok(name) => name,
-    Err(_) => panic!("DEVICE_ID_KEY is not UTF-8"),
-};
-const NEW_STORE_KEY: &CStr = c"vss_new";
-const NEW_STORE_NAME: &str = match NEW_STORE_KEY.to_str() {
-    Ok(name) => name,
-    Err(_) => panic!("NEW_STORE_KEY is not UTF-8"),
-};
-const TAKEOVER_KEY: &CStr = c"vss_tk";
-const TAKEOVER_NAME: &str = match TAKEOVER_KEY.to_str() {
-    Ok(name) => name,
-    Err(_) => panic!("TAKEOVER_KEY is not UTF-8"),
-};
 
 /// Why the partition or its thread did not come up.
 #[derive(Debug, thiserror::Error)]
@@ -304,35 +289,37 @@ impl FreshnessCell for NvsFreshnessCell {
     }
 }
 
-/// Why this board has no device ID.
-#[derive(Debug, thiserror::Error)]
-pub enum DeviceIdError {
-    #[error("refusing to draw a device ID")]
-    Entropy(#[source] entropy::Off),
-    #[error("NVS key {NAMESPACE:?}/{DEVICE_ID_NAME:?} holds {found} bytes, not {IDENTITY_LEN}")]
-    Length { found: usize },
-    #[error("reading NVS key {NAMESPACE:?}/{DEVICE_ID_NAME:?}")]
-    Read(#[source] EspError),
-    #[error("writing NVS key {NAMESPACE:?}/{DEVICE_ID_NAME:?}")]
-    Write(#[source] EspError),
+/// The default NVS namespace, as where the lease's values are kept.
+struct NvsKv<'a>(&'a EspNvs<NvsDefault>);
+
+impl KvBlob for NvsKv<'_> {
+    type Error = EspError;
+
+    fn get<'b>(
+        &self,
+        key: LeaseKey,
+        buffer: &'b mut [u8],
+    ) -> Result<Option<Result<&'b [u8], usize>>, EspError> {
+        nvs::blob(self.0, key.name(), buffer)
+    }
+
+    fn put(&self, key: LeaseKey, value: &[u8]) -> Result<(), EspError> {
+        nvs::put(self.0, key.c_name(), value)
+    }
+
+    fn remove(&self, key: LeaseKey) -> Result<(), EspError> {
+        self.0.remove(key.name()).map(drop)
+    }
 }
+
+pub type DeviceIdError = start_mode::DeviceIdError<EspError, entropy::Off>;
+pub type StartModeError = start_mode::StartModeError<EspError>;
 
 /// The ID this board holds its lease under, drawn and stored if NVS holds none.
 pub fn device_id(namespace: &EspNvs<NvsDefault>) -> Result<PersistentDeviceId, DeviceIdError> {
-    let mut buffer = [0; IDENTITY_LEN];
-    let held = nvs::blob(namespace, DEVICE_ID_NAME, &mut buffer).map_err(DeviceIdError::Read)?;
-    if let Some(held) = held {
-        let bytes = held.map_err(|found| DeviceIdError::Length { found })?;
-        return bytes
-            .try_into()
-            .map(PersistentDeviceId)
-            .map_err(|_| DeviceIdError::Length { found: bytes.len() });
-    }
-    entropy::check().map_err(DeviceIdError::Entropy)?;
-    let id = seed::draw();
-    nvs::put(namespace, DEVICE_ID_KEY, &id).map_err(DeviceIdError::Write)?;
-    log::info!("NVS held no device ID, so stored a new one");
-    Ok(PersistentDeviceId(id))
+    start_mode::device_id(&NvsKv(namespace), || {
+        entropy::check().map(|()| seed::draw())
+    })
 }
 
 /// Records that the store of a wallet just created may be initialised.
@@ -340,7 +327,7 @@ pub fn request_new_store(
     namespace: &EspNvs<NvsDefault>,
     identity: &StoreIdentity,
 ) -> Result<(), EspError> {
-    nvs::put(namespace, NEW_STORE_KEY, &identity.to_bytes())
+    start_mode::request_new_store(&NvsKv(namespace), identity)
 }
 
 /// Records a person's consent to take the lease over, at the next start, from the holder at
@@ -350,24 +337,7 @@ pub fn request_takeover(
     identity: &StoreIdentity,
     epoch: NonZeroU64,
 ) -> Result<(), EspError> {
-    let record = TakeoverRecord {
-        identity: identity.to_bytes(),
-        epoch,
-    };
-    nvs::put(namespace, TAKEOVER_KEY, &record.encode())
-}
-
-/// Why the lease's records did not say how to start.
-#[derive(Debug, thiserror::Error)]
-pub enum StartModeError {
-    #[error("erasing NVS key {NAMESPACE:?}/{TAKEOVER_NAME:?}, so not taking the lease over")]
-    EraseTakeover(#[source] EspError),
-    #[error("reading NVS key {NAMESPACE:?}/{NEW_STORE_NAME:?}")]
-    ReadNewStore(#[source] EspError),
-    #[error("reading NVS key {NAMESPACE:?}/{TAKEOVER_NAME:?}")]
-    ReadTakeover(#[source] EspError),
-    #[error("reading whether the store has a freshness record")]
-    Seeded(#[source] FreshnessCellError),
+    start_mode::request_takeover(&NvsKv(namespace), identity, epoch)
 }
 
 /// Erases a pending new-store request for `identity` once `identity` has a freshness record.
@@ -376,51 +346,7 @@ pub fn settle_new_store(
     cell: &NvsFreshnessCell,
     identity: &StoreIdentity,
 ) -> Result<(), StartModeError> {
-    if new_store(namespace)? == Some(identity.to_bytes())
-        && cell.is_seeded(identity).map_err(StartModeError::Seeded)?
-        && let Err(error) = namespace.remove(NEW_STORE_NAME)
-    {
-        // A leftover request initialises nothing, as the store has a record.
-        log::warn!("erasing NVS key {NAMESPACE:?}/{NEW_STORE_NAME:?}: {error}");
-    }
-    Ok(())
-}
-
-/// The takeover request, erased before it is returned so that it is used at most once.
-fn consume_takeover(
-    namespace: &EspNvs<NvsDefault>,
-) -> Result<Option<TakeoverRecord>, StartModeError> {
-    let mut buffer = [0; TAKEOVER_LEN];
-    let Some(held) =
-        nvs::blob(namespace, TAKEOVER_NAME, &mut buffer).map_err(StartModeError::ReadTakeover)?
-    else {
-        return Ok(None);
-    };
-    namespace
-        .remove(TAKEOVER_NAME)
-        .map_err(StartModeError::EraseTakeover)?;
-    Ok(held
-        .map_err(|found| FreshnessCodecError::InvalidTakeoverLength { found })
-        .and_then(TakeoverRecord::decode)
-        .inspect_err(|error| {
-            log::warn!("ignoring NVS key {NAMESPACE:?}/{TAKEOVER_NAME:?}: {error}");
-        })
-        .ok())
-}
-
-fn new_store(namespace: &EspNvs<NvsDefault>) -> Result<Option<[u8; IDENTITY_LEN]>, StartModeError> {
-    let mut buffer = [0; IDENTITY_LEN];
-    Ok(nvs::blob(namespace, NEW_STORE_NAME, &mut buffer)
-        .map_err(StartModeError::ReadNewStore)?
-        .and_then(|held| {
-            let request = held.ok().and_then(|bytes| bytes.try_into().ok());
-            if request.is_none() {
-                log::warn!(
-                    "ignoring NVS key {NAMESPACE:?}/{NEW_STORE_NAME:?}: not {IDENTITY_LEN} bytes"
-                );
-            }
-            request
-        }))
+    start_mode::settle_new_store(&NvsKv(namespace), identity, || cell.is_seeded(identity))
 }
 
 /// How this start takes the store's lease. It uses up a takeover request, so call it only once the
@@ -430,18 +356,5 @@ pub fn start_mode(
     cell: &NvsFreshnessCell,
     identity: &StoreIdentity,
 ) -> Result<VssStartMode, StartModeError> {
-    let takeover = consume_takeover(namespace)?;
-    let choice = resolve_start_mode(
-        &identity.to_bytes(),
-        takeover,
-        new_store(namespace)?,
-        cell.is_seeded(identity).map_err(StartModeError::Seeded)?,
-    );
-    Ok(match choice {
-        StartModeChoice::InitializeEmpty => VssStartMode::InitializeEmpty,
-        StartModeChoice::Normal => VssStartMode::Normal,
-        StartModeChoice::Takeover(epoch) => VssStartMode::ForceTakeover {
-            expected_epoch: epoch.get(),
-        },
-    })
+    start_mode::start_mode(&NvsKv(namespace), identity, || cell.is_seeded(identity))
 }

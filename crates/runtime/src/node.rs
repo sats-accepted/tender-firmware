@@ -4107,3 +4107,59 @@ fn address(
         });
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{self, SyncSender, TrySendError};
+
+    use tender_fw_ui::Unsent;
+
+    use super::*;
+
+    struct OneSlot(SyncSender<Answer>);
+
+    impl UiBridge for OneSlot {
+        fn answer(&self, answer: Answer) -> Result<(), Unsent> {
+            self.0.try_send(answer).map_err(|error| match error {
+                TrySendError::Disconnected(_) => Unsent::Closed,
+                TrySendError::Full(_) => Unsent::Full,
+            })
+        }
+
+        fn report(&self, _: Report) {}
+    }
+
+    #[test]
+    fn a_full_ui_keeps_the_answer_and_a_closed_one_drops_it() {
+        let fail_stop = FailStopCell::new(Arc::default(), Arc::default());
+        let (sender, answers) = mpsc::sync_channel(1);
+        let ui = OneSlot(sender);
+        let ticket = Ticket(1);
+        let mut outbox = Outbox::default();
+        outbox.supersede(ticket);
+        offer(
+            &mut outbox,
+            ticket,
+            Answer::Address(Err(NoAddress::Unsent(Unsent::Full))),
+        );
+        ui.answer(Answer::Address(Err(NoAddress::Unsent(Unsent::Full))))
+            .unwrap();
+
+        flush_unless_fail_stopped(&mut outbox, &ui, &fail_stop).unwrap();
+        assert!(outbox.head().is_some());
+
+        answers.recv().unwrap();
+        flush_unless_fail_stopped(&mut outbox, &ui, &fail_stop).unwrap();
+        assert!(outbox.head().is_none());
+        assert!(answers.try_recv().is_ok());
+
+        offer(
+            &mut outbox,
+            ticket,
+            Answer::Address(Err(NoAddress::Unsent(Unsent::Full))),
+        );
+        drop(answers);
+        flush_unless_fail_stopped(&mut outbox, &ui, &fail_stop).unwrap();
+        assert!(outbox.head().is_none());
+    }
+}

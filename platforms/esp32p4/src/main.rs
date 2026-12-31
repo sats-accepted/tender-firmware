@@ -1,14 +1,11 @@
 //! Specs 00, 01, 02, 03, 04, 05 and 07: the node's image, which owns the board's peripherals.
 
-mod asks;
 mod config;
 mod entropy;
 mod esp_host;
 mod floor;
 mod freshness;
-mod host;
 mod mode;
-mod node;
 mod pin;
 mod rate;
 mod seed;
@@ -43,6 +40,9 @@ use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use tender_fw_pin::PinGate;
+use tender_fw_runtime::asks::{self, Asker};
+use tender_fw_runtime::config::LoadedConfig;
+use tender_fw_runtime::node;
 use tender_fw_seed::slot;
 use tender_fw_ui::{
     Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoBackup,
@@ -63,8 +63,7 @@ use tender_fw_esp32p4::remote;
 use tender_fw_esp32p4::ui::{self, Backer, Reporter, Ui};
 use tender_fw_esp32p4::{heap, trial};
 
-use crate::asks::Asker;
-use crate::config::{LoadError, LoadedConfig};
+use crate::config::LoadError;
 use crate::esp_host::{EspHost, EspUi};
 use crate::freshness::NvsFreshnessCell;
 

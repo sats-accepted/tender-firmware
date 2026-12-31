@@ -7,9 +7,9 @@ use std::time::Instant;
 use esp_idf_svc::sys::{ESP_TASK_MAIN_STACK, uxTaskGetStackHighWaterMark};
 use tender_fw_boot::stacks::{LowWater, SampleGates, Thread};
 use tender_fw_esp32p4::ui;
+use tender_fw_runtime::host::RuntimeHost;
 
 use crate::esp_host::EspHost;
-use crate::host::RuntimeHost;
 use crate::{NODE_STACK, freshness};
 
 /// Period for main, tokio, and UI stack walks (spec 00, Boundaries & constraints).

@@ -18,7 +18,7 @@ const RULES: Rules = Rules {
             reason: "the boot's steps inline into one frame, on main's 16 KiB",
         },
         Allowed {
-            function: "tender_fw_esp32p4::node::run",
+            function: "tender_fw_runtime::node::run",
             limit: 3 * 1024 + 512,
             reason: "the node's start and serve loop, on its own 160 KiB",
         },

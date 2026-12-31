@@ -3027,13 +3027,13 @@ dependencies = [
  "tender-fw-config",
  "tender-fw-pin",
  "tender-fw-remote",
+ "tender-fw-runtime",
  "tender-fw-seed",
  "tender-fw-ui",
  "tender-fw-update",
  "tender-fw-wifi",
  "tender-node",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -3079,6 +3079,20 @@ dependencies = [
  "tender-fw-ui",
  "tender-fw-ui-png",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tender-fw-runtime"
+version = "0.0.1"
+dependencies = [
+ "log",
+ "tender-fw-boot",
+ "tender-fw-config",
+ "tender-fw-seed",
+ "tender-fw-ui",
+ "tender-node",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

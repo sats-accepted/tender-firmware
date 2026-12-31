@@ -9,6 +9,8 @@ use esp_idf_svc::sys::EspError;
 use tender_fw_boot::opening::Marker;
 use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
 use tender_fw_pin::PinGate;
+use tender_fw_runtime::config::LoadedConfig;
+use tender_fw_runtime::node;
 use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing, Unowed};
 use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
@@ -20,8 +22,7 @@ use tender_fw_ui::{
 
 use tender_fw_board::nvs::{self, NAMESPACE};
 
-use crate::config::LoadedConfig;
-use crate::{Boot, entropy, freshness, node, pin};
+use crate::{Boot, entropy, freshness, pin};
 
 /// The NVS key of the seed in slot 0.
 pub const KEY: &CStr = c"seed0";

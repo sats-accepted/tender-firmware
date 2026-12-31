@@ -8,10 +8,10 @@ use tender_fw_board::psram;
 use tender_fw_boot::stacks::Thread;
 use tender_fw_esp32p4::heap;
 use tender_fw_esp32p4::ui::{Answerer, Reporter};
+use tender_fw_runtime::host::{RuntimeHost, UiBridge};
 use tender_fw_ui::{Answer, Report, Unsent};
 use tender_node::VssLeaseLost;
 
-use crate::host::{RuntimeHost, UiBridge};
 use crate::stacks;
 
 #[derive(Clone, Copy, Debug)]
