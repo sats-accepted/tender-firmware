@@ -64,7 +64,7 @@ for locale in C C.UTF-8; do
 
   check_msg "colon after prose words" 0 "" "Update Spec 05: document socket transport\n"
 
-  for prefix in 'fixup! ' 'squash! ' 'Merge ' 'Revert "'; do
+  for prefix in 'fixup! ' 'squash! ' 'amend! ' 'Merge ' 'Revert "'; do
     check_msg "exempt ${prefix}" 0 "" "${prefix}${a80}.\n"
     check_msg "exempt lowercase/tag ${prefix}" 0 "" "${prefix}boot: add a hook\n"
   done
@@ -76,17 +76,24 @@ for locale in C C.UTF-8; do
   check_msg "trailing period" 1 $'commit-msg: subject line ends with a period\n' "Add a hook.\n"
   check_msg "trailing period before whitespace" 1 $'commit-msg: subject line ends with a period\n' "Add a hook. \r\n"
   check_msg "lowercase subject start" 1 $'commit-msg: subject line starts with a lowercase letter\n' "add a hook\n"
-  check_msg "capitalized prefix tag" 1 $'commit-msg: subject line starts with a prefix tag\n' "Fix: add a hook\n"
-  check_msg "capitalized breaking tag" 1 $'commit-msg: subject line starts with a prefix tag\n' "Feat(ui)!: add a hook\n"
+  check_msg "capitalized prefix tag" 1 $'commit-msg: subject line has a conventional or subsystem prefix\n' "Fix: add a hook\n"
+  check_msg "capitalized breaking tag" 1 $'commit-msg: subject line has a conventional or subsystem prefix\n' "Feat(ui)!: add a hook\n"
   check_msg "lowercase prefix tag" 1 \
-    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line starts with a prefix tag\n' \
+    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line has a conventional or subsystem prefix\n' \
     "boot: add a hook\n"
   check_msg "multi-subsystem prefix tag" 1 \
-    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line starts with a prefix tag\n' \
+    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line has a conventional or subsystem prefix\n' \
     "ui,boot: add a hook\n"
   check_msg "conventional type(scope) tag" 1 \
-    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line starts with a prefix tag\n' \
+    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line has a conventional or subsystem prefix\n' \
     "feat(ui): add a hook\n"
+  for lead in '-' '/' ','; do
+    check_msg "leading ${lead} is not a prefix" 0 "" "${lead}x: add a hook\n"
+  done
+  for lead in . _ 9; do
+    check_msg "leading ${lead} is a prefix" 1 $'commit-msg: subject line has a conventional or subsystem prefix\n' \
+      "${lead}x: add a hook\n"
+  done
   check_msg "body on line 2" 1 $'commit-msg: line 2 is not blank\n' "Add a hook\nBody\n"
   check_msg "em dash in subject" 1 $'commit-msg: message contains an em dash (U+2014)\n' "Add ${em_dash} hook\n"
   check_msg "em dash in body" 1 $'commit-msg: message contains an em dash (U+2014)\n' "Add a hook\n\nBody ${em_dash} more\n"
@@ -95,6 +102,9 @@ for locale in C C.UTF-8; do
   check_msg "fixup keeps the other rules" 1 \
     $'commit-msg: line 2 is not blank\ncommit-msg: message contains an em dash (U+2014)\ncommit-msg: message has an AI Co-Authored-By trailer\ncommit-msg: message contains \x27Generated with\x27\n' \
     "fixup! Add ${em_dash} hook\nGenerated with x\nCo-Authored-By: Claude\n"
+  check_msg "amend keeps the other rules" 1 \
+    $'commit-msg: line 2 is not blank\ncommit-msg: message contains an em dash (U+2014)\ncommit-msg: message has an AI Co-Authored-By trailer\ncommit-msg: message contains \x27Generated with\x27\n' \
+    "amend! Add ${em_dash} hook\nGenerated with x\nCo-Authored-By: Claude\n"
   check_msg "every subject rule at once" 1 \
     $'commit-msg: subject line is 73 characters, over 72\ncommit-msg: subject line ends with a period\ncommit-msg: line 2 is not blank\n' \
     "${a72}.\nBody\n"
