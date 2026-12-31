@@ -77,6 +77,10 @@ pre-commit:
     cargo fmt --check
     @just lint
     @just test
+    @just deny-offline
+
+# Bans, licenses and sources, without fetching advisories
+deny-offline:
     cargo deny --offline check --hide-inclusion-graph bans licenses sources
 
 # Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, a stale or missing clippy.toml, or remote/regtest or the simulator drifting into the node's image
@@ -313,12 +317,16 @@ lint:
     cargo clippy {{firmware}} -- --deny warnings || status=$?
     cargo clippy {{firmware}} --features remote -- --deny warnings || status=$?
     cargo clippy {{firmware}} --features regtest -- --deny warnings || status=$?
-    cargo clippy {{host}} --all-targets -- --deny warnings || status=$?
+    just lint-host || status=$?
     updater_status=0
     wait "$updater_pid" || updater_status=$?
     unset updater_pid
     cat "$tmp/updater.log"
     exit $((status != 0 ? status : updater_status))
+
+# Lint the host crates alone with clippy
+lint-host:
+    cargo clippy {{host}} --all-targets -- --deny warnings
 
 # Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
 test:

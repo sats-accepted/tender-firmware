@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+concurrency:
+  # A group per push, as a shared one drops the pending run when a newer one queues.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: Flake checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check commit messages
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          commits=$(git rev-list "$BASE..$HEAD")
+          message=$(mktemp)
+          trap 'rm -f "$message"' EXIT
+          status=0
+          for commit in $commits; do
+            git log -1 --format=%B "$commit" > "$message"
+            # A committed message is final: GIT_EDITOR=: has the hook keep its '#' lines.
+            GIT_EDITOR=: .githooks/commit-msg "$message" || { echo "rejected: $commit" >&2; status=1; }
+          done
+          exit "$status"
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Setup Cachix
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: sats-accepted
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Run checks
+        run: nix flake check --print-build-logs

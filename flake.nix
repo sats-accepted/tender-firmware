@@ -95,14 +95,28 @@
           espIdf = esp-idf;
         };
 
+        craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+
         firmware = pkgs.callPackage ./nix/firmware.nix {
-          inherit self toolchain;
-          craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
+          inherit craneLib self toolchain;
           espIdf = esp-idf;
           espIdfComponents = esp-idf-components;
         };
+
+        # callPackage's override attributes are not derivations.
+        checks =
+          removeAttrs
+            (pkgs.callPackage ./nix/checks.nix {
+              inherit craneLib self;
+            })
+            [
+              "override"
+              "overrideDerivation"
+            ];
       in
       {
+        inherit checks;
+
         packages = {
           inherit esp-idf-components;
           inherit (firmware) tender-fw-frames tender-fw-node tender-fw-updater;
@@ -120,6 +134,8 @@
           ++ (with pkgs; [
             just
             jq
+            # just test-web
+            nodejs
             rust-analyzer
             # esp-idf-sys links through it
             ldproxy
