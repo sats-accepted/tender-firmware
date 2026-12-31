@@ -52,6 +52,13 @@ case $subject in
     if [[ $subject == *. ]]; then
       violations+=("subject line ends with a period")
     fi
+    if [[ $subject == [a-z]* ]]; then
+      violations+=("subject line starts with a lowercase letter")
+    fi
+    prefix_re='^[A-Za-z0-9_.,/-]+(\([^)]+\))?!?:[[:space:]]'
+    if [[ $subject =~ $prefix_re ]]; then
+      violations+=("subject line starts with a prefix tag")
+    fi
     ;;
 esac
 

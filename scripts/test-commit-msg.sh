@@ -41,9 +41,9 @@ repeat() {
 em_dash='\xe2\x80\x94'
 e_acute='\xc3\xa9'
 scissors='# ------------------------ >8 ------------------------'
-a72=$(repeat 72 a)
-a73=$(repeat 73 a)
-a80=$(repeat 80 a)
+a72="A$(repeat 71 a)"
+a73="A$(repeat 72 a)"
+a80="A$(repeat 79 a)"
 e72=$(repeat 72 "$e_acute")
 e73=$(repeat 73 "$e_acute")
 
@@ -62,8 +62,11 @@ for locale in C C.UTF-8; do
   check_msg "human co-author" 0 "" "Add a hook\n\nCo-Authored-By: Alice <alice@example.com>\n"
   check_msg "prose generated with" 0 "" "Add a hook\n\nKeys are generated with the hardware RNG.\n"
 
+  check_msg "colon after prose words" 0 "" "Update Spec 05: document socket transport\n"
+
   for prefix in 'fixup! ' 'squash! ' 'Merge ' 'Revert "'; do
     check_msg "exempt ${prefix}" 0 "" "${prefix}${a80}.\n"
+    check_msg "exempt lowercase/tag ${prefix}" 0 "" "${prefix}boot: add a hook\n"
   done
 
   check_msg "empty file" 1 $'commit-msg: subject line is empty\n' ""
@@ -72,6 +75,18 @@ for locale in C C.UTF-8; do
   check_msg "73 two-byte characters" 1 $'commit-msg: subject line is 73 characters, over 72\n' "${e73}\n"
   check_msg "trailing period" 1 $'commit-msg: subject line ends with a period\n' "Add a hook.\n"
   check_msg "trailing period before whitespace" 1 $'commit-msg: subject line ends with a period\n' "Add a hook. \r\n"
+  check_msg "lowercase subject start" 1 $'commit-msg: subject line starts with a lowercase letter\n' "add a hook\n"
+  check_msg "capitalized prefix tag" 1 $'commit-msg: subject line starts with a prefix tag\n' "Fix: add a hook\n"
+  check_msg "capitalized breaking tag" 1 $'commit-msg: subject line starts with a prefix tag\n' "Feat(ui)!: add a hook\n"
+  check_msg "lowercase prefix tag" 1 \
+    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line starts with a prefix tag\n' \
+    "boot: add a hook\n"
+  check_msg "multi-subsystem prefix tag" 1 \
+    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line starts with a prefix tag\n' \
+    "ui,boot: add a hook\n"
+  check_msg "conventional type(scope) tag" 1 \
+    $'commit-msg: subject line starts with a lowercase letter\ncommit-msg: subject line starts with a prefix tag\n' \
+    "feat(ui): add a hook\n"
   check_msg "body on line 2" 1 $'commit-msg: line 2 is not blank\n' "Add a hook\nBody\n"
   check_msg "em dash in subject" 1 $'commit-msg: message contains an em dash (U+2014)\n' "Add ${em_dash} hook\n"
   check_msg "em dash in body" 1 $'commit-msg: message contains an em dash (U+2014)\n' "Add a hook\n\nBody ${em_dash} more\n"
