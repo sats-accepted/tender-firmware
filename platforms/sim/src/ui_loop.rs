@@ -15,10 +15,9 @@ use tender_fw_ui::{
     Report, Request, ScanText, ScreenPower, Step, Time, TzOffset, chain, draw, render,
 };
 
-use crate::backend::{Backend, Clock, Options, Output as Effect};
+use crate::backend::{Backend, Clock, Node, Options, Output as Effect};
 use crate::nvs::StateDir;
 use crate::remote_sock::{Desk, FromRemote, FromUi, Output};
-use crate::wallet::Wallet;
 
 /// The most pointer transitions waiting, the oldest dropping off.
 pub const POINTER_QUEUE_MAX: usize = 64;
@@ -221,13 +220,13 @@ fn wall() -> Time {
 }
 
 impl Boot {
-    fn new(ui: &UiLoop, wallet: Option<Wallet>, battery: Option<Battery>) -> Self {
+    fn new(ui: &UiLoop, node: Option<Node>, battery: Option<Battery>) -> Self {
         let began = Instant::now();
         let clock = Clock {
             mono: Duration::ZERO,
             wall: wall(),
         };
-        let (backend, effects) = Backend::boot(Arc::clone(&ui.state), ui.options, wallet, clock);
+        let (backend, effects) = Backend::boot(Arc::clone(&ui.state), ui.options, node, clock);
         let mut boot = Self {
             began,
             backend,
@@ -520,7 +519,7 @@ impl Boot {
     }
 
     /// Ends the boot, the banner following whatever reply is still owed.
-    fn restart(mut self, ui: &UiLoop) -> (Wallet, Option<Battery>) {
+    fn restart(mut self, ui: &UiLoop) -> (Node, Option<Battery>) {
         if !self.handed_over {
             if self.owed || ui.desk.asks.try_recv().is_ok() {
                 self.send(&ui.desk, FromUi::Rebooted);
@@ -529,9 +528,9 @@ impl Boot {
                 ui.output.banner(None);
             }
         }
-        let mut wallet = self.backend.into_wallet();
-        wallet.clear_in_flight();
-        (wallet, self.battery)
+        let mut node = self.backend.into_node();
+        node.clear_in_flight();
+        (node, self.battery)
     }
 }
 
@@ -575,8 +574,8 @@ impl UiLoop {
 
     /// Boots and runs the UI until the boot ends, calling `passed` after each pass, and leaves the
     /// restart to the caller.
-    pub fn run_boot(&self, mut passed: impl FnMut()) -> Result<(), Stopped> {
-        let mut boot = Boot::new(self, None, None);
+    pub fn run_boot(&self, node: Option<Node>, mut passed: impl FnMut()) -> Result<(), Stopped> {
+        let mut boot = Boot::new(self, node, None);
         while boot.end.is_none() {
             self.turn(&mut boot, 0)?;
             passed();
@@ -593,9 +592,9 @@ impl UiLoop {
             let Some(end) = boot.end else {
                 continue;
             };
-            let (wallet, battery) = boot.restart(&self);
-            let wallet = match end {
-                End::Reboot => Some(wallet),
+            let (node, battery) = boot.restart(&self);
+            let node = match end {
+                End::Reboot => Some(node),
                 End::Wipe => {
                     if let Err(error) = self.state.wipe_all() {
                         log::error!("{}", chain(&error));
@@ -604,7 +603,7 @@ impl UiLoop {
                 }
             };
             count += 1;
-            boot = Boot::new(&self, wallet, battery);
+            boot = Boot::new(&self, node, battery);
         }
     }
 }

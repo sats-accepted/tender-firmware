@@ -5,6 +5,8 @@ pub mod child;
 #[cfg(feature = "live")]
 pub mod freshness;
 pub mod link;
+#[cfg(feature = "live")]
+pub mod live;
 pub mod nvs;
 pub mod remote_sock;
 pub mod supervisor;

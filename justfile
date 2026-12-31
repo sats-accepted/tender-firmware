@@ -14,6 +14,8 @@ firmware_dev := "--profile firmware-dev -p tender-fw-esp32p4 --target " + target
 out := "target/" + target + "/firmware"
 out_dev := "target/" + target + "/firmware-dev"
 host := "--workspace --exclude tender-fw-board --exclude tender-fw-esp32p4 --exclude tender-fw-updater"
+# The gates build the simulator's live node, which `just sim` leaves out
+sim_live := "--features tender-fw-sim/live"
 # Without CARGO_WORKSPACE_DIR the build under target/updater drops sdkconfig.defaults unsaid (spec
 # 04, Evidence)
 updater_env := "ESP_IDF_SYS_ROOT_CRATE=tender-fw-updater CARGO_WORKSPACE_DIR=" + quote(justfile_directory())
@@ -326,11 +328,11 @@ lint:
 
 # Lint the host crates alone with clippy
 lint-host:
-    cargo clippy {{host}} --all-targets -- --deny warnings
+    cargo clippy {{host}} {{sim_live}} --all-targets -- --deny warnings
 
 # Run the host crates' tests, the property tests on a fixed seed so the gate is reproducible
 test:
-    PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}}
+    PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}} {{sim_live}}
     scripts/test-commit-msg.sh
     scripts/test-regtest-env.sh
     python3 -B scripts/test-regtest-board.py

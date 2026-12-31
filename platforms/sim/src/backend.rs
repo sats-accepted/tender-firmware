@@ -11,18 +11,24 @@ use tender_fw_pin::{
     FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
     Unreadable as PinUnreadable, VerifyStep,
 };
+#[cfg(feature = "live")]
+use tender_fw_runtime::node::NodeAsk;
 use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing, Unowed};
 use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, Stored as Seed, Unreadable as SeedUnreadable};
 use tender_fw_ui::{
-    Answer, Currency, CurrencyQuote, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, Network,
-    NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoRecovery,
-    NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep, Pin, PinEpoch, PinOutcome,
-    PinStatus, Preference, Preferences, RateTable, Report, Request, Time, TzOffset, UnknownCode,
-    Unlocked, chain,
+    ActivityCursor, Answer, Currency, CurrencyQuote, DeviceMode, Elsewhere, FeeEstimate, Filled,
+    Halt, Msat, Network, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin, NoParse,
+    NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep, OnchainOrder,
+    Pin, PinEpoch, PinOutcome, PinStatus, Preference, Preferences, RateTable, Report, Request,
+    ScanText, Ticket, Time, Typed, TzOffset, UnknownCode, Unlocked, chain,
 };
+#[cfg(feature = "live")]
+use tender_fw_ui::{Recovery, Step};
 use tender_fw_wifi::{AccessPoint, Auth, Credentials, Scan, Stored as Wifi};
 
+#[cfg(feature = "live")]
+use crate::live::LiveNode;
 use crate::nvs::{NvsError, StateDir};
 use crate::wallet::Wallet;
 
@@ -118,11 +124,202 @@ enum Stage {
     },
 }
 
+/// The node's side of the board.
+#[derive(Debug)]
+pub enum Node {
+    /// The real node, on its own thread.
+    #[cfg(feature = "live")]
+    Live(Box<LiveNode>),
+    Simulated(Box<Wallet>),
+}
+
+#[cfg_attr(
+    not(feature = "live"),
+    expect(
+        clippy::needless_pass_by_value,
+        clippy::unnecessary_wraps,
+        reason = "the live node takes its asks by value and answers some later"
+    )
+)]
+impl Node {
+    /// Drops what a restart loses of the node's work.
+    pub(crate) fn clear_in_flight(&mut self) {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(_) => {}
+            Self::Simulated(wallet) => wallet.clear_in_flight(),
+        }
+    }
+
+    fn activity(&self, cursor: Option<ActivityCursor>, ticket: Ticket) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(NodeAsk::Activity { cursor, ticket }, |error| {
+                Answer::Activity {
+                    page: Err(NoActivity::Unsent(error)),
+                    ticket,
+                }
+            }),
+            Self::Simulated(wallet) => Some(Answer::Activity {
+                page: wallet.activity(cursor.as_ref()),
+                ticket,
+            }),
+        }
+    }
+
+    fn address(&self) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(NodeAsk::Address, |error| {
+                Answer::Address(Err(NoAddress::Unsent(error)))
+            }),
+            Self::Simulated(wallet) => Some(Answer::Address(wallet.address())),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "live"),
+        expect(
+            unused_variables,
+            reason = "the simulated estimate takes only the parse"
+        )
+    )]
+    fn estimate(
+        &self,
+        amount: Option<Typed>,
+        max_fee: Msat,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    ) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::EstimateFee {
+                    amount,
+                    max_fee,
+                    parse_ticket,
+                    ticket,
+                },
+                |error| {
+                    log::warn!(
+                        "forwarding the fee estimate for ticket {}: {error}",
+                        ticket.0
+                    );
+                    Answer::EstimatedFee {
+                        estimate: FeeEstimate::Unavailable,
+                        ticket,
+                    }
+                },
+            ),
+            Self::Simulated(wallet) => Some(Answer::EstimatedFee {
+                estimate: wallet.estimate(parse_ticket),
+                ticket,
+            }),
+        }
+    }
+
+    fn invoice(
+        &mut self,
+        ticket: Ticket,
+        amount: Typed,
+        due: Duration,
+        now: Time,
+    ) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(NodeAsk::Invoice { ticket, amount }, |error| {
+                Answer::Invoice {
+                    ticket,
+                    invoice: Err(NoInvoice::Unsent(error)),
+                }
+            }),
+            Self::Simulated(wallet) => Some(Answer::Invoice {
+                ticket,
+                invoice: wallet.invoice(ticket, amount, due, now),
+            }),
+        }
+    }
+
+    fn parse(&mut self, ticket: Ticket, raw: ScanText, now: Time) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(NodeAsk::ParseInvoice { raw, ticket }, |error| {
+                Answer::Parsed {
+                    parsed: Err(NoParse::Unsent(error)),
+                    ticket,
+                }
+            }),
+            Self::Simulated(wallet) => Some(Answer::Parsed {
+                parsed: wallet.parse(ticket, &raw, now),
+                ticket,
+            }),
+        }
+    }
+
+    fn send(
+        &mut self,
+        amount: Option<Typed>,
+        max_fee: Msat,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+        due: Duration,
+    ) -> Option<Answer> {
+        let refused = |refused| Answer::Sent {
+            outcome: Err(refused),
+            ticket,
+        };
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::Send {
+                    amount,
+                    max_fee,
+                    parse_ticket,
+                    ticket,
+                },
+                |error| refused(NoSend::Unsent(error)),
+            ),
+            Self::Simulated(wallet) => wallet
+                .send(parse_ticket, ticket, amount, max_fee, due)
+                .err()
+                .map(refused),
+        }
+    }
+
+    fn send_onchain(
+        &mut self,
+        order: OnchainOrder,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+        due: Duration,
+    ) -> Option<Answer> {
+        let refused = |refused| Answer::Sent {
+            outcome: Err(refused),
+            ticket,
+        };
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::SendOnchain {
+                    order,
+                    parse_ticket,
+                    ticket,
+                },
+                |error| refused(NoSend::Unsent(error)),
+            ),
+            Self::Simulated(wallet) => wallet
+                .send_onchain(parse_ticket, ticket, order.amount, due)
+                .err()
+                .map(refused),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Backend {
     state: Arc<StateDir>,
     options: Options,
-    wallet: Wallet,
+    node: Node,
     gate: PinGate,
     stage: Stage,
 }
@@ -435,17 +632,19 @@ fn uncreated(error: &NvsError) -> NoCreate {
 }
 
 impl Backend {
-    /// Boots as the board does, from what the state directory holds, the node's `wallet` carried
-    /// over from the boot before.
+    /// Boots as the board does, from what the state directory holds, the `node` carried over from
+    /// the boot before, or a new simulated one.
     pub fn boot(
         state: Arc<StateDir>,
         options: Options,
-        wallet: Option<Wallet>,
+        node: Option<Node>,
         clock: Clock,
     ) -> (Self, Vec<Output>) {
         let gate = read_gate(&state, clock.mono);
         let mut backend = Self {
-            wallet: wallet.unwrap_or_else(|| Wallet::new(options.network, clock.wall)),
+            node: node.unwrap_or_else(|| {
+                Node::Simulated(Box::new(Wallet::new(options.network, clock.wall)))
+            }),
             state,
             options,
             gate,
@@ -455,15 +654,18 @@ impl Backend {
             Output::Preferences(backend.preferences()),
             Output::TimeZone(backend.time_zone()),
             Output::PinStatus(backend.gate.status(clock.mono)),
-            Output::Rates(rates(clock.wall)),
         ];
+        // A live node is shown no made-up price.
+        if matches!(backend.node, Node::Simulated(_)) {
+            out.push(Output::Rates(rates(clock.wall)));
+        }
         backend.open(clock, &mut out);
         (backend, out)
     }
 
     /// The node's side of the board, which outlives a restart.
-    pub fn into_wallet(self) -> Wallet {
-        self.wallet
+    pub fn into_node(self) -> Node {
+        self.node
     }
 
     pub fn request(&mut self, request: Request, clock: Clock) -> Vec<Output> {
@@ -487,28 +689,59 @@ impl Backend {
     }
 
     /// What has happened by `clock` with no request.
+    #[cfg_attr(
+        not(feature = "live"),
+        expect(
+            clippy::infallible_destructuring_match,
+            reason = "the live node is the other arm"
+        )
+    )]
     pub fn poll(&mut self, clock: Clock) -> Vec<Output> {
+        let wallet = match &mut self.node {
+            #[cfg(feature = "live")]
+            Node::Live(_) => return self.heard(),
+            Node::Simulated(wallet) => wallet,
+        };
         let Stage::Running { refreshed } = &mut self.stage else {
             return Vec::new();
         };
-        let mut out: Vec<Output> = self
-            .wallet
+        let mut out: Vec<Output> = wallet
             .settle(clock.mono, clock.wall)
             .into_iter()
             .map(Output::Answer)
             .collect();
         if !out.is_empty() || clock.mono.saturating_sub(*refreshed) >= REFRESH {
             *refreshed = clock.mono;
-            out.push(Output::Report(Report::Running(
-                self.wallet.readings(clock.wall),
-            )));
+            out.push(Output::Report(Report::Running(wallet.readings(clock.wall))));
         }
         out
+    }
+
+    /// What the live node has published, its halt ending the running screens.
+    #[cfg(feature = "live")]
+    fn heard(&mut self) -> Vec<Output> {
+        let Node::Live(node) = &mut self.node else {
+            return Vec::new();
+        };
+        let (report, answers) = node.published();
+        if let Some(Report::Halted { on, .. }) = &report {
+            node.halted_on = Some(*on);
+            self.stage = Stage::Halted;
+        }
+        report
+            .map(Output::Report)
+            .into_iter()
+            .chain(answers.into_iter().map(Output::Answer))
+            .collect()
     }
 
     fn halt(&mut self, error: String, on: Halt, out: &mut Vec<Output>) {
         log::error!("halted: {error}");
         self.stage = Stage::Halted;
+        #[cfg(feature = "live")]
+        if let Node::Live(node) = &mut self.node {
+            node.halted_on = Some(on);
+        }
         out.push(Output::Report(Report::Halted { error, on }));
     }
 
@@ -520,13 +753,13 @@ impl Backend {
         out.push(Output::BackupNeeded(slot::owed(seed.as_ref()).is_ok()));
         match opening::opening(seed, self.marker(), self.gate.status(clock.mono)) {
             Opening::Node {
-                entropy: _,
+                entropy,
                 stale_marker,
             } => {
                 if stale_marker {
                     warned(self.state.remove(MARKER_KEY));
                 }
-                self.join(clock, out);
+                self.join(&entropy, clock, out);
             }
             Opening::Setup(Setup::Backup(entropy)) => {
                 self.seed_setup(out, Some(entropy));
@@ -567,7 +800,7 @@ impl Backend {
     }
 
     /// Joins with the stored credentials, which every simulated network takes, or opens setup.
-    fn join(&mut self, clock: Clock, out: &mut Vec<Output>) {
+    fn join(&mut self, entropy: &Entropy, clock: Clock, out: &mut Vec<Output>) {
         let stored = match self.wifi() {
             Ok(stored) => stored,
             Err(error) => return self.halt(chain(&error), Halt::Other, out),
@@ -575,14 +808,32 @@ impl Backend {
         match Station::from(stored.as_ref()) {
             Station::Join(joining) => {
                 self.prove(joining);
-                self.stage = Stage::Running {
-                    refreshed: clock.mono,
-                };
-                out.push(Output::Report(Report::Running(
-                    self.wallet.readings(clock.wall),
-                )));
+                self.start(entropy, clock, out);
             }
             Station::Setup(asked) => self.wifi_setup(false, asked, clock, out),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "live"),
+        expect(unused_variables, reason = "the simulated node takes no seed")
+    )]
+    fn start(&mut self, entropy: &Entropy, clock: Clock, out: &mut Vec<Output>) {
+        self.stage = Stage::Running {
+            refreshed: clock.mono,
+        };
+        match &mut self.node {
+            #[cfg(feature = "live")]
+            Node::Live(node) => {
+                out.push(Output::Report(Report::Starting(Step::Node)));
+                if let Err(error) = node.start(&self.state, entropy) {
+                    let on = error.halted_on();
+                    self.halt(chain(&error), on, out);
+                }
+            }
+            Node::Simulated(wallet) => {
+                out.push(Output::Report(Report::Running(wallet.readings(clock.wall))));
+            }
         }
     }
 
@@ -656,11 +907,19 @@ impl Backend {
 
     fn halted(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
         match request {
+            #[cfg(feature = "live")]
+            Request::ForceTakeover { epoch, lease_epoch } if matches!(self.node, Node::Live(_)) => {
+                self.recover(Recovery::ForceTakeover { lease_epoch }, epoch, out);
+            }
             Request::SaveTimeZone { offset } => self.save_time_zone(offset),
             Request::Setup { epoch } => match self.gate.check_gated(GateCheck::HaltedWifi, epoch) {
                 Err(refused) => out.push(Output::Answer(Answer::Setup(no_join(refused)))),
                 Ok(()) => self.ask_setup(out),
             },
+            #[cfg(feature = "live")]
+            Request::StartFreshStore { epoch } if matches!(self.node, Node::Live(_)) => {
+                self.recover(Recovery::StartFresh, epoch, out);
+            }
             Request::Update { .. } => out.push(Output::Answer(no_updater())),
             Request::VerifyPin { epoch, pin, ticket } => {
                 let outcome = self.verify(epoch, &pin, clock, out);
@@ -668,6 +927,48 @@ impl Backend {
             }
             other => out.extend(elsewhere(&other, Elsewhere::Halted).map(Output::Answer)),
         }
+    }
+
+    /// Stores what `recovery` asks of the next start and restarts, or says why not.
+    #[cfg(feature = "live")]
+    fn recover(&self, recovery: Recovery, epoch: PinEpoch, out: &mut Vec<Output>) {
+        match self.store_recovery(recovery, epoch) {
+            Ok(()) => {
+                log::info!("stored the confirmed recovery, restarting");
+                out.push(Output::Reboot);
+            }
+            Err(error) => {
+                log::warn!("storing a confirmed recovery: {}", chain(&error));
+                out.push(Output::Answer(Answer::Recovery(error)));
+            }
+        }
+    }
+
+    /// The restart count is cleared first, so no kill leaves the request beside a count that keeps
+    /// the next boot from retrying.
+    #[cfg(feature = "live")]
+    fn store_recovery(&self, recovery: Recovery, epoch: PinEpoch) -> Result<(), NoRecovery> {
+        self.gate
+            .check_gated(GateCheck::HaltedRecovery, epoch)
+            .map_err(|refused| match refused {
+                GateRefusal::Damaged => NoRecovery::PinDamaged,
+                GateRefusal::Locked | GateRefusal::Unset => NoRecovery::Locked,
+            })?;
+        let node = match &self.node {
+            Node::Live(node) if node.halted_on.and_then(Halt::recovery) == Some(recovery) => node,
+            Node::Live(_) | Node::Simulated(_) => return Err(NoRecovery::NotOffered),
+        };
+        let entropy = self
+            .seed()
+            .map_err(|error| NoRecovery::Read {
+                reason: chain(&error),
+            })?
+            .ok_or(NoRecovery::Absent)?
+            .entropy;
+        self.zero_restarts().map_err(|error| NoRecovery::Count {
+            reason: chain(&error),
+        })?;
+        node.recover(&self.state, &entropy, recovery)
     }
 
     fn welcome_step(&mut self, request: &Request, clock: Clock, out: &mut Vec<Output>) {
@@ -829,31 +1130,23 @@ impl Backend {
         }
         let due = clock.mono.saturating_add(self.options.settle_after);
         let answer = match request {
-            Request::Activity { cursor, ticket } => Some(Answer::Activity {
-                page: self.wallet.activity(cursor.as_ref()),
-                ticket,
-            }),
-            Request::Address => Some(Answer::Address(self.wallet.address())),
+            Request::Activity { cursor, ticket } => self.node.activity(cursor, ticket),
+            Request::Address => self.node.address(),
             Request::ConfirmRunningBackup { entropy, .. } => {
                 Some(Answer::BackupConfirmed(self.confirm(&entropy)))
             }
             Request::EstimateFee {
+                amount,
+                max_fee,
                 parse_ticket,
                 ticket,
                 ..
-            } => Some(Answer::EstimatedFee {
-                estimate: self.wallet.estimate(parse_ticket),
-                ticket,
-            }),
-            Request::Invoice { ticket, amount } => Some(Answer::Invoice {
-                ticket,
-                invoice: self.wallet.invoice(ticket, amount, due, clock.wall),
-            }),
+            } => self.node.estimate(amount, max_fee, parse_ticket, ticket),
+            Request::Invoice { ticket, amount } => {
+                self.node.invoice(ticket, amount, due, clock.wall)
+            }
             Request::Join { credentials, .. } => self.join_with(credentials, out).map(Answer::Join),
-            Request::ParseInvoice { raw, ticket, .. } => Some(Answer::Parsed {
-                parsed: self.wallet.parse(ticket, &raw, clock.wall),
-                ticket,
-            }),
+            Request::ParseInvoice { raw, ticket, .. } => self.node.parse(ticket, raw, clock.wall),
             Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed())),
             Request::RemovePin { epoch, ticket } => Some(Answer::PinRemoved {
                 outcome: self.remove_pin(epoch, clock, out),
@@ -870,27 +1163,24 @@ impl Backend {
                 parse_ticket,
                 ticket,
                 ..
-            } => self
-                .wallet
-                .send(parse_ticket, ticket, amount, max_fee, due)
-                .err()
-                .map(|refused| Answer::Sent {
-                    outcome: Err(refused),
-                    ticket,
-                }),
+            } => self.node.send(amount, max_fee, parse_ticket, ticket, due),
             Request::SendOnchain {
                 amount,
+                duplicate,
+                fee_rate,
                 parse_ticket,
                 ticket,
                 ..
-            } => self
-                .wallet
-                .send_onchain(parse_ticket, ticket, amount, due)
-                .err()
-                .map(|refused| Answer::Sent {
-                    outcome: Err(refused),
-                    ticket,
-                }),
+            } => self.node.send_onchain(
+                OnchainOrder {
+                    amount,
+                    duplicate,
+                    fee_rate,
+                },
+                parse_ticket,
+                ticket,
+                due,
+            ),
             Request::SetBalanceDisplay { balance, .. } => {
                 Some(Answer::Saved(self.save(Preference::Balance(balance))))
             }
@@ -1036,6 +1326,12 @@ impl Backend {
     }
 
     fn keep(&self, entropy: Entropy) -> Result<Entropy, NoCreate> {
+        // Before the seed, so that no kill leaves a new seed whose store may not be initialised.
+        #[cfg(feature = "live")]
+        if let Node::Live(node) = &self.node {
+            node.new_store(&self.state, &entropy)
+                .map_err(|reason| NoCreate::NewStore { reason })?;
+        }
         let stored = Seed {
             backup: Backup::Shown,
             entropy,

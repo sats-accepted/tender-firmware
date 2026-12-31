@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-live = ["dep:tender-fw-runtime", "dep:tender-node"]
+live = ["dep:tender-fw-config", "dep:tender-fw-runtime", "dep:tender-node"]
 
 [dependencies]
 base64 = "0.22"
@@ -23,6 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tender-core.workspace = true
 tender-fw-boot = { path = "../../crates/boot" }
+tender-fw-config = { path = "../../crates/config", optional = true }
 tender-fw-pin = { path = "../../crates/pin" }
 tender-fw-remote = { path = "../../crates/remote" }
 tender-fw-runtime = { path = "../../crates/runtime", optional = true }

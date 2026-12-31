@@ -15,10 +15,16 @@ mod tests {
 
     use rustix::process::{Pid, Signal, kill_process, test_kill_process};
     use tender_fw_remote::{Answer, Ask, Command as Line, Id, ScanChunk, Verb};
+    #[cfg(feature = "live")]
+    use tender_fw_runtime::host::RuntimeHost;
     use tender_fw_sim::link::{ToChild, ToParent};
+    #[cfg(feature = "live")]
+    use tender_fw_sim::live::SimHost;
     use tender_fw_sim::nvs::{LockError, StateDir};
     use tender_fw_sim::{Config, Error, child, supervisor};
     use tender_fw_ui::{Frame, HEIGHT, Network, Point, WIDTH};
+    #[cfg(feature = "live")]
+    use tender_node::VssLeaseLost;
 
     const PATIENCE: Duration = Duration::from_secs(30);
     const ROLE: &str = "SIM_TEST_ROLE";
@@ -137,11 +143,25 @@ mod tests {
                     }
                     panic!("injected");
                 });
+                #[cfg(feature = "live")]
+                lose_lease_on(state.join("lease_lost"));
                 let Err(error) = child::run(&config(state));
                 panic!("{error}");
             }
             other => panic!("no board {other:?}"),
         }
+    }
+
+    /// Calls the live host's lease callback, off the main thread as the store does, once `asked`
+    /// exists.
+    #[cfg(feature = "live")]
+    fn lose_lease_on(asked: PathBuf) {
+        std::thread::spawn(move || {
+            while fs::remove_file(&asked).is_err() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            SimHost.on_lease_lost(VssLeaseLost { lease_epoch: 7 });
+        });
     }
 
     /// A state directory of this test's own, removed on drop.
@@ -419,6 +439,26 @@ mod tests {
         client.alive(first);
 
         fs::write(scratch.0.join("panic"), []).unwrap();
+        // 6 is SIGABRT.
+        sim.said("board child exited: signal: 6");
+        client.banner();
+        assert!(gone(first));
+        let second = sim.started();
+        client.alive(second);
+        client.shot(1);
+    }
+
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_lost_lease_aborts_the_child_which_is_respawned() {
+        let scratch = Scratch::new("lease");
+        let sim = Sim::start(parent(&scratch.0, "run"));
+        let first = sim.started();
+        let mut client = Client::connect(&scratch.0);
+        client.alive(first);
+
+        fs::write(scratch.0.join("lease_lost"), []).unwrap();
+        sim.said("VSS lease lost at epoch 7: resetting");
         // 6 is SIGABRT.
         sim.said("board child exited: signal: 6");
         client.banner();

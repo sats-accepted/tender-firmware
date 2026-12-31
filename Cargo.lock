@@ -3119,6 +3119,7 @@ dependencies = [
  "serde_json",
  "tender-core",
  "tender-fw-boot",
+ "tender-fw-config",
  "tender-fw-pin",
  "tender-fw-remote",
  "tender-fw-runtime",

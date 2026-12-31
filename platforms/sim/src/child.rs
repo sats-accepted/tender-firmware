@@ -14,7 +14,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use tender_fw_pin::Iterations;
 use tender_fw_ui::chain;
 
-use crate::backend::Options;
+use crate::backend::{Node, Options};
 use crate::link::{LinkError, ToChild, ToParent};
 use crate::nvs::{LockError, StateDir};
 use crate::remote_sock::{Desk, FromRemote, FromUi, Output};
@@ -164,6 +164,14 @@ fn publish(uplink: &Uplink, frames: &FrameHub, seen: &mut u64, answers: &Receive
 
 /// Boots once and runs until the boot ends, then asks for a restart and waits to be killed.
 pub fn run(config: &Config) -> Result<Infallible, ChildError> {
+    serve(config, |_| None)
+}
+
+/// [`run`] over the node that `node` makes, or a simulated one for `None`.
+pub(crate) fn serve(
+    config: &Config,
+    node: impl FnOnce(&Arc<StateDir>) -> Option<Node>,
+) -> Result<Infallible, ChildError> {
     abort_on_panic();
     let state = Arc::new(StateDir::open_child(&config.state_dir).map_err(ChildError::State)?);
     let link = io::stdin()
@@ -185,6 +193,7 @@ pub fn run(config: &Config) -> Result<Infallible, ChildError> {
     spawn("sim-link", move || receive(&reading, &ask, &to_board))?;
 
     let frames = Arc::new(FrameHub::default());
+    let node = node(&state);
     let ui = UiLoop {
         state,
         options: Options {
@@ -204,7 +213,7 @@ pub fn run(config: &Config) -> Result<Infallible, ChildError> {
         frames: Arc::clone(&frames),
     };
     let mut seen = 0;
-    ui.run_boot(|| publish(&uplink, &frames, &mut seen, &answered))
+    ui.run_boot(node, || publish(&uplink, &frames, &mut seen, &answered))
         .map_err(ChildError::Ui)?;
     uplink.send(&ToParent::Restart);
     loop {
