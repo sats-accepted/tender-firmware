@@ -45,6 +45,45 @@ impl fmt::Display for DeviceMode {
     }
 }
 
+/// Whether a shop till's status screen shows its amounts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BalanceDisplay {
+    Hidden,
+    #[default]
+    Shown,
+}
+
+impl BalanceDisplay {
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Hidden => Self::Shown,
+            Self::Shown => Self::Hidden,
+        }
+    }
+}
+
+impl From<BalanceDisplay> for u8 {
+    fn from(balance: BalanceDisplay) -> Self {
+        match balance {
+            BalanceDisplay::Hidden => 1,
+            BalanceDisplay::Shown => 0,
+        }
+    }
+}
+
+impl TryFrom<u8> for BalanceDisplay {
+    type Error = UnknownCode;
+
+    fn try_from(code: u8) -> Result<Self, UnknownCode> {
+        match code {
+            0 => Ok(Self::Shown),
+            1 => Ok(Self::Hidden),
+            unknown => Err(UnknownCode(unknown)),
+        }
+    }
+}
+
 /// The currency amounts are local to, or none beside sats.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Currency {
@@ -110,6 +149,7 @@ impl fmt::Display for Currency {
 /// One setting a person chose.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preference {
+    Balance(BalanceDisplay),
     Currency(Currency),
     Mode(DeviceMode),
 }
@@ -117,6 +157,7 @@ pub enum Preference {
 /// Every setting as the board holds it.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Preferences {
+    pub balance: BalanceDisplay,
     pub currency: Currency,
     pub mode: DeviceMode,
 }
@@ -131,6 +172,7 @@ impl Preferences {
     #[must_use]
     pub const fn with(self, preference: Preference) -> Self {
         match preference {
+            Preference::Balance(balance) => Self { balance, ..self },
             Preference::Currency(currency) => Self { currency, ..self },
             Preference::Mode(mode) => Self { mode, ..self },
         }
@@ -147,6 +189,18 @@ mod tests {
         for (code, mode) in codes {
             assert_eq!(u8::from(mode), code);
             assert_eq!(DeviceMode::try_from(code), Ok(mode));
+        }
+    }
+
+    #[test]
+    fn each_balance_display_keeps_its_byte() {
+        let codes = [(0, BalanceDisplay::Shown), (1, BalanceDisplay::Hidden)];
+        for (code, balance) in codes {
+            assert_eq!(u8::from(balance), code);
+            assert_eq!(BalanceDisplay::try_from(code), Ok(balance));
+        }
+        for code in [2, 255] {
+            assert_eq!(BalanceDisplay::try_from(code), Err(UnknownCode(code)));
         }
     }
 
@@ -183,6 +237,7 @@ mod tests {
         assert_eq!(
             Preferences::default(),
             Preferences {
+                balance: BalanceDisplay::Shown,
                 currency: Currency::Sats,
                 mode: DeviceMode::Personal,
             }
@@ -196,8 +251,16 @@ mod tests {
         assert_eq!(
             till,
             Preferences {
+                balance: BalanceDisplay::Shown,
                 currency: Currency::Eur,
                 mode: DeviceMode::Merchant,
+            }
+        );
+        assert_eq!(
+            till.with(Preference::Balance(BalanceDisplay::Hidden)),
+            Preferences {
+                balance: BalanceDisplay::Hidden,
+                ..till
             }
         );
     }

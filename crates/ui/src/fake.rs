@@ -489,6 +489,10 @@ impl Fake {
             Request::SendOnchain { ticket, .. } => {
                 self.sends(elapsed, *ticket, PendingSend::Refuse(NoSend::Stale))
             }
+            Request::SetBalanceDisplay { balance, .. } => Self {
+                saving: Some(Preference::Balance(*balance)),
+                ..self
+            },
             Request::ChooseCurrency(currency) | Request::SetCurrency { currency, .. } => Self {
                 saving: Some(Preference::Currency(*currency)),
                 ..self
@@ -996,6 +1000,7 @@ impl Fake {
         let Some(since) = running.checked_sub(FIRST_SYNC) else {
             return Readings {
                 held: None,
+                offline: false,
                 peers: 0,
                 pending: Pending {
                     closing: None,
@@ -1014,6 +1019,7 @@ impl Fake {
         let confirmed = seen(PAID + CONFIRMED);
         Readings {
             held: None,
+            offline: false,
             peers: PEERS,
             // Tender counts an unconfirmed payment as pending (spec 01, External evidence); the
             // fake skips the splice-in and counts it spendable once confirmed.
@@ -1096,6 +1102,7 @@ mod tests {
                 Report::Starting(Step::Node),
                 Report::Running(Readings {
                     held: None,
+                    offline: false,
                     peers: 0,
                     pending: Pending {
                         closing: None,

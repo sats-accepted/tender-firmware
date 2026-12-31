@@ -1,5 +1,5 @@
-//! Specs 00, 01 and 03: the NVS keys that keep the device's mode and currency, and the boot's side
-//! of the welcome screen and of onboarding's currency screen.
+//! Specs 00, 01 and 03: the NVS keys that keep the device's mode, currency and balance display,
+//! and the boot's side of the welcome screen and of onboarding's currency screen.
 
 use core::ffi::CStr;
 
@@ -15,6 +15,7 @@ use tender_fw_board::nvs::{self, NAMESPACE};
 
 use crate::seed;
 
+const BALANCE_KEY: &CStr = c"hide_bal";
 const CURRENCY_KEY: &CStr = c"currency";
 const MODE_KEY: &CStr = c"mode";
 
@@ -91,6 +92,7 @@ pub fn read_stored_currency(namespace: &EspNvs<NvsDefault>) -> Option<Currency> 
 #[inline(never)]
 pub fn read(namespace: &EspNvs<NvsDefault>) -> Preferences {
     Preferences {
+        balance: stored(namespace, BALANCE_KEY).unwrap_or_default(),
         currency: stored(namespace, CURRENCY_KEY).unwrap_or_default(),
         mode: read_stored(namespace).unwrap_or_default(),
     }
@@ -100,6 +102,7 @@ pub fn read(namespace: &EspNvs<NvsDefault>) -> Preferences {
 #[inline(never)]
 pub fn save(namespace: &EspNvs<NvsDefault>, preference: Preference) -> Result<Preference, NoSave> {
     let (key, code) = match preference {
+        Preference::Balance(balance) => (BALANCE_KEY, u8::from(balance)),
         Preference::Currency(currency) => (CURRENCY_KEY, u8::from(currency)),
         Preference::Mode(mode) => (MODE_KEY, u8::from(mode)),
     };

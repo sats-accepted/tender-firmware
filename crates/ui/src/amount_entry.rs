@@ -489,7 +489,7 @@ pub(crate) fn draw_keys(live: impl Fn(Key) -> bool, frame: &mut Frame) {
 mod tests {
     use super::*;
     use crate::frame::WIDTH;
-    use crate::mode::DeviceMode;
+    use crate::mode::{BalanceDisplay, DeviceMode};
 
     fn typed(text: &str) -> Option<Typed> {
         text.chars().map(Key::Char).fold(None, pressed)
@@ -664,6 +664,7 @@ mod tests {
         let offer = offer(Currency::Usd, 4_824_647);
         let rates = RateTable::default().with(Currency::Usd, offer.quote);
         let till = Preferences {
+            balance: BalanceDisplay::Shown,
             currency: Currency::Usd,
             mode: DeviceMode::Merchant,
         };

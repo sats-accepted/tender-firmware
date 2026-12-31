@@ -382,7 +382,8 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
         | PinScreen::Set(_) => on_network(network),
         PinScreen::SetForBackup(_) => on_regtest(network),
         PinScreen::Unlock { action, unlock: _ } => match action {
-            GatedAction::Currency
+            GatedAction::BalanceDisplay(_)
+            | GatedAction::Currency
             | GatedAction::ManagePin
             | GatedAction::Mode
             | GatedAction::Send
@@ -434,7 +435,8 @@ const fn pin_keys(pin: &PinScreen) -> Permission {
         | PinScreen::Set(_)
         | PinScreen::SetForBackup(_) => Permission::Open,
         PinScreen::Unlock { action, unlock: _ } => match action {
-            GatedAction::Currency
+            GatedAction::BalanceDisplay(_)
+            | GatedAction::Currency
             | GatedAction::ManagePin
             | GatedAction::Mode
             | GatedAction::SeedBackup
@@ -517,6 +519,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Currency(_)
             | Button::Deposit
             | Button::Earlier
+            | Button::HideBalance(_)
             | Button::Install
             | Button::Invoice
             | Button::Later
@@ -574,7 +577,11 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
         | (
             Screen::More(_),
             Target::Button(
-                Button::Currency(_) | Button::Deposit | Button::Mode(_) | Button::TimeZone,
+                Button::Currency(_)
+                | Button::Deposit
+                | Button::HideBalance(_)
+                | Button::Mode(_)
+                | Button::TimeZone,
             ),
         )
         | (
@@ -640,6 +647,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Currency(_)
                 | Button::Deposit
                 | Button::Earlier
+                | Button::HideBalance(_)
                 | Button::Import
                 | Button::Install
                 | Button::Join
@@ -768,6 +776,11 @@ mod tests {
             ("status-battery-discharging", Open, "Receive Send Settings blank"),
             ("status-battery-low", Open, "Receive Send Settings blank"),
             ("status-battery-unknown-pct", Open, "Receive Send Settings blank"),
+            ("status-merchant-ready", Open, "Receive Send Settings blank"),
+            ("status-merchant-connecting", Open, "Receive Send Settings blank"),
+            ("status-merchant-offline", Open, "Receive Send Settings blank"),
+            ("status-merchant-hidden", Open, "Receive Send Settings blank"),
+            ("status-running-locked", Open, "Receive Send Settings blank"),
             ("status-halted", Open, ""),
             ("receive", Open, "Back blank"),
             ("receive-failed", Open, "Back blank"),
@@ -775,10 +788,10 @@ mod tests {
             ("receive-unanswered", Open, "Back blank"),
             ("settings", Open, "Activity Back More Pin Wifi blank"),
             ("more", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
-            ("more-merchant", Open, "Back Currency(Sats) Deposit Mode(Merchant) TimeZone blank"),
+            ("more-merchant", Open, "Back Currency(Sats) Deposit HideBalance(Shown) Mode(Merchant) TimeZone blank"),
             ("settings-backup-needed", Open, "Activity Back More Pin Wifi blank"),
             ("more-backup-needed", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
-            ("more-merchant-backup-needed", Open, "Back Currency(Sats) Deposit Mode(Merchant) TimeZone blank"),
+            ("more-merchant-backup-needed", Open, "Back Currency(Sats) Deposit HideBalance(Shown) Mode(Merchant) TimeZone blank"),
             ("mode", Open, "Back PickMode(Merchant) PickMode(Personal) blank"),
             ("currency", Open, "Back PickCurrency(Aud) PickCurrency(Cad) PickCurrency(Eur) PickCurrency(Gbp) PickCurrency(Jpy) PickCurrency(Krw) PickCurrency(Sats) PickCurrency(Usd) blank"),
             ("currency-not-saved", Open, "Back blank"),
@@ -969,6 +982,7 @@ mod tests {
             Request::Scan { .. } => "scan",
             Request::Send { .. } => "send",
             Request::SendOnchain { .. } => "send-onchain",
+            Request::SetBalanceDisplay { .. } => "set-balance-display",
             Request::SetCurrency { .. } => "set-currency",
             Request::SetMode { .. } => "set-mode",
             Request::SetPin { .. } => "set-pin",
@@ -1008,6 +1022,7 @@ mod tests {
                 "scan",
                 "send",
                 "send-onchain",
+                "set-balance-display",
                 "set-currency",
                 "set-mode"
             ])

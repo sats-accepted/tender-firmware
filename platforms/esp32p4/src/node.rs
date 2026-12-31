@@ -1823,7 +1823,7 @@ fn serve_loop(
     network: tender_fw_config::Network,
 ) -> LoopEnd {
     let running_since = Instant::now();
-    let mut logged = running_since;
+    let mut clock = RunningClock::since(running_since);
     let mut outbox = Outbox::default();
     let mut activity = ActivityLoop::default();
     let mut send_loop = SendLoop::default();
@@ -1894,7 +1894,7 @@ fn serve_loop(
             Ok(Err(error)) => return LoopEnd::Halt(running.on_status_failed(error)),
             Ok(Ok(status)) => status,
         };
-        tick_balance(wallet, reader, &mut running, reporter, &status, &mut logged);
+        tick_balance(wallet, reader, &mut running, reporter, &status, &mut clock);
         note_offline(offline_flag, &status, &running, running_since);
         let ask = asks.next(POLL);
         if update_stop.load(Ordering::Acquire) {
@@ -2973,13 +2973,27 @@ fn offer_send(outbox: &mut Outbox<Answer>, ticket: Ticket, answer: Answer) {
     }
 }
 
+struct RunningClock {
+    since: Instant,
+    logged: Instant,
+}
+
+impl RunningClock {
+    const fn since(since: Instant) -> Self {
+        Self {
+            since,
+            logged: since,
+        }
+    }
+}
+
 fn tick_balance(
     wallet: &Wallet,
     reader: &BalanceReader,
     running: &mut Running,
     reporter: &Reporter,
     status: &WalletStatus,
-    logged: &mut Instant,
+    clock: &mut RunningClock,
 ) {
     let balance_update = reader.take().map(|read| match read {
         Ok(balance) => BalanceRead::Read(balance),
@@ -2988,16 +3002,16 @@ fn tick_balance(
             BalanceRead::Failed
         }
     });
-    let tick = running.on_tick(status_sample(status), balance_update);
+    let tick = running.on_tick(status_sample(status), clock.since.elapsed(), balance_update);
     if tick.trigger_balance {
         reader.trigger();
     }
     if let Some(readings) = tick.report {
         reporter.report(Report::Running(readings));
     }
-    if logged.elapsed() >= STATUS_INTERVAL {
+    if clock.logged.elapsed() >= STATUS_INTERVAL {
         log_status(wallet, status, running.last_balance());
-        *logged = Instant::now();
+        clock.logged = Instant::now();
     }
 }
 

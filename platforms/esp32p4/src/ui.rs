@@ -228,6 +228,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
         | Request::BackToWelcome
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
+        | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Unsent(error))),

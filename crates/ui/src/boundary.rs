@@ -11,7 +11,7 @@ use crate::address::{Address, ParseAddressError};
 use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
-use crate::mode::{Currency, DeviceMode, Preference};
+use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preference};
 use crate::model::{Network, Step, Time};
 use crate::onboarding::OnboardingStep;
 use crate::onchain::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice};
@@ -91,6 +91,8 @@ pub struct Readings {
     /// Coins held locked for a reason that was lost, never added to `spendable` or `pending`
     /// (spec 01, Screens).
     pub held: Option<PositiveSats>,
+    /// The LSP is disconnected, after connecting since the node started or for 300 s since.
+    pub offline: bool,
     pub peers: usize,
     /// Never added to `spendable`.
     pub pending: Pending,
@@ -187,6 +189,11 @@ pub enum Request {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    /// Store whether the status screen shows amounts, answered with [`Answer::Saved`] (spec 07).
+    SetBalanceDisplay {
+        balance: BalanceDisplay,
+        epoch: PinEpoch,
+    },
     /// Store this local currency, answered with [`Answer::Saved`] (spec 07).
     SetCurrency { currency: Currency, epoch: PinEpoch },
     /// Store this device mode, answered with [`Answer::Saved`] (spec 07).
@@ -244,6 +251,7 @@ impl Request {
             | Self::Scan { epoch }
             | Self::Send { epoch, .. }
             | Self::SendOnchain { epoch, .. }
+            | Self::SetBalanceDisplay { epoch, .. }
             | Self::SetCurrency { epoch, .. }
             | Self::SetMode { epoch, .. }
             | Self::SetPin { epoch, .. }
@@ -273,6 +281,7 @@ impl Request {
             | Self::ReadSeedForBackup { .. }
             | Self::SaveTimeZone { .. }
             | Self::Scan { .. }
+            | Self::SetBalanceDisplay { .. }
             | Self::SetCurrency { .. }
             | Self::SetMode { .. }
             | Self::Setup { .. }

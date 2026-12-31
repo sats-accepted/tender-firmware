@@ -10,11 +10,12 @@ use crate::boundary::{Pending, Readings};
 use crate::button::Button;
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
+use crate::mode::{BalanceDisplay, DeviceMode, Preferences};
 use crate::model::{Step, Synced};
 use crate::spinner::Spinner;
 use embedded_graphics::pixelcolor::Rgb565;
 
-use crate::style::{BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
+use crate::style::{BAD, BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
 use crate::text::{columns, fitting, wrap};
 
 /// Fonts for the lines under the balance, which fit a `u64` at the fallback.
@@ -34,10 +35,59 @@ pub fn halted(error: &str, body: Body, frame: &mut Frame) {
     body.failure("Halted", error, frame);
 }
 
-pub fn running(readings: &Readings, age: Synced, frame: &mut Frame) {
-    title("Running", GOOD, frame);
+/// Whether a shop till can take a payment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Readiness {
+    Connecting,
+    Offline,
+    Ready,
+}
+
+impl Readiness {
+    fn of(readings: &Readings, age: Synced) -> Self {
+        match readings.peers {
+            0 if readings.offline => Self::Offline,
+            0 => Self::Connecting,
+            _ if age.warns() => Self::Connecting,
+            _ => Self::Ready,
+        }
+    }
+
+    const fn heading(self) -> (&'static str, Rgb565) {
+        match self {
+            Self::Connecting => ("Connecting...", WAIT),
+            Self::Offline => ("Offline", BAD),
+            Self::Ready => ("Ready", GOOD),
+        }
+    }
+}
+
+/// What the status screen shows: a personal wallet's has no balance to hide.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum View {
+    Till(BalanceDisplay),
+    Wallet,
+}
+
+impl From<Preferences> for View {
+    fn from(preferences: Preferences) -> Self {
+        match preferences.mode {
+            DeviceMode::Merchant => Self::Till(preferences.balance),
+            DeviceMode::Personal => Self::Wallet,
+        }
+    }
+}
+
+#[inline(never)]
+pub fn running(readings: &Readings, age: Synced, preferences: Preferences, frame: &mut Frame) {
+    let view = View::from(preferences);
+    let (heading, color) = match view {
+        View::Till(_) => Readiness::of(readings, age).heading(),
+        View::Wallet => ("Running", GOOD),
+    };
+    title(heading, color, frame);
     menu(frame);
-    figures(readings, age, frame);
+    figures(readings, age, view, frame);
 }
 
 pub fn starting(step: Step, spinner: Spinner, frame: &mut Frame) {
@@ -62,10 +112,18 @@ fn menu(frame: &mut Frame) {
 }
 
 /// The balance and the lines under it.
-fn figures(readings: &Readings, age: Synced, frame: &mut Frame) {
-    text("Balance", BODY_FONT, MUTED, BODY + 48, frame);
-    let font = figure(&readings.spendable.to_string(), TEXT, BALANCE_TOP, frame);
-    details(readings, age)
+fn figures(readings: &Readings, age: Synced, view: View, frame: &mut Frame) {
+    let font = match view {
+        View::Till(BalanceDisplay::Hidden) => {
+            text("Balance hidden", BODY_FONT, MUTED, BODY + 48, frame);
+            BODY_FONT
+        }
+        View::Till(BalanceDisplay::Shown) | View::Wallet => {
+            text("Balance", BODY_FONT, MUTED, BODY + 48, frame);
+            figure(&readings.spendable.to_string(), TEXT, BALANCE_TOP, frame)
+        }
+    };
+    details(readings, age, view)
         .iter()
         .zip(detail_rows(font))
         .for_each(|((line, color), y)| {
@@ -91,32 +149,41 @@ fn held_lines(held: PositiveSats) -> Vec<String> {
 }
 
 /// The lines under the balance, each with its colour.
-fn details(readings: &Readings, age: Synced) -> Vec<(String, Rgb565)> {
+fn details(readings: &Readings, age: Synced, view: View) -> Vec<(String, Rgb565)> {
+    let hidden = view == View::Till(BalanceDisplay::Hidden);
     let Pending {
         closing,
         incoming,
         sending,
     } = readings.pending;
+    let link = (view == View::Wallet).then(|| {
+        [
+            (format!("peers {}", readings.peers), MUTED),
+            (age.to_string(), if age.warns() { WAIT } else { MUTED }),
+        ]
+    });
     [
         ("incoming", incoming),
         ("sending", sending),
         ("closing", closing),
     ]
     .into_iter()
+    .filter(|_| !hidden)
     .filter_map(|(name, sats)| sats.map(|sats| (format!("{name} {sats}"), MUTED)))
-    .chain(
-        readings
-            .held
-            .into_iter()
-            .flat_map(|held| held_lines(held).into_iter().map(|line| (line, WAIT))),
-    )
+    .chain(readings.held.into_iter().flat_map(|held| {
+        let lines = if hidden {
+            vec!["Some funds set aside.".to_owned()]
+        } else {
+            held_lines(held)
+        };
+        lines.into_iter().map(|line| (line, WAIT))
+    }))
     .chain(
         readings
             .uncounted
             .then(|| ("some funds may be left out".to_owned(), WAIT)),
     )
-    .chain([(format!("peers {}", readings.peers), MUTED)])
-    .chain([(age.to_string(), if age.warns() { WAIT } else { MUTED })])
+    .chain(link.into_iter().flatten())
     .collect()
 }
 
@@ -149,6 +216,7 @@ mod tests {
     fn every_detail_fits_at_the_largest_values() {
         let readings = Readings {
             held: PositiveSats::new(Sats(u64::MAX)),
+            offline: false,
             peers: usize::MAX,
             pending: every_line(u64::MAX),
             spendable: Sats(u64::MAX),
@@ -157,9 +225,12 @@ mod tests {
         };
         let ages = [Synced::Ago { minutes: u64::MAX }, Synced::Never];
         assert!(ages.into_iter().all(|age| {
-            details(&readings, age).iter().all(|(line, _)| {
-                line.chars().count() <= columns(fitting(line, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
-            })
+            details(&readings, age, View::Wallet)
+                .iter()
+                .all(|(line, _)| {
+                    line.chars().count()
+                        <= columns(fitting(line, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
+                })
         }));
     }
 
@@ -167,13 +238,14 @@ mod tests {
     fn the_figures_end_above_the_receive_button() {
         let readings = Readings {
             held: PositiveSats::new(Sats(u64::MAX)),
+            offline: false,
             peers: 0,
             pending: every_line(0),
             spendable: Sats(0),
             synced: None,
             uncounted: true,
         };
-        let lines = details(&readings, Synced::Never).len();
+        let lines = details(&readings, Synced::Never, View::Wallet).len();
         assert_eq!(lines, 9);
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
@@ -185,7 +257,7 @@ mod tests {
 
     #[test]
     fn the_settings_button_sits_between_the_rule_and_the_balance_beside_the_title() {
-        let title_right = MARGIN + 7 * HEADING_FONT.character_size.width.cast_signed();
+        let title_right = MARGIN + 13 * HEADING_FONT.character_size.width.cast_signed();
         assert_eq!(SETTINGS_AREA.size, Size::new_equal(48));
         const { assert!(SETTINGS_AREA.top_left.y > RULE) };
         assert!(SETTINGS_AREA.top_left.x > title_right);
@@ -258,6 +330,7 @@ mod tests {
     fn the_sync_line_is_a_warning_exactly_when_the_age_warns() {
         let readings = Readings {
             held: None,
+            offline: false,
             peers: 1,
             pending: incoming(Some(1)),
             spendable: Sats(0),
@@ -265,7 +338,7 @@ mod tests {
             uncounted: false,
         };
         let colors = |age| {
-            details(&readings, age)
+            details(&readings, age, View::Wallet)
                 .into_iter()
                 .map(|(_, color)| color)
                 .collect::<Vec<_>>()
@@ -291,13 +364,14 @@ mod tests {
         let shown = |pending| {
             let readings = Readings {
                 held: None,
+                offline: false,
                 peers: 1,
                 pending,
                 spendable: Sats(0),
                 synced: None,
                 uncounted: false,
             };
-            details(&readings, Synced::Never)
+            details(&readings, Synced::Never, View::Wallet)
                 .into_iter()
                 .take_while(|(line, _)| !line.starts_with("peers"))
                 .map(|(line, color)| (line, color == MUTED))
@@ -344,13 +418,14 @@ mod tests {
         let lines = |uncounted| {
             let readings = Readings {
                 held: None,
+                offline: false,
                 peers: 1,
                 pending: incoming(Some(1)),
                 spendable: Sats(0),
                 synced: None,
                 uncounted,
             };
-            details(&readings, Synced::Never)
+            details(&readings, Synced::Never, View::Wallet)
         };
         let text = |uncounted: bool| {
             lines(uncounted)
@@ -401,13 +476,14 @@ mod tests {
         let lines = |held, uncounted| {
             let readings = Readings {
                 held,
+                offline: false,
                 peers: 1,
                 pending: incoming(None),
                 spendable: Sats(0),
                 synced: None,
                 uncounted,
             };
-            details(&readings, Synced::Never)
+            details(&readings, Synced::Never, View::Wallet)
         };
         assert_eq!(
             lines(held, true),
@@ -435,6 +511,7 @@ mod tests {
         let drawn = |pending| {
             let readings = Readings {
                 held: None,
+                offline: false,
                 peers: 1,
                 pending,
                 spendable: Sats(0),
@@ -442,7 +519,7 @@ mod tests {
                 uncounted: false,
             };
             let mut frame = Frame::new();
-            running(&readings, Synced::Never, &mut frame);
+            running(&readings, Synced::Never, Preferences::default(), &mut frame);
             frame
         };
         let first_detail = detail_rows(FIGURE_FONTS[0]).next();
@@ -450,6 +527,102 @@ mod tests {
             drawn(incoming(Some(40_000)))
                 .changed(&drawn(incoming(None)))
                 .is_some_and(|region| Some(i32::from(region.top())) >= first_detail)
+        );
+    }
+
+    const TILL_SHOWN: View = View::Till(BalanceDisplay::Shown);
+    const TILL_HIDDEN: View = View::Till(BalanceDisplay::Hidden);
+
+    fn link(peers: usize, offline: bool) -> Readings {
+        Readings {
+            held: None,
+            offline,
+            peers,
+            pending: incoming(Some(1)),
+            spendable: Sats(0),
+            synced: None,
+            uncounted: false,
+        }
+    }
+
+    #[test]
+    fn a_till_is_ready_only_with_a_peer_and_a_fresh_sync() {
+        let fresh = Synced::Ago { minutes: 4 };
+        let stale = Synced::Ago { minutes: 5 };
+        let cases = [
+            (1, false, fresh, Readiness::Ready),
+            (1, false, stale, Readiness::Connecting),
+            (1, false, Synced::Never, Readiness::Connecting),
+            (0, false, fresh, Readiness::Connecting),
+            (0, false, stale, Readiness::Connecting),
+            (0, true, fresh, Readiness::Offline),
+            (0, true, Synced::Never, Readiness::Offline),
+        ];
+        for (peers, offline, age, expected) in cases {
+            assert_eq!(
+                Readiness::of(&link(peers, offline), age),
+                expected,
+                "{peers} {offline} {age:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_till_shows_no_link_lines_and_hides_every_amount_when_asked_to() {
+        let readings = Readings {
+            held: PositiveSats::new(Sats(12_000)),
+            pending: every_line(7),
+            uncounted: true,
+            ..link(0, true)
+        };
+        let lines = |view| {
+            details(&readings, Synced::Never, view)
+                .into_iter()
+                .map(|(line, _)| line)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(TILL_SHOWN),
+            [
+                "incoming 7 sat",
+                "sending 7 sat",
+                "closing 7 sat",
+                "12,000 sat set aside. Still yours,",
+                "but this wallet can't use it for now.",
+                "some funds may be left out",
+            ]
+        );
+        assert_eq!(
+            lines(TILL_HIDDEN),
+            ["Some funds set aside.", "some funds may be left out"]
+        );
+        assert!(
+            details(&readings, Synced::Never, TILL_HIDDEN)
+                .into_iter()
+                .all(|(_, color)| color == WAIT)
+        );
+    }
+
+    #[test]
+    fn a_personal_wallet_ignores_a_hidden_balance() {
+        let preferences = |balance| Preferences {
+            balance,
+            ..Preferences::default()
+        };
+        let drawn = |balance| {
+            let mut frame = Frame::new();
+            running(
+                &link(1, false),
+                Synced::Never,
+                preferences(balance),
+                &mut frame,
+            );
+            frame
+        };
+        assert!(
+            drawn(BalanceDisplay::Hidden)
+                .changed(&drawn(BalanceDisplay::Shown))
+                .is_none()
         );
     }
 }

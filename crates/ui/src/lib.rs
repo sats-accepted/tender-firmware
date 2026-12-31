@@ -72,7 +72,7 @@ pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{BePacker, Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
-pub use mode::{Currency, DeviceMode, Preference, Preferences, UnknownCode};
+pub use mode::{BalanceDisplay, Currency, DeviceMode, Preference, Preferences, UnknownCode};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use onboarding::{Onboarding, OnboardingStep};
 pub use onchain::{
@@ -220,7 +220,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             age,
             readings,
             screen: Screen::Status(_),
-        } => status::running(readings, *age, frame),
+        } => status::running(readings, *age, model.preferences, frame),
         Phase::Starting { spinner, step } => status::starting(*step, *spinner, frame),
         Phase::Welcome(error) => welcome::draw(error.as_ref(), body, frame),
     }

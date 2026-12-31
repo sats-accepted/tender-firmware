@@ -18,6 +18,7 @@ use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::keyboard::Key;
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, centred, text, title};
+use crate::mode::{BalanceDisplay, Preference};
 use crate::model::{ANSWER_WITHIN, Kept, Screen, Time, waiting, within};
 use crate::pay::{PayScreen, guard_elapsed};
 use crate::reveal;
@@ -536,6 +537,7 @@ impl SetupGate {
 /// What the PIN was asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatedAction {
+    BalanceDisplay(BalanceDisplay),
     Currency,
     ManagePin,
     Mode,
@@ -549,6 +551,7 @@ impl GatedAction {
     /// The screen the unlock was asked for.
     fn opened(self, kept: Kept, now: Time) -> (Screen, Option<Request>) {
         match self {
+            Self::BalanceDisplay(balance) => store_balance(balance, kept, now),
             Self::Currency => (choosing(Pick::Currency, kept), None),
             Self::ManagePin => (screen(PinScreen::Manage, kept), None),
             Self::Mode => (choosing(Pick::Mode, kept), None),
@@ -581,7 +584,9 @@ impl GatedAction {
     /// The screen it was asked from.
     fn left(self, kept: Kept) -> Screen {
         match self {
-            Self::Currency | Self::Mode | Self::SeedBackup => Screen::More(kept),
+            Self::BalanceDisplay(_) | Self::Currency | Self::Mode | Self::SeedBackup => {
+                Screen::More(kept)
+            }
             Self::ManagePin | Self::Update | Self::Wifi => Screen::Settings(kept),
             Self::Send => Screen::Status(kept),
         }
@@ -594,6 +599,23 @@ pub(crate) const fn choosing(pick: Pick, kept: Kept) -> Screen {
         choosing: Choosing::Picking(pick),
         kept,
     }
+}
+
+/// The wait for `balance` to be stored, and the request to store it.
+pub(crate) fn store_balance(
+    balance: BalanceDisplay,
+    kept: Kept,
+    now: Time,
+) -> (Screen, Option<Request>) {
+    let screen = Screen::Choosing {
+        choosing: Choosing::store(Preference::Balance(balance), now),
+        kept,
+    };
+    let request = Request::SetBalanceDisplay {
+        balance,
+        epoch: PinEpoch::default(),
+    };
+    (screen, Some(request))
 }
 
 /// The running node's PIN screens.
@@ -1169,7 +1191,7 @@ mod tests {
 
     use super::*;
     use crate::boundary::{Halt, Report};
-    use crate::mode::{Currency, DeviceMode, Preference};
+    use crate::mode::{Currency, DeviceMode, Preference, Preferences};
     use crate::model::{Model, Phase};
     use crate::pay::ScanText;
     use crate::sample::{NOW, address, samples};
@@ -1553,6 +1575,49 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unlock_for_hide_balance_stores_it_under_that_unlock() {
+        let mut till = set("status-running", Duration::ZERO);
+        till.set_preferences(Preferences {
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        });
+        let more = tap(tap(till, Button::Settings), Button::More);
+        let hide = Button::HideBalance(BalanceDisplay::Shown);
+        let asked = tap(more.clone(), hide);
+        assert!(prompted(&asked).is_some());
+        // Back out once to bump the session epoch past `PinEpoch::default()`, so stamping is pinned.
+        let more = tap(asked, Button::Back);
+        assert!(matches!(screen_of(&more), Screen::More(_)));
+        assert_ne!(more.session.epoch, PinEpoch::default());
+        let asked = tap(more, hide);
+        let (checking, request) = enter(asked);
+        let (saving, request) = verified(checking, request.as_ref());
+        assert_eq!(
+            request,
+            Some(Request::SetBalanceDisplay {
+                balance: BalanceDisplay::Hidden,
+                epoch: saving.session.epoch,
+            })
+        );
+        assert_ne!(saving.session.epoch, PinEpoch::default());
+        assert!(saving.session.unlocked);
+        let saved = Answer::Saved(Ok(Preference::Balance(BalanceDisplay::Hidden)));
+        let (more, _) = saving.answered(saved, NOW);
+        assert!(matches!(screen_of(&more), Screen::More(_)));
+        assert_eq!(more.preferences.balance, BalanceDisplay::Hidden);
+        // While still unlocked, toggling again stamps the same non-default epoch without prompting.
+        let epoch = more.session.epoch;
+        let (_, direct) = more.tapped(Button::HideBalance(BalanceDisplay::Hidden), NOW);
+        assert_eq!(
+            direct,
+            Some(Request::SetBalanceDisplay {
+                balance: BalanceDisplay::Shown,
+                epoch,
+            })
+        );
     }
 
     #[test]

@@ -34,15 +34,20 @@ fn more_buttons(
     preferences: Preferences,
     backup_needed: bool,
 ) -> impl Iterator<Item = (Button, Rectangle)> {
-    let (deposit, last) = match preferences.mode {
-        DeviceMode::Merchant => (Some((Button::Deposit, half(3, 0))), row(4)),
-        DeviceMode::Personal => (None, row(3)),
+    let (deposit, hide, last) = match preferences.mode {
+        DeviceMode::Merchant => (
+            Some((Button::Deposit, half(3, 0))),
+            Some((Button::HideBalance(preferences.balance), half(3, 1))),
+            row(4),
+        ),
+        DeviceMode::Personal => (None, None, row(3)),
     };
     [
         Some((Button::Mode(preferences.mode), row(0))),
         Some((Button::Currency(preferences.currency), row(1))),
         Some((Button::TimeZone, row(2))),
         deposit,
+        hide,
         backup_needed.then_some((Button::BackUpSeed, last)),
     ]
     .into_iter()
@@ -194,12 +199,16 @@ impl Choosing {
             }
             _ => return (self, None),
         };
-        let saving = Self::Saving {
+        (Self::store(preference, now), Some(request))
+    }
+
+    /// The wait, from `now`, for `preference` to be stored.
+    pub(crate) fn store(preference: Preference, now: Time) -> Self {
+        Self::Saving {
             preference,
             since: now,
             spinner: Spinner::at(now),
-        };
-        (saving, Some(request))
+        }
     }
 
     /// The screen once the save is answered at `now`, `None` once the choice is stored.

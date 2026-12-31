@@ -24,7 +24,7 @@ use crate::button::Button;
 use crate::fake::{Route, made, paid, sample_rates};
 use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
-use crate::mode::{Currency, DeviceMode, Preferences};
+use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preferences};
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
 };
@@ -156,6 +156,7 @@ pub fn samples() -> Vec<Sample> {
         "status-never-synced",
         status(Readings {
             held: None,
+            offline: false,
             peers: 0,
             pending: Pending {
                 closing: None,
@@ -172,6 +173,7 @@ pub fn samples() -> Vec<Sample> {
         "status-supply",
         status(Readings {
             held: crate::amount::PositiveSats::new(Sats(2_100_000_000_000_000)),
+            offline: false,
             peers: 12,
             pending: Pending {
                 closing: Some(Sats(2_100_000_000_000_000)),
@@ -200,6 +202,52 @@ pub fn samples() -> Vec<Sample> {
         }));
         push(name, model);
     }
+    let till_status = |readings, balance| {
+        let mut till = status(readings);
+        till.set_preferences(Preferences {
+            balance,
+            currency: Currency::Sats,
+            mode: DeviceMode::Merchant,
+        });
+        till
+    };
+    let unlinked = |offline| Readings {
+        offline,
+        peers: 0,
+        ..running()
+    };
+    push(
+        "status-merchant-ready",
+        till_status(running(), BalanceDisplay::Shown),
+    );
+    push(
+        "status-merchant-connecting",
+        till_status(unlinked(false), BalanceDisplay::Shown),
+    );
+    push(
+        "status-merchant-offline",
+        till_status(unlinked(true), BalanceDisplay::Shown),
+    );
+    push(
+        "status-merchant-hidden",
+        till_status(
+            Readings {
+                held: crate::amount::PositiveSats::new(Sats(12_000)),
+                uncounted: true,
+                ..running()
+            },
+            BalanceDisplay::Hidden,
+        ),
+    );
+    push(
+        "status-running-locked",
+        tapped_on_status(
+            PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+            &[],
+        ),
+    );
     push("status-halted", halted());
     push("receive", receive(address().into()));
     push(
@@ -225,6 +273,7 @@ pub fn samples() -> Vec<Sample> {
     push("more", running_on(running(), Screen::More(Kept::Nothing)));
     let shop = |mut model: Model| {
         model.set_preferences(Preferences {
+            balance: BalanceDisplay::Shown,
             currency: Currency::Sats,
             mode: DeviceMode::Merchant,
         });
@@ -352,6 +401,7 @@ pub fn samples() -> Vec<Sample> {
     let till = |currency, quoted: Option<Time>, opened: Time, digits: &str| {
         let mut till = status(running());
         till.set_preferences(Preferences {
+            balance: BalanceDisplay::Shown,
             currency,
             mode: DeviceMode::Merchant,
         });
@@ -1386,6 +1436,7 @@ pub(crate) fn activity_items() -> Vec<ActivityItem> {
 pub fn running() -> Readings {
     Readings {
         held: None,
+        offline: false,
         peers: 2,
         pending: Pending {
             closing: None,

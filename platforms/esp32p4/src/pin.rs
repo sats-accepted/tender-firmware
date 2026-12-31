@@ -116,6 +116,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::Scan { epoch }
         | Request::Send { epoch, .. }
         | Request::SendOnchain { epoch, .. }
+        | Request::SetBalanceDisplay { epoch, .. }
         | Request::SetCurrency { epoch, .. }
         | Request::SetMode { epoch, .. }
         | Request::SetPin { epoch, .. }
@@ -219,12 +220,12 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
             }),
             ticket: *ticket,
         }),
-        Request::SetCurrency { .. } | Request::SetMode { .. } => {
-            Some(Answer::Saved(Err(match refused {
-                GateRefusal::Damaged => NoSave::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
-            })))
-        }
+        Request::SetBalanceDisplay { .. }
+        | Request::SetCurrency { .. }
+        | Request::SetMode { .. } => Some(Answer::Saved(Err(match refused {
+            GateRefusal::Damaged => NoSave::PinDamaged,
+            GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
+        }))),
         Request::Setup { .. } => Some(Answer::Setup(no_join(refused))),
         Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
             outcome: Err(no_pin(refused)),

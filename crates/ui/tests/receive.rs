@@ -60,6 +60,7 @@ fn receiving(receive: Receive, amount: Option<Typed>) -> Model {
             age: Synced::Never,
             readings: Readings {
                 held: None,
+                offline: false,
                 peers: 0,
                 pending: Pending {
                     closing: None,
@@ -336,6 +337,7 @@ fn the_header_differs_between_mutinynet_and_regtest() {
                 age: Synced::Never,
                 readings: Readings {
                     held: None,
+                    offline: false,
                     peers: 0,
                     pending: Pending {
                         closing: None,

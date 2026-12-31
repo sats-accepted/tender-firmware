@@ -54,6 +54,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::Scan { .. }
                     | Request::Send { .. }
                     | Request::SendOnchain { .. }
+                    | Request::SetBalanceDisplay { .. }
                     | Request::SetCurrency { .. }
                     | Request::SetMode { .. }
                     | Request::SetPin { .. }

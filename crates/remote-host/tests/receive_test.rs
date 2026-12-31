@@ -154,6 +154,7 @@ struct Ran {
 fn running(balance_msat: u64) -> Report {
     Report::Running(Readings {
         held: None,
+        offline: false,
         peers: 1,
         pending: Pending {
             closing: None,

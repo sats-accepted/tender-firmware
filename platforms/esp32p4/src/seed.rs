@@ -291,6 +291,7 @@ pub fn elsewhere(request: &Request) -> Answer {
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SaveTimeZone { .. }
+        | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),

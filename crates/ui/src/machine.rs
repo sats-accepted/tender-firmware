@@ -32,11 +32,11 @@ use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
 use crate::update::Frames;
 use crate::{
-    Answer, Button, Currency, DeviceMode, Elsewhere, Fake, Filled, Frame, HEIGHT, Halt, Kept,
-    Model, Msat, Network, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoPayment, NoSave,
-    NoScan, NoStore, NoUpdate, Onboarding, OnboardingStep, Paid, Pending, Phase, PinSetting, Point,
-    Preference, Readings, Receive, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time,
-    Touch, Txid, Typed, Unsent, WIDTH, draw, sample_address,
+    Answer, BalanceDisplay, Button, Currency, DeviceMode, Elsewhere, Fake, Filled, Frame, HEIGHT,
+    Halt, Kept, Model, Msat, Network, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
+    NoPayment, NoSave, NoScan, NoStore, NoUpdate, Onboarding, OnboardingStep, Paid, Pending, Phase,
+    PinSetting, Point, Preference, Readings, Receive, Report, Request, Sats, Scenario, Screen,
+    Step, Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -367,10 +367,12 @@ fn report() -> BoxedStrategy<Report> {
         any::<u64>(),
         prop::option::of(time()),
         any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
-            |(held, peers, pending, spendable, synced, uncounted)| Readings {
+            |(held, peers, pending, spendable, synced, uncounted, offline)| Readings {
                 held: held.and_then(|sats| crate::amount::PositiveSats::new(Sats(sats))),
+                offline,
                 peers,
                 pending: {
                     let [closing, incoming, sending] = pending.map(|sats| sats.map(Sats));
@@ -553,6 +555,8 @@ fn activity_answer() -> impl Strategy<Value = Answer> {
 
 fn saved() -> impl Strategy<Value = Result<Preference, NoSave>> {
     prop::sample::select(vec![
+        Ok(Preference::Balance(BalanceDisplay::Hidden)),
+        Ok(Preference::Balance(BalanceDisplay::Shown)),
         Ok(Preference::Currency(Currency::Eur)),
         Ok(Preference::Currency(Currency::Usd)),
         Ok(Preference::Mode(DeviceMode::Merchant)),
@@ -701,6 +705,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 onchain.stage,
                 OnchainStage::Confirm { .. } | OnchainStage::Failed { .. }
             )
+        ),
+        Request::SetBalanceDisplay { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::More(_) | Screen::Pin { .. },
+                ..
+            }
         ),
         Request::SetCurrency { .. } | Request::SetMode { .. } => matches!(
             phase,
@@ -1239,6 +1250,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::Scan { .. }
                 | Request::Send { .. }
                 | Request::SendOnchain { .. }
+                | Request::SetBalanceDisplay { .. }
                 | Request::SetCurrency { .. }
                 | Request::SetMode { .. }
                 | Request::SetPin { .. }
@@ -1335,7 +1347,9 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
                 "{request:?} from an answer"
             );
             match request {
-                Request::Scan { .. } => (before.tickets, setup, update),
+                Request::Scan { .. } | Request::SetBalanceDisplay { .. } => {
+                    (before.tickets, setup, update)
+                }
                 Request::Setup { .. } => (before.tickets, Some(ui.now), update),
                 Request::UnlockSetup { ticket, .. } => {
                     prop_assert_eq!(ticket, before.tickets);
@@ -1579,6 +1593,7 @@ fn scenario() -> impl Strategy<Value = Scenario> {
 fn asked() -> Result<Ui, TestCaseError> {
     let readings = Readings {
         held: None,
+        offline: false,
         peers: 1,
         pending: Pending {
             closing: None,
@@ -1680,6 +1695,7 @@ fn each_end_shows_from_shown_from_explained_and_from_lapsed() -> Result<(), Test
 fn an_end_shown_outlives_every_later_end_report_and_tick() -> Result<(), TestCaseError> {
     let readings = Readings {
         held: None,
+        offline: false,
         peers: 2,
         pending: Pending {
             closing: None,

@@ -714,6 +714,7 @@ impl Model {
     pub fn same_shown(&self, other: &Self) -> bool {
         if self.backup_needed != other.backup_needed
             || self.battery != other.battery
+            || (self.phase.shows_status() && self.session.guards() != other.session.guards())
             || self.network != other.network
             || self.preferences != other.preferences
             || self.time_zone != other.time_zone
@@ -727,6 +728,7 @@ impl Model {
                     readings:
                         Readings {
                             held: left_held,
+                            offline: left_offline,
                             peers: left_peers,
                             pending: left_pending,
                             spendable: left_spendable,
@@ -740,6 +742,7 @@ impl Model {
                     readings:
                         Readings {
                             held: right_held,
+                            offline: right_offline,
                             peers: right_peers,
                             pending: right_pending,
                             spendable: right_spendable,
@@ -751,6 +754,7 @@ impl Model {
             ) => {
                 left_age == right_age
                     && left_held == right_held
+                    && left_offline == right_offline
                     && left_peers == right_peers
                     && left_pending == right_pending
                     && left_spendable == right_spendable
@@ -1881,6 +1885,15 @@ impl Screen {
                 let amount = None;
                 return (Self::Receive { receive, amount }, request);
             }
+            Target::Button(Button::HideBalance(shown)) if mode == DeviceMode::Merchant => {
+                let next = shown.toggled();
+                return if session.gated() {
+                    let action = GatedAction::BalanceDisplay(next);
+                    (pin::prompt(action, kept, session), None)
+                } else {
+                    pin::store_balance(next, kept, now)
+                };
+            }
             Target::Button(Button::Mode(_)) => (GatedAction::Mode, Pick::Mode),
             _ => return (Self::More(kept), None),
         };
@@ -2384,7 +2397,7 @@ mod tests {
     use crate::boundary::{NoJoin, NoUpdate, Pending, Unsent};
     use crate::button::Bar;
     use crate::keyboard::Key;
-    use crate::mode::{Currency, DeviceMode};
+    use crate::mode::{BalanceDisplay, Currency, DeviceMode};
     use crate::pin::PinEpoch;
     use crate::pin::PinStatus;
     use crate::rate::{CurrencyQuote, RateFreshness};
@@ -2700,6 +2713,7 @@ mod tests {
     fn readings(synced: Option<Time>) -> Readings {
         Readings {
             held: None,
+            offline: false,
             peers: 1,
             pending: Pending {
                 closing: None,
@@ -3232,6 +3246,7 @@ mod tests {
         let later = at(120);
         let updated = Readings {
             held: None,
+            offline: false,
             peers: 9,
             pending: Pending {
                 closing: None,
@@ -4103,6 +4118,7 @@ mod tests {
         let mut model = status();
         model.set_preferences(Preferences {
             currency: Currency::Usd,
+            balance: BalanceDisplay::Shown,
             mode: DeviceMode::Merchant,
         });
         model.set_rates(crate::fake::sample_rates(NOW));
@@ -4129,6 +4145,7 @@ mod tests {
     fn switched(mut model: Model) -> Model {
         model.set_preferences(Preferences {
             currency: Currency::Usd,
+            balance: BalanceDisplay::Shown,
             mode: DeviceMode::Personal,
         });
         model
@@ -4138,6 +4155,7 @@ mod tests {
     fn more(mode: DeviceMode) -> Model {
         let mut model = status();
         model.set_preferences(Preferences {
+            balance: BalanceDisplay::Shown,
             currency: Currency::Sats,
             mode,
         });
@@ -4184,6 +4202,55 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_till_with_no_pin_hides_and_shows_its_balance_at_once() {
+        for shown in [BalanceDisplay::Shown, BalanceDisplay::Hidden] {
+            let mut till = more(DeviceMode::Merchant);
+            till.set_preferences(Preferences {
+                balance: shown,
+                ..till.preferences
+            });
+            let (saving, request) = till.tapped(Button::HideBalance(shown), NOW);
+            assert!(
+                matches!(
+                    request,
+                    Some(Request::SetBalanceDisplay { balance, .. }) if balance == shown.toggled()
+                ),
+                "{request:?}"
+            );
+            assert!(matches!(
+                saving.phase,
+                Phase::Running {
+                    screen: Screen::Choosing { .. },
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_personal_wallet_has_no_hide_balance() {
+        let page = more(DeviceMode::Personal);
+        let hide = Button::HideBalance(BalanceDisplay::Shown);
+        assert_eq!(page.clone().tapped(hide, NOW), (page, None));
+    }
+
+    #[test]
+    fn a_pin_set_or_removed_redraws_the_status_screen_but_a_lockout_tick_does_not() {
+        let unset = status();
+        let mut set = unset.clone();
+        set.pin_status(
+            PinStatus::Set {
+                locked_for: Duration::from_secs(30),
+            },
+            Duration::ZERO,
+        );
+        assert!(!unset.same_shown(&set));
+        let mut ticked = set.clone();
+        ticked.tick_mono(Duration::from_secs(1));
+        assert!(set.same_shown(&ticked));
     }
 
     #[test]

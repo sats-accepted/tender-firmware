@@ -1486,6 +1486,9 @@ fn serve(
                 ticket,
             },
         ),
+        Request::SetBalanceDisplay { balance, .. } => {
+            Some(save_setting(boot, namespace, Preference::Balance(balance)))
+        }
         Request::SetCurrency { currency, .. } => Some(save_setting(
             boot,
             namespace,
@@ -1602,6 +1605,7 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         | Request::BackToWelcome
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
+        | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),

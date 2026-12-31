@@ -205,10 +205,16 @@ impl AwaitingStart {
         if !accepted {
             return Err(StopReason::Halted);
         }
-        let readings = build_readings(self.initial_balance, status);
+        let lsp_seen = status.lsp_connected;
+        let readings = build_readings(
+            self.initial_balance,
+            status,
+            is_disconnected(status, lsp_seen, Duration::ZERO),
+        );
         // Starts at None so the first Some timestamp always triggers a refresh after start-up.
         let running = Running {
             balance: self.initial_balance,
+            lsp_seen,
             onchain_sync: None,
             reported: readings.clone(),
         };
@@ -224,6 +230,7 @@ impl AwaitingStart {
 #[derive(Debug, Eq, PartialEq)]
 pub struct Running {
     balance: BalanceReading,
+    lsp_seen: bool,
     onchain_sync: Option<Time>,
     reported: Readings,
 }
@@ -245,8 +252,14 @@ impl Running {
         StopReason::StatusFailed(error)
     }
 
-    /// Advances the running loop with a status sample and any newly completed balance read.
-    pub fn on_tick(&mut self, status: StatusSample, balance_update: Option<BalanceRead>) -> Tick {
+    /// Advances the running loop with a status sample, taken `running_for` after the node
+    /// started, and any newly completed balance read.
+    pub fn on_tick(
+        &mut self,
+        status: StatusSample,
+        running_for: Duration,
+        balance_update: Option<BalanceRead>,
+    ) -> Tick {
         match balance_update {
             None | Some(BalanceRead::Failed) => {}
             Some(BalanceRead::Read(balance)) => self.balance = balance,
@@ -259,7 +272,9 @@ impl Running {
             self.onchain_sync = status.synced_onchain;
         }
 
-        let readings = build_readings(self.balance, status);
+        self.lsp_seen |= status.lsp_connected;
+        let offline = is_disconnected(status, self.lsp_seen, running_for);
+        let readings = build_readings(self.balance, status, offline);
         let report = if readings == self.reported {
             None
         } else {
@@ -366,9 +381,16 @@ where
     .await
 }
 
-fn build_readings(balance: BalanceReading, status: StatusSample) -> Readings {
+/// Unlike [`offline`], never ages a sync time: the node keeps that across restarts, and it
+/// reports before the LSP connects.
+fn is_disconnected(status: StatusSample, lsp_seen: bool, running_for: Duration) -> bool {
+    !status.lsp_connected && (lsp_seen || running_for >= OFFLINE_AFTER)
+}
+
+fn build_readings(balance: BalanceReading, status: StatusSample, offline: bool) -> Readings {
     Readings {
         held: balance.held_sats(),
+        offline,
         peers: usize::from(status.lsp_connected),
         pending: balance.pending.lines(),
         spendable: balance.spendable_sats(),
@@ -519,6 +541,7 @@ mod tests {
             initial,
             Readings {
                 held: None,
+                offline: false,
                 peers: 0,
                 pending: shown(Some(40_000)),
                 spendable: Sats(0),
@@ -527,13 +550,18 @@ mod tests {
             }
         );
 
-        let tick = state.on_tick(status(true, Some(100)), Some(BalanceRead::Failed));
+        let tick = state.on_tick(
+            status(true, Some(100)),
+            Duration::ZERO,
+            Some(BalanceRead::Failed),
+        );
         assert_eq!(state.last_balance(), first);
         assert_eq!(
             tick,
             Tick {
                 report: Some(Readings {
                     held: None,
+                    offline: false,
                     peers: 1,
                     pending: shown(Some(40_000)),
                     spendable: Sats(0),
@@ -551,13 +579,18 @@ mod tests {
             synced: Some(at(100)),
             uncounted: false,
         };
-        let tick = state.on_tick(status(true, Some(100)), Some(BalanceRead::Read(updated)));
+        let tick = state.on_tick(
+            status(true, Some(100)),
+            Duration::ZERO,
+            Some(BalanceRead::Read(updated)),
+        );
         assert_eq!(state.last_balance(), updated);
         assert_eq!(
             tick,
             Tick {
                 report: Some(Readings {
                     held: None,
+                    offline: false,
                     peers: 1,
                     pending: shown(None),
                     spendable: Sats(50_000),
@@ -578,29 +611,69 @@ mod tests {
             };
             let (mut state, initial) = running(balance, status(true, Some(90)));
             initial.synced == synced
-                && state.on_tick(status(true, None), None).report.is_none()
-                && state.on_tick(status(true, Some(90)), None).report.is_none()
+                && state
+                    .on_tick(status(true, None), Duration::ZERO, None)
+                    .report
+                    .is_none()
+                && state
+                    .on_tick(status(true, Some(90)), Duration::ZERO, None)
+                    .report
+                    .is_none()
         }));
     }
 
     #[test]
     fn a_status_sync_change_triggers_a_read_and_leaves_the_age_until_it_lands() {
         let (mut state, _) = running(synced_at(pending_40k(), 40), status(true, Some(40)));
-        let _ = state.on_tick(status(true, Some(40)), None);
+        let _ = state.on_tick(status(true, Some(40)), Duration::ZERO, None);
         assert_eq!(
-            state.on_tick(status(true, Some(120)), None),
+            state.on_tick(status(true, Some(120)), Duration::ZERO, None),
             Tick {
                 report: None,
                 trigger_balance: true,
             }
         );
         let landed = synced_at(pending_40k(), 120);
-        let tick = state.on_tick(status(true, Some(120)), Some(BalanceRead::Read(landed)));
+        let tick = state.on_tick(
+            status(true, Some(120)),
+            Duration::ZERO,
+            Some(BalanceRead::Read(landed)),
+        );
         assert!(!tick.trigger_balance);
         assert_eq!(
             tick.report.map(|readings| readings.synced),
             Some(Some(at(120)))
         );
+    }
+
+    #[test]
+    fn a_reboot_with_a_persisted_sync_time_is_not_offline_while_the_lsp_connects() {
+        let (mut state, initial) = running(synced_at(pending_40k(), 40), status(false, Some(40)));
+        assert!(!initial.offline);
+        let tick = state.on_tick(status(false, Some(40)), Duration::from_secs(299), None);
+        assert_eq!(tick.report, None);
+    }
+
+    #[test]
+    fn a_node_that_never_connects_is_offline_from_300_s_and_reports_it() {
+        let (mut state, _) = running(pending_40k(), status(false, None));
+        let tick = state.on_tick(status(false, None), OFFLINE_AFTER, None);
+        assert_eq!(tick.report.map(|readings| readings.offline), Some(true));
+    }
+
+    #[test]
+    fn a_dropped_connection_is_offline_at_once() {
+        for at_start in [true, false] {
+            let (mut state, _) = running(pending_40k(), status(at_start, None));
+            let _ = state.on_tick(status(true, None), Duration::from_secs(1), None);
+            let tick = state.on_tick(status(false, None), Duration::from_secs(2), None);
+            assert_eq!(
+                tick.report
+                    .map(|readings| (readings.peers, readings.offline)),
+                Some((0, true)),
+                "connected at start: {at_start}"
+            );
+        }
     }
 
     #[test]
@@ -616,7 +689,11 @@ mod tests {
         );
 
         let (mut run, _) = running(pending_40k(), status(true, Some(50)));
-        let _ = run.on_tick(status(true, Some(50)), Some(BalanceRead::Failed));
+        let _ = run.on_tick(
+            status(true, Some(50)),
+            Duration::ZERO,
+            Some(BalanceRead::Failed),
+        );
         assert_eq!(
             run.on_events_ended::<&str, &str, &str, &str>("ended-running"),
             StopReason::EventsEnded("ended-running")
@@ -701,7 +778,7 @@ mod tests {
     fn on_started_leaves_sync_baseline_none_and_clock_step_backward_triggers() {
         let (mut state, _) = running(pending_40k(), status(true, Some(100)));
 
-        let first = state.on_tick(status(true, Some(100)), None);
+        let first = state.on_tick(status(true, Some(100)), Duration::ZERO, None);
         assert_eq!(
             first,
             Tick {
@@ -710,7 +787,7 @@ mod tests {
             }
         );
 
-        let same = state.on_tick(status(true, Some(100)), None);
+        let same = state.on_tick(status(true, Some(100)), Duration::ZERO, None);
         assert_eq!(
             same,
             Tick {
@@ -719,19 +796,19 @@ mod tests {
             }
         );
 
-        let none_sample = state.on_tick(status(true, None), None);
+        let none_sample = state.on_tick(status(true, None), Duration::ZERO, None);
         assert!(!none_sample.trigger_balance);
 
-        let restored = state.on_tick(status(true, Some(100)), None);
+        let restored = state.on_tick(status(true, Some(100)), Duration::ZERO, None);
         assert!(!restored.trigger_balance);
 
-        let forward = state.on_tick(status(true, Some(200)), None);
+        let forward = state.on_tick(status(true, Some(200)), Duration::ZERO, None);
         assert!(forward.trigger_balance);
 
-        let backward = state.on_tick(status(true, Some(150)), None);
+        let backward = state.on_tick(status(true, Some(150)), Duration::ZERO, None);
         assert!(backward.trigger_balance);
 
-        let repeat_backward = state.on_tick(status(true, Some(150)), None);
+        let repeat_backward = state.on_tick(status(true, Some(150)), Duration::ZERO, None);
         assert!(!repeat_backward.trigger_balance);
     }
 

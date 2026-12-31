@@ -162,6 +162,7 @@ pub(crate) fn wait(
             | Request::BackToWelcome
             | Request::ChooseCurrency(_)
             | Request::ChooseMode(_)
+            | Request::SetBalanceDisplay { .. }
             | Request::SetCurrency { .. }
             | Request::SetMode { .. }
             | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),

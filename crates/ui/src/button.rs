@@ -7,7 +7,7 @@ use core::num::NonZeroU64;
 use crate::amount_entry::{Addressing, Entry};
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
-use crate::mode::{Currency, DeviceMode};
+use crate::mode::{BalanceDisplay, Currency, DeviceMode};
 use crate::model::{Model, Phase, Restart, Screen, Wifi};
 use crate::setup::Opened;
 use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED, SMALL_FONT};
@@ -15,7 +15,7 @@ use embedded_graphics::Drawable;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{
-    PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
+    PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
 use embedded_graphics::text::{Alignment, Baseline};
 
@@ -49,6 +49,8 @@ pub enum Button {
     Deposit,
     /// Moves the time zone offset half an hour west.
     Earlier,
+    /// Hides or shows a shop till's balance, naming what it is now.
+    HideBalance(BalanceDisplay),
     /// Stores the restored seed and restarts (spec 03).
     Import,
     /// Installs the update shown (spec 04).
@@ -123,6 +125,8 @@ pub enum Button {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shown {
     Live(Button),
+    /// Live, behind the owner PIN: drawn with a padlock beside its label.
+    Locked(Button),
     Muted(Button),
 }
 
@@ -250,7 +254,14 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
-            } => Self::two(Button::Receive, Button::Send),
+            } => {
+                let send = if model.session.guards() {
+                    Shown::Locked(Button::Send)
+                } else {
+                    Shown::Live(Button::Send)
+                };
+                Self::Two(Shown::Live(Button::Receive), send)
+            }
             Phase::Running {
                 screen: Screen::Update { update, .. },
                 ..
@@ -316,7 +327,7 @@ impl Bar {
         self.placed()
             .find(|(_, area)| area.contains(point))
             .and_then(|(shown, _)| match shown {
-                Shown::Live(button) => Some(button),
+                Shown::Live(button) | Shown::Locked(button) => Some(button),
                 Shown::Muted(_) => None,
             })
     }
@@ -324,6 +335,7 @@ impl Bar {
     pub(crate) fn draw(self, frame: &mut Frame) {
         self.placed().for_each(|(shown, area)| match shown {
             Shown::Live(button) => button.draw(area, ACCENT, frame),
+            Shown::Locked(button) => button.draw_locked(area, ACCENT, frame),
             Shown::Muted(button) => button.draw(area, MUTED, frame),
         });
     }
@@ -347,6 +359,34 @@ impl Button {
             area.center() + Point::new(0, 12),
             Alignment::Center,
             Baseline::Middle,
+        );
+    }
+
+    /// As [`Self::draw`], with a closed padlock after the label, the two centred as one.
+    fn draw_locked(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
+        Self::outline(area, color, frame);
+        let label = self.label();
+        let glyph = HEADING_FONT.character_size.width + HEADING_FONT.character_spacing;
+        let chars = u32::try_from(label.len()).unwrap_or(u32::MAX);
+        let text = chars.saturating_mul(glyph);
+        let width = text.saturating_add(PADLOCK_GAP + PADLOCK.width);
+        let centre = area.center();
+        let left = centre.x - (width / 2).cast_signed();
+        frame.draw_text(
+            &label,
+            HEADING_FONT,
+            color,
+            Point::new(left, centre.y),
+            Alignment::Left,
+            Baseline::Middle,
+        );
+        padlock(
+            Point::new(
+                left + (text + PADLOCK_GAP).cast_signed(),
+                centre.y - (PADLOCK.height / 2).cast_signed(),
+            ),
+            color,
+            frame,
         );
     }
 
@@ -394,6 +434,8 @@ impl Button {
             Self::Currency(currency) => return Cow::Owned(format!("Currency: {currency}")),
             Self::Deposit => "Deposit",
             Self::Earlier => "-30 min",
+            Self::HideBalance(BalanceDisplay::Hidden) => "Show balance",
+            Self::HideBalance(BalanceDisplay::Shown) => "Hide balance",
             Self::Import => "Import",
             Self::Install => "Install",
             Self::Invoice => "Invoice",
@@ -434,6 +476,19 @@ impl Button {
             Self::Wifi => "Wi-Fi",
             Self::Written => "Written down",
         })
+    }
+}
+
+const PADLOCK: Size = Size::new(10, 12);
+const PADLOCK_GAP: u32 = 6;
+
+/// A closed padlock in [`PADLOCK`] at `corner`: a shackle over a solid body.
+fn padlock(corner: Point, color: Rgb565, frame: &mut Frame) {
+    let fill = PrimitiveStyle::with_fill(color);
+    for (x, y, width, height) in [(2, 0, 6, 2), (2, 2, 2, 3), (6, 2, 2, 3), (0, 5, 10, 7)] {
+        let Ok(()) = Rectangle::new(corner + Point::new(x, y), Size::new(width, height))
+            .into_styled(fill)
+            .draw(frame);
     }
 }
 
@@ -492,6 +547,14 @@ mod tests {
                 ("status-battery-discharging", status),
                 ("status-battery-low", status),
                 ("status-battery-unknown-pct", status),
+                ("status-merchant-ready", status),
+                ("status-merchant-connecting", status),
+                ("status-merchant-offline", status),
+                ("status-merchant-hidden", status),
+                (
+                    "status-running-locked",
+                    Bar::Two(Shown::Live(Button::Receive), Shown::Locked(Button::Send))
+                ),
                 ("status-halted", halted),
                 ("receive", back),
                 ("receive-failed", back),

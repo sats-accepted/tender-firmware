@@ -121,6 +121,7 @@ fn refuse(request: &Request) -> Option<Answer> {
         | Request::BackToWelcome
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
+        | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))),
