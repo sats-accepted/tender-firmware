@@ -63,6 +63,8 @@ pub enum Halt {
     Config,
     /// Checking the image's version, before Wi-Fi (spec 04).
     Floor,
+    /// Opening the freshness partition or device-ID/start-mode records (spec 00).
+    Freshness,
     Other,
     /// Reading or setting up the seed, before Wi-Fi (spec 03).
     Seed,
@@ -477,6 +479,8 @@ pub enum NoActivity {
     NotServing,
     #[error("the node is stopping")]
     Shutdown,
+    #[error("a read of the page did not finish")]
+    Task,
     #[error("the node gave a page the screen does not keep")]
     TooMany(#[source] PageTooLarge),
     #[error("asking for activity")]
@@ -623,6 +627,9 @@ pub enum NoCreate {
     Count { reason: String },
     #[error("the board does not take it now")]
     Elsewhere(#[source] Elsewhere),
+    /// The firmware's reason, as its text.
+    #[error("recording the new wallet's remote store: {reason}")]
+    NewStore { reason: String },
     /// The firmware's reading of the RNG's source, as text (spec 03, Boundaries & constraints).
     #[error("refusing to draw a seed: {reason}")]
     Off { reason: String },

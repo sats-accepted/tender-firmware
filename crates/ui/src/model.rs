@@ -1044,7 +1044,7 @@ pub enum Wifi {
 impl From<Halt> for Wifi {
     fn from(on: Halt) -> Self {
         match on {
-            Halt::Config | Halt::Floor | Halt::Seed => Self::Withheld,
+            Halt::Config | Halt::Floor | Halt::Freshness | Halt::Seed => Self::Withheld,
             Halt::Other => Self::Offered,
         }
     }
@@ -2930,7 +2930,13 @@ mod tests {
     #[test]
     fn a_repeated_halt_report_keeps_a_request_for_the_updater() {
         let (asking, _) = sample("status-halted").unwrap().tapped(Button::Update, NOW);
-        for on in [Halt::Config, Halt::Floor, Halt::Other, Halt::Seed] {
+        for on in [
+            Halt::Config,
+            Halt::Floor,
+            Halt::Freshness,
+            Halt::Other,
+            Halt::Seed,
+        ] {
             let report = Report::Halted {
                 error: String::new(),
                 on,
@@ -2951,7 +2957,7 @@ mod tests {
 
     #[test]
     fn a_halt_on_the_config_seed_or_version_withholds_wi_fi_but_offers_update() {
-        for on in [Halt::Config, Halt::Floor, Halt::Seed] {
+        for on in [Halt::Config, Halt::Floor, Halt::Freshness, Halt::Seed] {
             let report = Report::Halted {
                 error: "halted".to_owned(),
                 on,

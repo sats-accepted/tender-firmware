@@ -196,7 +196,8 @@ boot halts, as a halt on the seed, without showing the words.
   drawn or stored until one is tapped, so a board whose seed NVS has dropped
   does not gain another by being switched on.
 - Create wallet sets the restart count to zero, checks the source as under
-  Generating, draws 16 bytes, writes the marker, then stores the seed with its
+  Generating, draws 16 bytes, writes the marker and the new-store request (spec
+  00, Freshness partition), then stores the seed with its
   backup shown, and answers with it. A slot already holding a shown seed
   answers with that one. Main takes this request only on the wallet screen.
 - Wallet ready then offers Back up later and Back up now.
@@ -221,6 +222,10 @@ boot halts, as a halt on the seed, without showing the words.
   except a backup screen or the restart that follows one, because the seed is
   stored and an import over it is refused. A refusal that arrives after that
   replaces the seed screen's line.
+- Create writes the new-store request for the seed's VSS store (spec 00,
+  Freshness partition) before it stores the seed, so the node may initialise
+  that store while it is empty. A request that cannot be written stores no seed
+  and the screen says why. Import writes none.
 - The seed is stored, with its backup marked shown, before any of its words is
   drawn.
 - The backup screen shows the words, then "Written down". Its tap stores the
@@ -335,6 +340,8 @@ boot halts, as a halt on the seed, without showing the words.
   because nothing can enter or show a seed.
 - **The ADC source reads off at Create:** generation is refused and says why.
   Restore still works. Nothing random was drawn for a seed.
+- **A restored seed with no VSS store, or a store that fails the freshness
+  check:** the boot with that seed halts (spec 00, Store lease and freshness).
 - **A reset during generation, before the store:** nothing is stored and no
   word was shown. The next boot opens the seed screen.
 - **A reset during the backup screen:** the backup stays shown, and the next

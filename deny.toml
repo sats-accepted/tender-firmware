@@ -78,9 +78,12 @@ allow-git = [
     "https://github.com/amackillop/bdk",
     # Transitive through tender-core.
     "https://github.com/amackillop/bitcoin-payment-instructions",
+    # bitreq, patched as tender-node's lock does; in corepc.
+    "https://github.com/amackillop/corepc",
     "https://github.com/amackillop/ldk-node",
     # Both esplora-clients, patched as ldk-node's Cargo.toml says.
     "https://github.com/amackillop/rust-esplora-client",
     "https://github.com/amackillop/rust-lightning",
+    "https://github.com/amackillop/vss-client",
     "https://github.com/sats-accepted/tender",
 ]

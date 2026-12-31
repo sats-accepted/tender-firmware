@@ -116,6 +116,7 @@ pub enum RawPageError {
     Kv,
     List,
     Shutdown,
+    Task,
 }
 
 /// Disposition of a finished page read.
@@ -141,6 +142,7 @@ const fn refused(error: RawPageError) -> NoActivity {
         RawPageError::Kv => NoActivity::Kv,
         RawPageError::List => NoActivity::List,
         RawPageError::Shutdown => NoActivity::Shutdown,
+        RawPageError::Task => NoActivity::Task,
     }
 }
 
@@ -302,7 +304,8 @@ mod tests {
         | RawPageError::InvalidCursor
         | RawPageError::Kv
         | RawPageError::List
-        | RawPageError::Shutdown => {}
+        | RawPageError::Shutdown
+        | RawPageError::Task => {}
     };
 
     const _: fn(RawKind) = |value| match value {
@@ -502,6 +505,7 @@ mod tests {
             (RawPageError::Kv, NoActivity::Kv),
             (RawPageError::List, NoActivity::List),
             (RawPageError::Shutdown, NoActivity::Shutdown),
+            (RawPageError::Task, NoActivity::Task),
         ];
         for (raw, refusal) in errors {
             assert_eq!(shown(classify_page(Err(raw), false)), Err(refusal));

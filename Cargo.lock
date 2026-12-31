@@ -340,8 +340,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "bitreq"
 version = "0.3.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2118ef89c7d94696800407a4b0e555da52d36a791f522c3b98d7cceff9b45f51"
+source = "git+https://github.com/amackillop/corepc.git?rev=a3c8aa8#a3c8aa81b77b6f0a71c0b61f91948c7b57c200f2"
 dependencies = [
  "base64 0.22.1",
  "rustls",
@@ -1777,7 +1776,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "ldk-node"
 version = "0.8.0+git"
-source = "git+https://github.com/amackillop/ldk-node?rev=a68c67c41dbe22a0a862aefd59fdd740ad45fd74#a68c67c41dbe22a0a862aefd59fdd740ad45fd74"
+source = "git+https://github.com/amackillop/ldk-node?rev=a533ce27d13d30cd59a04964b56eedff4d8786e1#a533ce27d13d30cd59a04964b56eedff4d8786e1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1835,7 +1834,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 [[package]]
 name = "lightning"
 version = "0.3.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -1852,7 +1851,7 @@ dependencies = [
 [[package]]
 name = "lightning-background-processor"
 version = "0.3.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bitcoin",
  "bitcoin-io",
@@ -1866,7 +1865,7 @@ dependencies = [
 [[package]]
 name = "lightning-invoice"
 version = "0.35.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -1877,7 +1876,7 @@ dependencies = [
 [[package]]
 name = "lightning-liquidity"
 version = "0.3.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bitcoin",
  "bitreq",
@@ -1893,7 +1892,7 @@ dependencies = [
 [[package]]
 name = "lightning-macros"
 version = "0.2.2+git"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1903,7 +1902,7 @@ dependencies = [
 [[package]]
 name = "lightning-net-tokio"
 version = "0.3.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bitcoin",
  "lightning",
@@ -1913,7 +1912,7 @@ dependencies = [
 [[package]]
 name = "lightning-rapid-gossip-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bitcoin",
  "bitcoin-io",
@@ -1924,7 +1923,7 @@ dependencies = [
 [[package]]
 name = "lightning-transaction-sync"
 version = "0.3.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bitcoin",
  "esplora-client 0.13.0",
@@ -1936,7 +1935,7 @@ dependencies = [
 [[package]]
 name = "lightning-types"
 version = "0.4.0-rc5"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "bitcoin",
 ]
@@ -2184,7 +2183,7 @@ dependencies = [
 [[package]]
 name = "possiblyrandom"
 version = "0.2.0"
-source = "git+https://github.com/amackillop/rust-lightning?rev=b050555cf4d77fe598d6d642e1b11ba5c7ccc348#b050555cf4d77fe598d6d642e1b11ba5c7ccc348"
+source = "git+https://github.com/amackillop/rust-lightning?rev=79ba40fef2da99edb177842e615fcf00dbef186b#79ba40fef2da99edb177842e615fcf00dbef186b"
 dependencies = [
  "getrandom 0.2.17",
 ]
@@ -2959,7 +2958,7 @@ dependencies = [
 [[package]]
 name = "tender-core"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=d859ff41859524413e8ec7350dd14ba1eb155cfa#d859ff41859524413e8ec7350dd14ba1eb155cfa"
+source = "git+https://github.com/sats-accepted/tender?rev=806a124dd150d0af9599a65f1f6f092fb5212379#806a124dd150d0af9599a65f1f6f092fb5212379"
 dependencies = [
  "bitcoin",
  "bitcoin-payment-instructions",
@@ -3023,7 +3022,6 @@ dependencies = [
  "log",
  "ring",
  "secp256k1",
- "tender-core",
  "tender-fw-board",
  "tender-fw-boot",
  "tender-fw-config",
@@ -3178,7 +3176,7 @@ dependencies = [
 [[package]]
 name = "tender-node"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=d859ff41859524413e8ec7350dd14ba1eb155cfa#d859ff41859524413e8ec7350dd14ba1eb155cfa"
+source = "git+https://github.com/sats-accepted/tender?rev=806a124dd150d0af9599a65f1f6f092fb5212379#806a124dd150d0af9599a65f1f6f092fb5212379"
 dependencies = [
  "bip39",
  "getrandom 0.3.4",
@@ -3532,8 +3530,7 @@ checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
 [[package]]
 name = "vss-client-ng"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "49dae7224f498977c17c2ac85d5377d6a2b7290102add15070db257b86a519d6"
+source = "git+https://github.com/amackillop/vss-client.git?rev=acfc061a77e805c54ca56972cf65886b907d9362#acfc061a77e805c54ca56972cf65886b907d9362"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

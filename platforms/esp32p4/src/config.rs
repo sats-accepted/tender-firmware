@@ -4,7 +4,7 @@
 use tender_fw_board::partition::{Flash, Partition, Unfound};
 use tender_fw_config::{DecodeError, Network, PARTITION_SIZE, decode};
 use tender_node::bitcoin::secp256k1;
-use tender_node::{EsploraUrl, Lsp, RgsUrl, SettingsError, SocketAddressParseError};
+use tender_node::{EsploraUrl, Lsp, RgsUrl, SettingsError, SocketAddressParseError, VssUrl};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -22,6 +22,8 @@ pub enum LoadError {
     RgsUrl(#[source] SettingsError),
     #[error("finding the config partition")]
     Unfound(#[source] Unfound),
+    #[error("parsing the configured VSS URL")]
+    VssUrl(#[source] SettingsError),
     #[cfg(feature = "regtest")]
     #[error("this regtest image refuses a config for {network}")]
     WrongNetworkForRegtest { network: Network },
@@ -32,7 +34,7 @@ pub enum LoadError {
 /// The configuration, every endpoint parsed.
 pub struct LoadedConfig {
     pub network: Network,
-    pub vss_url: &'static str,
+    pub vss_url: VssUrl,
     pub esplora_url: EsploraUrl,
     pub rgs_url: RgsUrl,
     pub lsp: Lsp,
@@ -77,7 +79,6 @@ const _: () = assert!(
     "node and screen networks must match and stay on mutinynet or regtest (spec 05, Image)"
 );
 
-/// Call at most once a boot: it leaks the VSS URL.
 // Kept out of `main`, whose 16 KiB stack the decoded config would otherwise share (`just frames`).
 #[inline(never)]
 pub fn load() -> Result<Box<LoadedConfig>, LoadError> {
@@ -99,6 +100,12 @@ pub fn load() -> Result<Box<LoadedConfig>, LoadError> {
         .parse()
         .map_err(LoadError::EsploraUrl)?;
     let rgs_url = config.rgs_url().parse().map_err(LoadError::RgsUrl)?;
+    // tender-node refuses a trailing slash, which the config partition may hold.
+    let vss_url = config
+        .vss_url()
+        .trim_end_matches('/')
+        .parse()
+        .map_err(LoadError::VssUrl)?;
     let lsp = Lsp {
         node_id: config.lsp_node_id().parse().map_err(LoadError::LspNodeId)?,
         address: config
@@ -108,7 +115,7 @@ pub fn load() -> Result<Box<LoadedConfig>, LoadError> {
     };
     Ok(Box::new(LoadedConfig {
         network,
-        vss_url: Box::leak(config.vss_url().into()),
+        vss_url,
         esplora_url,
         rgs_url,
         lsp,

@@ -20,7 +20,8 @@ use tender_fw_ui::{
 
 use tender_fw_board::nvs::{self, NAMESPACE};
 
-use crate::{Boot, entropy, pin};
+use crate::config::LoadedConfig;
+use crate::{Boot, entropy, freshness, node, pin};
 
 /// The NVS key of the seed in slot 0.
 pub const KEY: &CStr = c"seed0";
@@ -100,6 +101,7 @@ pub enum Left {
 pub(crate) fn wait(
     backer: &Backer,
     namespace: &EspNvs<NvsDefault>,
+    config: &LoadedConfig,
     gate: &mut PinGate,
     mut locked: Option<Entropy>,
     boot: &Boot,
@@ -138,7 +140,7 @@ pub(crate) fn wait(
                     continue;
                 }
             },
-            Request::Create(count) => Answer::Create(create(namespace, count)),
+            Request::Create(count) => Answer::Create(create(namespace, config, count)),
             Request::Import(entropy) => {
                 Answer::Import(store(namespace, &Store::Import(entropy), zero))
             }
@@ -164,6 +166,7 @@ pub fn onboard(
     backer: &Backer,
     reporter: &Reporter,
     namespace: &EspNvs<NvsDefault>,
+    config: &LoadedConfig,
     zero: impl Fn() -> Result<(), EspError> + Copy,
 ) -> Result<(), Stopped> {
     reporter.report(Report::Onboarding(OnboardingStep::Wallet));
@@ -187,7 +190,9 @@ pub fn onboard(
             Some(Request::ConfirmSeedBackup(entropy)) => {
                 Answer::Acknowledge(store(namespace, &Store::Acknowledge(entropy), zero))
             }
-            Some(Request::CreateMerchantSeed) => Answer::Create(create_merchant(namespace, zero)),
+            Some(Request::CreateMerchantSeed) => {
+                Answer::Create(create_merchant(namespace, config, zero))
+            }
             Some(Request::FinishOnboarding) => Answer::Acknowledge(finish(namespace, zero)),
             Some(Request::Import(entropy)) => {
                 Answer::Import(store(namespace, &Store::Import(entropy), zero))
@@ -346,12 +351,16 @@ pub fn elsewhere(request: &Request) -> Answer {
 /// backup shown, and answers with it; a slot already holding a shown seed answers with that one,
 /// whatever `count`, as the next boot would show it. A marker a shop till left is erased first,
 /// or the next boot would start the node on a seed whose words this wallet still owes.
-fn create(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCreate> {
+fn create(
+    namespace: &EspNvs<NvsDefault>,
+    config: &LoadedConfig,
+    count: Count,
+) -> Result<Entropy, NoCreate> {
     let held = held(namespace)?;
     match slot::create(held.as_ref()) {
         Create::Draw => {
             erase_marker(namespace).map_err(|reason| NoCreate::Write { reason })?;
-            generate(namespace, count)
+            generate(namespace, config, count)
         }
         Create::Refused => {
             log::warn!("refusing to create a seed over another");
@@ -369,6 +378,7 @@ fn create(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCre
 /// written before the seed, so that no reset leaves the seed without it.
 fn create_merchant(
     namespace: &EspNvs<NvsDefault>,
+    config: &LoadedConfig,
     zero: impl Fn() -> Result<(), EspError>,
 ) -> Result<Entropy, NoCreate> {
     zero().map_err(|error| NoCreate::Count {
@@ -381,7 +391,7 @@ fn create_merchant(
             nvs::put(namespace, MARKER_KEY, &PENDING).map_err(|error| NoCreate::Write {
                 reason: error.to_string(),
             })?;
-            keep(namespace, entropy)
+            keep(namespace, config, entropy)
         }
         Create::Refused => {
             log::warn!("refusing to create a seed over another");
@@ -401,8 +411,12 @@ fn held(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, NoCreate> {
 }
 
 /// Draws and stores a seed of `count` words, its backup shown, once the RNG's source reads on.
-fn generate(namespace: &EspNvs<NvsDefault>, count: Count) -> Result<Entropy, NoCreate> {
-    keep(namespace, fresh(count)?)
+fn generate(
+    namespace: &EspNvs<NvsDefault>,
+    config: &LoadedConfig,
+    count: Count,
+) -> Result<Entropy, NoCreate> {
+    keep(namespace, config, fresh(count)?)
 }
 
 /// A seed of `count` words from the RNG, once its source reads on.
@@ -416,8 +430,19 @@ fn fresh(count: Count) -> Result<Entropy, NoCreate> {
     })
 }
 
-/// Stores `entropy` in the slot, its backup shown.
-fn keep(namespace: &EspNvs<NvsDefault>, entropy: Entropy) -> Result<Entropy, NoCreate> {
+/// Stores `entropy` in the slot, its backup shown. The new-store request goes first, so that no
+/// reset leaves a new seed whose store may not be initialised.
+fn keep(
+    namespace: &EspNvs<NvsDefault>,
+    config: &LoadedConfig,
+    entropy: Entropy,
+) -> Result<Entropy, NoCreate> {
+    let identity = node::store_identity(&entropy, config).map_err(|error| NoCreate::NewStore {
+        reason: chain(&error),
+    })?;
+    freshness::request_new_store(namespace, &identity).map_err(|error| NoCreate::NewStore {
+        reason: error.to_string(),
+    })?;
     log::info!(
         "storing a new seed of {} words, backup shown",
         entropy.words()

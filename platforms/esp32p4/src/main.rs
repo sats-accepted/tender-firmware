@@ -4,6 +4,7 @@ mod asks;
 mod config;
 mod entropy;
 mod floor;
+mod freshness;
 mod mode;
 mod node;
 mod pin;
@@ -27,7 +28,7 @@ use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::reset::{self, ResetReason};
 use esp_idf_svc::hal::spi::SPI2;
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
+use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, EspNvsPartition, NvsCustom, NvsDefault};
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::{
     EspError, esp, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_MIN_MODEM, wifi_ps_type_t_WIFI_PS_NONE,
@@ -61,6 +62,7 @@ use tender_fw_esp32p4::{heap, trial};
 
 use crate::asks::Asker;
 use crate::config::{LoadError, LoadedConfig};
+use crate::freshness::NvsFreshnessCell;
 
 #[cfg(not(feature = "remote"))]
 tender_fw_board::describe!("tender-fw-node");
@@ -113,10 +115,14 @@ enum Error {
     Config(#[source] LoadError),
     #[error("starting the boot deadline's thread")]
     DeadlineSpawn(#[source] std::io::Error),
+    #[error("getting this board's device ID")]
+    DeviceId(#[source] freshness::DeviceIdError),
     #[error("taking the system event loop")]
     EventLoop(#[source] EspError),
     #[error("checking this image's version against those that have run here")]
     Floor(#[source] floor::Error),
+    #[error("opening the freshness partition")]
+    Freshness(#[source] freshness::OpenError),
     #[error("the boot halted while a step was stuck, so it stops here")]
     Halted,
     #[error("reading the station's IP address")]
@@ -182,6 +188,8 @@ enum Error {
     StackConfig(#[source] EspError),
     #[error("setting RUST_MIN_STACK, the size of threads spawned without one")]
     StackDefault(#[source] std::io::Error),
+    #[error("reading how to take the VSS store's lease")]
+    StartMode(#[source] freshness::StartModeError),
     #[error("reading whether the station is associated")]
     WifiAssociated(#[source] EspError),
     #[error("configuring Wi-Fi as a station")]
@@ -271,6 +279,12 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
     }))
 }
 
+/// What `main` loaded before the boot could halt on it.
+struct Loaded {
+    config: Result<Box<LoadedConfig>, LoadError>,
+    freshness: Result<EspNvsPartition<NvsCustom>, freshness::OpenError>,
+}
+
 /// Where the boot goes once it has read the seed, its node provisioned.
 enum Start {
     Node(Box<node::Provision>),
@@ -283,6 +297,7 @@ enum Start {
 fn found(
     namespace: &EspNvs<NvsDefault>,
     config: &LoadedConfig,
+    lease: node::Lease,
     pin: PinStatus,
     reporter: &Reporter,
 ) -> Result<Start, Error> {
@@ -304,7 +319,8 @@ fn found(
                 // The console has why; an acknowledged seed reads the same with it.
                 seed::erase_marker(namespace).ok();
             }
-            let provision = node::Provision::new(&entropy, config).map_err(Error::Provision)?;
+            let provision =
+                node::Provision::new(&entropy, config, lease).map_err(Error::Provision)?;
             Start::Node(Box::new(provision))
         }
         Opening::Setup(setup) => Start::Setup(setup),
@@ -374,7 +390,14 @@ fn set_up_board(
                 backup: backup.take(),
             }
         });
-        match seed::wait(backer, &held.namespace, &mut held.gate, locked.take(), boot) {
+        match seed::wait(
+            backer,
+            &held.namespace,
+            &held.config,
+            &mut held.gate,
+            locked.take(),
+            boot,
+        ) {
             seed::Left::Back => welcoming = true,
             seed::Left::Stopped(stopped) => return Err(Error::SeedStopped(stopped)),
         }
@@ -460,8 +483,14 @@ fn merchant_onboarding(
             }
         }
         boot.wait()?;
-        seed::onboard(backer, &boot.reporter, &held.namespace, || boot.zero())
-            .map_err(Error::SeedStopped)?;
+        seed::onboard(
+            backer,
+            &boot.reporter,
+            &held.namespace,
+            &held.config,
+            || boot.zero(),
+        )
+        .map_err(Error::SeedStopped)?;
         // Back from the wallet: the PIN's offer again where it was skipped, else the currency.
         revisiting = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
     }
@@ -495,6 +524,7 @@ fn main() -> Result<Infallible, Error> {
     #[cfg(feature = "remote")]
     let ui = ui.commanded(remote::start().map_err(Error::Remote)?);
     let loaded_config = config::load();
+    let freshness_partition = freshness::partition();
     let screen_network = loaded_config
         .as_ref()
         .ok()
@@ -516,7 +546,10 @@ fn main() -> Result<Infallible, Error> {
         &backer,
         taps,
         &shown,
-        loaded_config,
+        Loaded {
+            config: loaded_config,
+            freshness: freshness_partition,
+        },
         &mut outboxes,
     );
     let mut held = match brought {
@@ -795,6 +828,7 @@ const fn halt_cause(error: &Error) -> HaltCause {
 const fn halted_on(error: &Error) -> Halt {
     match error {
         Error::Config(_) => Halt::Config,
+        Error::DeviceId(_) | Error::Freshness(_) | Error::StartMode(_) => Halt::Freshness,
         Error::Floor(_) => Halt::Floor,
         Error::BackupWithheld
         | Error::Nvs(_)
@@ -927,6 +961,7 @@ fn begin(
 /// The namespace, the PIN's gate and the credentials read from it, then marked proven when that
 /// was stored, kept past a halt for the halted screen's Wi-Fi button.
 struct Held {
+    config: Box<LoadedConfig>,
     gate: PinGate,
     namespace: EspNvs<NvsDefault>,
     stored: Option<Stored>,
@@ -966,10 +1001,10 @@ fn bring_up(
     backer: &Backer,
     taps: Taps,
     shown: &Receiver<()>,
-    loaded_config: Result<Box<LoadedConfig>, LoadError>,
+    loaded: Loaded,
     outboxes: &mut Outboxes,
 ) -> HaltOutcome {
-    let (mut held, start) = match read(boot, shown, loaded_config) {
+    let (mut held, start) = match read(boot, shown, loaded) {
         Ok(read) => read,
         Err(error) => return HaltOutcome::Unheld(error),
     };
@@ -1008,11 +1043,7 @@ fn bring_up(
     }
 }
 
-fn read(
-    boot: &Boot,
-    shown: &Receiver<()>,
-    loaded_config: Result<Box<LoadedConfig>, LoadError>,
-) -> Result<(Box<Held>, Start), Error> {
+fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>, Start), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
     let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
@@ -1024,7 +1055,8 @@ fn read(
     boot.step(Step::Wifi)?;
     pass_trial(shown);
     // After the trial mark, so a card-updated image is kept; before the seed and the restart count.
-    let config = loaded_config.map_err(Error::Config)?;
+    let config = loaded.config.map_err(Error::Config)?;
+    let partition = loaded.freshness.map_err(Error::Freshness)?;
     log::info!(
         "config: network={} esplora={} rgs={} vss={} lsp={}",
         config.network,
@@ -1036,12 +1068,21 @@ fn read(
     boot.reporter.time_zone(time_zone::read(&namespace));
     let gate = pin::read(&namespace, boot.mono());
     boot.publish_pin(&gate);
+    // Its thread's stack, and this task's NVS writes, have to stay in internal RAM.
+    let cell = NvsFreshnessCell::spawn(partition, nvs.clone()).map_err(Error::Freshness)?;
+    let device_id = freshness::device_id(&namespace).map_err(Error::DeviceId)?;
+    let lease = node::Lease { cell, device_id };
     let start = found(
         &namespace,
         &config,
+        lease,
         gate.status(boot.mono()),
         &boot.reporter,
     )?;
+    if let Start::Node(provision) = &start {
+        freshness::settle_new_store(&namespace, provision.cell(), &provision.identity())
+            .map_err(Error::StartMode)?;
+    }
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
         Ok(count) => boot.count.set(count).ok(),
         Err(error) => {
@@ -1052,6 +1093,7 @@ fn read(
     boot.step(Step::Wifi)?;
     let stored = stored(&namespace)?;
     let held = Held {
+        config,
         gate,
         namespace,
         stored,
@@ -1059,6 +1101,18 @@ fn read(
     Ok((Box::new(held), start))
 }
 
+/// Reads how the node takes its store's lease, using up a takeover request, so it comes once the
+/// node is about to start. The caller's stack must be in internal RAM, as this writes NVS.
+fn ready(namespace: &EspNvs<NvsDefault>, provision: node::Provision) -> Result<node::Ready, Error> {
+    let start_mode = freshness::start_mode(namespace, provision.cell(), &provision.identity())
+        .map_err(Error::StartMode)?;
+    Ok(node::Ready {
+        provision,
+        start_mode,
+    })
+}
+
+#[expect(clippy::too_many_lines, reason = "linear boot sequence to node spawn")]
 fn run(
     boot: &Arc<Boot>,
     backer: &Backer,
@@ -1116,6 +1170,7 @@ fn run(
 
     boot.step(Step::Node)?;
     let mut rates = Rates::new(provision.network());
+    let ready = ready(&held.namespace, provision)?;
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let (forward, asks) = asks::line();
@@ -1135,7 +1190,7 @@ fn run(
             // Not `let _ =`, which drops it now: its drop as the thread ends tells main.
             let _done = done;
             node::run(
-                provision,
+                ready,
                 &reporter,
                 &asks,
                 &answerer,

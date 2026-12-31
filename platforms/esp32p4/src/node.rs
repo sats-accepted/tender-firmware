@@ -46,26 +46,26 @@ use tender_fw_ui::{
 
 use esp_idf_svc::io::vfs::MountedEventfs;
 use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
-use tender_core::scan::{Destination, destination};
 use tender_node::bitcoin::Address;
 use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::bitcoin::hashes::Hash;
-use tender_node::io::vss_store::{VssStore, VssStoreBuildError, VssStoreBuilder};
 use tender_node::{
     ActivityCursor, ActivityEntry, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
-    DEFAULT_EXPIRY_SECS, DuplicateSend, EntropyError, EsploraLimits, EsploraSyncConcurrency,
-    EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack, FollowError, InvoiceEnd,
-    InvoiceError, LnSendActivityStatus, LockReportError, LogSink, MaxActivityEntries,
-    MaxLiquidityFee, MaxOnchainFeeRate, MaxRoutingFee, MaxSpliceInFeeShare, Method, Mnemonic,
-    NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus,
+    DEFAULT_EXPIRY_SECS, Destination, DuplicateSend, EntropyError, EsploraLimits,
+    EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack,
+    FollowError, FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy, LnSendActivityStatus,
+    LockReportError, LogSink, MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee,
+    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
+    Mnemonic, NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus,
     OnchainAmount as SendAmount, OnchainPayment, OnchainRefused, OnchainSendActivityStatus,
     OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
-    ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart, RateRefused, Receivable,
-    ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerVb, ScanError, SendEnd, SendState,
-    Settings, SettingsError, SettleError, SignedSend, SignedState, SpliceInActivityStatus,
-    StartError, StatusError, StopError, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget,
-    VssStoreId, VssStoreIdError, Wallet, WalletEvent, WalletStatus, ldk_network, receive_qr,
+    ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart, PersistentDeviceId,
+    RateRefused, Receivable, ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerVb,
+    ScanError, SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
+    SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity, StuckSendAfter,
+    Subscription, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode, VssStoreId,
+    VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus, destination, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -77,6 +77,7 @@ use tender_fw_esp32p4::ui::{Answerer, Reporter};
 
 use crate::asks::Asks;
 use crate::config::{LoadedConfig, node_network, screen_network};
+use crate::freshness::NvsFreshnessCell;
 use crate::stacks;
 
 const GRAPH_NODES: usize = 1_000;
@@ -91,6 +92,12 @@ const MAX_RESPONSE: u32 = 1024 * 1024;
 const MAX_TX_PREVOUTS: u32 = 1024 * 1024;
 /// Bytes one history page's prevouts may hold; past it a transaction loses its fee (spec 00).
 const MAX_PAGE_PREVOUTS: u32 = 4 * 1024 * 1024;
+
+/// The send screen states this limit (spec 01).
+const MAX_SEND_FEE_RATE: MaxOnchainSendFeeRate = MaxOnchainSendFeeRate(match SatPerVb::new(25) {
+    Ok(rate) => rate,
+    Err(_) => panic!("25 sat/vB is a valid fee rate"),
+});
 
 const WORKERS: usize = 1;
 /// Fewer lets stopped followers' lookups, send work, a page read and a fee estimate fill the pool.
@@ -111,6 +118,8 @@ const HALT_DRAIN: Duration = Duration::from_secs(60);
 /// How often a follower re-reads a send still negotiating, so none waits on an event alone (spec
 /// 01, On-chain send flow).
 const ONCHAIN_REPOLL: Duration = Duration::from_secs(3);
+/// Bytes of any one VSS response; a stored network graph past it fails every start (spec 00).
+const MAX_VSS_RESPONSE: usize = 8 * 1024 * 1024;
 
 /// The abandoned followers and the instant their times count from.
 struct AbandonedClock {
@@ -217,7 +226,7 @@ pub enum Error {
         #[source]
         source: ReadBalanceError,
         store_id: VssStoreId,
-        vss_url: &'static str,
+        vss_url: VssUrl,
     },
     #[error("building the tokio runtime, {WORKERS} worker and {BLOCKING_THREADS} blocking threads")]
     Runtime(#[source] std::io::Error),
@@ -228,7 +237,7 @@ pub enum Error {
         #[source]
         source: StartError,
         store_id: VssStoreId,
-        vss_url: &'static str,
+        vss_url: VssUrl,
     },
     #[error(
         "timed out starting the node after {} s; check the Wi-Fi network and its firewall",
@@ -237,24 +246,10 @@ pub enum Error {
     StartTimeout {
         after: Duration,
         store_id: VssStoreId,
-        vss_url: &'static str,
+        vss_url: VssUrl,
     },
     #[error("reading the node's status")]
     Status(#[source] StatusError),
-    #[error("building VSS store {store_id} at {vss_url}")]
-    VssBuild {
-        #[source]
-        source: VssStoreBuildError,
-        store_id: VssStoreId,
-        vss_url: &'static str,
-    },
-    #[error("joining the task building VSS store {store_id} at {vss_url}")]
-    VssBuildTask {
-        #[source]
-        source: JoinError,
-        store_id: VssStoreId,
-        vss_url: &'static str,
-    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -271,12 +266,31 @@ pub enum ProvisionError {
     StoreId(#[source] VssStoreIdError),
 }
 
+/// What this board takes the store's lease with.
+pub struct Lease {
+    pub cell: NvsFreshnessCell,
+    pub device_id: PersistentDeviceId,
+}
+
+/// A provisioned node and how it takes its store's lease.
+pub struct Ready {
+    pub provision: Provision,
+    pub start_mode: VssStartMode,
+}
+
+/// The lease and the way this start takes it.
+struct Claim {
+    lease: Lease,
+    start_mode: VssStartMode,
+}
+
 pub struct Provision {
+    lease: Lease,
     mnemonic: Mnemonic,
     network: tender_fw_config::Network,
     settings: Settings,
     store_id: VssStoreId,
-    vss_url: &'static str,
+    vss_url: VssUrl,
 }
 
 impl Provision {
@@ -284,21 +298,22 @@ impl Provision {
         self.network
     }
 
-    /// From the seed's entropy and the flashed configuration.
-    pub fn new(entropy: &Entropy, config: &LoadedConfig) -> Result<Self, ProvisionError> {
+    /// From the seed's entropy, the flashed configuration and the board's lease.
+    pub fn new(
+        entropy: &Entropy,
+        config: &LoadedConfig,
+        lease: Lease,
+    ) -> Result<Self, ProvisionError> {
         let network = node_network(config.network);
-        let mnemonic =
-            Mnemonic::from_entropy(entropy.reveal()).map_err(|source| ProvisionError::Entropy {
-                source,
-                words: entropy.words(),
-            })?;
+        let mnemonic = mnemonic(entropy)?;
         let store_id = store_id(&mnemonic, network)?;
         let settings = Settings {
             network,
             esplora_url: config.esplora_url.clone(),
             esplora_limits: esplora_limits().map_err(ProvisionError::EsploraLimits)?,
+            lightning_sync_interval: None,
             onchain_sync_interval: None,
-            // Default is a file logger with no path, which start_with_store refuses.
+            // Default is a file logger with no path, which start_with_vss refuses.
             log: LogSink::Facade,
             lsp: config.lsp.clone(),
             rgs_url: config.rgs_url.clone(),
@@ -310,19 +325,55 @@ impl Provision {
             our_to_self_delay: ToSelfDelay::default(),
             max_liquidity_fee: MaxLiquidityFee::default(),
             max_routing_fee: None,
-            max_onchain_fee_rate: MaxOnchainFeeRate::default(),
+            max_splice_in_fee_rate: MaxSpliceInFeeRate::default(),
+            max_onchain_send_fee_rate: MAX_SEND_FEE_RATE,
             max_splice_in_fee_share: MaxSpliceInFeeShare::default(),
+            max_close_fee_rate: MaxCloseFeeRate::default(),
+            // Tender's default: a force-close and its claims still confirm in a fee spike.
+            allow_close_fee_above_limit: true,
             stuck_send_after: StuckSendAfter::default(),
             max_activity_entries: MaxActivityEntries::default(),
         };
         Ok(Self {
+            lease,
             mnemonic,
             network: config.network,
             settings,
             store_id,
-            vss_url: config.vss_url,
+            vss_url: config.vss_url.clone(),
         })
     }
+
+    pub const fn cell(&self) -> &NvsFreshnessCell {
+        &self.lease.cell
+    }
+
+    /// The identity the store's records are kept under.
+    pub fn identity(&self) -> StoreIdentity {
+        StoreIdentity::derive(self.vss_url.as_str(), self.store_id.as_str())
+    }
+}
+
+/// The identity of the store the node would open for the seed of `entropy`.
+#[inline(never)]
+pub fn store_identity(
+    entropy: &Entropy,
+    config: &LoadedConfig,
+) -> Result<StoreIdentity, ProvisionError> {
+    let store_id = store_id(&mnemonic(entropy)?, node_network(config.network))?;
+    Ok(StoreIdentity::derive(
+        config.vss_url.as_str(),
+        store_id.as_str(),
+    ))
+}
+
+// Kept out of line, as `store_id` is.
+#[inline(never)]
+fn mnemonic(entropy: &Entropy) -> Result<Mnemonic, ProvisionError> {
+    Mnemonic::from_entropy(entropy.reveal()).map_err(|source| ProvisionError::Entropy {
+        source,
+        words: entropy.words(),
+    })
 }
 
 // Kept out of line: inlined, it takes `bring_up` past its frame allowance (`just frames`).
@@ -408,6 +459,7 @@ impl fmt::Display for Wake {
 /// sync trigger already covers (`OnchainReceived`) (spec 01, Rendering and backer boundary).
 const fn wake(event: &WalletEvent) -> Option<Wake> {
     let (event, payment_hash) = match *event {
+        WalletEvent::ChannelClosed { .. } => ("ChannelClosed", None),
         WalletEvent::FailedBack { .. }
         | WalletEvent::InvoiceExpired { .. }
         | WalletEvent::OnchainReceived { .. } => return None,
@@ -534,7 +586,7 @@ impl FailStopCell {
     }
 
     /// Tender calls it once, maybe in a `Drop` or under an ldk-node lock, so it only stores and
-    /// signals leaf primitives without taking `Boot`'s lock or logging (`Wallet::start_with_store`).
+    /// signals leaf primitives without taking `Boot`'s lock or logging (`Wallet::start_with_vss`).
     fn handler(&self) -> impl Fn(&FailStop) + Send + Sync + 'static {
         let cell = self.clone();
         move |stop| {
@@ -687,7 +739,7 @@ enum SendOutput {
     OnChain {
         events: Subscription,
         id: OnchainSendId,
-        result: Result<HandOver, Stopped<FailStopReason, HandOver>>,
+        result: Box<Result<HandOver, Stopped<FailStopReason, HandOver>>>,
     },
 }
 
@@ -1146,6 +1198,36 @@ fn status_or_fail_stop(
     )
 }
 
+// Kept out of `stop_wallet`, which would hold the stop's future on its frame (`just frames`).
+#[inline(never)]
+fn stop_unshared(runtime: &Runtime, wallet: Arc<Wallet>, fail_stop: &FailStopCell) {
+    match Arc::try_unwrap(wallet) {
+        Ok(wallet) => {
+            if let Err(error) = runtime.block_on(wallet.stop()) {
+                // `Node::stop` returns `NotRunning` when its fail-stop cell is set (ldk-node
+                // a533ce2 `src/lib.rs:1094-1097`).
+                if matches!(
+                    error,
+                    StopError::Node {
+                        source: NodeError::FailStopped | NodeError::NotRunning,
+                        ..
+                    }
+                ) {
+                    let _ = fail_stop.observe(None);
+                }
+                log_stop_error(&error);
+            }
+        }
+        Err(wallet) => {
+            log::warn!(
+                "dropping Tender wallet with {} references remaining; shutdown runs in background",
+                Arc::strong_count(&wallet)
+            );
+            drop(wallet);
+        }
+    }
+}
+
 /// Drains receive, send, parse, the page read and the fee estimate within one shared deadline, then
 /// stops the rest (spec 00).
 fn stop_wallet(
@@ -1219,31 +1301,7 @@ fn stop_wallet(
             chain(&error)
         );
     }
-    match Arc::try_unwrap(wallet) {
-        Ok(wallet) => {
-            if let Err(error) = runtime.block_on(wallet.stop()) {
-                // `Node::stop` returns `NotRunning` when its fail-stop cell is set (ldk-node
-                // a68c67c `src/lib.rs:1078-1083`).
-                if matches!(
-                    error,
-                    StopError::Node {
-                        source: NodeError::FailStopped | NodeError::NotRunning,
-                        ..
-                    }
-                ) {
-                    let _ = fail_stop.observe(None);
-                }
-                log_stop_error(&error);
-            }
-        }
-        Err(wallet) => {
-            log::warn!(
-                "dropping Tender wallet with {} references remaining; shutdown runs in background",
-                Arc::strong_count(&wallet)
-            );
-            drop(wallet);
-        }
-    }
+    stop_unshared(runtime, wallet, fail_stop);
     drained
 }
 
@@ -1252,6 +1310,19 @@ fn stop_wallet(
 #[inline(never)]
 fn log_stop_error(error: &StopError) {
     match error {
+        StopError::DetachedTasksTimedOut {
+            remaining,
+            unhandled,
+            waited,
+        } => {
+            log::warn!(
+                "Tender wallet stopped, but {remaining} of its write tasks still ran after \
+                 {waited:?}"
+            );
+            if let Some(unhandled) = unhandled {
+                log::warn!("its event loop had failed: {}", chain(&**unhandled));
+            }
+        }
         StopError::Events(unhandled) => log::warn!(
             "Tender wallet stopped, but its event loop had failed: {}",
             chain(&**unhandled)
@@ -1302,7 +1373,7 @@ fn halt_error(
     reason: Stop,
     fail_stop: &FailStopCell,
     store_id: &VssStoreId,
-    vss_url: &'static str,
+    vss_url: &VssUrl,
 ) -> Error {
     let error = |reason| match reason {
         StopReason::EventsEnded(source) => Error::EventsEnded(source),
@@ -1314,7 +1385,7 @@ fn halt_error(
         StopReason::InitialBalanceFailed(source) => Error::InitialBalance {
             source,
             store_id: store_id.clone(),
-            vss_url,
+            vss_url: vss_url.clone(),
         },
         StopReason::StatusFailed(source) => Error::Status(source),
     };
@@ -1431,7 +1502,7 @@ fn log_raced_halt(error: &Error) {
 // Kept out of `run::{closure#0}` so its frame stays under `node::run`'s allowlist entry (`just frames`).
 #[inline(never)]
 pub fn run<S, H, E>(
-    provision: Provision,
+    ready: Ready,
     reporter: &Reporter,
     asks: &Asks<NodeAsk>,
     answerer: &Answerer,
@@ -1454,9 +1525,9 @@ where
         Err(error) => return RunEnd::Halted(reported(halting, error)),
     };
     fail_stop.set_loop_wake(asks.waker());
-    let network = provision.network;
+    let network = ready.provision.network;
     let (ended, drained, fail_stopped) = 'run: {
-        let (wallet, store_id, vss_url) = match start(&runtime, provision, &fail_stop) {
+        let (wallet, store_id, vss_url) = match start(&runtime, ready, &fail_stop) {
             Ok(begun) => begun,
             Err(error) => {
                 // A timed-out start keeps running on a blocking thread, which needs the runtime's timers.
@@ -1482,7 +1553,7 @@ where
         let starting = match wait_for_initial_balance(&wallet, &reader, &halted, &fail_stop) {
             Ok(starting) => starting,
             Err(reason) => {
-                let error = halt_error(reason, &fail_stop, &store_id, vss_url);
+                let error = halt_error(reason, &fail_stop, &store_id, &vss_url);
                 let fail_stopped = is_fail_stop_error(&error);
                 let (stopped, drained) = stop(&runtime, tasks, wallet, error, &fail_stop, halting);
                 break 'run (RunEnd::Halted(stopped), drained, fail_stopped);
@@ -1492,7 +1563,7 @@ where
             match finish_start(&runtime, &wallet, starting, started, &fail_stop) {
                 Ok(started) => started,
                 Err(reason) => {
-                    let error = halt_error(reason, &fail_stop, &store_id, vss_url);
+                    let error = halt_error(reason, &fail_stop, &store_id, &vss_url);
                     let fail_stopped = is_fail_stop_error(&error);
                     let (stopped, drained) =
                         stop(&runtime, tasks, wallet, error, &fail_stop, halting);
@@ -1520,7 +1591,7 @@ where
             network,
         ) {
             LoopEnd::Halt(reason) => {
-                let error = halt_error(reason, &fail_stop, &store_id, vss_url);
+                let error = halt_error(reason, &fail_stop, &store_id, &vss_url);
                 if update_stop.load(Ordering::Acquire) {
                     log_raced_halt(&error);
                     let drained = stop_for_update(&runtime, tasks, wallet, &fail_stop);
@@ -1538,8 +1609,8 @@ where
             }
         }
     };
-    // Detached shutdown or drained work may still poll timers (ldk-node a68c67c
-    // `src/runtime.rs:242-270`, tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
+    // Detached shutdown or drained work may still poll timers (ldk-node a533ce2
+    // `src/runtime.rs:303-312`, tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
     if leak_runtime(
         fail_stop.is_set() || fail_stopped,
         matches!(ended, RunEnd::Stopped),
@@ -1594,81 +1665,71 @@ fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
     }
 }
 
-// Kept out of `launch` so it stays under its frame limit (`just frames`).
-#[inline(never)]
-fn vss_store_builder(
-    mnemonic: &Mnemonic,
-    store_id: &VssStoreId,
-    vss_url: &'static str,
-    network: tender_fw_config::Network,
-) -> VssStoreBuilder {
-    VssStoreBuilder::new(
-        mnemonic.entropy(),
-        vss_url.to_owned(),
-        store_id.as_str().to_owned(),
-        ldk_network(node_network(network)),
-    )
-}
-
 type Launch<'a> = Pin<Box<dyn Future<Output = Result<Box<Wallet>, Box<Error>>> + 'a>>;
 
-// Kept out of `launch`'s poll, which would hold the start's future on its frame (`just frames`).
+// Kept out of `launch`, which would hold the config and the start's future on its frame
+// (`just frames`).
 #[inline(never)]
-fn start_on_store<'a>(
+fn start_on_vss<'a>(
     runtime: &Runtime,
     settings: &'a Settings,
     mnemonic: Mnemonic,
-    vss_store: VssStore,
+    vss_url: &VssUrl,
+    Claim {
+        lease: Lease { cell, device_id },
+        start_mode,
+    }: Claim,
     fail_stop: impl Fn(&FailStop) + Send + Sync + 'static,
 ) -> Pin<Box<dyn Future<Output = Result<Wallet, StartError>> + 'a>> {
-    Box::pin(Wallet::start_with_store(
+    let vss = VssConfig {
+        url: vss_url.clone(),
+        headers: HashMap::new(),
+        lease_policy: LeasePolicy::DeviceId(device_id),
+        start_mode,
+        freshness: Some((Arc::new(cell), FreshnessStartMode::Normal)),
+        max_response_body_size: Some(MAX_VSS_RESPONSE),
+    };
+    Box::pin(Wallet::start_with_vss(
         settings,
         mnemonic,
-        vss_store,
+        vss,
         runtime.handle().clone(),
         fail_stop,
+        // The store panics on return, which resets the board (spec 00, Failure modes).
+        Arc::new(|lost: VssLeaseLost| {
+            log::error!("VSS lease lost at epoch {}: resetting", lost.lease_epoch);
+        }),
     ))
 }
 
-/// Builds the VSS store, then starts the node on it.
+/// Starts the node on the VSS store.
 // Boxed as `dyn`, output included, to keep its poll and size out of callers' frames (`just frames`).
 #[inline(never)]
 fn launch<'a>(
     runtime: &'a Runtime,
     settings: &'a Settings,
     mnemonic: Mnemonic,
-    network: tender_fw_config::Network,
+    claim: Claim,
     store_id: &'a VssStoreId,
-    vss_url: &'static str,
+    vss_url: &'a VssUrl,
     fail_stop: &FailStopCell,
 ) -> Launch<'a> {
-    let builder = vss_store_builder(&mnemonic, store_id, vss_url, network);
-    let handler = fail_stop.handler();
+    let start = start_on_vss(
+        runtime,
+        settings,
+        mnemonic,
+        vss_url,
+        claim,
+        fail_stop.handler(),
+    );
     Box::pin(async move {
-        // `build_with_sigs_auth` blocks through VSS's retries, so no timeout can preempt it inline.
-        let vss_store = runtime
-            .spawn_blocking(move || builder.build_with_sigs_auth(HashMap::new()))
-            .await
-            .map_err(|source| Error::VssBuildTask {
+        start.await.map(Box::new).map_err(|source| {
+            Box::new(Error::Start {
                 source,
                 store_id: store_id.clone(),
-                vss_url,
-            })?
-            .map_err(|source| Error::VssBuild {
-                source,
-                store_id: store_id.clone(),
-                vss_url,
-            })?;
-        start_on_store(runtime, settings, mnemonic, vss_store, handler)
-            .await
-            .map(Box::new)
-            .map_err(|source| {
-                Box::new(Error::Start {
-                    source,
-                    store_id: store_id.clone(),
-                    vss_url,
-                })
+                vss_url: vss_url.clone(),
             })
+        })
     })
 }
 
@@ -1678,13 +1739,13 @@ fn start_wallet(
     runtime: &Runtime,
     settings: &Settings,
     mnemonic: Mnemonic,
-    network: tender_fw_config::Network,
+    claim: Claim,
     store_id: &VssStoreId,
-    vss_url: &'static str,
+    vss_url: &VssUrl,
     fail_stop: &FailStopCell,
 ) -> Result<Wallet, Error> {
     let launched = launch(
-        runtime, settings, mnemonic, network, store_id, vss_url, fail_stop,
+        runtime, settings, mnemonic, claim, store_id, vss_url, fail_stop,
     );
     let started = Box::pin(async { tokio::time::timeout(START_TIMEOUT, launched).await });
     match block_on_or_fail_stop(runtime, fail_stop, started) {
@@ -1718,7 +1779,7 @@ fn start_wallet(
             Err(Error::StartTimeout {
                 after: START_TIMEOUT,
                 store_id: store_id.clone(),
-                vss_url,
+                vss_url: vss_url.clone(),
             })
         }
         Ok(Ok(Err(error))) => {
@@ -1744,17 +1805,23 @@ fn start_wallet(
 #[inline(never)]
 fn start(
     runtime: &Runtime,
-    Provision {
-        mnemonic,
-        network,
-        settings,
-        store_id,
-        vss_url,
-    }: Provision,
+    Ready {
+        provision:
+            Provision {
+                lease,
+                mnemonic,
+                network: _,
+                settings,
+                store_id,
+                vss_url,
+            },
+        start_mode,
+    }: Ready,
     fail_stop: &FailStopCell,
-) -> Result<(Wallet, VssStoreId, &'static str), Error> {
+) -> Result<(Wallet, VssStoreId, VssUrl), Error> {
+    let claim = Claim { lease, start_mode };
     let wallet = start_wallet(
-        runtime, &settings, mnemonic, network, &store_id, vss_url, fail_stop,
+        runtime, &settings, mnemonic, claim, &store_id, &vss_url, fail_stop,
     )?;
     log::info!(
         "node {} started through Tender, store {store_id} in VSS at {vss_url}, \
@@ -3160,7 +3227,7 @@ fn spawn_send_onchain(
         // Boxed and type-erased, as `spawn_activity`'s read is.
         let work: Pin<Box<dyn Future<Output = HandOver> + Send + '_>> =
             Box::pin(wallet.send_onchain(id, address, amount, fee_rate, duplicate));
-        let result = until_fail_stop(work, wake, || fail_stop.check()).await;
+        let result = Box::new(until_fail_stop(work, wake, || fail_stop.check()).await);
         Box::new(SendOutput::OnChain { events, id, result })
     });
     Sending {
@@ -3340,6 +3407,7 @@ const fn raw_page_error(error: &ActivityPageError) -> RawPageError {
         ActivityPageError::Kv { .. } => RawPageError::Kv,
         ActivityPageError::List { .. } => RawPageError::List,
         ActivityPageError::Shutdown { .. } => RawPageError::Shutdown,
+        ActivityPageError::Task { .. } => RawPageError::Task,
     }
 }
 

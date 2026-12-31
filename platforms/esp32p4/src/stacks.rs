@@ -8,7 +8,7 @@ use esp_idf_svc::sys::{ESP_TASK_MAIN_STACK, uxTaskGetStackHighWaterMark};
 use tender_fw_boot::stacks::{LowWater, SampleGates, Thread};
 use tender_fw_esp32p4::ui;
 
-use crate::{NODE_STACK, node};
+use crate::{NODE_STACK, freshness, node};
 
 /// Period for main, tokio, and UI stack walks (spec 00, Boundaries & constraints).
 const SAMPLE_EVERY: NonZeroU32 = NonZeroU32::MIN.saturating_add(59);
@@ -42,6 +42,7 @@ pub fn log() {
 
 fn size(thread: Thread) -> u32 {
     let bytes = match thread {
+        Thread::Freshness => freshness::STACK,
         Thread::Main => return ESP_TASK_MAIN_STACK,
         Thread::Node => NODE_STACK,
         Thread::Tokio => node::WORKER_STACK,

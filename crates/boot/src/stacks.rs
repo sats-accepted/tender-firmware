@@ -12,6 +12,7 @@ const UNSET: u32 = u32::MAX;
 /// The threads whose stacks the node reports.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Thread {
+    Freshness,
     Main,
     Node,
     /// All of tokio's threads, worker and blocking.
@@ -21,12 +22,19 @@ pub enum Thread {
 
 impl Thread {
     /// In the line's order.
-    const ALL: [Self; 4] = [Self::Main, Self::Node, Self::Tokio, Self::Ui];
+    const ALL: [Self; 5] = [
+        Self::Freshness,
+        Self::Main,
+        Self::Node,
+        Self::Tokio,
+        Self::Ui,
+    ];
 }
 
 impl fmt::Display for Thread {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Freshness => "freshness",
             Self::Main => "main",
             Self::Node => "node",
             Self::Tokio => "tokio",
@@ -38,6 +46,7 @@ impl fmt::Display for Thread {
 /// In bytes, the least free stack recorded for each [`Thread`].
 #[derive(Debug)]
 pub struct LowWater {
+    freshness: AtomicU32,
     main: AtomicU32,
     node: AtomicU32,
     tokio: AtomicU32,
@@ -48,6 +57,7 @@ impl LowWater {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            freshness: AtomicU32::new(UNMEASURED),
             main: AtomicU32::new(UNMEASURED),
             node: AtomicU32::new(UNMEASURED),
             tokio: AtomicU32::new(UNMEASURED),
@@ -71,6 +81,7 @@ impl LowWater {
 
     const fn of(&self, thread: Thread) -> &AtomicU32 {
         match thread {
+            Thread::Freshness => &self.freshness,
             Thread::Main => &self.main,
             Thread::Node => &self.node,
             Thread::Tokio => &self.tokio,
@@ -115,6 +126,7 @@ impl SampleGate {
 
 #[derive(Debug)]
 pub struct SampleGates {
+    freshness: SampleGate,
     main: SampleGate,
     node: SampleGate,
     tokio: SampleGate,
@@ -125,6 +137,7 @@ impl SampleGates {
     #[must_use]
     pub const fn new(period_secs: NonZeroU32) -> Self {
         Self {
+            freshness: SampleGate::new(period_secs),
             main: SampleGate::new(period_secs),
             node: SampleGate::new(period_secs),
             tokio: SampleGate::new(period_secs),
@@ -138,6 +151,7 @@ impl SampleGates {
 
     const fn of(&self, thread: Thread) -> &SampleGate {
         match thread {
+            Thread::Freshness => &self.freshness,
             Thread::Main => &self.main,
             Thread::Node => &self.node,
             Thread::Tokio => &self.tokio,
@@ -152,6 +166,7 @@ mod tests {
 
     fn size(thread: Thread) -> u32 {
         match thread {
+            Thread::Freshness => 5,
             Thread::Main => 1,
             Thread::Node => 2,
             Thread::Tokio => 3,
@@ -163,7 +178,8 @@ mod tests {
     fn a_line_gives_every_thread_its_size_before_any_is_measured() {
         assert_eq!(
             LowWater::new().line(size),
-            "least stack free: main unmeasured of 1 B, node unmeasured of 2 B, \
+            "least stack free: freshness unmeasured of 5 B, \
+             main unmeasured of 1 B, node unmeasured of 2 B, \
              tokio unmeasured of 3 B, ui unmeasured of 4 B"
         );
     }
@@ -172,6 +188,7 @@ mod tests {
     fn a_line_gives_each_thread_the_least_it_has_recorded() {
         let low = LowWater::new();
         for (thread, free) in [
+            (Thread::Freshness, 40),
             (Thread::Main, 9_200),
             (Thread::Main, 9_140),
             (Thread::Main, 9_500),
@@ -183,7 +200,7 @@ mod tests {
         }
         assert_eq!(
             low.line(size),
-            "least stack free: main 9140 of 1 B, node 20 of 2 B, tokio 30 of 3 B, ui 0 of 4 B"
+            "least stack free: freshness 40 of 5 B, main 9140 of 1 B, node 20 of 2 B, tokio 30 of 3 B, ui 0 of 4 B"
         );
     }
 

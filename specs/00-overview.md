@@ -94,15 +94,18 @@ would save nothing and make desktop and device measurements incomparable.
 - To send Lightning payments, the device scans BOLT 11 and BIP 321 payment QR
   codes with its camera (specs 01 and 06).
 - The node uses Tender's default fee limits: `max_liquidity_fee` at 2%
-  proportional (no total cap), `max_onchain_fee_rate` at 25 sat/vB,
-  `max_splice_in_fee_share` at 30%, and `max_routing_fee` unset (defaulting to
-  1% + 50 sat). Once a channel exists, Tender automatically splices confirmed
-  on-chain deposits into it, so `max_onchain_fee_rate` and
-  `max_splice_in_fee_share` spend funds without user confirmation. While an
-  invoice recorded as needing bought capacity is unpaid and unexpired, a
-  deposit waits at most until its newest coin reaches about 6 confirmations.
-  None of these limits applies to a unilateral force-close made by the node or
-  to its claims on that close's payments (Failure modes).
+  proportional (no total cap), `max_splice_in_fee_rate` at 25 sat/vB,
+  `max_splice_in_fee_share` at 30%, `max_close_fee_rate` at 25 sat/vB with
+  `allow_close_fee_above_limit` on, and `max_routing_fee` unset (defaulting to
+  1% + 50 sat). `max_onchain_send_fee_rate` is set to 25 sat/vB, above Tender's
+  default of 15, as the send screen states (spec 01). Once a channel exists,
+  Tender automatically splices confirmed on-chain deposits into it, so
+  `max_splice_in_fee_rate` and `max_splice_in_fee_share` spend funds without
+  user confirmation. While an invoice recorded as needing bought capacity is
+  unpaid and unexpired, a deposit waits at most until its newest coin reaches
+  about 6 confirmations. Of these limits, only `max_close_fee_rate` applies to a
+  unilateral force-close made by the node and to its claims on that close's
+  payments (Failure modes).
 - State that an outgoing message depends on must be durable before the message
   leaves the device.
 - The node stores all state—graph and scorer included—in VSS, keeping only its
@@ -157,8 +160,9 @@ would save nothing and make desktop and device measurements incomparable.
 - Every Rust allocation comes from PSRAM; ESP-IDF's C components keep their own
   placement, preferring internal RAM for small allocations.
 - Every 2 minutes while the node runs, each status line logs heap counters and,
-  on one line, the least free stack and stack size of the main task, the node
-  thread, tokio's threads (one combined minimum), and the UI thread.
+  on one line, the least free stack and stack size of the freshness thread,
+  the main task, the node thread, tokio's threads (one combined minimum), and
+  the UI thread.
 - A shop till with a local currency fetches its exchange rates (spec 01) once
   the node runs, never on regtest. The fetcher's thread asks only while the
   screen is lit, the Wi-Fi link looks up and no update or halt is stopping the
@@ -226,9 +230,25 @@ A store is named by its 32-byte identity.
   record, a record of another length, or one naming another identity is refused.
 - A takeover request is 40 bytes: the identity, then the lease epoch to take
   over, big-endian and at least 1. A new-store request is the identity alone.
+  They are kept in `nvs` under `vss_tk` and `vss_new`.
 - A start takes over at that epoch if a takeover request names its store. Else
   it initialises an empty store if a new-store request names it and it has
   neither marker nor record. Else it starts normally, creating no store.
+- The partition is initialised without erasing it: one that ESP-IDF finds full
+  or of a newer format halts the boot, after the image is marked valid (spec
+  04), with ESP-IDF's error.
+- The record is written before the marker.
+- One thread, its 8 KiB stack in internal RAM, reads and writes the records and
+  markers, as LDK Node asks for them from threads whose stacks are in PSRAM
+  (Boundaries & constraints).
+- A takeover request is erased before the node that uses it starts, so it is
+  used at most once. A failed erase halts the boot.
+- A new-store request is written before the seed of a wallet the board creates,
+  not one it restores, and is erased at a boot that finds the store has a
+  record or marker.
+- A board keeps a 32-byte device ID in `nvs` under `dev_id`, drawn from the RNG
+  at the first boot that finds none. A boot that cannot read it, finds another
+  length, or finds the RNG's entropy source off while drawing one halts.
 
 ## Failure modes
 
@@ -247,8 +267,9 @@ after `VssStore`'s retries (up to about 5 minutes):
   board.
 - Any other graph or scorer write is logged only.
 
-At startup, `VssStore` reads `vss_schema_version` first, then Tender reads its
-`tender` schema key and builds `ldk-node`. If that fails, or outlasts the
+At startup, `VssStore` reads the freshness record, takes the store's lease and
+checks the store against the record, then Tender reads its `tender` schema key
+and builds `ldk-node`. If that fails, or outlasts the
 start's 60 s (below), which cuts the retries short, startup fails: the firmware
 logs the error, shows the halt screen (spec 01), drops Wi-Fi, and waits for a
 reset or a setup request (spec 02). Any leftover background work then fails on
@@ -259,6 +280,37 @@ fails after `VssStore` retries, or a local `status()` read fails (runtime shut
 down), the firmware halts with that cause and calls `Wallet::stop()`. Any
 unconsumed balance-read failure during shutdown is logged once the reader
 stops.
+
+### Store lease and freshness
+
+The node holds its store's lease under the board's device ID, and renews it
+while it runs. A start the store refuses halts with the cause, and nothing on
+the board retries it:
+
+- Another device holds the lease, or the store holds data and was never leased.
+  The error names the lease epoch. A board whose `nvs` was erased has a new
+  device ID, so it is another device to its own lease.
+- The store is empty and no new-store request names it: a restored seed with no
+  store, a wiped server, or a changed VSS URL.
+- The store is behind or diverged from the freshness record, or the record
+  cannot be read. Nothing resets the record. After a server is wiped on
+  purpose, both `freshness` and `nvs` must be erased, which loses the seed and
+  the owner PIN, and the seed restored; the store is then empty, as above.
+- The server does not implement leases.
+
+A store written by an image without leases is never adopted: it has no
+freshness manifest and its values are not sealed with their versions.
+
+When a write or renewal shows that the lease is lost, `VssStore` panics, which
+resets the board. The next start does not take the lease back from another
+device.
+
+`Wallet::stop` waits up to 200 s for VSS writes before it releases the lease,
+longer than the 100 s an update restart waits for the node (spec 04). The board
+then restarts with the lease held, and takes it back under the same device ID.
+
+A response over 8 MiB is refused. A stored network graph larger than that
+fails every start with `ReadFailed`.
 
 ### Fail-stop on unknown-outcome store writes
 
@@ -292,21 +344,20 @@ cancelled calls discard their own errors and an abandoned start is logged.
 
 `Wallet::stop` then lets Tender finish its current event and returns
 `NotRunning`. `ldk-node`'s own stop runs detached on a separate thread with no
-completion signal and requires the tokio runtime alive (dropping the runtime
-cancels LDK's background processor and panics `ldk-node`'s stop, rebooting the
-board). After a fail-stop, the firmware therefore leaks the runtime
-(`core::mem::forget`) until reset (External evidence). Stopping a node while
-VSS is down can itself raise a fail-stop when `ldk-node` abandons a retrying
-lock write (after 5 s with no background task ending, or 30 s later for the
-event handler); the already-shown halt stands and the runtime is leaked if the
-cause is set before `Wallet::stop` returns (if set during runtime shutdown,
-`ldk-node`'s stop has already run; inferred).
+completion signal and requires the tokio runtime alive (a tokio timer polled
+after the runtime has shut down panics, rebooting the board; inferred). After a
+fail-stop, the firmware therefore leaks the runtime (`core::mem::forget`) until
+reset (External evidence). Stopping a node while VSS is down can itself raise a
+fail-stop when `ldk-node` abandons a retrying lock write (after 5 s with no
+background task ending, or 30 s later for the event handler); the already-shown
+halt stands and the runtime is leaked if the cause is set before `Wallet::stop`
+returns (if set during runtime shutdown, `ldk-node`'s stop has already run;
+inferred).
 
 The firmware builds the node once per boot and never auto-restarts on a
 fail-stop halt (preventing boot loops on a broken store). A manual reset builds
-afresh from VSS; recovery requires that no late write from the stopped session
-commits after the new session starts, which VSS's unconditional writes do not
-fence (External evidence; inferred).
+afresh from VSS. The new session takes the lease at a new epoch, so the server
+refuses a late write from the stopped session (External evidence).
 
 The boot deadline shares the fail-stop cell: a fail-stop recorded before the
 deadline commits halts without restarting or logging a duplicate halt; one
@@ -470,10 +521,11 @@ restart) instead of broadcasting directly. `ldk-node` funds a CPFP child (up to
 coins—and submits the package via `submitpackage`. If coins cannot meet LDK's
 target fee rate, neither transaction is sent (External evidence).
 
-Tender's fee limits do not apply. LDK starts at the fee estimate and bumps the
-target while unconfirmed up to 5× the current estimate without ever lowering
-it, potentially consuming all on-chain coins; once the wallet sees the child
-spend its only coin, it cannot bump further (External evidence; inferred).
+The close and its claims are held to `max_close_fee_rate`: a fee over it is
+not refused, and the limit is paid instead. With `allow_close_fee_above_limit`
+on, claimed inbound payments can raise the limit, up to their value and 4 times
+the fee estimate (External evidence). With too few confirmed coins for the
+target, the close pays the highest rate they allow.
 
 - **Funds & state while unconfirmed:** the channel balance stays locked until
   the node can fund its close or the LSP publishes its commitment (a BOLT 1 LSP
@@ -643,19 +695,20 @@ bounded only by the socket timeouts.
   no client reserve (`disable_client_reserve`).
 - **VSS trust and freshness:** the server is trusted for availability and
   freshness. It sees ciphertext, sizes, timing, store ID, a seed-derived public
-  key, and stable obfuscated keys (revealing rewrite frequency). Because
-  `VssStore` neither dates values nor checks versions, the server or a restored
-  backup can serve a consistent older state (or an empty store, starting a
-  fresh node; inferred), exposing the node to revoked-commitment loss if the
-  server colludes with a peer to withhold staleness proof (Failure modes).
-  During development over plain HTTP, VSS's signature-auth token covers neither
-  request nor nonce and can be replayed for 24 h to delete or overwrite keys.
-  **One board per seed:** `VssStore` writes unconditionally (last write wins),
-  so two boards on one seed overwrite each other's monitors. The store ID is
-  derived by `Mnemonic::vss_store_id` (HMAC-SHA256 keyed by `m/877'`, 64
-  lowercase hex chars); after `VssStore` checks `vss_schema_version`, Tender
-  checks `tender / "" / schema_version` and refuses a store holding LDK keys
-  without a `tender` namespace.
+  key, and stable obfuscated keys (revealing rewrite frequency). The freshness
+  record refuses a store older than the last money-state write the board saw
+  acknowledged. It does not cover a board that has no record yet, as after a
+  restore: the server is then trusted once, and can serve a consistent older
+  state, exposing the node to revoked-commitment loss if it colludes with a
+  peer to withhold staleness proof (Failure modes). During development over
+  plain HTTP, VSS's signature-auth token covers neither request nor nonce and
+  can be replayed for 24 h to delete or overwrite keys. **One writer per
+  seed:** the lease lets one board at a time write the store, and writes are
+  conditional on each key's version. The store ID is derived by
+  `Mnemonic::vss_store_id` (HMAC-SHA256 keyed by `m/877'`, 64 lowercase hex
+  chars); once `VssStore` holds the lease, Tender checks `tender / "" /
+  schema_version` and refuses a store holding LDK keys without a `tender`
+  namespace.
 - **Esplora trust, privacy, and response bounds:** during development, Esplora
   traffic is plain HTTP. LDK verifies Merkle proofs against server-supplied
   headers without verifying the headers themselves; the on-chain wallet trusts
@@ -758,18 +811,20 @@ bounded only by the socket timeouts.
   dependency threads get 256 KiB via `RUST_MIN_STACK` (ESP-IDF defaults to 3
   KiB), landing in PSRAM only if spawned from a thread carrying inherited PSRAM
   config; main spawns the UI thread before enabling that config with a 16 KiB
-  stack in internal RAM (spec 01). **A thread whose stack lives in PSRAM must
+  stack in internal RAM (spec 01), and the freshness thread, with 8 KiB at
+  priority 5 (Freshness partition). **A thread whose stack lives in PSRAM must
   never call ESP-IDF's SPI flash read, write, erase, or mmap APIs**: ESP-IDF
   asserts an internal DRAM stack whenever it disables the cache, and under XIP
   from PSRAM writes/erases only disable the cache while a flash page is mapped,
   so violations can pass tests and panic later (External evidence).
-- **Stack monitoring limits:** the main, node, tokio (one combined figure,
-  sampled on worker unpark at most once per minute and on thread exit), and UI
-  threads measure their own high-water marks lock-free (main at most once per
-  minute while running, UI at most once per minute on redraw; a byte walk over
-  384 KiB takes several milliseconds). Measurements miss peak depth since the
-  last sample, reused blocking threads that never exit, ESP-IDF tasks, the boot
-  deadline thread, `VssStore`'s runtime, and dependency-spawned threads.
+- **Stack monitoring limits:** the freshness (after each request), main, node,
+  tokio (one combined figure, sampled on worker unpark at most once per minute
+  and on thread exit), and UI threads measure their own high-water marks
+  lock-free (main at most once per minute while running, UI at most once per
+  minute on redraw; a byte walk over 384 KiB takes several milliseconds).
+  Measurements miss peak depth since the last sample, reused blocking threads
+  that never exit, ESP-IDF tasks, the boot deadline thread, `VssStore`'s
+  runtime, and dependency-spawned threads.
 - **Static stack-frame check:** fat-LTO node builds (`build`, `build-remote`,
   and `build-regtest`) inspect `-Zemit-stack-sizes` records and fail if any
   Tender firmware function (or runner of a Tender firmware closure/future)
@@ -956,6 +1011,14 @@ bounded only by the socket timeouts.
   to `ESP_SYSTEM_PANIC_PRINT_REBOOT`. Checked 2026-11-20:
   `rustc --print target-spec-json`; ESP-IDF `components/esp_system/Kconfig`.
 
+- `nvs_flash_init_partition` returns `ESP_OK` for a partition already
+  initialised, taking no second reference, so the one deinit that `esp-idf-svc`
+  0.53.0 does on drop succeeds after an init of our own; its
+  `EspNvsPartition::<NvsCustom>::take` erases a partition that init refuses
+  with `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND`
+  (`src/nvs.rs:144-151`). Checked 2026-12-31: ESP-IDF v5.5.6
+  `components/nvs_flash/src/nvs_partition_manager.cpp:41-43`.
+
 ### ESP-Hosted
 
 - **Versions & solver:** Waveshare pins `esp_wifi_remote` 0.14.* and
@@ -1000,12 +1063,14 @@ bounded only by the socket timeouts.
 ### LDK & RGS
 
 - **Pinned fork (`amackillop/rust-lightning`, branch `wallet-0.3`, rev
-  `b050555cf`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender firmware's
-  graph sizing, boxed gossip announcements/updates, `compact-graph` feature,
-  32-bit atomic mutex fallbacks (`lightning-net-tokio`, `FilesystemStore`),
-  splice broadcast on monitor update, and output-sweeper updates. `std` changes
-  hash seeding, lock types, and clock access, not graph layout. Checked
-  2026-11-14, 2026-12-15, and 2026-12-23: fork git history and source.
+  `79ba40f`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender
+  firmware's graph sizing, boxed gossip announcements/updates, `compact-graph`
+  feature, 32-bit atomic mutex fallbacks (`lightning-net-tokio`,
+  `FilesystemStore`), splice broadcast on monitor update, output-sweeper
+  updates, open bump claims on `ChannelMonitor`, and the scorer's success
+  probability in `f32`. `std` changes hash seeding, lock types, and clock
+  access, not graph layout. Checked 2026-11-14, 2026-12-15, 2026-12-23, and
+  2026-12-31: fork git history and source.
 - **Graph layout, sizing, and mainnet measurements:** upstream mainnet reserves
   63,000 channels / 20,000 nodes (60,000 in 0.2.8; 162 MB empty on desktop, 151
   MB OOM abort on board). With `compact-graph` on `riscv32imafc-esp-espidf`,
@@ -1070,34 +1135,36 @@ bounded only by the socket timeouts.
 
 ### ldk-node
 
-- **Pinned fork (`amackillop/ldk-node`, branch `wallet-0.3`, rev `a68c67c`):**
-  carries Tender firmware's graph sizing, 32-bit `VssStore` write counter and RGS
-  counter, `Config::our_to_self_delay`, configurable RGS timeout (upstream
-  `RGS_SYNC_TIMEOUT_SECS = 5` s; mainnet snapshot takes 9–68 s over the
-  internet vs 1.5–1.9 s on LAN; `RGS_SNAPSHOT_MAX_SIZE = 15 MiB`; hourly sync;
-  `IgnoringMessageHandler` for peer gossip), Esplora response limits and raw
-  walk, fail-stop guards, input-owner tracking, and sequential lazy `VssStore`
-  removals. `NodeEntropy` prints `"NODE ENTROPY"` for `Debug` and `Display`.
-  Fee estimates are capped at 2,000 sat/vB. `submitpackage` is checked at start
-  when zero-fee commitments are enabled. LSPS2 client skips offers or leases
-  whose `max_client_to_self_delay` is below `our_to_self_delay` and fails with
-  `LiquidityToSelfDelayTooHigh` (dev LSP cap is 1,440). Checked 2026-11-20,
-  2026-12-18, 2026-12-24, and 2026-12-27: fork source and `git log`.
+- **Pinned fork (`amackillop/ldk-node`, branch `wallet-0.3`, rev `a533ce2`):**
+  carries Tender firmware's graph sizing, the VSS lease fence, conditional
+  per-key versions and freshness check, 32-bit `VssStore` and RGS counters,
+  close-fee bumping, `Config::our_to_self_delay`, configurable RGS timeout
+  (upstream `RGS_SYNC_TIMEOUT_SECS = 5` s; mainnet snapshot takes 9–68 s over
+  the internet vs 1.5–1.9 s on LAN; `RGS_SNAPSHOT_MAX_SIZE = 15 MiB`; hourly
+  sync; `IgnoringMessageHandler` for peer gossip), Esplora response limits and
+  raw walk, fail-stop guards, input-owner tracking, and sequential lazy
+  `VssStore` removals. `NodeEntropy` prints `"NODE ENTROPY"` for `Debug` and
+  `Display`. Fee estimates are capped at 2,000 sat/vB. `submitpackage` is
+  checked at start when zero-fee commitments are enabled. LSPS2 client skips
+  offers or leases whose `max_client_to_self_delay` is below
+  `our_to_self_delay` and fails with `LiquidityToSelfDelayTooHigh` (dev LSP cap
+  is 1,440). Checked 2026-11-20, 2026-12-18, 2026-12-24, 2026-12-27, and
+  2026-12-31: fork source and `git log`.
 - **Fail-stop & shutdown:** the first unknown-outcome write (payment store or
   input-owner/lock/mark writes during splice, discard, close, startup sweep, or
   post-sync task) sets a session-wide `FailStop`, refuses further payment/lock
   mutations, invokes the handler on the failing thread (possibly holding locks
-  or in `Drop`), and starts a detached stop thread whose background-processor
-  join panics if the tokio runtime shuts down. `Node::stop` returns
+  or in `Drop`), and starts a detached stop thread. `Node::stop` returns
   `NotRunning` immediately once fail-stopped. Normal `stop` waits unboundedly
   for cancellable tasks, up to `BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS = 5` per
-  other background task, and `LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS = 30` for
-  LDK's background processor (aborting retrying lock writes if exceeded).
-  Recovery requires the remote store to fence stale session writes.
+  other background task, `PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS = 30` for
+  persister tasks, and `LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS = 30` for LDK's
+  background processor (aborting it if exceeded).
+  The remote store's lease fences a stale session's writes.
   `event_handled` runs via `Runtime::block_on` (`block_in_place`); `PaymentClaimed`
   holds both the global inbound-claim lock and event-queue `operation_lock`
   across store writes; events are popped only after persisting the updated
-  queue. Checked 2026-12-22 and 2026-12-23: `src/fail_stop.rs`, `src/lib.rs`,
+  queue. Checked 2026-12-22, 2026-12-23, and 2026-12-31: `src/fail_stop.rs`, `src/lib.rs`,
   `src/runtime.rs`, `src/event.rs`, `src/wallet/owned_locks.rs`.
 - **Input-owner records:** read at build (`input_owners` +
   `input_owners_written` mark). Transient read failure yields
@@ -1118,16 +1185,22 @@ bounded only by the socket timeouts.
 
 ### Tender
 
-- **Pinned rev (`sats-accepted/tender`, rev `d859ff4`, on `ldk-node`
-  `a68c67c`):** configures `trusted_peers_0conf`,
+- **Pinned rev (`sats-accepted/tender`, rev `806a124d`, on `ldk-node`
+  `a533ce2`):** configures `trusted_peers_0conf`,
   `inbound_splice_min_depth = 0`, `outbound_splice_min_depth = 1`,
   `contribute_only_to_own_splices = true`, `per_channel_reserve_sats = 0`,
   `trusted_peers_no_reserve` empty (`ldk-node` skips `ChannelClose` CPFP bumps
-  for any peer on that list, `src/event.rs:3845-3856`, so it must stay empty),
+  for any peer on that list, `src/event.rs`, so it must stay empty),
   `enable_zero_fee_commitments = true`,
   `ToSelfDelay::default() = 1,440`, `max_activity_entries = 10,000`, and fee
-  defaults (`MaxLiquidityFee` 2% / `total: None`, `MaxOnchainFeeRate` 25
-  sat/vB, `MaxSpliceInFeeShare` 30%, `max_routing_fee` `None` -> 1% + 50 sat).
+  defaults (`MaxLiquidityFee` 2% / `total: None`, `MaxSpliceInFeeRate` 25
+  sat/vB, `MaxOnchainSendFeeRate` 15 sat/vB, `MaxCloseFeeRate` 25 sat/vB with
+  `allow_close_fee_above_limit` true, `MaxSpliceInFeeShare` 30%,
+  `max_routing_fee` `None` -> 1% + 50 sat). `Wallet::start_with_vss` opens the
+  store, leases it, and releases the lease when a stop or a failed start leaves
+  nothing that can write; a session is freshness-proven only if it created the
+  store or matched a record (`specs/05-vss-lease.md`,
+  `specs/06-freshness.md`).
   `Mnemonic::vss_store_id` derives 64 lowercase hex chars via HMAC-SHA256 keyed
   by `m/877'`. Store schema is version 5 (in-place upgrade from 1–4 without
   altering records; older builds refuse schema 5; refuses LDK keys without
@@ -1141,27 +1214,32 @@ bounded only by the socket timeouts.
   finishes the current event, stops `ldk-node`, and reports loop errors via
   `StopError`; startup repair silently deletes orphaned open-invoice records.
   `receive` waits up to 10 s for a splice-in to start before spawning its buy.
-  Checked 2026-12-21, 2026-12-23, 2026-12-25, and 2026-12-27: `crates/node`,
-  `crates/core`, `specs/03-balance.md`, `specs/04-storage.md`.
+  Checked 2026-12-21, 2026-12-23, 2026-12-25, 2026-12-27, and 2026-12-31:
+  `crates/node`, `crates/core`, `specs/00-overview.md`, `specs/03-balance.md`,
+  `specs/04-store.md`, `specs/05-vss-lease.md`, `specs/06-freshness.md`.
 
 ### VSS & vss-client-ng
 
-- `ldk-node`'s `build_with_vss_store` uses VSS signature auth (isolates by
-  public key without gating new identities), encrypts values, obfuscates
-  keys, and puts every key with `version = -1` (unconditional write; also seals
-  `-1` inside encrypted values and resets its per-run write counter to 1,
-  providing no rollback or session fencing).
+- `ldk-node`'s `VssStore` uses VSS signature auth (isolates by public key
+  without gating new identities), encrypts values and obfuscates keys. It
+  leases the store (renewing every 10 s, draining writes for up to 200 s before
+  a release), writes each key on condition of its version, seals that version
+  into the value, and keeps a manifest of money-state keys that it checks
+  against the freshness cell. A lost lease calls the host's callback, then
+  panics. A server without the lease routes is refused.
 - `SigsAuthProvider::get_headers` ignores the request payload (`_request`), and
   `vss-server` rejects tokens > 24 hours from its clock.
 - `VssStore` retries with backoff `10 ms × (2^n − 1)` up to 180 s total backoff
   (~13 retries / 164 s) with a 10 s per-request timeout (~5 min worst case);
-  conflict, invalid-request, missing-key, and version-mismatch errors are not
-  retried. Its schema setup runs on an unsized `std::thread::scope` thread
-  (`src/io/vss_store.rs:143`), which overflowed ESP-IDF's 3,072 B default stack
+  conflict, invalid-request, missing-key, version-mismatch, lease-held,
+  lease-epoch-mismatch, and response-too-large errors are not retried. Its schema setup runs on an unsized `std::thread::scope` thread
+  (`src/io/vss_store.rs:201`), which overflowed ESP-IDF's 3,072 B default stack
   ("Stack protection fault") without `RUST_MIN_STACK`.
-- `vss-client-ng` 0.6.0 sends requests through `bitreq`. Checked 2026-11-20,
-  2026-11-30, and 2026-12-18 (all four bullets above): `vss-client-ng` 0.6.0,
-  `vss-server` `4063706`, `ldk-node` `src/io/vss_store.rs`.
+- `vss-client-ng` 0.6.0 (`amackillop/vss-client`, rev `acfc061`) sends requests
+  through `bitreq`, accepting 16 MiB response bodies unless told otherwise
+  (`src/client.rs`). Checked 2026-11-20, 2026-11-30, 2026-12-18, and 2026-12-31
+  (all four bullets above): `vss-client-ng`, `vss-server` `4063706` (token
+  age), `ldk-node` `src/io/vss_store.rs`, `src/io/vss_lease.rs`.
 
 ### Esplora, BDK & HTTP clients
 
@@ -1406,8 +1484,12 @@ bounded only by the socket timeouts.
   revoked commitments or HTLC deadlines) or cross-check, plus unmeasured
   polling bandwidth. Settled once public services are chosen.
 - **VSS on mainnet:** TLS in place of plain HTTP (removing network-level
-  24-hour token replay) and server-side session fencing / freshness protection.
-  Settled once public services are chosen.
+  24-hour token replay). Settled once public services are chosen.
+- **Recovering a refused start:** how a person confirms a takeover, or that an
+  empty server holds no earlier state for the wallet. Settled by a screen that
+  writes the takeover or new-store request (Freshness partition).
+- **Response cap:** the serialised size of a stored graph, and the PSRAM a read
+  of one takes, are unmeasured against the 8 MiB cap. Settled by a board run.
 - **Wallet state on mainnet:** `bdk_wallet` keeps every history transaction and
   prevout in full (~40 large transactions paying the node fill PSRAM). Settled
   by a wallet that retains only txid, fee, and its own outputs.

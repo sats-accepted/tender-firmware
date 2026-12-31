@@ -222,8 +222,8 @@ enum TrailingSlash {
     Refused,
 }
 
-// Must accept nothing tender-node's `is_base_url` refuses (tender d859ff4,
-// crates/node/src/settings.rs), or a flashed config halts the node.
+// Must accept nothing tender-node's `is_base_url` refuses (tender 806a124d,
+// crates/node/src/settings.rs) but the VSS URL's trailing slash, which the firmware trims.
 fn check_url(url: &str, trailing: TrailingSlash) -> Result<(), UrlError> {
     check_text(url, URL_MAX)?;
     let rest = url
@@ -274,7 +274,7 @@ fn check_node_id(node_id: &str) -> Result<(), NodeIdError> {
     Ok(())
 }
 
-// Must accept nothing LDK's `SocketAddress::from_str` refuses (rust-lightning b050555,
+// Must accept nothing LDK's `SocketAddress::from_str` refuses (rust-lightning 79ba40f,
 // lightning/src/ln/msgs.rs; `Hostname` in util/ser.rs).
 fn check_address(address: &str) -> Result<(), AddressError> {
     check_text(address, LSP_ADDRESS_MAX)?;

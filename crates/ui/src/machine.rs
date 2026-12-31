@@ -147,6 +147,7 @@ fn no_store() -> impl Strategy<Value = NoStore> {
 fn no_create() -> impl Strategy<Value = NoCreate> {
     prop_oneof![
         elsewhere().prop_map(NoCreate::Elsewhere),
+        text().prop_map(|reason| NoCreate::NewStore { reason }),
         text().prop_map(|reason| NoCreate::Off { reason }),
         text().prop_map(|reason| NoCreate::Read { reason }),
         Just(NoCreate::Stored),
@@ -400,7 +401,13 @@ fn report() -> BoxedStrategy<Report> {
     prop_oneof![
         (
             text(),
-            prop_oneof![Just(Halt::Config), Just(Halt::Other), Just(Halt::Seed)]
+            prop_oneof![
+                Just(Halt::Config),
+                Just(Halt::Floor),
+                Just(Halt::Freshness),
+                Just(Halt::Other),
+                Just(Halt::Seed)
+            ]
         )
             .prop_map(|(error, on)| Report::Halted { error, on }),
         readings.prop_map(Report::Running),
