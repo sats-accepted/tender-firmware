@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use core::num::NonZeroU64;
 
-use crate::amount_entry::Addressing;
+use crate::amount_entry::{Addressing, Entry};
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::mode::{Currency, DeviceMode};
@@ -45,6 +45,8 @@ pub enum Button {
     CreateWallet,
     /// Opens the currency screen, naming the currency chosen.
     Currency(Currency),
+    /// Shows a shop till's on-chain address, from the menu's second page.
+    Deposit,
     /// Moves the time zone offset half an hour west.
     Earlier,
     /// Stores the restored seed and restarts (spec 03).
@@ -191,18 +193,7 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Amount { entry, .. },
                 ..
-            } => Self::Three(
-                Shown::Live(Button::Back),
-                match entry.addressed() {
-                    Addressing::Refused => Shown::Muted(Button::Address),
-                    Addressing::With(_) => Shown::Live(Button::Address),
-                },
-                if entry.invoiced().is_some() {
-                    Shown::Live(Button::Invoice)
-                } else {
-                    Shown::Muted(Button::Invoice)
-                },
-            ),
+            } => Self::amount(*entry, model.preferences.mode),
             Phase::Running {
                 screen: Screen::Why { .. },
                 ..
@@ -269,6 +260,26 @@ impl Bar {
                 } else {
                     Self::one(Button::Back)
                 }
+            }
+        }
+    }
+
+    /// The amount screen's: a shop till has no Address.
+    fn amount(entry: Entry, mode: DeviceMode) -> Self {
+        let back = Shown::Live(Button::Back);
+        let invoice = if entry.invoiced().is_some() {
+            Shown::Live(Button::Invoice)
+        } else {
+            Shown::Muted(Button::Invoice)
+        };
+        match mode {
+            DeviceMode::Merchant => Self::Two(back, invoice),
+            DeviceMode::Personal => {
+                let address = match entry.addressed() {
+                    Addressing::Refused => Shown::Muted(Button::Address),
+                    Addressing::With(_) => Shown::Live(Button::Address),
+                };
+                Self::Three(back, address, invoice)
             }
         }
     }
@@ -381,6 +392,7 @@ impl Button {
             Self::Create => "Create",
             Self::CreateWallet => "Create wallet",
             Self::Currency(currency) => return Cow::Owned(format!("Currency: {currency}")),
+            Self::Deposit => "Deposit",
             Self::Earlier => "-30 min",
             Self::Import => "Import",
             Self::Install => "Install",
@@ -446,11 +458,8 @@ mod tests {
             Shown::Live(Button::Address),
             Shown::Muted(Button::Invoice),
         );
-        let expired = Bar::Three(
-            Shown::Live(Button::Back),
-            Shown::Muted(Button::Address),
-            Shown::Muted(Button::Invoice),
-        );
+        let till = Bar::two(Button::Back, Button::Invoice);
+        let till_unpriced = Bar::Two(Shown::Live(Button::Back), Shown::Muted(Button::Invoice));
         let scan = Bar::one(Button::Scan);
         let activity_first = Bar::Three(
             Shown::Live(Button::Back),
@@ -490,8 +499,10 @@ mod tests {
                 ("receive-unanswered", back),
                 ("settings", back),
                 ("more", back),
+                ("more-merchant", back),
                 ("settings-backup-needed", back),
                 ("more-backup-needed", back),
+                ("more-merchant-backup-needed", back),
                 ("mode", back),
                 ("currency", back),
                 ("currency-not-saved", back),
@@ -519,11 +530,11 @@ mod tests {
                 ("amount-empty", empty),
                 ("amount-typed", amount),
                 ("amount-full", amount),
-                ("amount-fiat", amount),
-                ("amount-fiat-stale", amount),
-                ("amount-fiat-expired", expired),
-                ("amount-fiat-unavailable", empty),
-                ("amount-fiat-krw", amount),
+                ("amount-fiat", till),
+                ("amount-fiat-stale", till),
+                ("amount-fiat-expired", till_unpriced),
+                ("amount-fiat-unavailable", till_unpriced),
+                ("amount-fiat-krw", till),
                 ("receive-address-amount", back),
                 ("invoice-asking", back),
                 ("invoice-jit", back),

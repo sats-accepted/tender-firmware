@@ -515,6 +515,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::ChangePin
             | Button::Code
             | Button::Currency(_)
+            | Button::Deposit
             | Button::Earlier
             | Button::Install
             | Button::Invoice
@@ -572,7 +573,9 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
         )
         | (
             Screen::More(_),
-            Target::Button(Button::Currency(_) | Button::Mode(_) | Button::TimeZone),
+            Target::Button(
+                Button::Currency(_) | Button::Deposit | Button::Mode(_) | Button::TimeZone,
+            ),
         )
         | (
             Screen::Pay { .. },
@@ -635,6 +638,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Create
                 | Button::CreateWallet
                 | Button::Currency(_)
+                | Button::Deposit
                 | Button::Earlier
                 | Button::Import
                 | Button::Install
@@ -771,8 +775,10 @@ mod tests {
             ("receive-unanswered", Open, "Back blank"),
             ("settings", Open, "Activity Back More Pin Wifi blank"),
             ("more", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
+            ("more-merchant", Open, "Back Currency(Sats) Deposit Mode(Merchant) TimeZone blank"),
             ("settings-backup-needed", Open, "Activity Back More Pin Wifi blank"),
             ("more-backup-needed", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
+            ("more-merchant-backup-needed", Open, "Back Currency(Sats) Deposit Mode(Merchant) TimeZone blank"),
             ("mode", Open, "Back PickMode(Merchant) PickMode(Personal) blank"),
             ("currency", Open, "Back PickCurrency(Aud) PickCurrency(Cad) PickCurrency(Eur) PickCurrency(Gbp) PickCurrency(Jpy) PickCurrency(Krw) PickCurrency(Sats) PickCurrency(Usd) blank"),
             ("currency-not-saved", Open, "Back blank"),
@@ -797,19 +803,19 @@ mod tests {
             ("amount-empty", Open, "Address Back blank key"),
             ("amount-typed", Open, "Address Back Invoice blank key"),
             ("amount-full", Open, "Address Back Invoice blank key"),
-            ("amount-fiat", Open, "Address Back Invoice Unit blank key"),
-            ("amount-fiat-stale", Open, "Address Back Invoice Unit blank key"),
+            ("amount-fiat", Open, "Back Invoice Unit blank key"),
+            ("amount-fiat-stale", Open, "Back Invoice Unit blank key"),
             ("amount-fiat-expired", Open, "Back Unit blank key"),
-            ("amount-fiat-unavailable", Open, "Address Back blank key"),
-            ("amount-fiat-krw", Open, "Address Back Invoice Unit blank key"),
+            ("amount-fiat-unavailable", Open, "Back blank key"),
+            ("amount-fiat-krw", Open, "Back Invoice Unit blank key"),
             ("receive-address-amount", Open, "Back blank"),
             ("invoice-asking", Open, "Back blank"),
             ("invoice-jit", Open, "Back Fee blank"),
             ("invoice-why", Open, "Code blank"),
             ("invoice-jit-large-fee", Open, "Back Fee blank"),
             ("invoice-channel", Open, "Back blank"),
-            ("invoice-fiat", Open, "Back Fee blank"),
-            ("invoice-fiat-long", Open, "Back Fee blank"),
+            ("invoice-fiat", Open, "Back blank"),
+            ("invoice-fiat-long", Open, "Back blank"),
             ("invoice-failed", Open, "Back blank"),
             ("invoice-deposit-joining", Open, "Back blank"),
             ("invoice-too-many", Open, "Back blank"),

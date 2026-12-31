@@ -18,7 +18,7 @@ use crate::boundary::{
 };
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
-use crate::mode::Preferences;
+use crate::mode::{DeviceMode, Preferences};
 use crate::onboarding::Onboarding;
 use crate::onchain::OnchainStage;
 use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
@@ -214,7 +214,8 @@ impl Model {
 
     /// The model after a tap on `target` at `now`, and the request it makes, if any: Back goes
     /// back a screen, Settings shows the menu screen, Update asks for the updater, Receive
-    /// shows the amount screen, a key there changes the amount, Address the
+    /// shows the amount screen, a key there changes the amount, Address (a personal wallet's
+    /// there, Deposit on a shop till's second menu page) the
     /// receive screen, asking for an address only if none is kept or waited for, Invoice the
     /// invoice screen, asking with the next ticket, the fee's rows under its code show why there is
     /// one and Code the code again, Wi-Fi opens setup or, halted, asks for it at the next boot, and
@@ -245,6 +246,7 @@ impl Model {
             &mut time_zone,
             &mut session,
             local,
+            preferences.mode,
         );
         if !showed_status && phase.shows_status() {
             session.relock();
@@ -1161,6 +1163,10 @@ impl Phase {
     /// The phase after a tap on `target`, and the request it makes, if any. Each phase's handling
     /// is a function of its own, so that none of their locals share a frame (`just frames`).
     #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the model's fields a tap reads, borrowed apart"
+    )]
     fn tapped(
         self,
         target: Target,
@@ -1169,6 +1175,7 @@ impl Phase {
         time_zone: &mut TzOffset,
         session: &mut PinSession,
         local: LocalRate,
+        mode: DeviceMode,
     ) -> (Self, Option<Request>) {
         match self {
             Self::Halted { error, restart } => {
@@ -1188,7 +1195,7 @@ impl Phase {
                     Target::Button(button @ (Button::Save | Button::TimeZone)) => {
                         screen.zone_tapped(button, now, time_zone)
                     }
-                    target => screen.tapped(target, now, tickets, session, local),
+                    target => screen.tapped(target, now, tickets, session, local, mode),
                 };
                 let phase = Self::Running {
                     age,
@@ -1673,12 +1680,13 @@ impl Screen {
         ticket: Ticket,
         session: &mut PinSession,
         local: LocalRate,
+        mode: DeviceMode,
     ) -> (Self, Option<Request>) {
         match (target, self) {
             (target, Self::Pin { pin, kept }) => {
                 pin::tapped(pin, kept, target, now, ticket, session)
             }
-            (target, Self::More(kept)) => Self::more_tapped(kept, target, session),
+            (target, Self::More(kept)) => Self::more_tapped(kept, target, now, mode, session),
             (target, Self::SeedBackup { reveal, kept }) => {
                 reveal::tapped(reveal, kept, target, now, session)
             }
@@ -1704,7 +1712,9 @@ impl Screen {
             (Target::Button(Button::Activity), Self::Settings(kept)) => {
                 Self::open_activity(kept, now, ticket)
             }
-            (Target::Button(Button::Address), Self::Amount { entry, local, kept }) => {
+            (Target::Button(Button::Address), Self::Amount { entry, local, kept })
+                if mode == DeviceMode::Personal =>
+            {
                 Self::address(entry, local, kept, now)
             }
             (target, Self::Activity { activity, kept }) => {
@@ -1759,7 +1769,9 @@ impl Screen {
                         },
                     kept,
                 },
-            ) => (Self::why(ticket, invoice, fiat, kept, now), None),
+            ) if mode == DeviceMode::Personal => {
+                (Self::why(ticket, invoice, fiat, kept, now), None)
+            }
             (Target::Button(Button::Receive), Self::Status(kept)) => {
                 (Self::amount(Entry::from(local), local, kept), None)
             }
@@ -1856,12 +1868,19 @@ impl Screen {
     fn more_tapped(
         kept: Kept,
         target: Target,
+        now: Time,
+        mode: DeviceMode,
         session: &mut PinSession,
     ) -> (Self, Option<Request>) {
         let (action, pick) = match target {
             Target::Button(Button::Back) => return (Self::Settings(kept), None),
             Target::Button(Button::BackUpSeed) => return (pin::back_up(kept, session), None),
             Target::Button(Button::Currency(_)) => (GatedAction::Currency, Pick::Currency),
+            Target::Button(Button::Deposit) if mode == DeviceMode::Merchant => {
+                let (receive, request) = kept.visited(now);
+                let amount = None;
+                return (Self::Receive { receive, amount }, request);
+            }
             Target::Button(Button::Mode(_)) => (GatedAction::Mode, Pick::Mode),
             _ => return (Self::More(kept), None),
         };
@@ -4105,12 +4124,80 @@ mod tests {
         Time(NOW.0 + Duration::from_secs(seconds))
     }
 
+    /// A till's open amount screen once a late save makes the board a personal wallet, which
+    /// is the only way a fiat entry gets an Address.
+    fn switched(mut model: Model) -> Model {
+        model.set_preferences(Preferences {
+            currency: Currency::Usd,
+            mode: DeviceMode::Personal,
+        });
+        model
+    }
+
+    /// The second menu page of a board in `mode`.
+    fn more(mode: DeviceMode) -> Model {
+        let mut model = status();
+        model.set_preferences(Preferences {
+            currency: Currency::Sats,
+            mode,
+        });
+        taps(model, &[Button::Settings, Button::More]).0
+    }
+
+    #[test]
+    fn a_till_has_no_address_on_its_amount_screen() {
+        for digits in ["", "450"] {
+            let typed = till(digits);
+            let tapped = typed.clone().tapped(Button::Address, NOW);
+            assert_eq!(tapped, (typed, None), "{digits:?}");
+        }
+    }
+
+    #[test]
+    fn a_tills_deposit_shows_the_address_with_no_amount_and_asks_once() {
+        let (deposit, request) = more(DeviceMode::Merchant).tapped(Button::Deposit, NOW);
+        assert_eq!(request, Some(Request::Address));
+        assert!(matches!(
+            deposit.phase,
+            Phase::Running {
+                screen: Screen::Receive {
+                    receive: Receive::Asking { .. },
+                    amount: None,
+                },
+                ..
+            }
+        ));
+        let (again, requests) = taps(
+            deposit,
+            &[
+                Button::Back,
+                Button::Settings,
+                Button::More,
+                Button::Deposit,
+            ],
+        );
+        assert_eq!(requests, []);
+        assert!(matches!(
+            again.phase,
+            Phase::Running {
+                screen: Screen::Receive { amount: None, .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_personal_wallet_has_no_deposit() {
+        let page = more(DeviceMode::Personal);
+        assert_eq!(page.clone().tapped(Button::Deposit, NOW), (page, None));
+    }
+
     #[test]
     fn a_fiat_amount_asks_for_its_sats() {
         let typed = Typed::try_from(Sats(9_327)).unwrap();
         let (_, request) = till("450").tapped(Button::Invoice, NOW);
         assert!(matches!(request, Some(Request::Invoice { amount, .. }) if amount == typed));
-        let (receive, _) = till("450").tapped(Button::Address, NOW);
+        let (receive, _) = switched(till("450")).tapped(Button::Address, NOW);
         assert!(matches!(
             receive.phase,
             Phase::Running {
@@ -4123,7 +4210,11 @@ mod tests {
     #[test]
     fn a_tap_that_beats_the_tick_cannot_use_an_expired_rate() {
         for button in [Button::Invoice, Button::Address] {
-            let (refused, request) = till("450").tapped(button, after(3_601));
+            let typed = match button {
+                Button::Address => switched(till("450")),
+                _ => till("450"),
+            };
+            let (refused, request) = typed.tapped(button, after(3_601));
             assert_eq!(request, None, "{button:?}");
             assert!(
                 matches!(
@@ -4137,7 +4228,7 @@ mod tests {
                 "{button:?}"
             );
         }
-        let (amountless, request) = till("").tapped(Button::Address, after(3_601));
+        let (amountless, request) = switched(till("")).tapped(Button::Address, after(3_601));
         assert_eq!(request, Some(Request::Address));
         assert!(matches!(
             amountless.phase,
@@ -4209,6 +4300,7 @@ mod tests {
     #[test]
     fn a_fiat_invoice_keeps_what_it_was_asked_for_through_the_fees_explanation() {
         let (shown, ..) = till_showing();
+        let shown = switched(shown);
         assert_eq!(invoicing(&shown).and_then(Invoicing::fiat), Some(usd_450()));
         let (why, _) = shown.clone().tapped(Target::Fee, NOW);
         assert!(explained(&why).is_some());
@@ -4217,9 +4309,21 @@ mod tests {
     }
 
     #[test]
+    fn a_tills_charging_invoice_shows_no_fee_and_explains_none() {
+        let (till, ..) = till_showing();
+        let fee_line = Point::new(160, 390);
+        assert_eq!(till.clone().tapped(Target::Fee, NOW), (till.clone(), None));
+        assert_eq!(Target::at(&till, fee_line), None);
+        let wallet = switched(till.clone());
+        assert_eq!(Target::at(&wallet, fee_line), Some(Target::Fee));
+        assert!(explained(&wallet.clone().tapped(Target::Fee, NOW).0).is_some());
+        assert_ne!(rendered(&till), rendered(&wallet));
+    }
+
+    #[test]
     fn a_payment_arriving_under_the_explanation_keeps_the_fiat_quote() {
         let (shown, hash, _) = till_showing();
-        let (why, _) = shown.tapped(Target::Fee, NOW);
+        let (why, _) = switched(shown).tapped(Target::Fee, NOW);
         let after = why.answered(ended(Ticket(0), hash, Ok(paid())), NOW).0;
         assert_eq!(invoicing(&after), Some(&received_fiat()));
     }

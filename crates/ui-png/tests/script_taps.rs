@@ -140,7 +140,7 @@ const REGTEST_ONLY: [Aim; 44] = [
     ("MENU_MORE", "settings", Target::Button(Button::More)),
     (
         "BACK_UP_SEED",
-        "more-backup-needed",
+        "more-merchant-backup-needed",
         Target::Button(Button::BackUpSeed),
     ),
     ("BACK", "more-backup-needed", Target::Button(Button::Back)),
@@ -182,7 +182,7 @@ fn the_regtest_scripts_points_land_on_their_targets() -> Result<(), Box<dyn Erro
 #[test]
 fn a_backed_up_till_offers_nothing_where_back_up_seed_was() -> Result<(), Box<dyn Error>> {
     let at = *points(REGTEST)?.get("BACK_UP_SEED").ok_or("BACK_UP_SEED")?;
-    assert_eq!(landed("more", at)?, None);
+    assert_eq!(landed("more-merchant", at)?, None);
     Ok(())
 }
 

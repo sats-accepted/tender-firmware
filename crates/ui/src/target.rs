@@ -97,7 +97,7 @@ impl Target {
                             ..
                         },
                     ..
-                } => receive::on_fee(invoice, point).then_some(Self::Fee),
+                } => receive::on_fee(invoice, model.preferences.mode, point).then_some(Self::Fee),
                 Phase::Halted {
                     restart: Restart::PinUnlock(unlock),
                     ..

@@ -34,11 +34,16 @@ fn more_buttons(
     preferences: Preferences,
     backup_needed: bool,
 ) -> impl Iterator<Item = (Button, Rectangle)> {
+    let (deposit, last) = match preferences.mode {
+        DeviceMode::Merchant => (Some((Button::Deposit, half(3, 0))), row(4)),
+        DeviceMode::Personal => (None, row(3)),
+    };
     [
         Some((Button::Mode(preferences.mode), row(0))),
         Some((Button::Currency(preferences.currency), row(1))),
         Some((Button::TimeZone, row(2))),
-        backup_needed.then_some((Button::BackUpSeed, row(3))),
+        deposit,
+        backup_needed.then_some((Button::BackUpSeed, last)),
     ]
     .into_iter()
     .flatten()

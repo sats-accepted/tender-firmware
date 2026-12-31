@@ -101,7 +101,7 @@ CREATE_WALLET = (160, 224)
 BACK_UP_LATER = (83, 444)
 # The menu's More button, its second page's Back up seed button, and the seed words' Written down.
 MENU_MORE = (160, 344)
-BACK_UP_SEED = (160, 284)
+BACK_UP_SEED = (160, 344)
 WRITTEN_DOWN = (237, 444)
 # The keypad of the amount and PIN screens.
 KEYS = {

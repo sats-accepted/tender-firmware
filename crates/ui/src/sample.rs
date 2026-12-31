@@ -223,6 +223,17 @@ pub fn samples() -> Vec<Sample> {
         running_on(running(), Screen::Settings(Kept::Nothing)),
     );
     push("more", running_on(running(), Screen::More(Kept::Nothing)));
+    let shop = |mut model: Model| {
+        model.set_preferences(Preferences {
+            currency: Currency::Sats,
+            mode: DeviceMode::Merchant,
+        });
+        model
+    };
+    push(
+        "more-merchant",
+        shop(running_on(running(), Screen::More(Kept::Nothing))),
+    );
     let owed = |screen| Model {
         backup_needed: true,
         ..running_on(running(), screen)
@@ -232,6 +243,10 @@ pub fn samples() -> Vec<Sample> {
         owed(Screen::Settings(Kept::Nothing)),
     );
     push("more-backup-needed", owed(Screen::More(Kept::Nothing)));
+    push(
+        "more-merchant-backup-needed",
+        shop(owed(Screen::More(Kept::Nothing))),
+    );
     let choose = |choosing| {
         running_on(
             running(),
@@ -431,15 +446,19 @@ pub fn samples() -> Vec<Sample> {
     };
     push(
         "invoice-fiat",
-        invoice(shown(9_327, Route::Jit, asked(Currency::Usd, 450, 9_327))),
+        shop(invoice(shown(
+            9_327,
+            Route::Jit,
+            asked(Currency::Usd, 450, 9_327),
+        ))),
     );
     push(
         "invoice-fiat-long",
-        invoice(shown(
+        shop(invoice(shown(
             7_407_407,
             Route::Jit,
             asked(Currency::Krw, 5_000_000, 7_407_407),
-        )),
+        ))),
     );
     push(
         "invoice-failed",

@@ -3,7 +3,6 @@
 //! the explanation of that fee.
 
 use std::borrow::Cow;
-use std::iter::successors;
 
 use embedded_graphics::Drawable;
 use embedded_graphics::pixelcolor::{Rgb565, RgbColor};
@@ -20,6 +19,7 @@ use crate::causes::chain;
 use crate::frame::{Frame, QrBlit, WIDTH};
 use crate::invoice::Invoice;
 use crate::layout::{Body, LINE, LINE_HEIGHT, RULE, SUBTITLE, centred, figure, text_at, title};
+use crate::mode::DeviceMode;
 use crate::model::{ANSWER_WITHIN, INVOICE_WITHIN, Invoicing, Receive};
 use crate::rate::{FiatAmount, FiatQuote};
 use crate::spinner;
@@ -262,7 +262,7 @@ pub fn draw(receive: &Receive, amount: Option<Typed>, body: Body, frame: &mut Fr
 
 /// The invoice screen: the invoice's code and its rows, the wait for it, why there is none, or how
 /// it ended.
-pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
+pub fn draw_invoice(invoicing: &Invoicing, mode: DeviceMode, body: Body, frame: &mut Frame) {
     match invoicing {
         Invoicing::Asking { spinner, .. } => {
             spinner.draw(SPINNER, frame);
@@ -284,7 +284,7 @@ pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
             frame,
         ),
         Invoicing::Received { paid, fiat } => received(paid, *fiat, body, frame),
-        Invoicing::Shown { invoice, fiat, .. } => match draw_invoice_code(invoice, frame) {
+        Invoicing::Shown { invoice, fiat, .. } => match draw_invoice_code(invoice, mode, frame) {
             Err(error) => body.failure("No invoice", &chain(&error), frame),
             Ok(below) => {
                 let row = fiat.map_or_else(
@@ -292,8 +292,8 @@ pub fn draw_invoice(invoicing: &Invoicing, body: Body, frame: &mut Frame) {
                     |fiat| fiat.to_string(),
                 );
                 amount_drawn(&row, below, frame);
-                if let Some(fee) = invoice.fee() {
-                    let first = below + under_invoice(invoice).first();
+                if let Some(fee) = shown_fee(invoice, mode) {
+                    let first = below + under_invoice(invoice, mode).first();
                     fee_drawn(fee.into(), first, frame);
                 }
             }
@@ -322,7 +322,7 @@ fn received(paid: &Paid, fiat: Option<FiatQuote>, body: Body, frame: &mut Frame)
     }
 }
 
-/// The line under the received amount: what the LSP kept, else the local amount asked for,
+/// The line under the received amount: what was taken to make room, else the local amount asked for,
 /// only beside the sats it was converted to.
 fn received_row(paid: &Paid, fiat: Option<FiatQuote>) -> Option<String> {
     kept_row(paid.withheld).or_else(|| {
@@ -334,8 +334,8 @@ fn received_row(paid: &Paid, fiat: Option<FiatQuote>) -> Option<String> {
 fn kept_row(withheld: Withheld) -> Option<String> {
     match withheld {
         Withheld::None => None,
-        Withheld::Sats(sats) => Some(format!("the LSP kept {}", Sats::from(sats))),
-        Withheld::UnderOneSat => Some("the LSP kept <1 sat".to_owned()),
+        Withheld::Sats(sats) => Some(format!("{} taken to make room", Sats::from(sats))),
+        Withheld::UnderOneSat => Some("<1 sat taken to make room".to_owned()),
     }
 }
 
@@ -384,16 +384,7 @@ fn fee_drawn(fee: Sats, y: i32, frame: &mut Frame) {
 }
 
 fn fee_sentence(fee: Sats) -> String {
-    format!("{} {fee} fee will apply", article(fee))
-}
-
-/// "An" where the fee is read with a vowel, which its leading group of digits decides.
-fn article(fee: Sats) -> &'static str {
-    let leading = successors(Some(fee.0), |&n| (n >= 1_000).then_some(n / 1_000)).last();
-    match leading {
-        Some(8 | 11 | 18 | 80..=89 | 800..=899) => "An",
-        _ => "A",
-    }
+    format!("Includes up to {fee} fee")
 }
 
 /// Pixels a sentence and the mark after it take.
@@ -418,27 +409,35 @@ fn mark(at: Point, frame: &mut Frame) {
 }
 
 /// Whether a tap at `point` asks why: under a charging invoice's code and above the button.
-pub fn on_fee(invoice: &Invoice, point: Point) -> bool {
-    if invoice.fee().is_none() {
+pub fn on_fee(invoice: &Invoice, mode: DeviceMode, point: Point) -> bool {
+    if shown_fee(invoice, mode).is_none() {
         return false;
     }
     let (prefix, payload) = invoice.uri_parts();
     let Some(version) = min_version(prefix.len(), payload.len(), None) else {
         return false;
     };
-    let mods = modules(version);
-    scale(mods, under_invoice(invoice)).is_some_and(|scale| {
-        let top = TOP + side(mods, scale).cast_signed();
+    let count = modules(version);
+    scale(count, under_invoice(invoice, mode)).is_some_and(|scale| {
+        let top = TOP + side(count, scale).cast_signed();
         let height = (button::AREA.top_left.y - top).unsigned_abs();
         Rectangle::new(Point::new(0, top), Size::new(WIDTH, height)).contains(point)
     })
 }
 
-/// What is under an invoice's code: its amount, and its fee's line if it has one.
-fn under_invoice(invoice: &Invoice) -> Under {
+/// The fee the invoice screen states: none on a till, whose screen faces the customer.
+fn shown_fee(invoice: &Invoice, mode: DeviceMode) -> Option<PositiveSats> {
+    match mode {
+        DeviceMode::Merchant => None,
+        DeviceMode::Personal => invoice.fee(),
+    }
+}
+
+/// What is under an invoice's code: its amount, and its fee's line if the screen states one.
+fn under_invoice(invoice: &Invoice, mode: DeviceMode) -> Under {
     Under {
         amount: true,
-        lines: usize::from(invoice.fee().is_some()),
+        lines: usize::from(shown_fee(invoice, mode).is_some()),
     }
 }
 
@@ -496,9 +495,13 @@ fn draw_address_code(
 }
 
 /// Draws `invoice` using `frame`'s single-entry QR cache, returning the row under it.
-fn draw_invoice_code(invoice: &Invoice, frame: &mut Frame) -> Result<i32, Unencodable> {
+fn draw_invoice_code(
+    invoice: &Invoice,
+    mode: DeviceMode,
+    frame: &mut Frame,
+) -> Result<i32, Unencodable> {
     let (prefix, payload) = invoice.uri_parts();
-    let under = under_invoice(invoice);
+    let under = under_invoice(invoice, mode);
     let cached = frame.take_qr_cache();
     if let Some(cache) = cached.as_ref()
         && cache.matches(prefix, payload, None)
@@ -769,7 +772,12 @@ mod tests {
 
     fn fitted_invoice(invoice: &Invoice) -> Result<(Code, u32), Unencodable> {
         let (prefix, payload) = invoice.uri_parts();
-        encode_fitted(prefix, payload, None, under_invoice(invoice))
+        encode_fitted(
+            prefix,
+            payload,
+            None,
+            under_invoice(invoice, DeviceMode::Personal),
+        )
     }
 
     fn segwit(version: Fe32, length: usize) -> Result<Address, Box<dyn Error>> {
@@ -1065,10 +1073,10 @@ mod tests {
         assert_eq!(
             rows.each_ref().map(Option::as_deref),
             [
-                Some("the LSP kept 150 sat"),
-                Some("the LSP kept 1 sat"),
-                Some("the LSP kept <1 sat"),
-                Some("the LSP kept <1 sat"),
+                Some("150 sat taken to make room"),
+                Some("1 sat taken to make room"),
+                Some("<1 sat taken to make room"),
+                Some("<1 sat taken to make room"),
                 None
             ]
         );
@@ -1076,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fiat_amount_shows_as_received_only_when_the_lsp_kept_nothing()
+    fn the_fiat_amount_shows_as_received_only_when_nothing_was_withheld()
     -> Result<(), Box<dyn Error>> {
         let fiat = Some(FiatQuote {
             currency: Currency::Usd,
@@ -1091,8 +1099,8 @@ mod tests {
             rows.each_ref().map(Option::as_deref),
             [
                 Some("USD 4.50"),
-                Some("the LSP kept <1 sat"),
-                Some("the LSP kept 200 sat")
+                Some("<1 sat taken to make room"),
+                Some("200 sat taken to make room")
             ]
         );
         let unfee = |received| received_row(&Paid::new(Msat(received), Msat(0)), fiat);
@@ -1129,10 +1137,12 @@ mod tests {
         let head = "lntbs9999999990n1";
         let longest = format!("{head}{}", "q".repeat(INVOICE_MAX - head.len()));
         let invoice = made_from(&longest, 999_999_999, Msat(1))?;
-        assert_eq!(under_invoice(&invoice).lines, 1);
+        assert_eq!(under_invoice(&invoice, DeviceMode::Personal).lines, 1);
         let (code, scale) = fitted_invoice(&invoice)?;
         assert_eq!((code.modules, scale), (69, 4), "version 13");
-        let end = TOP + side(code.modules, scale).cast_signed() + under_invoice(&invoice).height();
+        let end = TOP
+            + side(code.modules, scale).cast_signed()
+            + under_invoice(&invoice, DeviceMode::Personal).height();
         assert!(end <= button::ABOVE);
         Ok(())
     }
@@ -1208,7 +1218,9 @@ mod tests {
                 let invoice = made_from(&longest, sats, Msat(lsp_fee))?;
                 let (code, scale) = fitted_invoice(&invoice)?;
                 assert_eq!((code.modules, scale), (69, 4), "{sats} {lsp_fee}");
-                let end = TOP + side(69, 4).cast_signed() + under_invoice(&invoice).height();
+                let end = TOP
+                    + side(69, 4).cast_signed()
+                    + under_invoice(&invoice, DeviceMode::Personal).height();
                 assert!(end <= button::ABOVE, "{sats} {lsp_fee}");
                 let shown = Invoicing::Shown {
                     ticket: Ticket::default(),
@@ -1216,7 +1228,7 @@ mod tests {
                     fiat: None,
                 };
                 let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut frame);
-                draw_invoice(&shown, body, &mut frame);
+                draw_invoice(&shown, DeviceMode::Personal, body, &mut frame);
                 assert!(clear_above_the_button(&frame), "{sats} {lsp_fee}");
             }
         }
@@ -1264,7 +1276,7 @@ mod tests {
         };
         let mut frame = Frame::new();
         let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut frame);
-        draw_invoice(&shown, body, &mut frame);
+        draw_invoice(&shown, DeviceMode::Personal, body, &mut frame);
         assert!(clear_above_the_button(&frame));
         Ok(())
     }
@@ -1275,62 +1287,14 @@ mod tests {
             let sentence = fee_sentence(Sats(fee));
             (marked_width(&sentence), sentence)
         };
-        assert_eq!(width(200), (212, "A 200 sat fee will apply".to_owned()));
-        // The fee is at most the amount, 9 digits: the longest sentences are those with "An".
+        assert_eq!(width(200), (228, "Includes up to 200 sat fee".to_owned()));
+        // The fee is at most the amount, 9 digits.
         let longest = 10_u64.pow(AMOUNT_DIGITS) - 1;
         assert_eq!(
             width(longest),
-            (276, "A 999,999,999 sat fee will apply".to_owned())
-        );
-        assert_eq!(
-            width(888_888_888),
-            (284, "An 888,888,888 sat fee will apply".to_owned())
+            (292, "Includes up to 999,999,999 sat fee".to_owned())
         );
         assert_eq!(button::AREA.size.width, 296);
-    }
-
-    #[test]
-    fn the_article_follows_how_the_fee_is_read() {
-        let read = [
-            (1, "A"),
-            (7, "A"),
-            (8, "An"),
-            (9, "A"),
-            (10, "A"),
-            (11, "An"),
-            (12, "A"),
-            (17, "A"),
-            (18, "An"),
-            (19, "A"),
-            (79, "A"),
-            (80, "An"),
-            (89, "An"),
-            (90, "A"),
-            (110, "A"),
-            (180, "A"),
-            (799, "A"),
-            (800, "An"),
-            (899, "An"),
-            (900, "A"),
-            (1_000, "A"),
-            (1_100, "A"),
-            (2_500, "A"),
-            (7_999, "A"),
-            (8_000, "An"),
-            (8_999, "An"),
-            (11_000, "An"),
-            (18_000, "An"),
-            (80_000, "An"),
-            (800_000, "An"),
-            (8_000_000, "An"),
-            (11_000_000, "An"),
-            (100_000_000, "A"),
-            (999_999_999, "A"),
-        ];
-        for (fee, article) in read {
-            let fee = Sats(fee);
-            assert_eq!(fee_sentence(fee), format!("{article} {fee} fee will apply"));
-        }
     }
 
     proptest! {
@@ -1339,7 +1303,7 @@ mod tests {
             fee in 1..1_000_000_000_u64,
         ) {
             let sentence = fee_sentence(Sats(fee));
-            prop_assert!(sentence.ends_with(" fee will apply"), "{}", sentence);
+            prop_assert_eq!(&sentence, &format!("Includes up to {} fee", Sats(fee)));
             prop_assert!(marked_width(&sentence) <= button::AREA.size.width);
         }
     }
@@ -1375,12 +1339,55 @@ mod tests {
         let on = [(0, 356), (319, 356), (0, 419), (319, 419), (160, 390)];
         let off = [(160, 355), (160, 420), (-1, 390), (320, 390), (160, 100)];
         for (x, y) in on {
-            assert!(on_fee(&charged, Point::new(x, y)), "({x}, {y})");
-            assert!(!on_fee(&free, Point::new(x, y)), "({x}, {y}) with no fee");
+            assert!(
+                on_fee(&charged, DeviceMode::Personal, Point::new(x, y)),
+                "({x}, {y})"
+            );
+            assert!(
+                !on_fee(&free, DeviceMode::Personal, Point::new(x, y)),
+                "({x}, {y}) with no fee"
+            );
         }
         for (x, y) in off {
-            assert!(!on_fee(&charged, Point::new(x, y)), "({x}, {y})");
+            assert!(
+                !on_fee(&charged, DeviceMode::Personal, Point::new(x, y)),
+                "({x}, {y})"
+            );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_till_draws_and_taps_a_charging_invoice_as_one_without_a_fee() -> Result<(), Box<dyn Error>>
+    {
+        let text = format!("lntbs200u1{}", "q".repeat(300));
+        let [charged, free] = [Msat(200_000), Msat(0)].map(|fee| made_from(&text, 20_000, fee));
+        let (charged, free) = (charged?, free?);
+        assert!(charged.fee().is_some() && free.fee().is_none());
+        let drawn = |invoice: &Invoice, mode| {
+            let shown = Invoicing::Shown {
+                ticket: Ticket::default(),
+                invoice: invoice.clone(),
+                fiat: None,
+            };
+            let mut frame = Frame::new();
+            let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut frame);
+            draw_invoice(&shown, mode, body, &mut frame);
+            frame
+        };
+        let bare = drawn(&free, DeviceMode::Personal);
+        let till = drawn(&charged, DeviceMode::Merchant);
+        let wallet = drawn(&charged, DeviceMode::Personal);
+        assert!(till.pixels().eq(bare.pixels()), "a fee line on the till");
+        assert!(
+            wallet.pixels().ne(bare.pixels()),
+            "no fee line on the wallet"
+        );
+        assert!(!on_fee(
+            &charged,
+            DeviceMode::Merchant,
+            Point::new(160, 390)
+        ));
         Ok(())
     }
 
@@ -1528,7 +1535,7 @@ mod tests {
         let draw_inv_fresh = || {
             let mut fresh = Frame::new();
             let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut fresh);
-            draw_invoice(&shown, body, &mut fresh);
+            draw_invoice(&shown, DeviceMode::Personal, body, &mut fresh);
             fresh
         };
 
@@ -1587,19 +1594,19 @@ mod tests {
         );
         reused.put_qr_cache(cached);
         let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
-        draw_invoice(&shown, body, &mut reused);
+        draw_invoice(&shown, DeviceMode::Personal, body, &mut reused);
         assert_eq!(reused, draw_inv_fresh());
         let inv_addr = cache_addr(&mut reused);
         assert!(inv_addr.is_some());
         let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
-        draw_invoice(&shown, body, &mut reused);
+        draw_invoice(&shown, DeviceMode::Personal, body, &mut reused);
         assert_eq!(reused, draw_inv_fresh());
         assert_eq!(cache_addr(&mut reused), inv_addr);
         let fee = PositiveSats::new(Sats(10_000)).ok_or("fee")?;
         let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
         draw_why(fee, body, &mut reused);
         let body = layout::screen("mutinynet", Bar::one(Button::Back), &mut reused);
-        draw_invoice(&shown, body, &mut reused);
+        draw_invoice(&shown, DeviceMode::Personal, body, &mut reused);
         assert_eq!(reused, draw_inv_fresh());
         assert_eq!(reused.clone(), reused);
 

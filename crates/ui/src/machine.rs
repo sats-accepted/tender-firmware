@@ -575,7 +575,7 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
         Request::Address => matches!(
             phase,
             Phase::Running {
-                screen: Screen::Amount { .. },
+                screen: Screen::Amount { .. } | Screen::More(_),
                 ..
             }
         ),
@@ -1268,7 +1268,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
     // neither shows anything of an invoice at or past its stated expiry.
     let live = |code: &(Ticket, &Invoice)| ui.now < code.1.expires();
     let opened = shown(&previous)
-        .filter(|_| target == Target::Fee)
+        .filter(|_| target == Target::Fee && previous.preferences.mode == DeviceMode::Personal)
         .filter(|code| live(code) && code.1.fee().is_some());
     let returned = explaining(&previous)
         .filter(|_| target == Target::Button(Button::Code))

@@ -134,7 +134,7 @@ node, and `espflash` locks that node already (External evidence).
     mutinynet and regtest, and `More`
   - on the menu's second page and the mode, currency, and time zone screens:
     `Back`, and, on mutinynet and regtest, `Mode`, `Currency`, every choice
-    they offer, `Time zone`, `-30 min`, `+30 min`, and `Save`, none of which is
+    they offer, a shop till's `Deposit`, `Time zone`, `-30 min`, `+30 min`, and `Save`, none of which is
     secret
   - on regtest alone, `Back up seed` on the menu's second page, the PIN screens
     that lead to it, and every button of its screen

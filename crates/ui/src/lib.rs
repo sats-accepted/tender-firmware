@@ -171,7 +171,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Running {
             screen: Screen::Invoice { invoicing, .. },
             ..
-        } => receive::draw_invoice(invoicing, body, frame),
+        } => receive::draw_invoice(invoicing, model.preferences.mode, body, frame),
         Phase::Running {
             screen: Screen::Pay { pay, .. },
             ..
