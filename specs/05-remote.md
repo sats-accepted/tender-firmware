@@ -231,7 +231,9 @@ node, and `espflash` locks that node already (External evidence).
 
 ### The host program
 
-- One process per run owns the port, reading continuously into a log file. It
+- One process per run owns the port, reading continuously into a log file. The
+  port is the board's serial device, or a Unix domain socket whose server stands
+  in for the board and speaks the same protocol. It
   reads steps from stdin (`SCRIPT_LINE_MAX = 2096` B): `tap <x> <y>`,
   `shot <png>`, `scan <text>`, `wait <seconds> <from|-> <text>`, and `reset`.
   Empty lines and `#` comments are ignored. A trailing line without a line feed
@@ -268,11 +270,22 @@ node, and `espflash` locks that node already (External evidence).
 - The host detects resets by a line starting with `rst:0x`. A reset fails any
   in-flight step except the `reset` that requested it or a `wait` matching that
   line.
-- Reset drives DTR off, then RTS on for 100 ms. The port is raw, without echo,
-  ignoring modem lines (`CLOCAL`) and leaving them up on close (no `HUPCL`).
-- The host program takes an exclusive `flock` on the device node before it
-  changes anything on the port, matching `espflash` and `just console`, and
-  the recipes check that the lock is free.
+- A path that is itself a socket (not a link to one) is connected to. The
+  server's first line, at most 32 B with its line feed, is `SIM-HELLO` to admit
+  the client or `SIM-BUSY` when it already has one. Each read of that line waits
+  at most 2 s. `SIM-BUSY`, any other line, a close, or silence is fatal. The
+  host reads nothing past the line feed before the run starts.
+- On a serial port, reset drives DTR off, then RTS on for 100 ms. The port is
+  raw, without echo, ignoring modem lines (`CLOCAL`) and leaving them up on
+  close (no `HUPCL`).
+- On a socket, holding reset does nothing. After draining the waiting bytes,
+  the host writes `SIM-RESET`, and the server restarts and writes a line
+  starting with `rst:0x`.
+- On a serial port, the host program takes an exclusive `flock` on the device
+  node before it changes anything on the port, matching `espflash` and
+  `just console`, and the recipes check that the lock is free. A socket takes no
+  lock: its server admits one client with `SIM-HELLO` and refuses others with
+  `SIM-BUSY`.
 
 ### Image
 
@@ -371,6 +384,8 @@ node, and `espflash` locks that node already (External evidence).
 - **The port is opened with echo on:** each reply bounces back as a bad line
   and is answered again until echo is turned off. No board reply is a valid
   command, so nothing is tapped.
+- **A socket refuses or garbles the handshake:** the host sends nothing and
+  exits 2, naming the socket and what came.
 - **The faucet's answer is lost:** either the faucet still holds the funds or
   the node received them; the console and balance show which. Nothing is owed
   either way, and the persisted payment hash prevents re-paying.
