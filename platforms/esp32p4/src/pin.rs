@@ -123,6 +123,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::SetCurrency { epoch, .. }
         | Request::SetMode { epoch, .. }
         | Request::SetPin { epoch, .. }
+        | Request::SetQrOrientation { epoch, .. }
         | Request::Setup { epoch }
         | Request::StartFreshStore { epoch }
         | Request::UnlockSetup { epoch, .. }
@@ -243,7 +244,8 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         }),
         Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
-        | Request::SetMode { .. } => Some(Answer::Saved(Err(match refused {
+        | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. } => Some(Answer::Saved(Err(match refused {
             GateRefusal::Damaged => NoSave::PinDamaged,
             GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
         }))),

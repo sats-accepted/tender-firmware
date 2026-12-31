@@ -381,3 +381,40 @@ fn a_24_word_seed_is_logged_by_its_length() {
     wallet.request(Request::Create(Count::TwentyFour), CLOCK);
     assert_eq!(logged(), ["storing a new seed of 24 words, backup shown"]);
 }
+
+#[test]
+fn flip_qr_round_trips_through_sim_nvs_across_reboots() {
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+
+    let (mut till, _) = boot(&state);
+    till.request(Request::ChooseMode(DeviceMode::Merchant), CLOCK);
+    till.request(join_request(), CLOCK);
+    let (mut till, _) = boot(&state);
+    till.request(Request::ChooseCurrency(Currency::Usd), CLOCK);
+    till.request(Request::SkipPin, CLOCK);
+    till.request(Request::CreateMerchantSeed, CLOCK);
+    till.request(Request::FinishOnboarding, CLOCK);
+
+    let (mut till, _) = boot(&state);
+    assert_eq!(till.preferences().qr, tender_fw_ui::QrOrientation::Normal);
+    let out = till.request(
+        Request::SetQrOrientation {
+            orientation: tender_fw_ui::QrOrientation::Flipped,
+            epoch: EPOCH,
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&out),
+        Answer::Saved(Ok(Preference::QrOrientation(
+            tender_fw_ui::QrOrientation::Flipped
+        )))
+    );
+
+    let (rebooted, _) = boot(&state);
+    assert_eq!(
+        rebooted.preferences().qr,
+        tender_fw_ui::QrOrientation::Flipped
+    );
+}

@@ -18,6 +18,7 @@ use crate::seed;
 const BALANCE_KEY: &CStr = c"hide_bal";
 const CURRENCY_KEY: &CStr = c"currency";
 const MODE_KEY: &CStr = c"mode";
+const QR_KEY: &CStr = c"flip_qr";
 
 /// How a step of onboarding ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +96,7 @@ pub fn read(namespace: &EspNvs<NvsDefault>) -> Preferences {
         balance: stored(namespace, BALANCE_KEY).unwrap_or_default(),
         currency: stored(namespace, CURRENCY_KEY).unwrap_or_default(),
         mode: read_stored(namespace).unwrap_or_default(),
+        qr: stored(namespace, QR_KEY).unwrap_or_default(),
     }
 }
 
@@ -105,6 +107,7 @@ pub fn save(namespace: &EspNvs<NvsDefault>, preference: Preference) -> Result<Pr
         Preference::Balance(balance) => (BALANCE_KEY, u8::from(balance)),
         Preference::Currency(currency) => (CURRENCY_KEY, u8::from(currency)),
         Preference::Mode(mode) => (MODE_KEY, u8::from(mode)),
+        Preference::QrOrientation(qr) => (QR_KEY, u8::from(qr)),
     };
     nvs::put(namespace, key, &[code]).map_err(|error| {
         let reason = format!("writing {code} to NVS key {NAMESPACE:?}/{key:?}: {error}");

@@ -188,6 +188,7 @@ fn handle_request(
         | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))

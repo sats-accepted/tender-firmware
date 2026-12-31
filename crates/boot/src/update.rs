@@ -129,6 +129,7 @@ fn refuse(request: &Request) -> Option<Answer> {
         | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. }
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))),
         Request::ConfirmRunningBackup { .. } => Some(Answer::BackupConfirmed(Err(
             NoBackup::Elsewhere(Elsewhere::Halted),

@@ -6,7 +6,7 @@ use crate::amount_entry::{Addressing, Entry};
 use crate::boundary::Halt;
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
-use crate::mode::{BalanceDisplay, Currency, DeviceMode};
+use crate::mode::{BalanceDisplay, Currency, DeviceMode, QrOrientation};
 use crate::model::{Model, Phase, Restart, Screen, Wifi};
 use crate::setup::Opened;
 use crate::style::{ACCENT, BAD, BODY_FONT, HEADING_FONT, MUTED, SMALL_FONT};
@@ -50,6 +50,9 @@ pub enum Button {
     Deposit,
     /// Moves the time zone offset half an hour west.
     Earlier,
+    /// Flips or restores the shop till's customer-facing receive QR, holding the current
+    /// orientation (labelled `Flip QR` or `Normal QR`).
+    FlipQr(QrOrientation),
     /// Opens the warning before taking a held lease over, on the halted screen (spec 01).
     ForceTakeover,
     /// Hides or shows a shop till's balance, naming what it is now.
@@ -501,6 +504,8 @@ impl Button {
             Self::CustomFee => "Custom",
             Self::Deposit => "Deposit",
             Self::Earlier => "-30 min",
+            Self::FlipQr(QrOrientation::Flipped) => "Normal QR",
+            Self::FlipQr(QrOrientation::Normal) => "Flip QR",
             Self::ForceTakeover => "Force takeover",
             Self::HideBalance(BalanceDisplay::Hidden) => "Show balance",
             Self::HideBalance(BalanceDisplay::Shown) => "Hide balance",
@@ -642,6 +647,7 @@ mod tests {
                 ("settings-merchant", back),
                 ("settings-merchant-locked", back),
                 ("more-merchant", back),
+                ("more-merchant-flipped", back),
                 ("settings-backup-needed", back),
                 ("more-backup-needed", back),
                 ("more-merchant-backup-needed", back),
@@ -684,6 +690,7 @@ mod tests {
                 ("invoice-jit-large-fee", back),
                 ("invoice-channel", back),
                 ("invoice-fiat", back),
+                ("invoice-fiat-flipped", back),
                 ("invoice-fiat-long", back),
                 ("invoice-failed", back),
                 ("invoice-deposit-joining", back),
@@ -691,6 +698,7 @@ mod tests {
                 ("invoice-received", back),
                 ("invoice-received-under-1-sat", back),
                 ("invoice-fiat-paid", back),
+                ("invoice-fiat-paid-flipped", back),
                 ("invoice-received-channel", back),
                 ("invoice-lapsed", back),
                 ("invoice-expired", back),

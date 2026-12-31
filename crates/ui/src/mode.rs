@@ -146,12 +146,52 @@ impl fmt::Display for Currency {
     }
 }
 
+/// Whether a shop till's customer-facing receive QR and amount are rotated 180 degrees.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum QrOrientation {
+    Flipped,
+    #[default]
+    Normal,
+}
+
+impl QrOrientation {
+    #[must_use]
+    pub const fn toggled(self) -> Self {
+        match self {
+            Self::Flipped => Self::Normal,
+            Self::Normal => Self::Flipped,
+        }
+    }
+}
+
+impl From<QrOrientation> for u8 {
+    fn from(orientation: QrOrientation) -> Self {
+        match orientation {
+            QrOrientation::Flipped => 1,
+            QrOrientation::Normal => 0,
+        }
+    }
+}
+
+impl TryFrom<u8> for QrOrientation {
+    type Error = UnknownCode;
+
+    fn try_from(code: u8) -> Result<Self, UnknownCode> {
+        match code {
+            0 => Ok(Self::Normal),
+            1 => Ok(Self::Flipped),
+            unknown => Err(UnknownCode(unknown)),
+        }
+    }
+}
+
 /// One setting a person chose.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preference {
     Balance(BalanceDisplay),
     Currency(Currency),
     Mode(DeviceMode),
+    QrOrientation(QrOrientation),
 }
 
 /// Every setting as the board holds it.
@@ -160,6 +200,7 @@ pub struct Preferences {
     pub balance: BalanceDisplay,
     pub currency: Currency,
     pub mode: DeviceMode,
+    pub qr: QrOrientation,
 }
 
 impl Preferences {
@@ -175,6 +216,7 @@ impl Preferences {
             Preference::Balance(balance) => Self { balance, ..self },
             Preference::Currency(currency) => Self { currency, ..self },
             Preference::Mode(mode) => Self { mode, ..self },
+            Preference::QrOrientation(qr) => Self { qr, ..self },
         }
     }
 }
@@ -240,6 +282,7 @@ mod tests {
                 balance: BalanceDisplay::Shown,
                 currency: Currency::Sats,
                 mode: DeviceMode::Personal,
+                qr: QrOrientation::Normal,
             }
         );
     }
@@ -254,6 +297,7 @@ mod tests {
                 balance: BalanceDisplay::Shown,
                 currency: Currency::Eur,
                 mode: DeviceMode::Merchant,
+                qr: QrOrientation::Normal,
             }
         );
         assert_eq!(
@@ -263,5 +307,17 @@ mod tests {
                 ..till
             }
         );
+        assert_eq!(
+            till.with(Preference::QrOrientation(QrOrientation::Flipped)),
+            Preferences {
+                qr: QrOrientation::Flipped,
+                ..till
+            }
+        );
+        assert_eq!(QrOrientation::try_from(0), Ok(QrOrientation::Normal));
+        assert_eq!(QrOrientation::try_from(1), Ok(QrOrientation::Flipped));
+        assert_eq!(QrOrientation::try_from(2), Err(UnknownCode(2)));
+        assert_eq!(u8::from(QrOrientation::Normal), 0);
+        assert_eq!(u8::from(QrOrientation::Flipped), 1);
     }
 }

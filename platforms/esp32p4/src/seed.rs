@@ -300,6 +300,7 @@ pub fn elsewhere(request: &Request) -> Answer {
         | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(here)))

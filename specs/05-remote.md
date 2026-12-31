@@ -136,8 +136,9 @@ node to lock.
     and regtest `PIN` and (in Shop Till mode) `Send`
   - on the menu's second page and the mode, currency, and time zone screens:
     `Back`, and, on mutinynet and regtest, `Mode`, `Currency`, every choice
-    they offer, a shop till's `Deposit` and `Hide balance` or `Show balance`, `Time zone`, `-30 min`, `+30 min`, and `Save`, none of which is
-    secret
+    they offer, a shop till's `Deposit`, `Flip QR` or `Normal QR`, and `Hide
+    balance` or `Show balance`, `Time zone`, `-30 min`, `+30 min`, and `Save`,
+    none of which is secret
   - on regtest alone, `Back up seed` on the menu's second page, the PIN screens
     that lead to it, and every button of its screen
   - on the running node's PIN screens, on mutinynet and regtest: `Back`,

@@ -2022,6 +2022,15 @@ impl Screen {
                 let amount = None;
                 return (Self::Receive { receive, amount }, request);
             }
+            Target::Button(Button::FlipQr(orientation)) if mode == DeviceMode::Merchant => {
+                let next = orientation.toggled();
+                return if session.gated() {
+                    let action = GatedAction::QrOrientation(next);
+                    (pin::prompt(action, kept, session), None)
+                } else {
+                    pin::store_qr_orientation(next, kept, now)
+                };
+            }
             Target::Button(Button::HideBalance(shown)) if mode == DeviceMode::Merchant => {
                 let next = shown.toggled();
                 return if session.gated() {
@@ -4230,7 +4239,7 @@ mod tests {
             .filter(|sample| sample.name.starts_with("invoice-"))
             .map(|sample| (sample.name, rendered(&sample.model), sample.model))
             .collect();
-        assert_eq!(ends.len(), 17);
+        assert_eq!(ends.len(), 19);
         for (name, frame, model) in &ends {
             for (other, other_frame, other_model) in &ends {
                 let same = name == other;
@@ -4263,6 +4272,7 @@ mod tests {
             currency: Currency::Usd,
             balance: BalanceDisplay::Shown,
             mode: DeviceMode::Merchant,
+            ..Preferences::default()
         });
         model.set_rates(crate::fake::sample_rates(NOW));
         let (opened, _) = model.tapped(Button::Receive, NOW);
@@ -4290,6 +4300,7 @@ mod tests {
             currency: Currency::Usd,
             balance: BalanceDisplay::Shown,
             mode: DeviceMode::Personal,
+            ..Preferences::default()
         });
         model
     }
@@ -4301,6 +4312,7 @@ mod tests {
             balance: BalanceDisplay::Shown,
             currency: Currency::Sats,
             mode,
+            ..Preferences::default()
         });
         taps(model, &[Button::Settings, Button::More]).0
     }

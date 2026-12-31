@@ -23,7 +23,7 @@ use crate::button::Button;
 use crate::fake::{Route, made, paid, sample_rates};
 use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
-use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preferences};
+use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preferences, QrOrientation};
 use crate::model::{
     Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time,
 };
@@ -208,6 +208,7 @@ pub fn samples() -> Vec<Sample> {
             balance,
             currency: Currency::Sats,
             mode: DeviceMode::Merchant,
+            qr: QrOrientation::Normal,
         });
         till
     };
@@ -276,6 +277,16 @@ pub fn samples() -> Vec<Sample> {
             balance: BalanceDisplay::Shown,
             currency: Currency::Sats,
             mode: DeviceMode::Merchant,
+            qr: QrOrientation::Normal,
+        });
+        model
+    };
+    let shop_flipped = |mut model: Model| {
+        model.set_preferences(Preferences {
+            balance: BalanceDisplay::Shown,
+            currency: Currency::Sats,
+            mode: DeviceMode::Merchant,
+            qr: QrOrientation::Flipped,
         });
         model
     };
@@ -295,6 +306,10 @@ pub fn samples() -> Vec<Sample> {
     push(
         "more-merchant",
         shop(running_on(running(), Screen::More(Kept::Nothing))),
+    );
+    push(
+        "more-merchant-flipped",
+        shop_flipped(running_on(running(), Screen::More(Kept::Nothing))),
     );
     let owed = |screen| Model {
         backup_needed: true,
@@ -417,6 +432,7 @@ pub fn samples() -> Vec<Sample> {
             balance: BalanceDisplay::Shown,
             currency,
             mode: DeviceMode::Merchant,
+            qr: QrOrientation::Normal,
         });
         if let Some(quoted) = quoted {
             till.set_rates(sample_rates(quoted));
@@ -516,6 +532,14 @@ pub fn samples() -> Vec<Sample> {
         ))),
     );
     push(
+        "invoice-fiat-flipped",
+        shop_flipped(invoice(shown(
+            9_327,
+            Route::Jit,
+            asked(Currency::Usd, 450, 9_327),
+        ))),
+    );
+    push(
         "invoice-fiat-long",
         shop(invoice(shown(
             7_407_407,
@@ -565,6 +589,13 @@ pub fn samples() -> Vec<Sample> {
             paid: Paid::new(Msat(9_327_000), Msat(0)),
             fiat: asked(Currency::Usd, 450, 9_327),
         }),
+    );
+    push(
+        "invoice-fiat-paid-flipped",
+        shop_flipped(invoice(Invoicing::Received {
+            paid: Paid::new(Msat(9_327_000), Msat(0)),
+            fiat: asked(Currency::Usd, 450, 9_327),
+        })),
     );
     push(
         "invoice-received-channel",

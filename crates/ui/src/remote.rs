@@ -391,6 +391,7 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
             | GatedAction::Currency
             | GatedAction::ManagePin
             | GatedAction::Mode
+            | GatedAction::QrOrientation(_)
             | GatedAction::Send
             | GatedAction::Update
             | GatedAction::Wifi => on_network(network),
@@ -444,6 +445,7 @@ const fn pin_keys(pin: &PinScreen) -> Permission {
             | GatedAction::Currency
             | GatedAction::ManagePin
             | GatedAction::Mode
+            | GatedAction::QrOrientation(_)
             | GatedAction::SeedBackup
             | GatedAction::Send
             | GatedAction::Wifi => Permission::Open,
@@ -525,6 +527,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::CustomFee
             | Button::Deposit
             | Button::Earlier
+            | Button::FlipQr(_)
             | Button::ForceTakeover
             | Button::HideBalance(_)
             | Button::Install
@@ -591,6 +594,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             Target::Button(
                 Button::Currency(_)
                 | Button::Deposit
+                | Button::FlipQr(_)
                 | Button::HideBalance(_)
                 | Button::Mode(_)
                 | Button::TimeZone,
@@ -663,6 +667,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::CustomFee
                 | Button::Deposit
                 | Button::Earlier
+                | Button::FlipQr(_)
                 | Button::ForceTakeover
                 | Button::HideBalance(_)
                 | Button::Import
@@ -812,10 +817,11 @@ mod tests {
             ("more", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
             ("settings-merchant", Open, "Activity Back More Pin Send Wifi blank"),
             ("settings-merchant-locked", Open, "Activity Back More Pin Send Wifi blank"),
-            ("more-merchant", Open, "Back Currency(Sats) Deposit HideBalance(Shown) Mode(Merchant) TimeZone blank"),
+            ("more-merchant", Open, "Back Currency(Sats) Deposit FlipQr(Normal) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
+            ("more-merchant-flipped", Open, "Back Currency(Sats) Deposit FlipQr(Flipped) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
             ("settings-backup-needed", Open, "Activity Back More Pin Wifi blank"),
             ("more-backup-needed", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
-            ("more-merchant-backup-needed", Open, "Back Currency(Sats) Deposit HideBalance(Shown) Mode(Merchant) TimeZone blank"),
+            ("more-merchant-backup-needed", Open, "Back Currency(Sats) Deposit FlipQr(Normal) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
             ("mode", Open, "Back PickMode(Merchant) PickMode(Personal) blank"),
             ("currency", Open, "Back PickCurrency(Aud) PickCurrency(Cad) PickCurrency(Eur) PickCurrency(Gbp) PickCurrency(Jpy) PickCurrency(Krw) PickCurrency(Sats) PickCurrency(Usd) blank"),
             ("currency-not-saved", Open, "Back blank"),
@@ -852,6 +858,7 @@ mod tests {
             ("invoice-jit-large-fee", Open, "Back Fee blank"),
             ("invoice-channel", Open, "Back blank"),
             ("invoice-fiat", Open, "Back blank"),
+            ("invoice-fiat-flipped", Open, "Back blank"),
             ("invoice-fiat-long", Open, "Back blank"),
             ("invoice-failed", Open, "Back blank"),
             ("invoice-deposit-joining", Open, "Back blank"),
@@ -859,6 +866,7 @@ mod tests {
             ("invoice-received", Open, "Back blank"),
             ("invoice-received-under-1-sat", Open, "Back blank"),
             ("invoice-fiat-paid", Open, "Back blank"),
+            ("invoice-fiat-paid-flipped", Open, "Back blank"),
             ("invoice-received-channel", Open, "Back blank"),
             ("invoice-lapsed", Open, "Back blank"),
             ("invoice-expired", Open, "Back blank"),
@@ -1054,6 +1062,7 @@ mod tests {
             Request::SetCurrency { .. } => "set-currency",
             Request::SetMode { .. } => "set-mode",
             Request::SetPin { .. } => "set-pin",
+            Request::SetQrOrientation { .. } => "set-qr-orientation",
             Request::Setup { .. } => "setup",
             Request::SkipPin => "skip-pin",
             Request::StartFreshStore { .. } => "start-fresh-store",
@@ -1095,7 +1104,8 @@ mod tests {
                 "send-onchain",
                 "set-balance-display",
                 "set-currency",
-                "set-mode"
+                "set-mode",
+                "set-qr-orientation"
             ])
         );
     }

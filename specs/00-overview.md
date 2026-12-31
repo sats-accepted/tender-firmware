@@ -125,12 +125,14 @@ would save nothing and make desktop and device measurements incomparable.
 - The device reaches the network through the C6 on 2.4 GHz Wi-Fi only, with
   credentials entered on screen and kept in NVS (spec 02).
 - NVS also keeps the device's mode (a shop's till or a personal wallet) under
-  `mode`, its local currency under `currency` and whether a till hides its
-  balance under `hide_bal`, in the `tender` namespace, each one byte, chosen on
+  `mode`, its local currency under `currency`, whether a till hides its
+  balance under `hide_bal`, and whether a shop till flips its customer-facing
+  receive QR under `flip_qr`, in the `tender` namespace, each one byte, chosen on
   screen (spec 01). Main alone reads and writes them.
   A key that is absent, unreadable or holds no known choice reads as Personal,
-  as sats or as a shown balance, the console saying why if it did not read, so a damaged setting
-  never halts the boot. A board with a seed therefore runs as Personal until
+  as sats, as a shown balance or as an unflipped receive QR, the console saying
+  why if it did not read, so a damaged setting never halts the boot. A board
+  with a seed therefore runs as Personal until
   someone chooses otherwise, and is never asked. A board with neither a seed
   nor a readable mode opens the welcome screen (spec 03). A shop till with no
   seed connects to Wi-Fi, chooses its currency and is offered an owner PIN

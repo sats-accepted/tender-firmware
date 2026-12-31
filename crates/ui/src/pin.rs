@@ -18,7 +18,7 @@ use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::keyboard::Key;
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, centred, text, title};
-use crate::mode::{BalanceDisplay, DeviceMode, Preference};
+use crate::mode::{BalanceDisplay, DeviceMode, Preference, QrOrientation};
 use crate::model::{ANSWER_WITHIN, Kept, Screen, Time, waiting, within};
 use crate::pay::{PayScreen, guard_elapsed};
 use crate::reveal;
@@ -541,6 +541,7 @@ pub enum GatedAction {
     Currency,
     ManagePin,
     Mode,
+    QrOrientation(QrOrientation),
     SeedBackup,
     Send,
     Update,
@@ -555,6 +556,7 @@ impl GatedAction {
             Self::Currency => (choosing(Pick::Currency, kept), None),
             Self::ManagePin => (screen(PinScreen::Manage, kept), None),
             Self::Mode => (choosing(Pick::Mode, kept), None),
+            Self::QrOrientation(orientation) => store_qr_orientation(orientation, kept, now),
             Self::SeedBackup => reveal::asked(kept, now),
             Self::Send => {
                 let pay = PayScreen::Camera { started: now };
@@ -584,9 +586,11 @@ impl GatedAction {
     /// The screen it was asked from.
     fn left(self, mode: DeviceMode, kept: Kept) -> Screen {
         match self {
-            Self::BalanceDisplay(_) | Self::Currency | Self::Mode | Self::SeedBackup => {
-                Screen::More(kept)
-            }
+            Self::BalanceDisplay(_)
+            | Self::Currency
+            | Self::Mode
+            | Self::QrOrientation(_)
+            | Self::SeedBackup => Screen::More(kept),
             Self::ManagePin | Self::Update | Self::Wifi => Screen::Settings(kept),
             Self::Send => match mode {
                 DeviceMode::Merchant => Screen::Settings(kept),
@@ -602,6 +606,24 @@ pub(crate) const fn choosing(pick: Pick, kept: Kept) -> Screen {
         choosing: Choosing::Picking(pick),
         kept,
     }
+}
+
+/// The wait for `orientation` to be stored, and the request to store it.
+pub(crate) fn store_qr_orientation(
+    orientation: QrOrientation,
+    kept: Kept,
+    now: Time,
+) -> (Screen, Option<Request>) {
+    let choosing = Choosing::Saving {
+        preference: Preference::QrOrientation(orientation),
+        since: now,
+        spinner: Spinner::at(now),
+    };
+    let request = Request::SetQrOrientation {
+        orientation,
+        epoch: PinEpoch::default(),
+    };
+    (Screen::Choosing { choosing, kept }, Some(request))
 }
 
 /// The wait for `balance` to be stored, and the request to store it.
@@ -1700,5 +1722,67 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn an_unlock_for_flip_qr_stores_it_under_that_unlock_and_personal_ignores_it() {
+        let mut till = set("status-running", Duration::ZERO);
+        till.set_preferences(Preferences {
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        });
+        let more = tap(tap(till, Button::Settings), Button::More);
+        let flip = Button::FlipQr(QrOrientation::Normal);
+        let asked = tap(more, flip);
+        assert!(prompted(&asked).is_some());
+        let (checking, request) = enter(asked);
+        let (saving, request) = verified(checking, request.as_ref());
+        assert_eq!(
+            request,
+            Some(Request::SetQrOrientation {
+                orientation: QrOrientation::Flipped,
+                epoch: saving.session.epoch,
+            })
+        );
+        let saved = Answer::Saved(Ok(Preference::QrOrientation(QrOrientation::Flipped)));
+        let (more, _) = saving.answered(saved, NOW);
+        assert_eq!(more.preferences.qr, QrOrientation::Flipped);
+
+        let personal = tap(
+            tap(sample("status-running"), Button::Settings),
+            Button::More,
+        );
+        assert_eq!(personal.clone().tapped(flip, NOW), (personal, None));
+
+        let mut open_till = sample("status-running");
+        open_till.set_preferences(Preferences {
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        });
+        let open_more = tap(tap(open_till, Button::Settings), Button::More);
+        let (_, direct) = open_more.tapped(flip, NOW);
+        assert_eq!(
+            direct,
+            Some(Request::SetQrOrientation {
+                orientation: QrOrientation::Flipped,
+                epoch: PinEpoch::default(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_personal_wallet_draws_its_invoice_upright_even_when_flipped_is_stored() {
+        let normal = sample("invoice-channel");
+        let mut flipped = normal.clone();
+        flipped.set_preferences(Preferences {
+            mode: DeviceMode::Personal,
+            qr: QrOrientation::Flipped,
+            ..Preferences::default()
+        });
+        let mut left = crate::Frame::new();
+        let mut right = crate::Frame::new();
+        crate::draw(&normal, &mut left);
+        crate::draw(&flipped, &mut right);
+        assert_eq!(left, right);
     }
 }

@@ -232,6 +232,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
         | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Unsent(error))),
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Unsent(error)))

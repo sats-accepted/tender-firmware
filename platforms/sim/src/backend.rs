@@ -39,6 +39,7 @@ const MARKER_KEY: &str = "seed_bak";
 const MODE_KEY: &str = "mode";
 const PIN_KEY: &str = "pin";
 const PIN_MARKER_KEY: &str = "pin_on";
+const QR_KEY: &str = "flip_qr";
 const RESTARTS_KEY: &str = "boot_restarts";
 const SEED_KEY: &str = "seed0";
 #[cfg(feature = "live")]
@@ -486,6 +487,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::SetCurrency { epoch, .. }
         | Request::SetMode { epoch, .. }
         | Request::SetPin { epoch, .. }
+        | Request::SetQrOrientation { epoch, .. }
         | Request::Setup { epoch }
         | Request::StartFreshStore { epoch }
         | Request::UnlockSetup { epoch, .. }
@@ -583,7 +585,8 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         }),
         Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
-        | Request::SetMode { .. } => Some(Answer::Saved(Err(match refused {
+        | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. } => Some(Answer::Saved(Err(match refused {
             GateRefusal::Damaged => NoSave::PinDamaged,
             GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
         }))),
@@ -617,6 +620,7 @@ fn elsewhere(request: &Request, here: Elsewhere) -> Option<Answer> {
         | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(here)))
@@ -1292,6 +1296,10 @@ impl Backend {
             out.push(Output::Answer(refused));
             return;
         }
+        if let Some(preference) = preference_of(&request) {
+            out.push(Output::Answer(Answer::Saved(self.save(preference))));
+            return;
+        }
         let due = clock.mono.saturating_add(self.options.settle_after);
         let answer = match request {
             Request::Activity { cursor, ticket } => self.node.activity(cursor, ticket),
@@ -1364,13 +1372,6 @@ impl Backend {
                 ticket,
                 due,
             ),
-            Request::SetBalanceDisplay { balance, .. } => {
-                Some(Answer::Saved(self.save(Preference::Balance(balance))))
-            }
-            Request::SetCurrency { currency, .. } => {
-                Some(Answer::Saved(self.save(Preference::Currency(currency))))
-            }
-            Request::SetMode { mode, .. } => Some(Answer::Saved(self.save(Preference::Mode(mode)))),
             Request::SetPin { epoch, pin, ticket } => Some(Answer::PinSet {
                 outcome: self.set_pin(epoch, &pin, clock, out),
                 ticket,
@@ -1404,6 +1405,7 @@ impl Backend {
             balance: self.choice(BALANCE_KEY).unwrap_or_default(),
             currency: self.choice(CURRENCY_KEY).unwrap_or_default(),
             mode: self.choice(MODE_KEY).unwrap_or_default(),
+            qr: self.choice(QR_KEY).unwrap_or_default(),
         }
     }
 
@@ -1412,6 +1414,7 @@ impl Backend {
             Preference::Balance(balance) => (BALANCE_KEY, u8::from(balance)),
             Preference::Currency(currency) => (CURRENCY_KEY, u8::from(currency)),
             Preference::Mode(mode) => (MODE_KEY, u8::from(mode)),
+            Preference::QrOrientation(qr) => (QR_KEY, u8::from(qr)),
         };
         self.state
             .write(key, &[code])
@@ -1779,6 +1782,18 @@ impl Backend {
         self.gate.apply_pin_erased();
         log::info!("pin removed");
         Ok(())
+    }
+}
+
+const fn preference_of(request: &Request) -> Option<Preference> {
+    match request {
+        Request::SetBalanceDisplay { balance, .. } => Some(Preference::Balance(*balance)),
+        Request::SetCurrency { currency, .. } => Some(Preference::Currency(*currency)),
+        Request::SetMode { mode, .. } => Some(Preference::Mode(*mode)),
+        Request::SetQrOrientation { orientation, .. } => {
+            Some(Preference::QrOrientation(*orientation))
+        }
+        _ => None,
     }
 }
 

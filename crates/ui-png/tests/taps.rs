@@ -61,6 +61,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::SetCurrency { .. }
                     | Request::SetMode { .. }
                     | Request::SetPin { .. }
+                    | Request::SetQrOrientation { .. }
                     | Request::Setup { .. }
                     | Request::SkipPin
                     | Request::StartFreshStore { .. }

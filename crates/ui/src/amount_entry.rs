@@ -667,6 +667,7 @@ mod tests {
             balance: BalanceDisplay::Shown,
             currency: Currency::Usd,
             mode: DeviceMode::Merchant,
+            ..Preferences::default()
         };
         let opened = |preferences, now| LocalRate::opened(preferences, &rates, now);
         assert_eq!(opened(till, NOW), LocalRate::Offered(offer));

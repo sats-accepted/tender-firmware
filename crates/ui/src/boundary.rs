@@ -12,7 +12,7 @@ use crate::address::{Address, ParseAddressError};
 use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
-use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preference};
+use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preference, QrOrientation};
 use crate::model::{Network, Step, Time};
 use crate::onboarding::OnboardingStep;
 use crate::onchain::{
@@ -271,6 +271,11 @@ pub enum Request {
         pin: Pin,
         ticket: Ticket,
     },
+    /// Store this customer QR orientation, answered with [`Answer::Saved`] (spec 07).
+    SetQrOrientation {
+        orientation: QrOrientation,
+        epoch: PinEpoch,
+    },
     /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
     /// it cannot.
     Setup { epoch: PinEpoch },
@@ -328,6 +333,7 @@ impl Request {
             | Self::SetCurrency { epoch, .. }
             | Self::SetMode { epoch, .. }
             | Self::SetPin { epoch, .. }
+            | Self::SetQrOrientation { epoch, .. }
             | Self::Setup { epoch }
             | Self::StartFreshStore { epoch }
             | Self::UnlockSetup { epoch, .. }
@@ -359,6 +365,7 @@ impl Request {
             | Self::SetBalanceDisplay { .. }
             | Self::SetCurrency { .. }
             | Self::SetMode { .. }
+            | Self::SetQrOrientation { .. }
             | Self::Setup { .. }
             | Self::SkipPin
             | Self::StartFreshStore { .. }

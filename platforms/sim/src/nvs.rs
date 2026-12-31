@@ -375,6 +375,7 @@ pub(crate) mod tests {
         for key in [
             "boot_restarts",
             "currency",
+            "flip_qr",
             "hide_bal",
             "mode",
             "pin",

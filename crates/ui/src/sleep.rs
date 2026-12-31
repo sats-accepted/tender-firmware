@@ -627,6 +627,7 @@ mod tests {
         "invoice-jit-large-fee",
         "invoice-channel",
         "invoice-fiat",
+        "invoice-fiat-flipped",
         "invoice-fiat-long",
         "invoice-lapsed",
         "pay-camera",

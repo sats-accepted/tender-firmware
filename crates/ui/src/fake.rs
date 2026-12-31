@@ -511,6 +511,10 @@ impl Fake {
                 pin_asked: Some((*ticket, PinAsk::Set)),
                 ..self
             },
+            Request::SetQrOrientation { orientation, .. } => Self {
+                saving: Some(Preference::QrOrientation(*orientation)),
+                ..self
+            },
             Request::Setup { .. } => self.restarting(halted, elapsed, Scenario::Setup),
             Request::UnlockSetup { ticket, .. } => Self {
                 pin_asked: Some((*ticket, PinAsk::Unlocked)),

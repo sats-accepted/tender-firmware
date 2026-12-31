@@ -248,6 +248,18 @@ impl Frame {
         self.pixels.copy_from_slice(&from.pixels);
     }
 
+    /// Rotates rows `top..bottom` by 180 degrees in place.
+    pub(crate) fn rotate_180_rows(&mut self, top: u32, bottom: u32) {
+        let bottom = bottom.min(HEIGHT);
+        if top < bottom {
+            let start = (top * WIDTH) as usize;
+            let end = (bottom * WIDTH) as usize;
+            if let Some(band) = self.pixels.get_mut(start..end) {
+                band.reverse();
+            }
+        }
+    }
+
     /// Writes packed RGB565 grayscale pixels for `luma` rows starting at `top`, clipping to the
     /// frame.
     pub fn blit_luma_rows(&mut self, top: usize, luma: &[u8]) {
@@ -1040,5 +1052,31 @@ mod tests {
             );
             assert_eq!(fast, reference, "area {area:?}, limit {limit}");
         }
+    }
+
+    #[test]
+    fn rotate_180_rows_flips_only_the_requested_band() {
+        let mut frame = Frame::new();
+        let top = 41u32;
+        let bottom = 420u32;
+        let header = Rgb565::new(31, 0, 0);
+        let corner = Rgb565::new(0, 63, 0);
+        let footer = Rgb565::new(0, 0, 31);
+        let Ok(()) = frame.draw_iter([
+            Pixel(Point::new(5, 10), header),
+            Pixel(Point::new(7, top.cast_signed() + 3), corner),
+            Pixel(Point::new(12, bottom.cast_signed() + 5), footer),
+        ]);
+
+        frame.rotate_180_rows(top, bottom);
+
+        let at = |x: u32, y: u32| frame.pixels[(y * WIDTH + x) as usize];
+        assert_eq!(at(5, 10), RawU16::from(header).into_inner());
+        assert_eq!(at(12, bottom + 5), RawU16::from(footer).into_inner());
+        assert_eq!(at(7, top + 3), RawU16::from(Rgb565::BLACK).into_inner());
+        assert_eq!(
+            at(WIDTH - 1 - 7, bottom - 1 - 3),
+            RawU16::from(corner).into_inner()
+        );
     }
 }

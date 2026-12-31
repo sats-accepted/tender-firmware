@@ -73,7 +73,9 @@ pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{BePacker, Frame, HEIGHT, PIXELS, Region, WIDTH};
 pub use invoice::{INVOICE_MAX, Invoice, InvoiceText, PaymentHash};
-pub use mode::{BalanceDisplay, Currency, DeviceMode, Preference, Preferences, UnknownCode};
+pub use mode::{
+    BalanceDisplay, Currency, DeviceMode, Preference, Preferences, QrOrientation, UnknownCode,
+};
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use onboarding::{Onboarding, OnboardingStep};
 pub use onchain::{
@@ -194,7 +196,21 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Running {
             screen: Screen::Invoice { invoicing, .. },
             ..
-        } => receive::draw_invoice(invoicing, model.preferences.mode, body, frame),
+        } => {
+            receive::draw_invoice(invoicing, model.preferences.mode, body, frame);
+            if model.preferences.mode == DeviceMode::Merchant
+                && model.preferences.qr == QrOrientation::Flipped
+                && matches!(
+                    invoicing,
+                    Invoicing::Shown { .. } | Invoicing::Received { .. }
+                )
+            {
+                frame.rotate_180_rows(
+                    (layout::RULE + 1).unsigned_abs(),
+                    button::AREA.top_left.y.unsigned_abs(),
+                );
+            }
+        }
         Phase::Running {
             screen: Screen::Pay { pay, .. },
             ..

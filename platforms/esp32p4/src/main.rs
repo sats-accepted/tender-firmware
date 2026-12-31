@@ -1703,6 +1703,11 @@ fn serve(
             boot.publish_pin(&held.gate);
             Some(Answer::PinSet { outcome, ticket })
         }
+        Request::SetQrOrientation { orientation, .. } => Some(save_setting(
+            boot,
+            namespace,
+            Preference::QrOrientation(orientation),
+        )),
         Request::Setup { .. } => Some(setup::ask(namespace, stored, || boot.zero())),
         Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Running)),
@@ -1811,6 +1816,7 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         | Request::SetBalanceDisplay { .. }
         | Request::SetCurrency { .. }
         | Request::SetMode { .. }
+        | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::Halted)))

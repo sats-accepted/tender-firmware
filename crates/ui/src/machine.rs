@@ -847,7 +847,7 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 _ => false,
             }
         ),
-        Request::SetBalanceDisplay { .. } => matches!(
+        Request::SetBalanceDisplay { .. } | Request::SetQrOrientation { .. } => matches!(
             phase,
             Phase::Running {
                 screen: Screen::More(_) | Screen::Pin { .. },
@@ -1469,6 +1469,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::SetCurrency { .. }
                 | Request::SetMode { .. }
                 | Request::SetPin { .. }
+                | Request::SetQrOrientation { .. }
                 | Request::SkipPin
                 | Request::StartFreshStore { .. }
                 | Request::UnlockSetup { .. }
@@ -1596,9 +1597,9 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
                 "{request:?} from an answer"
             );
             match request {
-                Request::Scan { .. } | Request::SetBalanceDisplay { .. } => {
-                    (before.tickets, setup, update)
-                }
+                Request::Scan { .. }
+                | Request::SetBalanceDisplay { .. }
+                | Request::SetQrOrientation { .. } => (before.tickets, setup, update),
                 Request::Setup { .. } => (before.tickets, Some(ui.now), update),
                 Request::UnlockSetup { ticket, .. } => {
                     prop_assert_eq!(ticket, before.tickets);
