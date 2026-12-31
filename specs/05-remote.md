@@ -408,6 +408,11 @@ node to lock.
     txid=<txid>`
   - `onchain send refused: <variant> retryable=<bool>`
   - `onchain send failed: reason=<variant>`
+  - `bump-onchain rate=<R sat/vB>`
+  - `onchain bump negotiating`
+  - `onchain-bumped txid=<txid> fee_msat=<F|unknown>`
+  - `onchain-bump-confirmed txid=<txid>`
+  - `bump refused: <variant> [(<raw>) | reason=<variant>] retryable=<bool>`
 - Automated mutinynet faucet tests pay an invoice only after verifying both
   that the shot's QR decodes to `bitcoin:?lightning=` plus the uppercased
   invoice logged since the tap and that the console logged the invoice as

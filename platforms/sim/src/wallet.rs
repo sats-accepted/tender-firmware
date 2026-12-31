@@ -43,9 +43,23 @@ enum Payable {
 
 #[derive(Clone, Copy, Debug)]
 enum Flight {
-    OnChain { amount: Sats, fee: Sats },
-    Payment { amount: Msat },
-    Receipt { amount: Msat, withheld: Msat },
+    Bump {
+        fee: Sats,
+        id: tender_fw_ui::OnchainSendId,
+        rate: tender_fw_ui::SatPerKvb,
+    },
+    OnChain {
+        amount: Sats,
+        fee: Sats,
+        rate: tender_fw_ui::SatPerKvb,
+    },
+    Payment {
+        amount: Msat,
+    },
+    Receipt {
+        amount: Msat,
+        withheld: Msat,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +76,7 @@ pub struct Wallet {
     spendable: Msat,
     /// Newest first.
     history: Vec<ActivityItem>,
+    bump_rates: Vec<(tender_fw_ui::OnchainSendId, tender_fw_ui::SatPerKvb)>,
     made: u64,
     parsed: Option<(Ticket, Payable)>,
     /// At most one, as the screens wait on one invoice.
@@ -165,6 +180,7 @@ impl Wallet {
             network,
             spendable: HELD,
             history: past(now),
+            bump_rates: Vec::new(),
             made: 100,
             parsed: None,
             receiving: None,
@@ -507,7 +523,114 @@ impl Wallet {
             due,
             ticket,
             hash,
-            flight: Flight::OnChain { amount, fee },
+            flight: Flight::OnChain { amount, fee, rate },
+        });
+        Ok(())
+    }
+
+    pub(crate) fn read_bump(
+        &self,
+        id: tender_fw_ui::OnchainSendId,
+    ) -> tender_fw_ui::BumpReadAnswer {
+        let Some(item) = self.history.iter().find(|item| {
+            matches!(
+                item,
+                ActivityItem::OnchainSend { id: item_id, .. } if *item_id == id
+            )
+        }) else {
+            return tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotConfirming);
+        };
+        let ActivityItem::OnchainSend {
+            amount,
+            confirmations,
+            fee,
+            status,
+            txid,
+            ..
+        } = *item
+        else {
+            return tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotConfirming);
+        };
+        let Some(txid) = txid else {
+            return tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotConfirming);
+        };
+        match (status, confirmations) {
+            (ActivityStatus::Pending, 0) => {
+                let current_rate = self
+                    .bump_rates
+                    .iter()
+                    .find_map(|&(known, rate)| (known == id).then_some(rate));
+                tender_fw_ui::BumpReadAnswer::Ready(tender_fw_ui::BumpInfo {
+                    amount: amount.map(Msat::ceiled),
+                    current_fee: fee.map(Msat::ceiled),
+                    current_rate,
+                    id,
+                    txid,
+                })
+            }
+            (ActivityStatus::Settled, _) => {
+                tender_fw_ui::BumpReadAnswer::Confirmed(tender_fw_ui::BumpedPayment {
+                    amount: amount.map(Msat::ceiled),
+                    fee: fee.map(Msat::ceiled),
+                    txid,
+                })
+            }
+            _ => tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotConfirming),
+        }
+    }
+
+    pub(crate) fn bump_onchain(
+        &mut self,
+        id: tender_fw_ui::OnchainSendId,
+        rate: tender_fw_ui::SatPerKvb,
+        ticket: Ticket,
+        due: Duration,
+    ) -> Result<(), tender_fw_ui::NoBump> {
+        if self.sending.is_some() {
+            return Err(tender_fw_ui::NoBump::Busy);
+        }
+        let Some(ActivityItem::OnchainSend {
+            confirmations: 0,
+            fee: old_fee,
+            status: ActivityStatus::Pending,
+            txid: Some(_),
+            ..
+        }) = self.history.iter().find(|item| {
+            matches!(
+                item,
+                ActivityItem::OnchainSend { id: item_id, .. } if *item_id == id
+            )
+        })
+        else {
+            return Err(tender_fw_ui::NoBump::NotConfirming);
+        };
+        if let Some(current_rate) = self
+            .bump_rates
+            .iter()
+            .find_map(|&(known, r)| (known == id).then_some(r))
+        {
+            let min = tender_fw_ui::SatPerKvb::new(current_rate.get().saturating_add(1_000))
+                .unwrap_or(tender_fw_ui::SatPerKvb::MIN);
+            if rate < min {
+                return Err(tender_fw_ui::NoBump::RateTooLow { min });
+            }
+        }
+        let new_fee = simulated_onchain_fee(rate);
+        let old_fee_sats = old_fee.map_or(Sats(0), Msat::ceiled);
+        let delta = Sats(new_fee.0.saturating_sub(old_fee_sats.0));
+        if delta.0 > self.spendable.floored().0 {
+            return Err(tender_fw_ui::NoBump::InsufficientFunds);
+        }
+        let hash = self.draw_hash();
+        self.sending = Some(Settling {
+            due,
+            ticket,
+            hash,
+            flight: Flight::Bump {
+                fee: new_fee,
+                id,
+                rate,
+            },
         });
         Ok(())
     }
@@ -515,6 +638,14 @@ impl Wallet {
     fn record(&mut self, item: ActivityItem) {
         self.history.insert(0, item);
         self.history.truncate(HISTORY_MAX);
+        self.bump_rates.retain(|(id, _)| {
+            self.history.iter().any(|entry| {
+                matches!(
+                    entry,
+                    ActivityItem::OnchainSend { id: item_id, .. } if item_id == id
+                )
+            })
+        });
     }
 
     fn debit(&mut self, amount: Msat) {
@@ -530,16 +661,53 @@ impl Wallet {
         } = settling;
         let at = now.0.as_secs();
         match flight {
-            Flight::OnChain { amount, fee } => {
+            Flight::Bump { fee, id, rate } => {
+                let mut amount_sats = None;
+                let mut old_fee_sats = Sats(0);
+                for item in &mut self.history {
+                    if let ActivityItem::OnchainSend {
+                        amount,
+                        fee: item_fee,
+                        id: item_id,
+                        txid,
+                        ..
+                    } = item
+                        && *item_id == id
+                    {
+                        amount_sats = amount.map(Msat::ceiled);
+                        old_fee_sats = item_fee.map_or(Sats(0), Msat::ceiled);
+                        *item_fee = Some(Msat(fee.0.saturating_mul(1_000)));
+                        *txid = Some(Txid(hash));
+                    }
+                }
+                let delta = fee.0.saturating_sub(old_fee_sats.0);
+                self.debit(Msat(delta.saturating_mul(1_000)));
+                if let Some((_, stored)) = self.bump_rates.iter_mut().find(|(k, _)| *k == id) {
+                    *stored = rate;
+                } else {
+                    self.bump_rates.push((id, rate));
+                }
+                Answer::Bumped {
+                    outcome: tender_fw_ui::BumpAnswer::Bumped(tender_fw_ui::BumpedPayment {
+                        amount: amount_sats,
+                        fee: Some(fee),
+                        txid: Txid(hash),
+                    }),
+                    ticket,
+                }
+            }
+            Flight::OnChain { amount, fee, rate } => {
                 let amount_msat = Msat(amount.0.saturating_mul(1_000));
                 let fee = Msat(fee.0.saturating_mul(1_000));
                 self.debit(Msat(amount_msat.0.saturating_add(fee.0)));
+                let id = tender_fw_ui::OnchainSendId(hash);
+                self.bump_rates.push((id, rate));
                 self.record(ActivityItem::OnchainSend {
                     at,
                     amount: Some(amount_msat),
                     confirmations: 0,
                     fee: Some(fee),
-                    id: tender_fw_ui::OnchainSendId(hash),
+                    id,
                     status: ActivityStatus::Pending,
                     txid: Some(Txid(hash)),
                 });
@@ -693,5 +861,67 @@ mod tests {
             before.0 - wallet.spendable.0,
             (quoted_amount.0 + quoted_fee.0) * 1_000
         );
+    }
+
+    #[test]
+    fn simulated_bump_enforces_minimum_rate_and_updates_txid_and_fee() {
+        let now = Time(Duration::from_hours(500_000));
+        let mut wallet = Wallet::new(Network::Regtest, now);
+        let addr = wallet.address().unwrap().to_string();
+        let _ = wallet.parse(Ticket(1), &ScanText::new(addr).unwrap(), now);
+        let low_rate = tender_fw_ui::SatPerKvb::new(1_000).unwrap();
+        wallet
+            .send_onchain(
+                Ticket(1),
+                Ticket(2),
+                OnchainAmount::Exact(Typed::try_from(Sats(10_000)).unwrap().into()),
+                low_rate,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        let answers = wallet.settle(Duration::from_secs(2), now);
+        let Some(Answer::Sent {
+            outcome: Ok(SentPayment::OnChain { txid: txid1, .. }),
+            ..
+        }) = answers.into_iter().next()
+        else {
+            panic!("expected onchain send");
+        };
+        let id = tender_fw_ui::OnchainSendId(txid1.0);
+        let tender_fw_ui::BumpReadAnswer::Ready(info) = wallet.read_bump(id) else {
+            panic!("expected Ready bump info");
+        };
+        assert_eq!(info.current_rate, Some(low_rate));
+        assert_eq!(info.txid, txid1);
+
+        let too_low = tender_fw_ui::SatPerKvb::new(1_500).unwrap();
+        let expected_min = tender_fw_ui::SatPerKvb::new(2_000).unwrap();
+        assert_eq!(
+            wallet.bump_onchain(id, too_low, Ticket(3), Duration::from_secs(3)),
+            Err(tender_fw_ui::NoBump::RateTooLow { min: expected_min })
+        );
+
+        let high_rate = tender_fw_ui::SatPerKvb::new(3_000).unwrap();
+        wallet
+            .bump_onchain(id, high_rate, Ticket(4), Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            wallet.bump_onchain(id, high_rate, Ticket(5), Duration::from_secs(3)),
+            Err(tender_fw_ui::NoBump::Busy)
+        );
+        let bumped = wallet.settle(Duration::from_secs(4), now);
+        let Some(Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Bumped(payment),
+            ticket: Ticket(4),
+        }) = bumped.into_iter().next()
+        else {
+            panic!("expected Bumped answer");
+        };
+        assert_ne!(payment.txid, txid1);
+        let tender_fw_ui::BumpReadAnswer::Ready(after) = wallet.read_bump(id) else {
+            panic!("expected updated Ready bump info");
+        };
+        assert_eq!(after.current_rate, Some(high_rate));
+        assert_eq!(after.txid, payment.txid);
     }
 }

@@ -180,6 +180,65 @@ impl Node {
         }
     }
 
+    fn read_bump(&self, id: tender_fw_ui::OnchainSendId, ticket: Ticket) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(NodeAsk::ReadBump { id, ticket }, |error| {
+                log::warn!("forwarding bump read for ticket {}: {error}", ticket.0);
+                Answer::BumpRead {
+                    outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::Unsent(
+                        error,
+                    )),
+                    ticket,
+                }
+            }),
+            Self::Simulated(wallet) => Some(Answer::BumpRead {
+                outcome: wallet.read_bump(id),
+                ticket,
+            }),
+        }
+    }
+
+    fn bump_onchain(
+        &mut self,
+        id: tender_fw_ui::OnchainSendId,
+        fee_rate: tender_fw_ui::SatPerKvb,
+        ticket: Ticket,
+        due: Duration,
+    ) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::BumpOnchain {
+                    fee_rate,
+                    id,
+                    ticket,
+                },
+                |error| {
+                    log::warn!(
+                        "forwarding onchain fee bump for ticket {}: {error}",
+                        ticket.0
+                    );
+                    Answer::Bumped {
+                        outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::Unsent(
+                            error,
+                        )),
+                        ticket,
+                    }
+                },
+            ),
+            Self::Simulated(wallet) => {
+                wallet
+                    .bump_onchain(id, fee_rate, ticket, due)
+                    .err()
+                    .map(|error| Answer::Bumped {
+                        outcome: tender_fw_ui::BumpAnswer::Failed(error),
+                        ticket,
+                    })
+            }
+        }
+    }
+
     #[cfg_attr(
         not(feature = "live"),
         expect(
@@ -1323,10 +1382,12 @@ impl Backend {
         let answer = match request {
             Request::Activity { cursor, ticket } => self.node.activity(cursor, ticket),
             Request::Address => self.node.address(),
-            Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
-                outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
+            Request::BumpOnchain {
+                fee_rate,
+                id,
                 ticket,
-            }),
+                ..
+            } => self.node.bump_onchain(id, fee_rate, ticket, due),
             Request::ConfirmRunningBackup { entropy, .. } => {
                 Some(Answer::BackupConfirmed(self.confirm(&entropy)))
             }
@@ -1361,10 +1422,7 @@ impl Backend {
             } => self
                 .node
                 .preflight_onchain_tiers(amount, duplicate, parse_ticket, ticket),
-            Request::ReadBump { ticket, .. } => Some(Answer::BumpRead {
-                outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
-                ticket,
-            }),
+            Request::ReadBump { id, ticket } => self.node.read_bump(id, ticket),
             Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed())),
             Request::RemovePin { epoch, ticket } => Some(Answer::PinRemoved {
                 outcome: self.remove_pin(epoch, clock, out),

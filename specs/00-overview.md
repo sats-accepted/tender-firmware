@@ -458,19 +458,27 @@ A running node halts in a fixed order:
 
 1. The halt screen shows immediately and is reported once. Main refuses all
    further screen requests as halted except setup (spec 02), update (spec 04)
-   and the PIN check that setup asks for (spec 07), routing send refusals
-   through the retained send-answer slot (spec 01) so a waiting send screen never spins indefinitely.
-2. In-flight receive, send, and QR parse operations, the activity-page read and
-   the shared quote lane (fee estimate or on-chain preflight) drain within one
-   shared 60 s deadline (`HALT_DRAIN`),
-   logging those that finish and abandoning any that outlast it. The page read
-   and the quote lane record nothing, but each holds a blocking thread that
-   aborting its task would not free. A request queued behind one is dropped. An
-   in-flight send is never aborted on Back or a new scan because Tender runs
-   hand-over on a blocking thread. An on-chain send stops waiting early on a
-   fail-stop (which already leaks the runtime); Tender's spawned splice-out task
-   may still finish hand-over, with the same funds and state rules as an
-   abandoned send below.
+   and the PIN check that setup asks for (spec 07), routing send and fee-bump
+   refusals through the retained send-answer slot (spec 01) so a waiting send or
+   bump screen never spins indefinitely.
+2. In-flight receive, send (or on-chain fee bump), and QR parse operations, the
+   activity-page read and the shared quote lane (fee estimate, on-chain
+   preflight, or fee-bump read) drain within one shared 60 s deadline
+   (`HALT_DRAIN`), logging those that finish and abandoning any that outlast it.
+   The page read and the quote lane record nothing, but each holds a blocking
+   thread that aborting its task would not free. A request queued behind one is
+   dropped. An in-flight send or fee bump is never aborted on Back or a new scan
+   because Tender runs hand-over on a blocking thread and records direct or
+   splice bumps in VSS before asking LDK (so a reset mid-bump reconciles on the
+   next boot from Tender's VSS record). A newer parse, send, or fee bump
+   replaces any active send or bump follower. An on-chain send or fee bump stops
+   waiting early on a fail-stop (which already leaks the runtime); Tender's
+   spawned splice-out task may still finish hand-over, with the same funds and
+   state rules as an abandoned send below. A splice-out bump follower watches
+   wallet events and polls every 3 s: `Next::Ended` halts the node,
+   `Next::Lagged` re-reads once and ends as `Unknown` if still pending, and
+   `OnchainPaymentBumpFailed` matching both send id and `bump_id` re-reads once
+   before ending as `SpliceFailed`.
    - **Abandoned send (funds & state):** Tender's detached blocking task may
      still hand the send over after halt without the firmware logging it. LDK
      and VSS hold the payment record and channel state. If handed over, the
@@ -493,14 +501,14 @@ A running node halts in a fixed order:
 3. All tasks holding `Arc<Wallet>` (including invoice and send followers) are
    stopped and joined so `Wallet::stop` has exclusive ownership. At shutdown,
    `follow_send` uses unconditional abort-and-join even if fail-stop is set.
-   While running, a newer QR parse or send cancels any active send follower
-   (stopping that cancellation wait on fail-stop), so a superseded send may go
-   unlogged on the console while LDK still settles or fails it and balance
-   reads reflect the result. Detached Tender lookups poll no timer of the node
-   runtime (External evidence).
+   While running, a newer QR parse, send, or fee bump cancels any active send or
+   bump follower (stopping that cancellation wait on fail-stop), so a superseded
+   send or bump may go unlogged on the console while LDK still settles or fails
+   it and balance reads reflect the result. Detached Tender lookups poll no
+   timer of the node runtime (External evidence).
 4. `Wallet::stop` runs, and the runtime is dropped unless the node fail-stopped
-   or abandoned a receive, send, parse, activity read, or quote (fee estimate
-   or on-chain preflight), in
+   or abandoned a receive, send (or on-chain fee bump), parse, activity read, or
+   quote (fee estimate, on-chain preflight, or fee-bump read), in
    which case the runtime is leaked
    (`core::mem::forget`) until reset so detached `ldk-node` futures polling
    tokio timers do not panic and reboot the board (External evidence;

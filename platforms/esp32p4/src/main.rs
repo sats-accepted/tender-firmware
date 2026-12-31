@@ -1543,10 +1543,26 @@ fn serve(
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Running)))),
-        Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
-            outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
+        Request::BumpOnchain {
+            fee_rate,
+            id,
             ticket,
-        }),
+            ..
+        } => {
+            if let Err(error) = forward.ask(node::NodeAsk::BumpOnchain {
+                fee_rate,
+                id,
+                ticket,
+            }) {
+                log::warn!("forwarding onchain fee bump to the node: {error}");
+                Some(Answer::Bumped {
+                    outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::Unsent(error)),
+                    ticket,
+                })
+            } else {
+                None
+            }
+        }
         Request::ConfirmRunningBackup { entropy, .. } => {
             Some(Answer::BackupConfirmed(seed::confirm(namespace, &entropy)))
         }
@@ -1636,10 +1652,19 @@ fn serve(
                 None
             }
         }
-        Request::ReadBump { ticket, .. } => Some(Answer::BumpRead {
-            outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
-            ticket,
-        }),
+        Request::ReadBump { id, ticket } => {
+            if let Err(error) = forward.ask(node::NodeAsk::ReadBump { id, ticket }) {
+                log::warn!("forwarding bump read to the node: {error}");
+                Some(Answer::BumpRead {
+                    outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::Unsent(
+                        error,
+                    )),
+                    ticket,
+                })
+            } else {
+                None
+            }
+        }
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
         Request::RemovePin { epoch, ticket } => {
             let outcome = pin::remove(namespace, &mut held.gate, epoch);
