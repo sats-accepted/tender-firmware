@@ -105,7 +105,16 @@ const POLL: Duration = Duration::from_secs(1);
 /// How long dropping the runtime waits for its blocking work (spec 00, Failure modes).
 const RUNTIME_DROP: Duration = Duration::from_secs(10);
 /// How long Tender may take to start the node before the boot halts (spec 00, Failure modes).
-const START_TIMEOUT: Duration = Duration::from_secs(60);
+pub const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// User-facing halt text for [`START_TIMEOUT`].
+pub fn start_timeout_message() -> String {
+    format!(
+        "timed out starting the node after {} s; check the Wi-Fi network and its firewall",
+        START_TIMEOUT.as_secs()
+    )
+}
+
 /// Shared deadline a halt gives in-flight tasks that hold a blocking thread (spec 00, Failure modes).
 const HALT_DRAIN: Duration = Duration::from_secs(60);
 /// How often a follower re-reads a send still negotiating, so none waits on an event alone (spec
@@ -1618,7 +1627,7 @@ fn log_raced_halt<E: std::error::Error>(error: &Error<E>) {
 
 /// Stops the wallet cleanly if `halted` becomes true while waiting for the first balance,
 /// `started` returns false once it arrives, or `update_stop` is set while running. Halts hand
-/// their error to `halting` first; an update stop skips `halting`.
+/// their error to `halting` first; an update stop and a start timeout skip `halting`.
 // Kept out of `run::{closure#0}` so its frame stays under `node::run`'s allowlist entry (`just frames`).
 #[inline(never)]
 pub fn run<R, U, S, H, E>(
@@ -1659,6 +1668,9 @@ where
                 };
                 let error = start_error(error, &fail_stop);
                 let fail_stopped = is_fail_stop_error(&error);
+                if matches!(error, Error::StartTimeout { .. }) {
+                    break 'run (RunEnd::StartTimedOut, drained, fail_stopped);
+                }
                 break 'run (
                     RunEnd::Halted(reported(halting, error)),
                     drained,
@@ -4901,5 +4913,27 @@ mod tests {
             },
         )));
         assert!(quote_output_fail_stop(&superseded, &superseded_fail_stop).is_some());
+    }
+
+    #[test]
+    fn start_error_prefers_a_racing_fail_stop_over_start_timeout() {
+        let cell = FailStopCell::new(Arc::default(), Arc::default());
+        let mnemonic = Mnemonic::from_entropy(&[0x11; 16]).unwrap();
+        let store_id = mnemonic.vss_store_id(Network::Regtest).unwrap();
+        let vss_url: VssUrl = "http://127.0.0.1:8080/vss".parse().unwrap();
+        let timeout = || Error::<std::io::Error>::StartTimeout {
+            after: START_TIMEOUT,
+            store_id: store_id.clone(),
+            vss_url: vss_url.clone(),
+        };
+        assert!(matches!(
+            start_error(timeout(), &cell),
+            Error::StartTimeout { .. }
+        ));
+        let _ = cell.observe(None);
+        assert!(matches!(
+            start_error(timeout(), &cell),
+            Error::FailStoppedUnrecorded
+        ));
     }
 }

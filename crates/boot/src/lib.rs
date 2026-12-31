@@ -60,6 +60,13 @@ pub fn after<E>(stored: u8, reset: Reset, error: E) -> Next<E> {
     }
 }
 
+/// Whether a boot that found the one-shot `start_to` marker should halt immediately.
+/// Only a software reset honours the marker; power, manual, panic, or watchdog resets boot
+/// normally.
+pub const fn halt_after_start_timeout(marked: bool, reset: Reset) -> bool {
+    marked && matches!(reset, Reset::Software)
+}
+
 /// What the boot's station does with the credentials NVS holds, once it starts (spec 02).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Station<'a> {
@@ -632,5 +639,13 @@ mod tests {
             watch.join().expect("watch thread panicked");
             fs_thread.join().expect("fail-stop thread panicked");
         }
+    }
+
+    #[test]
+    fn start_timeout_marker_halts_only_after_a_software_reset() {
+        assert!(halt_after_start_timeout(true, Reset::Software));
+        assert!(!halt_after_start_timeout(true, Reset::Other));
+        assert!(!halt_after_start_timeout(false, Reset::Software));
+        assert!(!halt_after_start_timeout(false, Reset::Other));
     }
 }

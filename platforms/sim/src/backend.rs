@@ -12,7 +12,7 @@ use tender_fw_pin::{
     Unreadable as PinUnreadable, VerifyStep,
 };
 #[cfg(feature = "live")]
-use tender_fw_runtime::node::NodeAsk;
+use tender_fw_runtime::node::{self, NodeAsk};
 use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing, Unowed};
 use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, Stored as Seed, Unreadable as SeedUnreadable};
@@ -41,6 +41,8 @@ const PIN_KEY: &str = "pin";
 const PIN_MARKER_KEY: &str = "pin_on";
 const RESTARTS_KEY: &str = "boot_restarts";
 const SEED_KEY: &str = "seed0";
+#[cfg(feature = "live")]
+const START_TIMEOUT_KEY: &str = "start_to";
 const TZ_KEY: &str = "tz_min";
 const WIFI_KEY: &str = "wifi";
 
@@ -846,11 +848,46 @@ impl Backend {
             node.halted_on = Some(*on);
             self.stage = Stage::Halted;
         }
+        let timed_out = node.take_timed_out();
+        if timed_out && !matches!(self.stage, Stage::Halted) {
+            if node.is_fail_stopped() {
+                let mut out = Vec::new();
+                self.halt(
+                    "the node fail-stopped after a start timeout".to_owned(),
+                    Halt::Other,
+                    &mut out,
+                );
+                return out;
+            }
+            if let Err(error) = self.state.write(START_TIMEOUT_KEY, &PENDING) {
+                log::warn!("recording {START_TIMEOUT_KEY:?}: {}", chain(&error));
+                let mut out = Vec::new();
+                self.halt(node::start_timeout_message(), Halt::Other, &mut out);
+                return out;
+            }
+            log::warn!("node start timed out; restarting to halt cleanly");
+            return vec![Output::Reboot];
+        }
         report
             .map(Output::Report)
             .into_iter()
             .chain(answers.into_iter().map(Output::Answer))
             .collect()
+    }
+
+    #[cfg(feature = "live")]
+    fn take_start_timeout(&self) -> bool {
+        match self.state.read(START_TIMEOUT_KEY) {
+            Ok(Some(_)) => {
+                warned(self.state.remove(START_TIMEOUT_KEY));
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                log::warn!("reading {START_TIMEOUT_KEY:?}: {}", chain(&error));
+                false
+            }
+        }
     }
 
     fn halt(&mut self, error: String, on: Halt, out: &mut Vec<Output>) {
@@ -869,6 +906,8 @@ impl Backend {
             Err(error) => return self.halt(chain(&error), Halt::Seed, out),
         };
         out.push(Output::BackupNeeded(slot::owed(seed.as_ref()).is_ok()));
+        #[cfg(feature = "live")]
+        let start_timed_out = self.take_start_timeout();
         match opening::opening(seed, self.marker(), self.gate.status(clock.mono)) {
             Opening::Node {
                 entropy,
@@ -876,6 +915,10 @@ impl Backend {
             } => {
                 if stale_marker {
                     warned(self.state.remove(MARKER_KEY));
+                }
+                #[cfg(feature = "live")]
+                if start_timed_out && matches!(self.node, Node::Live(_)) {
+                    return self.halt(node::start_timeout_message(), Halt::Other, out);
                 }
                 self.join(&entropy, clock, out);
             }

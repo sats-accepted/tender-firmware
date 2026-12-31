@@ -319,7 +319,12 @@ node to lock.
   sim-live` passes `.env.local`'s for mutinynet. `just sim-regtest` passes
   `.env.regtest`'s, checked against `.env.local` as `flash-regtest` checks them.
   It keeps freshness records as files (spec 00, Freshness partition) and has no
-  480 s boot deadline or restart count.
+  480 s boot deadline or restart count, though a 60 s node start timeout writes
+  the one-shot `start_to` marker and asks the supervisor to restart the child
+  so the detached start is killed before halting cleanly. If `start_to` cannot
+  be written, the simulator halts in place (leaving the detached start running
+  until exit); if `start_to` cannot be removed on respawn, every respawn halts
+  again until the file is removed manually.
 - The simulator logs the board's lines that the regtest driver waits for around
   the owner PIN, onboarding, screen sleep and the camera. None holds a PIN, a
   seed word, a network name or a password.

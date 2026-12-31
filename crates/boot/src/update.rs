@@ -49,6 +49,7 @@ pub enum StopCap {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunEnd<H> {
     Halted(H),
+    StartTimedOut,
     Stopped,
 }
 
@@ -58,6 +59,7 @@ pub enum AfterJoin<H> {
     Halt(H),
     Restart,
     RestartAfterHalt,
+    StartTimedOut,
 }
 
 impl UpdateStop {
@@ -99,8 +101,11 @@ impl UpdateStop {
     pub fn after_join<H>(self, end: RunEnd<H>) -> AfterJoin<H> {
         match (self, end) {
             (Self::Idle, RunEnd::Halted(halt)) => AfterJoin::Halt(halt),
+            (Self::Idle, RunEnd::StartTimedOut) => AfterJoin::StartTimedOut,
             (Self::Idle | Self::Stopping { .. }, RunEnd::Stopped) => AfterJoin::Restart,
-            (Self::Stopping { .. }, RunEnd::Halted(_)) => AfterJoin::RestartAfterHalt,
+            (Self::Stopping { .. }, RunEnd::Halted(_) | RunEnd::StartTimedOut) => {
+                AfterJoin::RestartAfterHalt
+            }
         }
     }
 }
@@ -540,6 +545,14 @@ mod tests {
         assert_eq!(
             UpdateStop::Idle.after_join(RunEnd::Stopped),
             AfterJoin::<&str>::Restart
+        );
+        assert_eq!(
+            UpdateStop::Idle.after_join(RunEnd::StartTimedOut),
+            AfterJoin::<&str>::StartTimedOut
+        );
+        assert_eq!(
+            stopping.after_join(RunEnd::StartTimedOut),
+            AfterJoin::<&str>::RestartAfterHalt
         );
     }
 }

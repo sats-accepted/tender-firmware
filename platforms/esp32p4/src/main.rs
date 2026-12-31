@@ -90,6 +90,7 @@ const LINK_CHECK: Duration = Duration::from_secs(10);
 const DHCP_TIMEOUT: Duration = Duration::from_secs(20);
 
 const RESTARTS_KEY: &str = "boot_restarts";
+const START_TIMEOUT_KEY: &str = "start_to";
 const WIFI_KEY: &str = match setup::KEY.to_str() {
     Ok(key) => key,
     Err(_) => panic!("setup::KEY is not UTF-8"),
@@ -193,6 +194,17 @@ enum Error {
     StackDefault(#[source] std::io::Error),
     #[error("reading how to take the VSS store's lease")]
     StartMode(#[source] freshness::StartModeError),
+    #[error(
+        "timed out starting the node after {} s; check the Wi-Fi network and its firewall",
+        node::START_TIMEOUT.as_secs()
+    )]
+    StartTimeout,
+    #[error(
+        "recording the {}-s start timeout in NVS key {START_TIMEOUT_KEY:?}; check the Wi-Fi \
+         network and its firewall",
+        node::START_TIMEOUT.as_secs()
+    )]
+    StartTimeoutWrite(#[source] EspError),
     #[error("reading whether the station is associated")]
     WifiAssociated(#[source] EspError),
     #[error("configuring Wi-Fi as a station")]
@@ -703,6 +715,31 @@ impl Boot {
         *phase == Phase::Running
     }
 
+    /// Holds the phase lock across the check, NVS write, and reset so a racing fail-stop halt
+    /// shown by the deadline thread cannot be wiped by the restart (spec 00, Failure modes).
+    #[inline(never)]
+    fn restart_after_start_timeout(&self, namespace: &EspNvs<NvsDefault>) -> Error {
+        let phase = self.phase();
+        if self.fail_stop.is_set() {
+            return Error::Node(
+                self.fail_stop
+                    .get()
+                    .map_or(node::Error::FailStoppedUnrecorded, node::Error::FailStopped),
+            );
+        }
+        if !phase.goes_on() {
+            return Error::Halted;
+        }
+        match namespace.set_u8(START_TIMEOUT_KEY, 1) {
+            Ok(()) => {
+                log::warn!("node start timed out; restarting to halt cleanly");
+                reset::restart()
+            }
+            // `fail_in`, not `fail`: `fail` takes the phase lock again and deadlocks.
+            Err(cause) => self.fail_in(*phase, Error::StartTimeoutWrite(cause)),
+        }
+    }
+
     fn watch(&self) {
         let (mut phase, _) = self
             .left
@@ -746,6 +783,8 @@ struct Link {
 }
 
 impl Link {
+    // Kept out of `bring_up`, which is near its 3072 B frame limit (`just frames`).
+    #[inline(never)]
     fn up(modem: Modem<'static>) -> Result<Self, Error> {
         let sys_loop = EspSystemEventLoop::take().map_err(Error::EventLoop)?;
         let wifi = EspWifi::new(modem, sys_loop.clone(), None).map_err(Error::WifiDriver)?;
@@ -1021,6 +1060,13 @@ fn bring_up(
         Ok(read) => read,
         Err(error) => return HaltOutcome::Unheld(error),
     };
+    if check_start_timeout(&held.namespace, matches!(start, Start::Node(..))) {
+        return HaltOutcome::Held {
+            error: Error::StartTimeout,
+            held,
+            link: None,
+        };
+    }
     let provision = match start {
         Start::Node(provision, cell) => (*provision, cell),
         Start::Setup(opens) => {
@@ -1056,6 +1102,8 @@ fn bring_up(
     }
 }
 
+// Kept out of `bring_up`, which is near its 3072 B frame limit (`just frames`).
+#[inline(never)]
 fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>, Start), Error> {
     // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
     // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
@@ -1247,7 +1295,27 @@ fn run(
         };
         serve(wifi, backer, &forward, outboxes, held, boot, &mut update);
     }
-    Err(finish_node(node, update_stop))
+    Err(finish_node(node, update_stop, boot, &held.namespace))
+}
+
+/// Reads and erases the one-shot `start_to` marker; returns whether this boot should halt now.
+// Kept out of `bring_up`, which is near its 3072 B frame limit (`just frames`).
+#[inline(never)]
+fn check_start_timeout(namespace: &EspNvs<NvsDefault>, is_node: bool) -> bool {
+    let marked = match namespace.get_u8(START_TIMEOUT_KEY) {
+        Ok(Some(_)) => {
+            if let Err(error) = namespace.remove(START_TIMEOUT_KEY) {
+                log::warn!("erasing NVS key {NAMESPACE:?}/{START_TIMEOUT_KEY:?}: {error}");
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            log::warn!("reading NVS key {NAMESPACE:?}/{START_TIMEOUT_KEY:?}: {error}");
+            false
+        }
+    };
+    is_node && tender_fw_boot::halt_after_start_timeout(marked, this_boot())
 }
 
 /// Main's side of the rate fetcher.
@@ -1320,7 +1388,12 @@ fn check_update_stop_cap(update_stop: UpdateStop, begun: Instant) {
 }
 
 #[inline(never)]
-fn finish_node(node: std::thread::JoinHandle<node::RunEnd>, update_stop: UpdateStop) -> Error {
+fn finish_node(
+    node: std::thread::JoinHandle<node::RunEnd>,
+    update_stop: UpdateStop,
+    boot: &Boot,
+    namespace: &EspNvs<NvsDefault>,
+) -> Error {
     let ended = node
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -1334,6 +1407,7 @@ fn finish_node(node: std::thread::JoinHandle<node::RunEnd>, update_stop: UpdateS
             log::warn!("node halted while stopping for the updater; restarting anyway");
             restart_into_updater()
         }
+        AfterJoin::StartTimedOut => boot.restart_after_start_timeout(namespace),
     }
 }
 

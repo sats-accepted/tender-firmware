@@ -185,6 +185,8 @@ pub struct LiveNode {
     answered: Receiver<Answer>,
     /// Once set, by the node, its answers are dropped.
     fail_stopped: Arc<AtomicBool>,
+    /// Set when `node::run` ends with `RunEnd::StartTimedOut`, so `Backend::heard` restarts.
+    timed_out: Arc<AtomicBool>,
     /// What the shown halt is on, which alone says which recovery a request may ask for.
     pub(crate) halted_on: Option<Halt>,
 }
@@ -207,6 +209,7 @@ impl LiveNode {
             ui,
             answered,
             fail_stopped: Arc::default(),
+            timed_out: Arc::default(),
             halted_on: None,
         }
     }
@@ -238,11 +241,12 @@ impl LiveNode {
         let ui = self.ui.clone();
         let fail_stop =
             node::FailStopCell::new(Arc::new(Condvar::new()), Arc::clone(&self.fail_stopped));
+        let timed_out = Arc::clone(&self.timed_out);
         std::thread::Builder::new()
             .name("node".to_owned())
             .stack_size(SimHost::WORKER_STACK)
             .spawn(move || {
-                node::run(
+                let ended = node::run(
                     ready,
                     &SimHost,
                     &ui,
@@ -261,6 +265,9 @@ impl LiveNode {
                         started: || true,
                     },
                 );
+                if matches!(ended, node::RunEnd::StartTimedOut) {
+                    timed_out.store(true, Ordering::Release);
+                }
             })
             .map_err(StartError::Spawn)?;
         self.forward = Some(forward);
@@ -284,6 +291,15 @@ impl LiveNode {
 
     fn suppressed(&self, answer: &Answer) -> bool {
         self.fail_stopped.load(Ordering::Acquire) && answer.is_node_owned()
+    }
+
+    /// Whether `node::run` ended with [`node::RunEnd::StartTimedOut`], clearing the latch.
+    pub(crate) fn take_timed_out(&self) -> bool {
+        self.timed_out.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn is_fail_stopped(&self) -> bool {
+        self.fail_stopped.load(Ordering::Acquire)
     }
 
     /// What the node has published since the last call.
@@ -612,5 +628,107 @@ mod tests {
         assert_eq!(ui.answer(answer()), Err(Unsent::Full));
         drop(answered);
         assert_eq!(ui.answer(answer()), Err(Unsent::Closed));
+    }
+
+    #[test]
+    fn start_timeout_writes_marker_reboots_and_halts_before_consuming_takeover() {
+        let scratch = Scratch::new();
+        let state = Arc::new(scratch.open());
+        let entropy = Entropy::Twelve([0x11; 16]);
+        write_seed(&state, &entropy);
+
+        let node = live_node(&state);
+        let timed_out = Arc::clone(&node.timed_out);
+        let (mut backend, _) = boot(&state, node);
+        timed_out.store(true, Ordering::Release);
+        let out = backend.poll(CLOCK);
+        assert!(matches!(out.as_slice(), [Output::Reboot]), "{out:?}");
+        assert_eq!(state.read("start_to").unwrap(), Some(vec![1]));
+
+        let wifi = tender_fw_wifi::Stored {
+            credentials: tender_fw_wifi::Credentials {
+                ssid: "ShopWifi".parse().unwrap(),
+                password: "password123".parse().unwrap(),
+            },
+            proof: tender_fw_wifi::Proof::Proven,
+            setup: tender_fw_wifi::Setup::Unasked,
+        };
+        state.write("wifi", &Vec::from(&wifi)).unwrap();
+        state.write("vss_tk", &[0xAB; 40]).unwrap();
+        let (_, respawned) = boot(&state, live_node(&state));
+        assert!(
+            respawned.iter().any(|output| matches!(
+                output,
+                Output::Report(Report::Halted {
+                    error,
+                    on: Halt::Other,
+                }) if error.contains("timed out starting the node after 60 s")
+            )),
+            "{respawned:?}"
+        );
+        assert_eq!(state.read("start_to").unwrap(), None);
+        assert_eq!(state.read("vss_tk").unwrap(), Some(vec![0xAB; 40]));
+    }
+
+    #[test]
+    fn a_timed_out_latch_does_not_overwrite_an_existing_halt_or_fail_stop() {
+        let scratch = Scratch::new();
+        let state = Arc::new(scratch.open());
+        let node = live_node(&state);
+        let ui = node.ui.clone();
+        let timed_out = Arc::clone(&node.timed_out);
+        let (mut backend, _) = boot(&state, node);
+        ui.report(Report::Halted {
+            error: "fail-stop".to_owned(),
+            on: Halt::Other,
+        });
+        timed_out.store(true, Ordering::Release);
+        let out = backend.poll(CLOCK);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Output::Report(Report::Halted { error, on: Halt::Other })] if error == "fail-stop"
+            ),
+            "{out:?}"
+        );
+        assert_eq!(state.read("start_to").unwrap(), None);
+
+        let scratch2 = Scratch::new();
+        let state2 = Arc::new(scratch2.open());
+        let node2 = live_node(&state2);
+        let fail_stopped = Arc::clone(&node2.fail_stopped);
+        let timed_out2 = Arc::clone(&node2.timed_out);
+        let (mut backend2, _) = boot(&state2, node2);
+        fail_stopped.store(true, Ordering::Release);
+        timed_out2.store(true, Ordering::Release);
+        let out2 = backend2.poll(CLOCK);
+        assert!(
+            matches!(
+                out2.as_slice(),
+                [Output::Report(Report::Halted { error, on: Halt::Other })] if error.contains("fail-stopped")
+            ),
+            "{out2:?}"
+        );
+        assert_eq!(state2.read("start_to").unwrap(), None);
+    }
+
+    #[test]
+    fn start_timeout_marker_write_failure_halts_in_place() {
+        let scratch = Scratch::new();
+        let state = Arc::new(scratch.open());
+        std::fs::create_dir(scratch.0.join("nvs").join("start_to.bin.tmp")).unwrap();
+        let node = live_node(&state);
+        let timed_out = Arc::clone(&node.timed_out);
+        let (mut backend, _) = boot(&state, node);
+        timed_out.store(true, Ordering::Release);
+        let out = backend.poll(CLOCK);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [Output::Report(Report::Halted { error, on: Halt::Other })]
+                    if error.contains("timed out starting the node after 60 s")
+            ),
+            "{out:?}"
+        );
     }
 }

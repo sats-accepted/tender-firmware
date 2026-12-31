@@ -286,12 +286,13 @@ after `VssStore`'s retries (up to about 5 minutes):
 
 At startup, `VssStore` reads the freshness record, takes the store's lease and
 checks the store against the record, then Tender reads its `tender` schema key
-and builds `ldk-node`. If that fails, or outlasts the
-start's 60 s (below), which cuts the retries short, startup fails: the firmware
-logs the error, shows the halt screen (spec 01), drops Wi-Fi, and waits for a
-reset or a request from that screen: setup (spec 02), update (spec 04) or a
-recovery (Store lease and freshness). Any leftover background work then fails on
-its sockets (inferred).
+and builds `ldk-node`. If that fails, startup fails: the firmware logs the
+error, shows the halt screen (spec 01), drops Wi-Fi, and waits for a reset or a
+request from that screen: setup (spec 02), update (spec 04) or a recovery
+(Store lease and freshness). If it outlasts the start's 60 s (below), which
+cuts the retries short, the firmware writes a one-shot marker and restarts so
+the detached blocking start and both Tokio runtimes are killed before the next
+boot shows the halt screen (below).
 
 If Tender's event loop ends (`Wallet::events_ended()`), the first balance read
 fails after `VssStore` retries, or a local `status()` read fails (runtime shut
@@ -649,15 +650,38 @@ stored, a setup request is stored, or never-joined credentials fail to
 associate. Once the node is running, a dropped Wi-Fi link rejoins without
 restarting.
 
-The node's start has 60 s of its own. A start that takes longer halts the boot
-without a restart, saying to check the Wi-Fi network and its firewall; the
-halted screen offers Wi-Fi (spec 02) and Update (spec 04). The 60 s covers
-building the VSS store and starting the node, each on a blocking thread that
-nothing can cancel, so the halt leaves the runtime running under it. A store
-that finishes building later starts no node, and a node that finishes starting
-later is stopped as it is dropped (inferred). The limit also cuts short
-`VssStore`'s own retries, so a VSS or a network too slow to start the node in
-60 s halts every boot.
+The node's start has 60 s of its own, covering opening the VSS store and
+building and starting `ldk-node` inside one blocking closure that nothing can
+cancel. A start that takes longer logs the store ID and URL, leaks the runtime
+so the node thread can return, and asks main to restart into a clean halt
+(instead of leaving the detached thread and both Tokio runtimes running in
+memory under the halt screen):
+
+- Under the boot phase lock, main checks that no fail-stop or other halt
+  already stands (preserving any racing fail-stop or spent-budget deadline
+  halt), writes a one-shot `start_to` marker in NVS namespace `tender`, and
+  calls `esp_restart`. This restart neither uses nor changes the 3-restart
+  count. The window before reset is typically <= 100 ms, or up to several
+  seconds if an ESP-Hosted C6 RPC (such as `rpc_wifi_stop`) is wedged. A
+  fail-stop latched after the lock check is lost to the reset without having
+  been shown.
+- On the next boot, once credentials, PIN state and config are read (so `Wi-Fi`
+  and `Update` stay functional behind the owner PIN), boot reads and erases
+  `start_to` for every start path, and on a software reset opening the node
+  halts immediately before bringing up Wi-Fi or the node, saying to check the
+  Wi-Fi network and its firewall. Any non-software reset (power cycle, manual
+  reset, panic or watchdog) ignores the marker and boots normally.
+- If `start_to` cannot be written, main routes the failure through the
+  3-restart budget (halting with the runtime alive only if the count could not
+  be read, cannot be written, or is spent). If `start_to` cannot be erased, a software restart
+  (such as Wi-Fi Join) re-halts until a power cycle or manual reset. If the
+  next boot fails before reading credentials, `start_to` survives until a later
+  boot reads and clears it (causing at most one spurious halt on a software
+  reset). If the detached `vss.open` acquired the lease before reset, the reset
+  leaves it held under this board's device ID so the same board can retake it
+  on the next boot, while another board needs Force takeover.
+- The 60 s limit cuts short `VssStore`'s own retries, so a VSS or network too
+  slow to start the node in 60 s halts every boot.
 
 A boot never hangs except while waiting on a setup screen (specs 02 and 03),
 where the deadline is paused. If the node is not running with its first balance
@@ -669,19 +693,21 @@ behind its PIN check (spec 07), or update (spec 04), shows no second halt, stops
 any node that finishes starting late, and leaves Wi-Fi up on a deadline halt
 until the stuck step returns.
 
-The Wi-Fi failures above and the 480 s boot deadline restart at most 3 times in
-a row (counted together in NVS), then halt and leave the count stored. The
-count persists across software resets (the board's own and ESP-Hosted's SDIO
-watchdog resets) and resets to 0 on manual, power, or panic resets, when the
-node starts running, or on Join (spec 02), Acknowledge/Import (spec 03), halted
-store recovery, and Update (spec 04). If the count's NVS namespace cannot be opened, boot halts
-(Wi-Fi credentials share it, spec 02); if the count cannot be read, boot logs
-and continues with 0 restarts allowed; if a restart cannot be recorded, boot
-halts with both errors.
+The Wi-Fi failures above, the 480 s boot deadline and a failed `start_to` write
+restart at most 3 times in a row (counted together in NVS; a normal 60 s start
+timeout halt-after-reset does not touch this count), then halt and leave the
+count stored. The count persists across software resets (the board's own and
+ESP-Hosted's SDIO watchdog resets) and resets to 0 on manual, power, or panic
+resets, when the node starts running, or on Join (spec 02), Acknowledge/Import
+(spec 03), halted store recovery, and Update (spec 04). If the count's NVS
+namespace cannot be opened, boot halts (Wi-Fi credentials share it, spec 02); if
+the count cannot be read, boot logs and continues with 0 restarts allowed; if a
+restart cannot be recorded, boot halts with both errors.
 
-The live simulator has neither the 480 s deadline nor this count: nothing
-restarts a boot that hangs, and a crashed board is respawned without limit
-(spec 05).
+The live simulator has neither the 480 s deadline nor this count, though it
+restarts its supervised child via the same one-shot `start_to` marker on the
+60 s start timeout so the detached start is killed before halting, and a
+crashed board is respawned without limit (spec 05).
 
 ### Exchange rate fetch
 
