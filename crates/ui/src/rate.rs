@@ -101,9 +101,50 @@ pub(crate) fn fiat_to_sats(minor: u64, rate: NonZeroU128) -> Option<Typed> {
 
 /// An amount of a local currency in its minor units.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FiatAmount {
+pub struct FiatAmount {
     pub currency: Currency,
     pub minor: u64,
+}
+
+/// An approximate fiat display for a satoshi amount, ASCII-only for `ProFont`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FiatApprox {
+    Amount(FiatAmount),
+    /// Non-zero satoshi amount that rounds below one minor unit (`<0.01` or `<1`).
+    SubUnit(Currency),
+}
+
+impl fmt::Display for FiatApprox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Amount(amount) => write!(f, "~{amount}"),
+            Self::SubUnit(currency) => match currency {
+                Currency::Aud | Currency::Cad | Currency::Eur | Currency::Gbp | Currency::Usd => {
+                    write!(f, "~<{currency} 0.01")
+                }
+                Currency::Jpy | Currency::Krw | Currency::Sats => write!(f, "~<{currency} 1"),
+            },
+        }
+    }
+}
+
+/// Converts `sats` to an approximate local-currency amount at `quote`, rounded half up.
+/// Returns `None` for `Currency::Sats` or on arithmetic overflow.
+#[must_use]
+pub fn sats_to_fiat(sats: Sats, quote: CurrencyQuote, currency: Currency) -> Option<FiatApprox> {
+    if currency == Currency::Sats {
+        return None;
+    }
+    let minor = u128::from(sats.0)
+        .checked_mul(quote.rate.get())?
+        .checked_add(SATS_PER_BTC / 2)?
+        / SATS_PER_BTC;
+    let minor = u64::try_from(minor).ok()?;
+    if sats.0 > 0 && minor == 0 {
+        Some(FiatApprox::SubUnit(currency))
+    } else {
+        Some(FiatApprox::Amount(FiatAmount { currency, minor }))
+    }
 }
 
 impl fmt::Display for FiatAmount {
@@ -266,6 +307,74 @@ mod tests {
                 "USD 1,234,567.89",
             ]
         );
+    }
+
+    #[test]
+    fn sats_to_fiat_rounds_half_up_handles_sub_unit_sats_and_overflow() {
+        let usd = CurrencyQuote {
+            rate: rate(10_000_000), // USD 100,000.00 / BTC
+            quoted_at: NOW,
+        };
+        let krw = CurrencyQuote {
+            rate: rate(140_000_000), // KRW 140,000,000 / BTC
+            quoted_at: NOW,
+        };
+        assert_eq!(sats_to_fiat(Sats(100), usd, Currency::Sats), None);
+        assert_eq!(
+            sats_to_fiat(Sats(0), usd, Currency::Usd).map(|v| v.to_string()),
+            Some("~USD 0.00".to_owned())
+        );
+        assert_eq!(
+            sats_to_fiat(Sats(1), usd, Currency::Usd).map(|v| v.to_string()),
+            Some("~<USD 0.01".to_owned())
+        );
+        assert_eq!(
+            sats_to_fiat(Sats(5), usd, Currency::Usd).map(|v| v.to_string()),
+            Some("~USD 0.01".to_owned())
+        );
+        assert_eq!(
+            sats_to_fiat(Sats(183), usd, Currency::Usd).map(|v| v.to_string()),
+            Some("~USD 0.18".to_owned())
+        );
+        assert_eq!(
+            sats_to_fiat(Sats(183), krw, Currency::Krw).map(|v| v.to_string()),
+            Some("~KRW 256".to_owned())
+        );
+        let tiny_krw = CurrencyQuote {
+            rate: rate(10_000_000),
+            quoted_at: NOW,
+        };
+        assert_eq!(
+            sats_to_fiat(Sats(1), tiny_krw, Currency::Krw).map(|v| v.to_string()),
+            Some("~<KRW 1".to_owned())
+        );
+        let huge = CurrencyQuote {
+            rate: rate(u128::MAX),
+            quoted_at: NOW,
+        };
+        assert_eq!(sats_to_fiat(Sats(u64::MAX), huge, Currency::Usd), None);
+        for currency in [
+            Currency::Aud,
+            Currency::Cad,
+            Currency::Eur,
+            Currency::Gbp,
+            Currency::Jpy,
+            Currency::Krw,
+            Currency::Usd,
+        ] {
+            assert!(
+                sats_to_fiat(Sats(1), tiny_krw, currency)
+                    .unwrap()
+                    .to_string()
+                    .is_ascii()
+            );
+            assert!(
+                sats_to_fiat(Sats(183), usd, currency)
+                    .unwrap()
+                    .to_string()
+                    .is_ascii()
+            );
+        }
     }
 
     proptest! {

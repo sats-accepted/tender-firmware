@@ -77,8 +77,9 @@ pub use mode::{BalanceDisplay, Currency, DeviceMode, Preference, Preferences, Un
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use onboarding::{Onboarding, OnboardingStep};
 pub use onchain::{
-    Onchain, OnchainAmount, OnchainDuplicate, OnchainFailReason, OnchainFeeChoice, OnchainOrder,
-    OnchainStage, ParsedOnchain,
+    CustomQuote, DecimalRateEntry, FeeTier, NoPreflight, Onchain, OnchainAmount, OnchainDuplicate,
+    OnchainFailReason, OnchainFeeChoice, OnchainOrder, OnchainStage, ParsedOnchain, QuotedRate,
+    SatPerKvb, TierOutcome, TierQuote, TiersQuote,
 };
 pub use pay::{
     CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice,
@@ -90,7 +91,9 @@ pub use pin::{
     PinSetting, PinStatus, PinUnlock, SETUP_UNLOCK_WITHIN, SetStep, SetupGate, UnlockNotice,
     UnlockStage, Unlocked,
 };
-pub use rate::{CurrencyQuote, FiatQuote, RateFreshness, RateTable};
+pub use rate::{
+    CurrencyQuote, FiatAmount, FiatApprox, FiatQuote, RateFreshness, RateTable, sats_to_fiat,
+};
 pub use remote::Permission;
 pub use render::{Rendered, render};
 pub use reveal::SeedReveal;
