@@ -8,7 +8,9 @@ use esp_idf_svc::sys::{ESP_TASK_MAIN_STACK, uxTaskGetStackHighWaterMark};
 use tender_fw_boot::stacks::{LowWater, SampleGates, Thread};
 use tender_fw_esp32p4::ui;
 
-use crate::{NODE_STACK, freshness, node};
+use crate::esp_host::EspHost;
+use crate::host::RuntimeHost;
+use crate::{NODE_STACK, freshness};
 
 /// Period for main, tokio, and UI stack walks (spec 00, Boundaries & constraints).
 const SAMPLE_EVERY: NonZeroU32 = NonZeroU32::MIN.saturating_add(59);
@@ -45,7 +47,7 @@ fn size(thread: Thread) -> u32 {
         Thread::Freshness => freshness::STACK,
         Thread::Main => return ESP_TASK_MAIN_STACK,
         Thread::Node => NODE_STACK,
-        Thread::Tokio => node::WORKER_STACK,
+        Thread::Tokio => EspHost::WORKER_STACK,
         Thread::Ui => ui::STACK,
     };
     u32::try_from(bytes).unwrap_or(u32::MAX)

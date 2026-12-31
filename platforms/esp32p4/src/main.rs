@@ -3,8 +3,10 @@
 mod asks;
 mod config;
 mod entropy;
+mod esp_host;
 mod floor;
 mod freshness;
+mod host;
 mod mode;
 mod node;
 mod pin;
@@ -49,6 +51,7 @@ use tender_fw_ui::{
     Request, Step, Ticket, chain,
 };
 use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
+use tender_node::PersistentDeviceId;
 
 use tender_fw_board::nvs::{self, NAMESPACE};
 use tender_fw_board::partition::Otadata;
@@ -62,6 +65,7 @@ use tender_fw_esp32p4::{heap, trial};
 
 use crate::asks::Asker;
 use crate::config::{LoadError, LoadedConfig};
+use crate::esp_host::{EspHost, EspUi};
 use crate::freshness::NvsFreshnessCell;
 
 #[cfg(not(feature = "remote"))]
@@ -133,7 +137,7 @@ enum Error {
     )]
     NamespaceOpen(#[source] EspError),
     #[error("running the node")]
-    Node(#[source] node::Error),
+    Node(#[source] node::Error<EspError>),
     #[error("initialising the default NVS partition, which holds the seed, without erasing it")]
     Nvs(#[source] EspError),
     #[error("the Wi-Fi password is longer than ESP-IDF's 64 bytes")]
@@ -287,7 +291,7 @@ struct Loaded {
 
 /// Where the boot goes once it has read the seed, its node provisioned.
 enum Start {
-    Node(Box<node::Provision>),
+    Node(Box<node::Provision>, NvsFreshnessCell),
     Setup(Setup),
     Withheld,
 }
@@ -297,7 +301,8 @@ enum Start {
 fn found(
     namespace: &EspNvs<NvsDefault>,
     config: &LoadedConfig,
-    lease: node::Lease,
+    cell: NvsFreshnessCell,
+    device_id: PersistentDeviceId,
     pin: PinStatus,
     reporter: &Reporter,
 ) -> Result<Start, Error> {
@@ -319,9 +324,13 @@ fn found(
                 // The console has why; an acknowledged seed reads the same with it.
                 seed::erase_marker(namespace).ok();
             }
+            let lease = node::Lease {
+                cell: Arc::new(cell.clone()),
+                device_id,
+            };
             let provision =
                 node::Provision::new(&entropy, config, lease).map_err(Error::Provision)?;
-            Start::Node(Box::new(provision))
+            Start::Node(Box::new(provision), cell)
         }
         Opening::Setup(setup) => Start::Setup(setup),
         Opening::Withheld => Start::Withheld,
@@ -666,7 +675,7 @@ impl Boot {
         }
     }
 
-    fn halt_node(&self, error: node::Error) {
+    fn halt_node(&self, error: node::Error<EspError>) {
         self.halt(&Error::Node(error));
     }
 
@@ -1014,7 +1023,7 @@ fn bring_up(
         Err(error) => return HaltOutcome::Unheld(error),
     };
     let provision = match start {
-        Start::Node(provision) => *provision,
+        Start::Node(provision, cell) => (*provision, cell),
         Start::Setup(opens) => {
             let mut link = None;
             let Err(error) = set_up_board(modem, boot, backer, &mut held, &mut link, taps, opens);
@@ -1076,16 +1085,16 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
     // Its thread's stack, and this task's NVS writes, have to stay in internal RAM.
     let cell = NvsFreshnessCell::spawn(partition, nvs.clone()).map_err(Error::Freshness)?;
     let device_id = freshness::device_id(&namespace).map_err(Error::DeviceId)?;
-    let lease = node::Lease { cell, device_id };
     let start = found(
         &namespace,
         &config,
-        lease,
+        cell,
+        device_id,
         gate.status(boot.mono()),
         &boot.reporter,
     )?;
-    if let Start::Node(provision) = &start {
-        freshness::settle_new_store(&namespace, provision.cell(), &provision.identity())
+    if let Start::Node(provision, cell) = &start {
+        freshness::settle_new_store(&namespace, cell, &provision.identity())
             .map_err(Error::StartMode)?;
     }
     match Count::open(EspNvs::new(nvs, NAMESPACE, true).map_err(Error::NamespaceOpen)?) {
@@ -1108,9 +1117,13 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
 
 /// Reads how the node takes its store's lease, using up a takeover request, so it comes once the
 /// node is about to start. The caller's stack must be in internal RAM, as this writes NVS.
-fn ready(namespace: &EspNvs<NvsDefault>, provision: node::Provision) -> Result<node::Ready, Error> {
-    let start_mode = freshness::start_mode(namespace, provision.cell(), &provision.identity())
-        .map_err(Error::StartMode)?;
+fn ready(
+    namespace: &EspNvs<NvsDefault>,
+    provision: node::Provision,
+    cell: &NvsFreshnessCell,
+) -> Result<node::Ready, Error> {
+    let start_mode =
+        freshness::start_mode(namespace, cell, &provision.identity()).map_err(Error::StartMode)?;
     Ok(node::Ready {
         provision,
         start_mode,
@@ -1123,7 +1136,7 @@ fn run(
     backer: &Backer,
     held: &mut Held,
     link: &mut Link,
-    provision: node::Provision,
+    (provision, cell): (node::Provision, NvsFreshnessCell),
     taps: Taps,
     outboxes: &mut Outboxes,
 ) -> Result<Infallible, Error> {
@@ -1175,7 +1188,8 @@ fn run(
 
     boot.step(Step::Node)?;
     let mut rates = Rates::new(provision.network());
-    let ready = ready(&held.namespace, provision)?;
+    let ready = ready(&held.namespace, provision, &cell)?;
+    drop(cell);
     psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
     let (done, ended) = mpsc::sync_channel::<Infallible>(0);
     let (forward, asks) = asks::line();
@@ -1187,8 +1201,10 @@ fn run(
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
     let halting = Arc::clone(boot);
-    let reporter = boot.reporter.clone();
-    let answerer = backer.answerer();
+    let ui = EspUi {
+        answerer: backer.answerer(),
+        reporter: boot.reporter.clone(),
+    };
     let node = std::thread::Builder::new()
         .stack_size(NODE_STACK)
         .spawn(move || {
@@ -1196,9 +1212,9 @@ fn run(
             let _done = done;
             node::run(
                 ready,
-                &reporter,
+                &EspHost,
+                &ui,
                 &asks,
-                &answerer,
                 &stopping,
                 &noted,
                 node::Hooks {

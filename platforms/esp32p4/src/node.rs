@@ -35,7 +35,6 @@ use tender_fw_boot::send::{
     send_fail_reason_from_code, send_refusal_tag,
 };
 use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
-use tender_fw_boot::stacks::Thread;
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{
     Answer, FeeEstimate, Halt, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice, NoParse,
@@ -44,8 +43,6 @@ use tender_fw_ui::{
     SentPayment, Ticket, Time, Typed, UnsupportedMethod, chain,
 };
 
-use esp_idf_svc::io::vfs::MountedEventfs;
-use esp_idf_svc::sys::{ESP_TASK_PRIO_MIN, EspError, vTaskPrioritySet};
 use tender_node::bitcoin::Address;
 use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::bitcoin::hashes::Hash;
@@ -54,32 +51,27 @@ use tender_node::{
     ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
     DEFAULT_EXPIRY_SECS, Destination, DuplicateSend, EntropyError, EsploraLimits,
     EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack,
-    FollowError, FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy, LnSendActivityStatus,
-    LockReportError, LogSink, MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee,
-    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
-    Mnemonic, NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus,
-    OnchainAmount as SendAmount, OnchainPayment, OnchainRefused, OnchainSendActivityStatus,
-    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
-    ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart, PersistentDeviceId,
-    RateRefused, Receivable, ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerVb,
-    ScanError, SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
-    SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity, StuckSendAfter,
-    Subscription, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode,
-    VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus,
-    destination, receive_qr,
+    FollowError, FreshnessCell, FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy,
+    LnSendActivityStatus, LockReportError, LogSink, MaxActivityEntries, MaxCloseFeeRate,
+    MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare,
+    Method, Mnemonic, NamedRate, Network, NetworkGraphCapacity, Next, NodeError,
+    OnchainActivityStatus, OnchainAmount as SendAmount, OnchainPayment, OnchainRefused,
+    OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
+    OnchainSendReason, OnchainSendState, ParseInvoiceError, PayError, Payable, PaymentHash,
+    PendingPart, PersistentDeviceId, RateRefused, Receivable, ReceiveError, RoutingFeeError,
+    RoutingFeeEstimate, SatPerVb, ScanError, SendEnd, SendState, Settings, SettingsError,
+    SettleError, SignedSend, SignedState, SpliceInActivityStatus, StartError, StatusError,
+    StopError, StoreIdentity, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget,
+    VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl,
+    Wallet, WalletEvent, WalletStatus, destination, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
 
-use tender_fw_board::psram;
-use tender_fw_esp32p4::heap;
-use tender_fw_esp32p4::ui::{Answerer, Reporter};
-
 use crate::asks::Asks;
 use crate::config::{LoadedConfig, node_network, screen_network};
-use crate::freshness::NvsFreshnessCell;
-use crate::stacks;
+use crate::host::{RuntimeHost, UiBridge};
 
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
@@ -103,8 +95,6 @@ const MAX_SEND_FEE_RATE: MaxOnchainSendFeeRate = MaxOnchainSendFeeRate(match Sat
 const WORKERS: usize = 1;
 /// Fewer lets stopped followers' lookups, send work, a page read and a fee estimate fill the pool.
 const BLOCKING_THREADS: usize = 9 + ABANDONED_MAX;
-/// One frame of LDK's peer handler takes 166,176 B (spec 00, External evidence).
-pub const WORKER_STACK: usize = 384 * 1024;
 /// ESP-IDF eventfd VFS descriptors, needed by tokio's I/O driver (spec 00, External evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
@@ -211,9 +201,9 @@ pub enum ReadBalanceError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum Error {
+pub enum Error<E: std::error::Error + 'static> {
     #[error("registering ESP-IDF's eventfd VFS with {EVENTFDS} descriptors")]
-    Eventfd(#[source] EspError),
+    Eventfd(#[source] E),
     #[error("Tender's event loop ended")]
     EventsEnded(#[source] EventsEnded),
     #[error("fail-stop")]
@@ -232,7 +222,7 @@ pub enum Error {
     #[error("building the tokio runtime, {WORKERS} worker and {BLOCKING_THREADS} blocking threads")]
     Runtime(#[source] std::io::Error),
     #[error("putting tokio's thread stacks in PSRAM")]
-    StackConfig(#[source] EspError),
+    StackConfig(#[source] E),
     #[error("starting the node on VSS store {store_id} at {vss_url}")]
     Start {
         #[source]
@@ -254,7 +244,7 @@ pub enum Error {
 }
 
 /// What the halted screen shows for `error`: a way past only where the store's refusal has one.
-pub fn halted_on(error: &Error) -> Halt {
+pub fn halted_on<E: std::error::Error>(error: &Error<E>) -> Halt {
     let Error::Start {
         source: StartError::OpenVssStore { source, .. },
         ..
@@ -289,7 +279,7 @@ pub enum ProvisionError {
 
 /// What this board takes the store's lease with.
 pub struct Lease {
-    pub cell: NvsFreshnessCell,
+    pub cell: Arc<dyn FreshnessCell>,
     pub device_id: PersistentDeviceId,
 }
 
@@ -365,10 +355,6 @@ impl Provision {
         })
     }
 
-    pub const fn cell(&self) -> &NvsFreshnessCell {
-        &self.lease.cell
-    }
-
     /// The identity the store's records are kept under.
     pub fn identity(&self) -> StoreIdentity {
         StoreIdentity::derive(self.vss_url.as_str(), self.store_id.as_str())
@@ -414,7 +400,12 @@ fn esplora_limits() -> Result<EsploraLimits, SettingsError> {
     .with_max_response_bytes(MAX_RESPONSE)
 }
 
-fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
+fn log_status<R: RuntimeHost>(
+    host: &R,
+    wallet: &Wallet,
+    status: &WalletStatus,
+    balance: BalanceReading,
+) {
     log::info!(
         "node {}: running {}, lsp_connected {}, graph {} nodes and {} channels, \
          RGS snapshot of {:?}, lightning synced at {:?}, onchain synced at {:?}, \
@@ -433,9 +424,7 @@ fn log_status(wallet: &Wallet, status: &WalletStatus, balance: BalanceReading) {
         balance.uncounted,
         balance.synced.map(|synced| synced.0),
     );
-    heap::log();
-    stacks::measure(Thread::Node);
-    stacks::log();
+    host.log_telemetry();
 }
 
 const fn pending_reason<Tx, Ch, Ph>(part: &PendingPart<Tx, Ch, Ph>) -> PendingReason {
@@ -510,7 +499,7 @@ enum FailStopReason {
 }
 
 impl FailStopReason {
-    fn into_error(self) -> Error {
+    fn into_error<E: std::error::Error>(self) -> Error<E> {
         match self {
             Self::Recorded(cause) => Error::FailStopped(cause),
             Self::Unrecorded => Error::FailStoppedUnrecorded,
@@ -1372,30 +1361,30 @@ fn log_stop_error(error: &StopError) {
 
 /// Halts on `error` before the stop, so the halt shows while the wallet stops (spec 00, Failure
 /// Modes).
-fn stop(
+fn stop<E: std::error::Error>(
     runtime: &Runtime,
     tasks: WalletTasks,
     wallet: Arc<Wallet>,
-    error: Error,
+    error: Error<E>,
     fail_stop: &FailStopCell,
-    halting: impl FnOnce(Error),
+    halting: impl FnOnce(Error<E>),
 ) -> (Reported, Drained) {
     let stopped = reported(halting, error);
     let drained = stop_wallet(runtime, tasks, wallet, fail_stop);
     (stopped, drained)
 }
 
-const fn is_fail_stop_error(error: &Error) -> bool {
+const fn is_fail_stop_error<E: std::error::Error>(error: &Error<E>) -> bool {
     matches!(error, Error::FailStopped(_) | Error::FailStoppedUnrecorded)
 }
 
 /// The error to halt on for `reason`, a fail-stop first, logging the reason it replaced.
-fn halt_error(
+fn halt_error<E: std::error::Error>(
     reason: Stop,
     fail_stop: &FailStopCell,
     store_id: &VssStoreId,
     vss_url: &VssUrl,
-) -> Error {
+) -> Error<E> {
     let error = |reason| match reason {
         StopReason::EventsEnded(source) => Error::EventsEnded(source),
         StopReason::FailStopped(FailStopReason::Recorded(source)) => Error::FailStopped(source),
@@ -1424,7 +1413,7 @@ fn halt_error(
 #[derive(Debug)]
 pub struct Reported(());
 
-fn reported(halting: impl FnOnce(Error), error: Error) -> Reported {
+fn reported<E: std::error::Error>(halting: impl FnOnce(Error<E>), error: Error<E>) -> Reported {
     halting(error);
     Reported(())
 }
@@ -1510,7 +1499,7 @@ fn stop_for_update(
 }
 
 #[inline(never)]
-fn log_raced_halt(error: &Error) {
+fn log_raced_halt<E: std::error::Error>(error: &Error<E>) {
     log::warn!(
         "node halted while stopping for the updater: {}",
         chain(error)
@@ -1522,11 +1511,11 @@ fn log_raced_halt(error: &Error) {
 /// their error to `halting` first; an update stop skips `halting`.
 // Kept out of `run::{closure#0}` so its frame stays under `node::run`'s allowlist entry (`just frames`).
 #[inline(never)]
-pub fn run<S, H, E>(
+pub fn run<R, U, S, H, E>(
     ready: Ready,
-    reporter: &Reporter,
+    host: &R,
+    ui: &U,
     asks: &Asks<NodeAsk>,
-    answerer: &Answerer,
     update_stop: &AtomicBool,
     offline_flag: &AtomicBool,
     Hooks {
@@ -1537,18 +1526,20 @@ pub fn run<S, H, E>(
     }: Hooks<S, H, E>,
 ) -> RunEnd
 where
+    R: RuntimeHost,
+    U: UiBridge,
     S: FnOnce() -> bool,
     H: Fn() -> bool,
-    E: FnOnce(Error),
+    E: FnOnce(Error<R::Error>),
 {
-    let (node_started, runtime) = match prepare() {
+    let (node_started, runtime) = match prepare(host) {
         Ok(prepared) => prepared,
         Err(error) => return RunEnd::Halted(reported(halting, error)),
     };
     fail_stop.set_loop_wake(asks.waker());
     let network = ready.provision.network;
     let (ended, drained, fail_stopped) = 'run: {
-        let (wallet, store_id, vss_url) = match start(&runtime, ready, &fail_stop) {
+        let (wallet, store_id, vss_url) = match start(host, &runtime, ready, &fail_stop) {
             Ok(begun) => begun,
             Err(error) => {
                 // A timed-out start keeps running on a blocking thread, which needs the runtime's timers.
@@ -1593,19 +1584,19 @@ where
             };
 
         node_started.set();
-        share_core_with_idle();
-        reporter.report(Report::Running(initial));
-        log_status(&wallet, &initial_status, running.last_balance());
+        host.share_core_with_idle();
+        ui.report(Report::Running(initial));
+        log_status(host, &wallet, &initial_status, running.last_balance());
         match serve_loop(
+            host,
             &runtime,
             &wallet,
             &reader,
             &mut tasks,
             running,
             Some(initial_status),
-            reporter,
+            ui,
             asks,
-            answerer,
             &fail_stop,
             update_stop,
             offline_flag,
@@ -1644,34 +1635,36 @@ where
     ended
 }
 
-fn prepare() -> Result<(NodeStarted, Runtime), Error> {
+fn prepare<R: RuntimeHost>(host: &R) -> Result<(NodeStarted, Runtime), Error<R::Error>> {
     // Never unregistered: VSS's runtime and leftover work may use it (spec 00, External evidence).
-    core::mem::forget(MountedEventfs::mount(EVENTFDS).map_err(Error::Eventfd)?);
-    psram::spawn_threads_in_psram(c"tokio").map_err(Error::StackConfig)?;
+    core::mem::forget(host.mount_eventfs(EVENTFDS).map_err(Error::Eventfd)?);
+    host.spawn_threads_in_psram(c"tokio")
+        .map_err(Error::StackConfig)?;
     let node_started = NodeStarted::default();
-    let lower = node_started.on_unpark();
+    let lower = node_started.on_unpark(host.clone());
+    let unparked = host.clone();
+    let stopped = host.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(WORKERS)
         .max_blocking_threads(BLOCKING_THREADS)
-        .thread_stack_size(WORKER_STACK)
-        .on_thread_start(node_started.on_start())
+        .thread_stack_size(R::WORKER_STACK)
+        .on_thread_start(node_started.on_start(host.clone()))
         .on_thread_unpark(move || {
             lower();
-            stacks::measure_periodic(Thread::Tokio);
+            unparked.on_worker_unpark();
         })
         // Runs on the exiting thread, so its figure outlives it.
-        .on_thread_stop(|| {
-            stacks::measure(Thread::Tokio);
-        })
+        .on_thread_stop(move || stopped.on_worker_stop())
         .enable_all()
         .build()
         .map_err(Error::Runtime)?;
-    psram::spawn_threads_in_psram(c"node").map_err(Error::StackConfig)?;
+    host.spawn_threads_in_psram(c"node")
+        .map_err(Error::StackConfig)?;
     Ok((node_started, runtime))
 }
 
 /// A start that fails after the node fail-stopped halts on the fail-stop, logging the start's error.
-fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
+fn start_error<E: std::error::Error>(error: Error<E>, fail_stop: &FailStopCell) -> Error<E> {
     match (fail_stop.check(), error) {
         (None, error)
         | (Some(_), error @ Error::FailStopped(_))
@@ -1686,12 +1679,13 @@ fn start_error(error: Error, fail_stop: &FailStopCell) -> Error {
     }
 }
 
-type Launch<'a> = Pin<Box<dyn Future<Output = Result<Box<Wallet>, Box<Error>>> + 'a>>;
+type Launch<'a, E> = Pin<Box<dyn Future<Output = Result<Box<Wallet>, Box<Error<E>>>> + 'a>>;
 
 // Kept out of `launch`, which would hold the config and the start's future on its frame
 // (`just frames`).
 #[inline(never)]
-fn start_on_vss<'a>(
+fn start_on_vss<'a, R: RuntimeHost>(
+    host: R,
     runtime: &Runtime,
     settings: &'a Settings,
     mnemonic: Mnemonic,
@@ -1707,7 +1701,7 @@ fn start_on_vss<'a>(
         headers: HashMap::new(),
         lease_policy: LeasePolicy::DeviceId(device_id),
         start_mode,
-        freshness: Some((Arc::new(cell), FreshnessStartMode::Normal)),
+        freshness: Some((cell, FreshnessStartMode::Normal)),
         max_response_body_size: Some(MAX_VSS_RESPONSE),
     };
     Box::pin(Wallet::start_with_vss(
@@ -1716,17 +1710,19 @@ fn start_on_vss<'a>(
         vss,
         runtime.handle().clone(),
         fail_stop,
-        // The store panics on return, which resets the board (spec 00, Failure modes).
-        Arc::new(|lost: VssLeaseLost| {
-            log::error!("VSS lease lost at epoch {}: resetting", lost.lease_epoch);
-        }),
+        Arc::new(move |lost: VssLeaseLost| host.on_lease_lost(lost)),
     ))
 }
 
 /// Starts the node on the VSS store.
 // Boxed as `dyn`, output included, to keep its poll and size out of callers' frames (`just frames`).
 #[inline(never)]
-fn launch<'a>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the start's inputs, the platform and the fail-stop cell"
+)]
+fn launch<'a, R: RuntimeHost>(
+    host: R,
     runtime: &'a Runtime,
     settings: &'a Settings,
     mnemonic: Mnemonic,
@@ -1734,8 +1730,9 @@ fn launch<'a>(
     store_id: &'a VssStoreId,
     vss_url: &'a VssUrl,
     fail_stop: &FailStopCell,
-) -> Launch<'a> {
+) -> Launch<'a, R::Error> {
     let start = start_on_vss(
+        host,
         runtime,
         settings,
         mnemonic,
@@ -1756,7 +1753,12 @@ fn launch<'a>(
 
 // Kept out of `start` so `start` stays under its 2048 B frame limit (`just frames`).
 #[inline(never)]
-fn start_wallet(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the start's inputs, the platform and the fail-stop cell"
+)]
+fn start_wallet<R: RuntimeHost>(
+    host: &R,
     runtime: &Runtime,
     settings: &Settings,
     mnemonic: Mnemonic,
@@ -1764,9 +1766,16 @@ fn start_wallet(
     store_id: &VssStoreId,
     vss_url: &VssUrl,
     fail_stop: &FailStopCell,
-) -> Result<Wallet, Error> {
+) -> Result<Wallet, Error<R::Error>> {
     let launched = launch(
-        runtime, settings, mnemonic, claim, store_id, vss_url, fail_stop,
+        host.clone(),
+        runtime,
+        settings,
+        mnemonic,
+        claim,
+        store_id,
+        vss_url,
+        fail_stop,
     );
     let started = Box::pin(async { tokio::time::timeout(START_TIMEOUT, launched).await });
     match block_on_or_fail_stop(runtime, fail_stop, started) {
@@ -1824,7 +1833,8 @@ fn start_wallet(
 
 // Kept out of `run` so `run` stays under its frame limit (`just frames`).
 #[inline(never)]
-fn start(
+fn start<R: RuntimeHost>(
+    host: &R,
     runtime: &Runtime,
     Ready {
         provision:
@@ -1839,10 +1849,10 @@ fn start(
         start_mode,
     }: Ready,
     fail_stop: &FailStopCell,
-) -> Result<(Wallet, VssStoreId, VssUrl), Error> {
+) -> Result<(Wallet, VssStoreId, VssUrl), Error<R::Error>> {
     let claim = Claim { lease, start_mode };
     let wallet = start_wallet(
-        runtime, &settings, mnemonic, claim, &store_id, &vss_url, fail_stop,
+        host, runtime, &settings, mnemonic, claim, &store_id, &vss_url, fail_stop,
     )?;
     log::info!(
         "node {} started through Tender, store {store_id} in VSS at {vss_url}, \
@@ -1895,16 +1905,16 @@ fn next_status(
     clippy::too_many_arguments,
     reason = "the loop's state and eleven inputs from `run`, each one it polls, checks, answers or notes through"
 )]
-fn serve_loop(
+fn serve_loop<R: RuntimeHost, U: UiBridge>(
+    host: &R,
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     reader: &BalanceReader,
     tasks: &mut WalletTasks,
     mut running: Running,
     mut initial_status: Option<WalletStatus>,
-    reporter: &Reporter,
+    ui: &U,
     asks: &Asks<NodeAsk>,
-    answerer: &Answerer,
     fail_stop: &FailStopCell,
     update_stop: &AtomicBool,
     offline_flag: &AtomicBool,
@@ -1944,11 +1954,12 @@ fn serve_loop(
             offer(&mut outbox, following.ticket, answer);
         }
         if let Err(halt) = poll_send_tasks(
+            host,
             runtime,
             wallet,
             tasks,
             &mut send_loop,
-            answerer,
+            ui,
             &waker,
             fail_stop,
         ) {
@@ -1957,19 +1968,13 @@ fn serve_loop(
                 FollowHalt::FailStopped(cause) => running.on_fail_stopped(cause),
             });
         }
-        if let Err(cause) = flush_unless_fail_stopped(&mut outbox, answerer, fail_stop) {
+        if let Err(cause) = flush_unless_fail_stopped(&mut outbox, ui, fail_stop) {
             return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
         // After the send's outbox, so `Sent` crosses before an advisory page.
-        if let Err(cause) = finish_activity(
-            runtime,
-            wallet,
-            tasks,
-            &mut activity,
-            answerer,
-            &waker,
-            fail_stop,
-        ) {
+        if let Err(cause) =
+            finish_activity(runtime, wallet, tasks, &mut activity, ui, &waker, fail_stop)
+        {
             return LoopEnd::Halt(running.on_fail_stopped(cause));
         }
         if let Some(ended) = wallet.events_ended() {
@@ -1982,7 +1987,7 @@ fn serve_loop(
             Ok(Err(error)) => return LoopEnd::Halt(running.on_status_failed(error)),
             Ok(Ok(status)) => status,
         };
-        tick_balance(wallet, reader, &mut running, reporter, &status, &mut clock);
+        tick_balance(host, wallet, reader, &mut running, ui, &status, &mut clock);
         note_offline(offline_flag, &status, &running, running_since);
         let ask = asks.next(POLL);
         if update_stop.load(Ordering::Acquire) {
@@ -1996,6 +2001,7 @@ fn serve_loop(
         }
         if let Some(ask) = ask
             && let Err(cause) = handle_ask(
+                host,
                 runtime,
                 wallet,
                 tasks,
@@ -2003,7 +2009,7 @@ fn serve_loop(
                 &mut activity,
                 &mut send_loop,
                 &abandoned,
-                answerer,
+                ui,
                 fail_stop,
                 ask,
                 network,
@@ -2015,16 +2021,21 @@ fn serve_loop(
 }
 
 #[inline(never)]
-fn poll_send_tasks(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the platform, the loop's task slots, send state, UI and fail-stop cell"
+)]
+fn poll_send_tasks<R: RuntimeHost, U: UiBridge>(
+    host: &R,
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
-    answerer: &Answerer,
+    ui: &U,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FollowHalt> {
-    finish_parse(tasks, send_loop, answerer, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
+    finish_parse(host, tasks, send_loop, ui, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
     finish_estimate(runtime, wallet, tasks, send_loop, waker, fail_stop)
         .map_err(FollowHalt::FailStopped)?;
     // Before `follow_send`, so a follower spawned here registers its waker on this round.
@@ -2032,20 +2043,20 @@ fn poll_send_tasks(
         .map_err(FollowHalt::FailStopped)?;
     finish_follow_send(wallet, tasks, send_loop, waker, fail_stop)?;
     for outbox in [&mut send_loop.outbox, &mut send_loop.estimates] {
-        flush_unless_fail_stopped(outbox, answerer, fail_stop).map_err(FollowHalt::FailStopped)?;
+        flush_unless_fail_stopped(outbox, ui, fail_stop).map_err(FollowHalt::FailStopped)?;
     }
     Ok(())
 }
 
 /// Sends the outbox's head, or drops all it holds once the node has fail-stopped.
-fn flush_unless_fail_stopped(
+fn flush_unless_fail_stopped<U: UiBridge>(
     outbox: &mut Outbox<Answer>,
-    answerer: &Answerer,
+    ui: &U,
     fail_stop: &FailStopCell,
 ) -> Result<(), FailStopReason> {
     outbox.flush_unless_halted(
         || fail_stop.check(),
-        |answer| Sent::from(answerer.answer(answer.clone())),
+        |answer| Sent::from(ui.answer(answer.clone())),
     )
 }
 
@@ -2054,7 +2065,8 @@ fn flush_unless_fail_stopped(
     reason = "dispatches one UI ask across the loop's task slots, outboxes, and fail-stop cell"
 )]
 #[inline(never)]
-fn handle_ask(
+fn handle_ask<R: RuntimeHost, U: UiBridge>(
+    host: &R,
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
@@ -2062,7 +2074,7 @@ fn handle_ask(
     activity: &mut ActivityLoop,
     send_loop: &mut SendLoop,
     abandoned: &AbandonedClock,
-    answerer: &Answerer,
+    ui: &U,
     fail_stop: &FailStopCell,
     ask: NodeAsk,
     network: tender_fw_config::Network,
@@ -2082,7 +2094,7 @@ fn handle_ask(
                 }
                 return Err(cause);
             }
-            if let Err(error) = answerer.answer(Answer::Address(address)) {
+            if let Err(error) = ui.answer(Answer::Address(address)) {
                 log::warn!("answering the UI: {error}");
             }
         }
@@ -2116,7 +2128,7 @@ fn handle_ask(
                         ticket,
                         invoice: Err(refusal),
                     };
-                    if let Err(error) = answerer.answer(answer) {
+                    if let Err(error) = ui.answer(answer) {
                         log::warn!("answering the UI: {error}");
                     }
                 }
@@ -2124,9 +2136,7 @@ fn handle_ask(
             }
         }
         NodeAsk::ParseInvoice { raw, ticket } => {
-            ask_parse(
-                runtime, wallet, tasks, answerer, fail_stop, ticket, &raw, network,
-            )?;
+            ask_parse(runtime, wallet, tasks, ui, fail_stop, ticket, &raw, network)?;
         }
         NodeAsk::Send {
             amount,
@@ -2152,6 +2162,7 @@ fn handle_ask(
             ticket,
         } => {
             ask_send_onchain(
+                host,
                 runtime,
                 wallet,
                 tasks,
@@ -2203,12 +2214,12 @@ fn ask_activity(
 }
 
 #[inline(never)]
-fn finish_activity(
+fn finish_activity<U: UiBridge>(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     activity: &mut ActivityLoop,
-    answerer: &Answerer,
+    ui: &U,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FailStopReason> {
@@ -2269,7 +2280,7 @@ fn finish_activity(
             Ok(())
         },
     )?;
-    flush_unless_fail_stopped(pages, answerer, fail_stop)
+    flush_unless_fail_stopped(pages, ui, fail_stop)
 }
 
 #[inline(never)]
@@ -2277,11 +2288,11 @@ fn finish_activity(
     clippy::too_many_arguments,
     reason = "one ask's task slots, fail-stop cell and request"
 )]
-fn ask_parse(
+fn ask_parse<U: UiBridge>(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
-    answerer: &Answerer,
+    ui: &U,
     fail_stop: &FailStopCell,
     ticket: Ticket,
     raw: &ScanText,
@@ -2299,7 +2310,7 @@ fn ask_parse(
     if tasks.parse.is_some() {
         let refusal = NoParse::Busy;
         log::warn!("send parse refused: {}", parse_refusal_tag(refusal));
-        if let Err(error) = answerer.answer(Answer::Parsed {
+        if let Err(error) = ui.answer(Answer::Parsed {
             parsed: Err(refusal),
             ticket,
         }) {
@@ -2440,7 +2451,8 @@ fn ask_send(
     reason = "send ask handler takes the loop's task slots, send state, fail-stop cell, and ask fields"
 )]
 #[inline(never)]
-fn ask_send_onchain(
+fn ask_send_onchain<R: RuntimeHost>(
+    host: &R,
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
@@ -2457,7 +2469,7 @@ fn ask_send_onchain(
     send_loop.outbox.supersede(ticket);
     unfollow_other_send(runtime, tasks, fail_stop, parse_ticket)?;
     let busy = tasks.send.is_some();
-    match onchain_attempt(&mut send_loop.slot, busy, parse_ticket, order) {
+    match onchain_attempt(host, &mut send_loop.slot, busy, parse_ticket, order) {
         Err(refusal) => {
             log_onchain_end(&Err(refusal));
             refuse_send(&mut send_loop.outbox, ticket, refusal);
@@ -2519,7 +2531,8 @@ fn log_refusal(refusal: NoSend) {
 }
 
 /// What to ask of `Wallet::send_onchain` for `order`, under the held intent's id.
-fn onchain_attempt(
+fn onchain_attempt<R: RuntimeHost>(
+    host: &R,
     slot: &mut SendSlot<PendingDestination>,
     busy: bool,
     parse_ticket: Ticket,
@@ -2556,7 +2569,7 @@ fn onchain_attempt(
             OnchainDuplicate::Refuse => DuplicateSend::Refuse,
         },
         fee_rate,
-        id: id.attempt(order.fee_rate, mint_onchain_send_id),
+        id: id.attempt(order.fee_rate, || mint_onchain_send_id(host)),
     })
 }
 
@@ -2607,10 +2620,11 @@ fn log_onchain_end(end: &Result<SentPayment, NoSend>) {
 }
 
 #[inline(never)]
-fn finish_parse(
+fn finish_parse<R: RuntimeHost, U: UiBridge>(
+    host: &R,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
-    answerer: &Answerer,
+    ui: &U,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FailStopReason> {
@@ -2633,7 +2647,7 @@ fn finish_parse(
             }
             ParseOutcome::Refused(refusal) => Err(refusal),
         },
-        Ok(Ok(found)) => hold(&mut send_loop.slot, ticket, found),
+        Ok(Ok(found)) => hold(host, &mut send_loop.slot, ticket, found),
     };
     match &parsed {
         Ok(ParsedDestination::Bolt11(invoice)) => match invoice.amount {
@@ -2646,7 +2660,7 @@ fn finish_parse(
         },
         Err(refusal) => log::warn!("send parse refused: {}", parse_refusal_tag(*refusal)),
     }
-    if let Err(error) = answerer.answer(Answer::Parsed { parsed, ticket }) {
+    if let Err(error) = ui.answer(Answer::Parsed { parsed, ticket }) {
         log::warn!("answering the UI: {error}");
     }
     Ok(())
@@ -2654,7 +2668,8 @@ fn finish_parse(
 
 /// Holds what a QR parsed to for the send the screen may ask for.
 #[inline(never)]
-fn hold(
+fn hold<R: RuntimeHost>(
+    host: &R,
     slot: &mut SendSlot<PendingDestination>,
     ticket: Ticket,
     found: Destination,
@@ -2670,7 +2685,7 @@ fn hold(
             let asked = payee.asked().map(|sat| Sats(sat.0));
             let held = PendingDestination::OnChain {
                 address: payee.address().as_unchecked().clone(),
-                id: IntentId::new(mint_onchain_send_id()),
+                id: IntentId::new(mint_onchain_send_id(host)),
             };
             // `store` refuses the zero an on-chain QR may ask for, as it does an invoice's.
             let asked_msat = asked.map(|sats| Msat(sats.0.saturating_mul(1_000)));
@@ -2683,14 +2698,9 @@ fn hold(
     }
 }
 
-fn mint_onchain_send_id() -> OnchainSendId {
+fn mint_onchain_send_id<R: RuntimeHost>(host: &R) -> OnchainSendId {
     let mut bytes = [0; 32];
-    // SAFETY: `bytes` is valid for writes of its length, the length passed (ESP-IDF v5.5.2
-    // `components/esp_hw_support/include/esp_random.h:43`).
-    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
-    unsafe {
-        esp_idf_svc::sys::esp_fill_random(bytes.as_mut_ptr().cast(), bytes.len());
-    }
+    host.fill_random(&mut bytes);
     OnchainSendId(bytes)
 }
 
@@ -3075,11 +3085,12 @@ impl RunningClock {
     }
 }
 
-fn tick_balance(
+fn tick_balance<R: RuntimeHost, U: UiBridge>(
+    host: &R,
     wallet: &Wallet,
     reader: &BalanceReader,
     running: &mut Running,
-    reporter: &Reporter,
+    ui: &U,
     status: &WalletStatus,
     clock: &mut RunningClock,
 ) {
@@ -3095,10 +3106,10 @@ fn tick_balance(
         reader.trigger();
     }
     if let Some(readings) = tick.report {
-        reporter.report(Report::Running(readings));
+        ui.report(Report::Running(readings));
     }
     if clock.logged.elapsed() >= STATUS_INTERVAL {
-        log_status(wallet, status, running.last_balance());
+        log_status(host, wallet, status, running.last_balance());
         clock.logged = Instant::now();
     }
 }
@@ -3902,45 +3913,33 @@ impl NodeStarted {
     }
 
     /// Lowers a starting thread if the node has started.
-    fn on_start(&self) -> impl Fn() + Send + Sync + 'static {
+    fn on_start<R: RuntimeHost>(&self, host: R) -> impl Fn() + Send + Sync + 'static {
         let started = Arc::clone(&self.0);
         move || {
             if started.load(Ordering::Relaxed) {
-                share_core_with_idle();
+                host.share_core_with_idle();
             }
         }
     }
 
     /// Lowers the worker on unpark after start while skipping repeats on the same task handle.
-    fn on_unpark(&self) -> impl Fn() + Send + Sync + 'static {
+    fn on_unpark<R: RuntimeHost>(&self, host: R) -> impl Fn() + Send + Sync + 'static {
         const _: () = assert!(WORKERS == 1, "single-slot cache assumes one tokio worker");
         let started = Arc::clone(&self.0);
         let lowered = AtomicUsize::new(0);
         move || {
             if started.load(Ordering::Relaxed) {
-                match esp_idf_svc::hal::task::current() {
-                    Some(handle) => {
-                        let current = handle.addr();
+                match host.current_task() {
+                    Some(current) => {
                         if lowered.load(Ordering::Relaxed) != current {
-                            share_core_with_idle();
+                            host.share_core_with_idle();
                             lowered.store(current, Ordering::Relaxed);
                         }
                     }
-                    None => share_core_with_idle(),
+                    None => host.share_core_with_idle(),
                 }
             }
         }
-    }
-}
-
-/// Lowers this thread to `ESP_TASK_PRIO_MIN`, as idle (spec 00, Boundaries & constraints).
-fn share_core_with_idle() {
-    // Moving priority 0 into ThreadSpawnConfiguration panics, and ESP-IDF would read it as unset
-    // (esp-idf-hal 0.47.0 `src/task.rs:451`, ESP-IDF v5.5.2 `components/pthread/pthread.c:336`).
-    // SAFETY: a null handle names the calling task, and the minimum is a valid priority.
-    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
-    unsafe {
-        vTaskPrioritySet(core::ptr::null_mut(), ESP_TASK_PRIO_MIN);
     }
 }
 
