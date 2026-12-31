@@ -700,12 +700,32 @@ impl Model {
         Self { phase, ..self }
     }
 
+    /// Whether the current screen draws the `Send` button (and its PIN padlock when guarded).
+    const fn shows_send(&self) -> bool {
+        matches!(
+            (&self.phase, self.preferences.mode),
+            (
+                Phase::Running {
+                    screen: Screen::Status(_),
+                    ..
+                },
+                DeviceMode::Personal,
+            ) | (
+                Phase::Running {
+                    screen: Screen::Settings(_),
+                    ..
+                },
+                DeviceMode::Merchant,
+            )
+        )
+    }
+
     /// Whether `self` and `other` draw the same pixels, ignoring unrendered running state.
     #[must_use]
     pub fn same_shown(&self, other: &Self) -> bool {
         if self.backup_needed != other.backup_needed
             || self.battery != other.battery
-            || (self.phase.shows_status() && self.session.guards() != other.session.guards())
+            || (self.shows_send() && self.session.guards() != other.session.guards())
             || self.network != other.network
             || self.preferences != other.preferences
             || self.time_zone != other.time_zone
@@ -1787,7 +1807,7 @@ impl Screen {
     ) -> (Self, Option<Request>) {
         match (target, self) {
             (target, Self::Pin { pin, kept }) => {
-                pin::tapped(pin, kept, target, now, ticket, session)
+                pin::tapped(pin, kept, mode, target, now, ticket, session)
             }
             (target, Self::More(kept)) => Self::more_tapped(kept, target, now, mode, session),
             (target, Self::SeedBackup { reveal, kept }) => {
@@ -1803,7 +1823,14 @@ impl Screen {
             (Target::Button(Button::Pin), Self::Settings(kept)) => {
                 (pin::manage(kept, session), None)
             }
-            (Target::Button(Button::Send), Self::Status(kept)) if session.gated() => {
+            (Target::Button(Button::Send), Self::Status(kept))
+                if mode == DeviceMode::Personal && session.gated() =>
+            {
+                (pin::prompt(GatedAction::Send, kept, session), None)
+            }
+            (Target::Button(Button::Send), Self::Settings(kept))
+                if mode == DeviceMode::Merchant && session.gated() =>
+            {
                 (pin::prompt(GatedAction::Send, kept, session), None)
             }
             (Target::Button(Button::Update), Self::Settings(kept)) if session.gated() => {
@@ -1878,13 +1905,24 @@ impl Screen {
             (Target::Button(Button::Receive), Self::Status(kept)) => {
                 (Self::amount(Entry::from(local), local, kept), None)
             }
-            (Target::Button(Button::Send), Self::Status(kept)) => (
+            (Target::Button(Button::Send), Self::Status(kept)) if mode == DeviceMode::Personal => (
                 Self::Pay {
                     pay: PayScreen::Camera { started: now },
                     kept,
                 },
                 None,
             ),
+            (Target::Button(Button::Send), Self::Settings(kept))
+                if mode == DeviceMode::Merchant =>
+            {
+                (
+                    Self::Pay {
+                        pay: PayScreen::Camera { started: now },
+                        kept,
+                    },
+                    None,
+                )
+            }
             (target, Self::Pay { pay, kept }) => match pay.tapped(target, local, now, ticket) {
                 PayTap::Back => (Self::Status(kept), None),
                 PayTap::Stay(pay, request) => (Self::Pay { pay, kept }, request),

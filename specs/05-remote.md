@@ -131,9 +131,9 @@ node to lock.
 - **Act** is scoped by the current screen and what the point lands on. These
   are allowed:
   - on the running status screen: `Receive`, `Settings` (the menu icon), and
-    `Send`
-  - on the menu screen: `Back`, `Activity`, and `Wi-Fi`, and `PIN` on
-    mutinynet and regtest, and `More`
+    (in Personal Wallet mode) `Send`
+  - on the menu screen: `Back`, `Activity`, `Wi-Fi`, `More`, and on mutinynet
+    and regtest `PIN` and (in Shop Till mode) `Send`
   - on the menu's second page and the mode, currency, and time zone screens:
     `Back`, and, on mutinynet and regtest, `Mode`, `Currency`, every choice
     they offer, a shop till's `Deposit` and `Hide balance` or `Show balance`, `Time zone`, `-30 min`, `+30 min`, and `Save`, none of which is

@@ -111,7 +111,7 @@ impl Target {
                 Phase::Running {
                     screen: Screen::Settings(_),
                     ..
-                } => settings::at(point).map(Self::Button),
+                } => settings::at(model.preferences.mode, point).map(Self::Button),
                 Phase::Running {
                     screen: Screen::More(_),
                     ..

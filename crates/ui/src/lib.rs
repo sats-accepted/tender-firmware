@@ -226,7 +226,12 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Running {
             screen: Screen::Settings(_),
             ..
-        } => settings::draw(model.backup_needed, frame),
+        } => settings::draw(
+            model.preferences.mode,
+            model.session.guards(),
+            model.backup_needed,
+            frame,
+        ),
         Phase::Running {
             screen: Screen::More(_),
             ..

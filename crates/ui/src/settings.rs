@@ -16,14 +16,23 @@ use crate::spinner::Spinner;
 use crate::status::SPINNER;
 use crate::style::{ACCENT, BODY_FONT, MUTED, TEXT, WAIT};
 
-/// Where the menu screen draws its buttons, one under the other below its title.
-pub(crate) const BUTTONS: [(Button, Rectangle); 5] = [
-    (Button::Activity, row(0)),
-    (Button::Wifi, row(1)),
-    (Button::Update, row(2)),
-    (Button::Pin, row(3)),
-    (Button::More, row(4)),
-];
+/// The menu screen's buttons: a shop till puts Send beside Activity on the top row.
+pub(crate) fn menu_buttons(mode: DeviceMode) -> impl Iterator<Item = (Button, Rectangle)> {
+    let (activity, send) = match mode {
+        DeviceMode::Merchant => (half(0, 0), Some((Button::Send, half(0, 1)))),
+        DeviceMode::Personal => (row(0), None),
+    };
+    [
+        Some((Button::Activity, activity)),
+        send,
+        Some((Button::Wifi, row(1))),
+        Some((Button::Update, row(2))),
+        Some((Button::Pin, row(3))),
+        Some((Button::More, row(4))),
+    ]
+    .into_iter()
+    .flatten()
+}
 
 /// Under More and Back up seed while a backup is owed.
 const OWED: &str = "Backup needed";
@@ -112,8 +121,8 @@ pub(crate) const fn row(index: i32) -> Rectangle {
 }
 
 /// The menu screen's button at `point`, if any.
-pub(crate) fn at(point: Point) -> Option<Button> {
-    hit(BUTTONS, point)
+pub(crate) fn at(mode: DeviceMode, point: Point) -> Option<Button> {
+    hit(menu_buttons(mode), point)
 }
 
 /// The button of the menu's second page at `point`, if any.
@@ -125,11 +134,13 @@ pub(crate) fn more_at(
     hit(more_buttons(preferences, backup_needed), point)
 }
 
-pub(crate) fn draw(backup_needed: bool, frame: &mut Frame) {
+pub(crate) fn draw(mode: DeviceMode, guarded: bool, backup_needed: bool, frame: &mut Frame) {
     title("Menu", TEXT, frame);
-    for (button, area) in BUTTONS {
+    for (button, area) in menu_buttons(mode) {
         if backup_needed && button == Button::More {
             button.draw_noted(area, ACCENT, OWED, frame);
+        } else if guarded && button == Button::Send {
+            button.draw_locked(area, ACCENT, frame);
         } else {
             button.draw(area, ACCENT, frame);
         }
@@ -377,19 +388,41 @@ mod tests {
 
     #[test]
     fn the_menu_buttons_sit_below_the_title_and_above_the_bar() {
-        let [(_, activity), (_, wifi), (_, update), (_, pin), (_, more)] = BUTTONS;
+        let personal: Vec<_> = menu_buttons(DeviceMode::Personal).collect();
+        let [(_, activity), (_, wifi), (_, update), (_, pin), (_, more)] = personal.as_slice()
+        else {
+            panic!("expected 5 personal menu buttons");
+        };
         assert!(activity.top_left.y >= SUBTITLE);
         assert!(activity.top_left.y + activity.size.height.cast_signed() < wifi.top_left.y);
         assert!(wifi.top_left.y + wifi.size.height.cast_signed() < update.top_left.y);
         assert!(update.top_left.y + update.size.height.cast_signed() < pin.top_left.y);
         assert!(pin.top_left.y + pin.size.height.cast_signed() < more.top_left.y);
         assert!(more.top_left.y + more.size.height.cast_signed() < AREA.top_left.y);
-        assert_eq!(at(more.center()), Some(Button::More));
-        assert_eq!(at(activity.center()), Some(Button::Activity));
-        assert_eq!(at(wifi.center()), Some(Button::Wifi));
-        assert_eq!(at(update.center()), Some(Button::Update));
-        assert_eq!(at(pin.center()), Some(Button::Pin));
-        assert_eq!(at(AREA.center()), None);
+        assert_eq!(at(DeviceMode::Personal, more.center()), Some(Button::More));
+        assert_eq!(
+            at(DeviceMode::Personal, activity.center()),
+            Some(Button::Activity)
+        );
+        assert_eq!(at(DeviceMode::Personal, wifi.center()), Some(Button::Wifi));
+        assert_eq!(
+            at(DeviceMode::Personal, update.center()),
+            Some(Button::Update)
+        );
+        assert_eq!(at(DeviceMode::Personal, pin.center()), Some(Button::Pin));
+        assert_eq!(at(DeviceMode::Personal, AREA.center()), None);
+
+        let merchant: Vec<_> = menu_buttons(DeviceMode::Merchant).collect();
+        assert_eq!(merchant.len(), 6);
+        assert_eq!(
+            at(DeviceMode::Merchant, merchant[0].1.center()),
+            Some(Button::Activity)
+        );
+        assert_eq!(
+            at(DeviceMode::Merchant, merchant[1].1.center()),
+            Some(Button::Send)
+        );
+        assert_eq!(merchant[2..], personal[1..]);
     }
 
     #[test]

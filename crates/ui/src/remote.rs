@@ -625,7 +625,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             )
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
-        | (Screen::Settings(_), Target::Button(Button::Activity | Button::Pin))
+        | (Screen::Settings(_), Target::Button(Button::Activity | Button::Pin | Button::Send))
         | (Screen::Status(_), Target::Button(Button::Send))
         | (
             Screen::TimeZone { .. },
@@ -798,10 +798,10 @@ mod tests {
             ("status-battery-discharging", Open, "Receive Send Settings blank"),
             ("status-battery-low", Open, "Receive Send Settings blank"),
             ("status-battery-unknown-pct", Open, "Receive Send Settings blank"),
-            ("status-merchant-ready", Open, "Receive Send Settings blank"),
-            ("status-merchant-connecting", Open, "Receive Send Settings blank"),
-            ("status-merchant-offline", Open, "Receive Send Settings blank"),
-            ("status-merchant-hidden", Open, "Receive Send Settings blank"),
+            ("status-merchant-ready", Open, "Receive Settings blank"),
+            ("status-merchant-connecting", Open, "Receive Settings blank"),
+            ("status-merchant-offline", Open, "Receive Settings blank"),
+            ("status-merchant-hidden", Open, "Receive Settings blank"),
             ("status-running-locked", Open, "Receive Send Settings blank"),
             ("status-halted", Open, ""),
             ("receive", Open, "Back blank"),
@@ -810,6 +810,8 @@ mod tests {
             ("receive-unanswered", Open, "Back blank"),
             ("settings", Open, "Activity Back More Pin Wifi blank"),
             ("more", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
+            ("settings-merchant", Open, "Activity Back More Pin Send Wifi blank"),
+            ("settings-merchant-locked", Open, "Activity Back More Pin Send Wifi blank"),
             ("more-merchant", Open, "Back Currency(Sats) Deposit HideBalance(Shown) Mode(Merchant) TimeZone blank"),
             ("settings-backup-needed", Open, "Activity Back More Pin Wifi blank"),
             ("more-backup-needed", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),

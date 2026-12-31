@@ -18,7 +18,7 @@ use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
 use crate::keyboard::Key;
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, SUBTITLE, centred, text, title};
-use crate::mode::{BalanceDisplay, Preference};
+use crate::mode::{BalanceDisplay, DeviceMode, Preference};
 use crate::model::{ANSWER_WITHIN, Kept, Screen, Time, waiting, within};
 use crate::pay::{PayScreen, guard_elapsed};
 use crate::reveal;
@@ -582,13 +582,16 @@ impl GatedAction {
     }
 
     /// The screen it was asked from.
-    fn left(self, kept: Kept) -> Screen {
+    fn left(self, mode: DeviceMode, kept: Kept) -> Screen {
         match self {
             Self::BalanceDisplay(_) | Self::Currency | Self::Mode | Self::SeedBackup => {
                 Screen::More(kept)
             }
             Self::ManagePin | Self::Update | Self::Wifi => Screen::Settings(kept),
-            Self::Send => Screen::Status(kept),
+            Self::Send => match mode {
+                DeviceMode::Merchant => Screen::Settings(kept),
+                DeviceMode::Personal => Screen::Status(kept),
+            },
         }
     }
 }
@@ -860,6 +863,7 @@ pub(crate) fn back_up(kept: Kept, session: &mut PinSession) -> Screen {
 pub(crate) fn tapped(
     mut pin: Box<PinScreen>,
     kept: Kept,
+    mode: DeviceMode,
     target: Target,
     now: Time,
     ticket: Ticket,
@@ -880,7 +884,7 @@ pub(crate) fn tapped(
         }
         (Target::Button(Button::Back), PinScreen::Unlock { action, .. }) => {
             session.relock();
-            return (action.left(kept), None);
+            return (action.left(mode, kept), None);
         }
         (Target::Button(Button::Cancel), PinScreen::RemoveConfirm { .. }) => PinScreen::Manage,
         (Target::Button(Button::ChangePin), PinScreen::Manage) => PinScreen::Set(PinSetting::new()),
@@ -1665,5 +1669,36 @@ mod tests {
         assert_eq!(more.preferences.currency, Currency::Eur);
         let (status, _) = sample("status-running").answered(saved, NOW);
         assert_eq!(status.preferences.currency, Currency::Eur);
+    }
+
+    #[test]
+    fn a_shop_till_gates_send_from_menu_and_ignores_it_on_status() {
+        let mut till = set("status-running", Duration::ZERO);
+        till.set_preferences(Preferences {
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        });
+        let ignored = tap(till.clone(), Button::Send);
+        assert!(matches!(screen_of(&ignored), Screen::Status(_)));
+
+        let menu = tap(till, Button::Settings);
+        let mut unlocked_menu = menu.clone();
+        unlocked_menu.pin_status(PinStatus::Unset, NOW.0);
+        assert!(!menu.same_shown(&unlocked_menu));
+
+        let asked = tap(menu, Button::Send);
+        assert!(prompted(&asked).is_some());
+        let cancelled = tap(asked, Button::Back);
+        assert!(matches!(screen_of(&cancelled), Screen::Settings(_)));
+
+        let (checking, request) = enter(tap(cancelled, Button::Send));
+        let (pay, _) = verified(checking, request.as_ref());
+        assert!(matches!(
+            screen_of(&pay),
+            Screen::Pay {
+                pay: PayScreen::Camera { .. },
+                ..
+            }
+        ));
     }
 }

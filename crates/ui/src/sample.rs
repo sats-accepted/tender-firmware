@@ -280,6 +280,19 @@ pub fn samples() -> Vec<Sample> {
         model
     };
     push(
+        "settings-merchant",
+        shop(running_on(running(), Screen::Settings(Kept::Nothing))),
+    );
+    push(
+        "settings-merchant-locked",
+        shop(tapped_on_status(
+            PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+            &[Button::Settings],
+        )),
+    );
+    push(
         "more-merchant",
         shop(running_on(running(), Screen::More(Kept::Nothing))),
     );

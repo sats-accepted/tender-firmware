@@ -58,7 +58,8 @@ takeover` and `Start fresh store` (spec 01), which main checks again when the
 warning is confirmed; an update from a running node; changing the device's mode
 or currency, or whether a shop till's balance is hidden (spec 01); and every
 change under Menu, then PIN. While a PIN is set,
-damaged or not yet heard of, the status screen's `Send` carries a padlock.
+damaged or not yet heard of, `Send` carries a padlock (on the status screen in
+Personal Wallet mode, and in Menu in Shop Till mode).
 
 Back up seed (spec 03) goes further: main reads and confirms a put-off backup
 only with a PIN set and unlocked, so with none set it is refused, unlike every

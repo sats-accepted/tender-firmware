@@ -280,14 +280,17 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Status(_),
                 ..
-            } => {
-                let send = if model.session.guards() {
-                    Shown::Locked(Button::Send)
-                } else {
-                    Shown::Live(Button::Send)
-                };
-                Self::Two(Shown::Live(Button::Receive), send)
-            }
+            } => match model.preferences.mode {
+                DeviceMode::Merchant => Self::one(Button::Receive),
+                DeviceMode::Personal => {
+                    let send = if model.session.guards() {
+                        Shown::Locked(Button::Send)
+                    } else {
+                        Shown::Live(Button::Send)
+                    };
+                    Self::Two(Shown::Live(Button::Receive), send)
+                }
+            },
             Phase::Running {
                 screen: Screen::Update { update, .. },
                 ..
@@ -426,7 +429,7 @@ impl Button {
     }
 
     /// As [`Self::draw`], with a closed padlock after the label, the two centred as one.
-    fn draw_locked(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
+    pub(crate) fn draw_locked(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
         Self::outline(area, color, frame);
         let label = self.label();
         let glyph = HEADING_FONT.character_size.width + HEADING_FONT.character_spacing;
@@ -621,10 +624,10 @@ mod tests {
                 ("status-battery-discharging", status),
                 ("status-battery-low", status),
                 ("status-battery-unknown-pct", status),
-                ("status-merchant-ready", status),
-                ("status-merchant-connecting", status),
-                ("status-merchant-offline", status),
-                ("status-merchant-hidden", status),
+                ("status-merchant-ready", Bar::one(Button::Receive)),
+                ("status-merchant-connecting", Bar::one(Button::Receive)),
+                ("status-merchant-offline", Bar::one(Button::Receive)),
+                ("status-merchant-hidden", Bar::one(Button::Receive)),
                 (
                     "status-running-locked",
                     Bar::Two(Shown::Live(Button::Receive), Shown::Locked(Button::Send))
@@ -636,6 +639,8 @@ mod tests {
                 ("receive-unanswered", back),
                 ("settings", back),
                 ("more", back),
+                ("settings-merchant", back),
+                ("settings-merchant-locked", back),
                 ("more-merchant", back),
                 ("settings-backup-needed", back),
                 ("more-backup-needed", back),

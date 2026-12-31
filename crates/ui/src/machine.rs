@@ -66,8 +66,8 @@ fn point() -> impl Strategy<Value = Point> {
     let keypad: Vec<_> = amount_entry::keys()
         .map(|(_, area)| area.center())
         .collect();
-    let mut settings_targets: Vec<_> = settings::BUTTONS
-        .iter()
+    let mut settings_targets: Vec<_> = settings::menu_buttons(DeviceMode::Personal)
+        .chain(settings::menu_buttons(DeviceMode::Merchant))
         .map(|(_, area)| area.center())
         .collect();
     settings_targets.push(Point::new(284, 72));
