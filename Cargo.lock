@@ -3121,9 +3121,11 @@ dependencies = [
  "tender-fw-boot",
  "tender-fw-pin",
  "tender-fw-remote",
+ "tender-fw-runtime",
  "tender-fw-seed",
  "tender-fw-ui",
  "tender-fw-wifi",
+ "tender-node",
  "thiserror 2.0.21",
 ]
 

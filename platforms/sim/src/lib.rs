@@ -2,6 +2,8 @@
 
 pub mod backend;
 pub mod child;
+#[cfg(feature = "live")]
+pub mod freshness;
 pub mod link;
 pub mod nvs;
 pub mod remote_sock;

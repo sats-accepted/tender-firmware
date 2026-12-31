@@ -10,6 +10,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+live = ["dep:tender-fw-runtime", "dep:tender-node"]
+
 [dependencies]
 base64 = "0.22"
 bitcoin_hashes = { version = "0.14", default-features = false }
@@ -22,9 +25,11 @@ tender-core.workspace = true
 tender-fw-boot = { path = "../../crates/boot" }
 tender-fw-pin = { path = "../../crates/pin" }
 tender-fw-remote = { path = "../../crates/remote" }
+tender-fw-runtime = { path = "../../crates/runtime", optional = true }
 tender-fw-seed = { path = "../../crates/seed" }
 tender-fw-ui = { path = "../../crates/ui" }
 tender-fw-wifi = { path = "../../crates/wifi" }
+tender-node = { workspace = true, optional = true }
 thiserror = "2"
 
 [dev-dependencies]
