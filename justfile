@@ -345,6 +345,11 @@ test-one name:
 test-explore cases="4096":
     env -u PROPTEST_RNG_SEED PROPTEST_CASES={{quote(cases)}} cargo test {{host}}
 
+# Run the host simulator, passing its flags (e.g. --fresh --network regtest); the browser UI is at http://127.0.0.1:8090 (spec 01)
+[positional-arguments]
+sim *args:
+    cargo run --release -p tender-fw-sim -- "$@"
+
 # Write every sample screen as a PNG into dir, as the host renders it
 screens dir="target/screens":
     cargo run --release -p tender-fw-ui-png --bin tender-fw-screens -- {{quote(dir)}}

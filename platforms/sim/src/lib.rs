@@ -5,6 +5,7 @@ pub mod nvs;
 pub mod remote_sock;
 pub mod ui_loop;
 mod wallet;
+pub mod web;
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -30,6 +31,8 @@ pub struct Config {
     /// Erase the simulated NVS before the first boot.
     pub fresh: bool,
     pub no_sleep: bool,
+    /// The browser viewer's loopback port, any free one for 0; `None` serves no viewer.
+    pub http: Option<u16>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -40,11 +43,13 @@ pub enum Error {
     Lock(#[source] LockError),
     #[error("running the UI")]
     Ui(#[source] Stopped),
+    #[error("serving the browser viewer")]
+    Web(#[source] web::ServeError),
     #[error("erasing the simulated NVS for a fresh start")]
     Wipe(#[source] NvsError),
 }
 
-/// Runs the simulator until it fails, printing `SIM-READY` once its socket takes connections.
+/// Runs the simulator until it fails, printing `SIM-READY` once it takes connections.
 pub fn run(config: &Config) -> Result<Infallible, Error> {
     let state = Arc::new(StateDir::open(&config.state_dir).map_err(Error::Lock)?);
     if config.fresh {
@@ -52,12 +57,20 @@ pub fn run(config: &Config) -> Result<Infallible, Error> {
     }
     let server = Server::start(&state).map_err(Error::Bind)?;
     remote_sock::log_to(server.output.clone());
+    let (to_board, controls) = mpsc::sync_channel(ui_loop::CONTROLS_MAX);
+    let frames = Arc::new(FrameHub::default());
+    let http = match config.http {
+        Some(port) => {
+            let viewer =
+                web::Server::start(port, Arc::clone(&frames), to_board).map_err(Error::Web)?;
+            format!("http://{}", viewer.addr)
+        }
+        None => "disabled".to_owned(),
+    };
     println!(
-        "SIM-READY http=disabled socket={}",
+        "SIM-READY http={http} socket={}",
         server.path.to_string_lossy()
     );
-    // No control has a sender until the browser UI.
-    let (_, controls) = mpsc::sync_channel(ui_loop::CONTROLS_MAX);
     ui_loop::UiLoop {
         state,
         options: Options {
@@ -69,7 +82,7 @@ pub fn run(config: &Config) -> Result<Infallible, Error> {
         desk: server.desk,
         output: server.output,
         controls,
-        frames: Arc::new(FrameHub::default()),
+        frames,
     }
     .run()
     .map_err(Error::Ui)

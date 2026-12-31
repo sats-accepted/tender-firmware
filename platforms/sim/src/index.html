@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tender simulator</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+  body { margin: 0; padding: 16px; background: #111418; color: #e6e8eb; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 13px; margin: 0 0 8px; text-transform: uppercase; color: #9aa3ad; }
+  .badge { background: #ffb000; color: #111; font-weight: 700; padding: 4px 10px; border-radius: 4px; }
+  main { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
+  .panel { position: relative; padding: 12px; background: #000; border-radius: 12px; }
+  canvas { display: block; width: 320px; height: 480px; image-rendering: pixelated; touch-action: none; }
+  canvas.asleep { opacity: 0.08; }
+  .overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+             background: rgba(0, 0, 0, 0.82); border-radius: 12px; }
+  [hidden] { display: none !important; }
+  aside { width: 340px; display: flex; flex-direction: column; gap: 12px; }
+  section { background: #1a1f26; border: 1px solid #2a313a; border-radius: 8px; padding: 12px; }
+  section.ready { border-color: #ffb000; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+  input[type="text"] { width: 100%; box-sizing: border-box; padding: 6px; background: #111418;
+                       color: inherit; border: 1px solid #2a313a; border-radius: 4px; }
+  button { padding: 6px 10px; background: #2a313a; color: inherit; border: 0; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #38424e; }
+  table { width: 100%; border-collapse: collapse; font-family: monospace; }
+  td { padding: 2px 0; border-top: 1px solid #2a313a; }
+  td + td { text-align: right; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0 0 8px; }
+  dd { margin: 0; font-family: monospace; }
+  small { color: #9aa3ad; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tender</h1>
+  <span class="badge">SIMULATED WALLET</span>
+</header>
+<main>
+  <div class="panel">
+    <canvas id="screen" width="320" height="480"></canvas>
+    <div class="overlay" id="offline">Disconnected. Reconnecting&hellip;</div>
+  </div>
+  <aside>
+    <section id="camera">
+      <h2>Camera scan</h2>
+      <input type="text" id="scan-text" maxlength="2048" placeholder="QR text" autocomplete="off">
+      <div class="row">
+        <button id="inject">Inject Scan</button>
+        <button data-scan="WIFI:T:WPA;S:ShopWifi;P:correct horse;;">Wi-Fi QR</button>
+        <button data-scan="lntbs10u1p45n5sqpp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygssp5yg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3q9qypqsqdqu2d5k6atvv96x2epqwpshjmt9de6qxq8zals8sqrvjk982n20jfdpt6qnsa4e9kzwmlcnzmkxwa464027npqwt9jqs345qs0pfdsek8zsgy3mpdszsfk4mukmvhypz4enygf8xcc2cupzspqjf8fc" data-network="mutinynet" hidden>BOLT 11 invoice</button>
+        <button data-scan="lnbcrt10u1p45n5sqpp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygssp5yg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3q9qypqsqdqu2d5k6atvv96x2epqwpshjmt9de6qxq8zals8sqalhnpajshehax3hsjaphamgpuwt2a3z2q37jcmtrxc3xxqeyha8qesrp2uk43793kg8ltktfmzztg34fqn5r2nwmnew44py8tcxjutqptyw8rr" data-network="regtest" hidden>BOLT 11 invoice</button>
+        <button data-scan="bitcoin:tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx?amount=0.0001" data-network="mutinynet" hidden>BIP 21 payment</button>
+        <button data-scan="bitcoin:bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080?amount=0.0001" data-network="regtest" hidden>BIP 21 payment</button>
+      </div>
+      <div class="row"><small id="camera-state">The camera is closed; a scan is ignored.</small></div>
+    </section>
+    <section>
+      <h2>Board</h2>
+      <div class="row">
+        <button data-command="wake">Wake</button>
+        <button data-command="sleep">Sleep</button>
+        <button data-command="reboot">Reboot</button>
+        <button data-command="wipe">Wipe NVS &amp; Reboot</button>
+      </div>
+    </section>
+    <section>
+      <h2>Power</h2>
+      <div class="row">
+        <label><input type="checkbox" id="battery"> Battery</label>
+        <label><input type="checkbox" id="charging"> USB power (charging)</label>
+      </div>
+      <div class="row">
+        <input type="range" id="percent" min="0" max="100" value="85">
+        <span id="percent-value">85%</span>
+      </div>
+    </section>
+    <section>
+      <h2>Status</h2>
+      <dl>
+        <dt>Network</dt><dd id="network">&ndash;</dd>
+        <dt>Restarts</dt><dd id="boot">&ndash;</dd>
+        <dt>Screen</dt><dd id="power">&ndash;</dd>
+      </dl>
+      <h2>NVS keys</h2>
+      <table><tbody id="nvs"></tbody></table>
+    </section>
+  </aside>
+</main>
+<script>
+"use strict";
+const WIDTH = 320;
+const HEIGHT = 480;
+const byId = (id) => document.getElementById(id);
+const canvas = byId("screen");
+const context = canvas.getContext("2d");
+const image = context.createImageData(WIDTH, HEIGHT);
+let socket = null;
+let pointer = null;
+
+function send(command) {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    socket.send(JSON.stringify(command));
+  }
+}
+
+// Little-endian RGB565, widened by repeating each channel's high bits.
+function paint(buffer) {
+  if (buffer.byteLength !== WIDTH * HEIGHT * 2) return;
+  const pixels = new DataView(buffer);
+  const out = image.data;
+  for (let i = 0; i < WIDTH * HEIGHT; i += 1) {
+    const pixel = pixels.getUint16(i * 2, true);
+    const red = pixel >> 11;
+    const green = (pixel >> 5) & 0x3f;
+    const blue = pixel & 0x1f;
+    out[i * 4] = (red << 3) | (red >> 2);
+    out[i * 4 + 1] = (green << 2) | (green >> 4);
+    out[i * 4 + 2] = (blue << 3) | (blue >> 2);
+    out[i * 4 + 3] = 255;
+  }
+  context.putImageData(image, 0, 0);
+}
+
+function cell(text) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  return td;
+}
+
+function show(status) {
+  byId("network").textContent = status.network;
+  byId("boot").textContent = status.boot;
+  byId("power").textContent = status.asleep ? "asleep" : "awake";
+  canvas.classList.toggle("asleep", status.asleep);
+  byId("camera").classList.toggle("ready", status.camera);
+  byId("camera-state").textContent = status.camera
+    ? "The camera is open."
+    : "The camera is closed; a scan is ignored.";
+  for (const button of document.querySelectorAll("[data-network]")) {
+    button.hidden = button.dataset.network !== status.network;
+  }
+  byId("nvs").replaceChildren(...status.nvs.map(([key, length]) => {
+    const row = document.createElement("tr");
+    row.append(cell(key), cell(`${length} B`));
+    return row;
+  }));
+}
+
+function connect() {
+  socket = new WebSocket(`ws://${location.host}/ws`);
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => { byId("offline").hidden = true; };
+  socket.onmessage = (event) => {
+    if (typeof event.data === "string") show(JSON.parse(event.data));
+    else paint(event.data);
+  };
+  socket.onclose = () => {
+    pointer = null;
+    byId("offline").hidden = false;
+    setTimeout(connect, 1000);
+  };
+}
+
+function panelPoint(event) {
+  const box = canvas.getBoundingClientRect();
+  const clamp = (value, size) => Math.min(size - 1, Math.max(0, Math.floor(value)));
+  return {
+    x: clamp((event.clientX - box.left) * WIDTH / box.width, WIDTH),
+    y: clamp((event.clientY - box.top) * HEIGHT / box.height, HEIGHT),
+  };
+}
+
+canvas.addEventListener("pointerdown", (event) => {
+  if (pointer !== null || event.button !== 0) return;
+  pointer = event.pointerId;
+  canvas.setPointerCapture(pointer);
+  send({ type: "pointer", ...panelPoint(event) });
+});
+canvas.addEventListener("pointermove", (event) => {
+  if (event.pointerId === pointer) send({ type: "pointer", ...panelPoint(event) });
+});
+for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  canvas.addEventListener(name, (event) => {
+    if (event.pointerId !== pointer) return;
+    pointer = null;
+    send({ type: "pointer", x: null, y: null });
+  });
+}
+
+function inject() {
+  const text = byId("scan-text").value;
+  if (text) send({ type: "scan", text });
+}
+byId("inject").addEventListener("click", inject);
+byId("scan-text").addEventListener("keydown", (event) => {
+  if (event.key === "Enter") inject();
+});
+for (const button of document.querySelectorAll("[data-scan]")) {
+  button.addEventListener("click", () => {
+    byId("scan-text").value = button.dataset.scan;
+    inject();
+  });
+}
+for (const button of document.querySelectorAll("[data-command]")) {
+  button.addEventListener("click", () => send({ type: button.dataset.command }));
+}
+
+function battery() {
+  const percent = Number(byId("percent").value);
+  byId("percent-value").textContent = `${percent}%`;
+  send({
+    type: "battery",
+    percent: byId("battery").checked ? percent : null,
+    charging: byId("charging").checked,
+  });
+}
+for (const id of ["battery", "charging", "percent"]) {
+  byId(id).addEventListener("input", battery);
+}
+
+connect();
+</script>
+</body>
+</html>

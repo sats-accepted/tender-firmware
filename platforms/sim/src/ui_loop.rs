@@ -12,7 +12,7 @@ use serde::Serialize;
 use tender_fw_remote::{Act, Ask, PanelState, Script};
 use tender_fw_ui::{
     Answer, Battery, Frames, Model, Point, PowerTransition, Preferences, RateTable, Rendered,
-    Report, Request, ScreenPower, Step, Time, TzOffset, draw, render,
+    Report, Request, ScanText, ScreenPower, Step, Time, TzOffset, chain, draw, render,
 };
 
 use crate::backend::{Backend, Clock, Options, Output as Effect};
@@ -30,7 +30,7 @@ const SLEEP_POLL: Duration = Duration::from_millis(50);
 const IDLE_LONG: Duration = Duration::from_secs(3_600);
 
 /// What a viewer does to the simulated board. A `client` names one viewer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Control {
     Battery(Option<Battery>),
     Disconnect {
@@ -42,6 +42,8 @@ pub enum Control {
         point: Option<Point>,
     },
     Reboot,
+    /// A QR code's text shown to the camera, taken only by an open camera screen.
+    Scan(ScanText),
     Sleep,
     Wake,
     /// Erase the simulated NVS and restart.
@@ -90,6 +92,8 @@ impl PointerQueue {
 pub struct SimStatus {
     pub network: String,
     pub asleep: bool,
+    /// Whether a camera screen is open, and so takes a scan.
+    pub camera: bool,
     /// Restarts since the simulator started.
     pub boot: u64,
     /// Each NVS key and its length in bytes, never a value.
@@ -140,6 +144,21 @@ impl FrameHub {
 #[derive(Debug, thiserror::Error)]
 #[error("the remote thread has stopped")]
 pub struct Stopped;
+
+/// Why a viewer's pasted scan changed nothing.
+#[derive(Debug, thiserror::Error)]
+enum Unpasted {
+    #[error("ignoring a pasted scan, as no camera screen is open")]
+    NoCamera,
+}
+
+/// The model after its camera reads `text`, as it takes a remote scan.
+fn pasted(model: &Model, text: ScanText, now: Time) -> Result<(Model, Option<Request>), Unpasted> {
+    if !model.is_camera_open() {
+        return Err(Unpasted::NoCamera);
+    }
+    Ok(model.clone().scanned(text, now))
+}
 
 /// How a boot ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -293,11 +312,28 @@ impl Boot {
         }
     }
 
+    fn paste(&mut self, text: ScanText, clock: Clock) -> PowerTransition {
+        match pasted(&self.model, text, clock.wall) {
+            Ok((model, request)) => {
+                self.model = model;
+                self.ask_backend(request, clock);
+                self.model.note_activity(clock.mono);
+                self.power.note_activity(clock.mono)
+            }
+            Err(error) => {
+                log::warn!("{}", chain(&error));
+                PowerTransition::Unchanged
+            }
+        }
+    }
+
     /// Takes the viewers' controls, and says whether one woke or slept the screen.
-    fn take_controls(&mut self, controls: &Receiver<Control>, at: Duration) -> PowerTransition {
-        controls
-            .try_iter()
-            .fold(PowerTransition::Unchanged, |transition, control| {
+    fn take_controls(&mut self, controls: &Receiver<Control>, clock: Clock) -> PowerTransition {
+        let at = clock.mono;
+        // Bounded, so a viewer that sends without pause cannot hold up the pass.
+        controls.try_iter().take(CONTROLS_MAX).fold(
+            PowerTransition::Unchanged,
+            |transition, control| {
                 let next = match control {
                     Control::Battery(battery) => {
                         self.battery = battery;
@@ -315,6 +351,7 @@ impl Boot {
                         self.end.get_or_insert(End::Reboot);
                         PowerTransition::Unchanged
                     }
+                    Control::Scan(text) => self.paste(text, clock),
                     Control::Sleep => {
                         let transition = self.power.observe(&self.model, true, at + IDLE_LONG);
                         if !self.power.is_asleep() {
@@ -333,7 +370,8 @@ impl Boot {
                     }
                 };
                 transition.then(next)
-            })
+            },
+        )
     }
 
     /// Takes the remote thread's next request, if it has one.
@@ -394,7 +432,7 @@ impl Boot {
     /// One pass of the board's UI loop; true if a viewer has a new frame to see.
     fn pass(&mut self, ui: &UiLoop) -> Result<bool, Stopped> {
         let clock = self.clock();
-        let controlled = self.take_controls(&ui.controls, clock.mono);
+        let controlled = self.take_controls(&ui.controls, clock);
         self.take_remote(&ui.desk)?;
         let effects = self.backend.poll(clock);
         self.publish(effects);
@@ -507,7 +545,7 @@ impl UiLoop {
             .flat_map(|pixel| pixel.to_le_bytes())
             .collect();
         let nvs = self.state.list_keys().unwrap_or_else(|error| {
-            log::warn!("{}", tender_fw_ui::chain(&error));
+            log::warn!("{}", chain(&error));
             Vec::new()
         });
         self.frames.publish(
@@ -515,6 +553,7 @@ impl UiLoop {
             SimStatus {
                 network: self.options.network.to_string(),
                 asleep: boot.power.is_asleep(),
+                camera: boot.model.is_camera_open(),
                 boot: count,
                 nvs,
             },
@@ -542,7 +581,7 @@ impl UiLoop {
                 End::Reboot => Some(wallet),
                 End::Wipe => {
                     if let Err(error) = self.state.wipe_all() {
-                        log::error!("{}", tender_fw_ui::chain(&error));
+                        log::error!("{}", chain(&error));
                     }
                     None
                 }
@@ -599,11 +638,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pasted_scan_reaches_only_an_open_camera() {
+        let now = Time(Duration::from_hours(500_000));
+        let networks = Model::new(
+            Some(tender_fw_ui::Network::Regtest),
+            Report::Starting(Step::Wifi),
+            now,
+        )
+        .reported(
+            Report::Setup {
+                back: false,
+                filled: None,
+                scan: Err(tender_fw_ui::NoScan::Locked),
+            },
+            now,
+        );
+        let qr = || ScanText::new("WIFI:T:WPA;S:ShopWifi;P:correct horse;;").unwrap();
+        assert!(matches!(
+            pasted(&networks, qr(), now),
+            Err(Unpasted::NoCamera)
+        ));
+
+        let (camera, _) = networks.tapped(tender_fw_ui::Button::ScanQr, now);
+        assert!(camera.is_camera_open());
+        let (read, request) = pasted(&camera, qr(), now).unwrap();
+        assert!(!read.is_camera_open());
+        assert_eq!(request, None);
+    }
+
+    #[test]
     fn a_viewer_gets_each_newer_frame_once() {
         let hub = FrameHub::default();
         let status = SimStatus {
             network: "regtest".to_owned(),
             asleep: false,
+            camera: false,
             boot: 0,
             nvs: Vec::new(),
         };

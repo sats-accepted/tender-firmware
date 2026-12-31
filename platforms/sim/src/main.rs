@@ -1,13 +1,14 @@
 //! Specs 01 and 05: the simulator's command line.
 
+use std::num::ParseIntError;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tender_fw_sim::{Config, Error};
+use tender_fw_sim::{Config, Error, web};
 use tender_fw_ui::{Network, chain};
 
 const USAGE: &str = "usage: tender-fw-sim [--state-dir <dir>] [--network <mutinynet|regtest>] \
-                     [--fresh] [--no-sleep] [--headless]";
+                     [--port <port>] [--headless] [--fresh] [--no-sleep]";
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 enum Usage {
@@ -15,6 +16,12 @@ enum Usage {
     Missing { flag: &'static str },
     #[error("--network takes mutinynet or regtest, not {given:?}")]
     Network { given: String },
+    #[error("--port takes a port number, not {given:?}")]
+    Port {
+        given: String,
+        #[source]
+        source: ParseIntError,
+    },
     #[error("unknown argument {given:?}")]
     Unknown { given: String },
 }
@@ -25,13 +32,15 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, Usage> {
         network: Network::Mutinynet,
         fresh: false,
         no_sleep: false,
+        http: None,
     };
+    let mut port = web::DEFAULT_PORT;
+    let mut headless = false;
     while let Some(arg) = args.next() {
         let mut value = |flag| args.next().ok_or(Usage::Missing { flag });
         match arg.as_str() {
             "--fresh" => config.fresh = true,
-            // No HTTP server yet, so every run is headless.
-            "--headless" => {}
+            "--headless" => headless = true,
             "--network" => {
                 config.network = match value("--network")?.as_str() {
                     "mutinynet" => Network::Mutinynet,
@@ -44,10 +53,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, Usage> {
                 }
             }
             "--no-sleep" => config.no_sleep = true,
+            "--port" => {
+                let given = value("--port")?;
+                port = given
+                    .parse()
+                    .map_err(|source| Usage::Port { given, source })?;
+            }
             "--state-dir" => config.state_dir = value("--state-dir")?.into(),
             _ => return Err(Usage::Unknown { given: arg }),
         }
     }
+    config.http = (!headless).then_some(port);
     Ok(config)
 }
 
@@ -62,7 +78,7 @@ fn main() -> ExitCode {
     let Err(error) = tender_fw_sim::run(&config);
     eprintln!("{}", chain(&error));
     match error {
-        Error::Bind(_) | Error::Lock(_) => ExitCode::from(2),
+        Error::Bind(_) | Error::Lock(_) | Error::Web(_) => ExitCode::from(2),
         Error::Ui(_) | Error::Wipe(_) => ExitCode::from(1),
     }
 }
@@ -84,8 +100,21 @@ mod tests {
                 network: Network::Mutinynet,
                 fresh: false,
                 no_sleep: false,
+                http: Some(8090),
             })
         );
+    }
+
+    #[test]
+    fn a_port_is_taken_unless_headless() {
+        let http = |args: &[&str]| parsed(args).map(|config| config.http);
+        assert_eq!(http(&["--port", "0"]), Ok(Some(0)));
+        assert_eq!(http(&["--port", "0", "--headless"]), Ok(None));
+        assert!(matches!(
+            http(&["--port", "65536"]),
+            Err(Usage::Port { given, .. }) if given == "65536"
+        ));
+        assert_eq!(http(&["--port"]), Err(Usage::Missing { flag: "--port" }));
     }
 
     #[test]
@@ -105,6 +134,7 @@ mod tests {
                 network: Network::Regtest,
                 fresh: true,
                 no_sleep: true,
+                http: None,
             })
         );
     }
@@ -124,9 +154,9 @@ mod tests {
             })
         );
         assert_eq!(
-            parsed(&["--port"]),
+            parsed(&["--socket"]),
             Err(Usage::Unknown {
-                given: "--port".to_owned()
+                given: "--socket".to_owned()
             })
         );
     }

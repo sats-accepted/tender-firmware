@@ -63,6 +63,18 @@ just --list
 
 On first boot with a blank `tender` NVS namespace, the board guides you through 12- or 24-word BIP 39 seed creation or restore, restarts, then guides you through Wi-Fi setup and restarts into the node.
 
+## Host simulator
+
+The board's screens run on Linux without hardware, over a made-up node that holds no funds and reaches no network ([01-ui.md](specs/01-ui.md), Host simulator):
+
+```sh
+just sim                                # then open http://127.0.0.1:8090
+just sim --headless --network regtest   # no browser viewer, for scripts
+just remote target/sim-state/remote.sock
+```
+
+Click the screen to touch it, and paste QR text where the board would use its camera. `--port <port>` moves the viewer, and `--fresh` erases the simulated storage first.
+
 ## Reproducible Nix builds
 
 Nix builds both device images from pinned inputs ([04-updates.md](specs/04-updates.md), The Nix build):
@@ -150,6 +162,7 @@ For browsers without Web Serial (Firefox, Safari) and for air-gapped machines. Y
 - `crates/update`: signed update container (`TENDERUP`), SLH-DSA-SHA2-128s verification, and version-floor checks
 - `crates/wifi`: Wi-Fi credential validation and NVS encoding
 - `platforms/esp32p4`: ESP32-P4 node firmware shell, board support crate (`board/`), and standalone signed updater (`updater/`)
+- `platforms/sim`: host simulator of the board's screens and remote control, with a browser viewer
 
 ## Design specifications
 
