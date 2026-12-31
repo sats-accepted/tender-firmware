@@ -28,7 +28,7 @@ pub enum Button {
     Back,
     /// Starts the till with the new seed's backup put off (spec 03).
     BackUpLater,
-    /// Shows the new seed's words to write down (spec 03).
+    /// Shows the new seed's words to save (spec 03).
     BackUpNow,
     /// Shows the words of a seed whose backup is owed, behind the owner PIN (spec 03).
     BackUpSeed,
@@ -543,7 +543,7 @@ impl Button {
             Self::TwentyFourWords => "24 words",
             Self::Update => "Update",
             Self::Wifi => "Wi-Fi",
-            Self::Written => "Written down",
+            Self::Written => "I saved it",
         })
     }
 }

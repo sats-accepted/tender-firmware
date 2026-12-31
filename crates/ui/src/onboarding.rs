@@ -366,9 +366,14 @@ impl Onboarding {
             Self::Wallet(uncreated) => draw_wallet(uncreated.as_ref(), body, frame),
             Self::WalletReady(_) => {
                 title("Wallet ready", TEXT, frame);
-                body.paragraph("Write on paper. Do not photograph.", WAIT, SUBTITLE, frame);
                 body.paragraph(
-                    "Until your 12 words are written down, losing this device loses your funds.",
+                    "Save in a password manager or on paper.",
+                    WAIT,
+                    SUBTITLE,
+                    frame,
+                );
+                body.paragraph(
+                    "Until your 12 words are saved, losing this device loses your funds.",
                     TEXT,
                     SUBTITLE + 3 * LINE_HEIGHT,
                     frame,

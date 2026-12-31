@@ -28,7 +28,7 @@ pub enum SeedReveal {
         backup: Backup,
         error: NoBackup,
     },
-    /// No answer to Written down within [`ANSWER_WITHIN`].
+    /// No answer to "I saved it" within [`ANSWER_WITHIN`].
     ConfirmUnanswered(Backup),
     /// Waiting since `since` for the backup to be stored.
     Confirming {

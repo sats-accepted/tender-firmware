@@ -53,7 +53,7 @@ pub fn owed(slot: Option<&Stored>) -> Result<&Entropy, Unowed> {
     }
 }
 
-/// What to write over `slot` once the words of `entropy` are written down.
+/// What to write over `slot` once the words of `entropy` are saved.
 pub fn confirm(slot: Option<&Stored>, entropy: &Entropy) -> Result<Stored, Unowed> {
     let held = owed(slot)?;
     if held == entropy {
@@ -69,7 +69,7 @@ pub fn confirm(slot: Option<&Stored>, entropy: &Entropy) -> Result<Stored, Unowe
 /// A request to store a seed with its backup acknowledged, then restart.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Store {
-    /// The backup of this seed, which the slot holds shown, is written down.
+    /// The backup of this seed, which the slot holds shown, is saved.
     Acknowledge(Entropy),
     /// This seed, into an empty slot.
     Import(Entropy),

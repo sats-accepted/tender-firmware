@@ -54,7 +54,7 @@ impl fmt::Debug for Entropy {
     }
 }
 
-/// Whether a person has tapped "I wrote them down" for the seed's words.
+/// Whether a person has tapped "I saved it" for the seed's words.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Backup {
     Acknowledged,

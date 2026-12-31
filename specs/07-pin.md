@@ -94,7 +94,7 @@ can never open.
   PIN check or a new PIN that finishes late still updates what is stored but
   unlocks nothing.
 - The seed words on Back up seed idle out after 300 s rather than 60 s, so that
-  they can be copied onto paper. A lock drops them whether or not a PIN is set,
+  they can be saved. A lock drops them whether or not a PIN is set,
   as does leaving the screen.
 - A wrong PIN ends any unlock.
 - Until the UI has heard whether a PIN is set, it treats one as set.

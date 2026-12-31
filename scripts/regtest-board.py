@@ -99,7 +99,7 @@ CURRENCY_USD = (83, 140)
 SET_PIN = (160, 224)
 CREATE_WALLET = (160, 224)
 BACK_UP_LATER = (83, 444)
-# The menu's More button, its second page's Back up seed button, and the seed words' Written down.
+# The menu's More button, its second page's Back up seed button, and the seed words' I saved it.
 MENU_MORE = (160, 344)
 BACK_UP_SEED = (160, 344)
 WRITTEN_DOWN = (237, 444)

@@ -167,10 +167,10 @@ pub enum Request {
     ChooseCurrency(Currency),
     /// Store the mode picked on the welcome screen (spec 03); answered only if it cannot.
     ChooseMode(DeviceMode),
-    /// The words of this seed, shown on the running board, are written down: acknowledge it,
+    /// The words of this seed, shown on the running board, are saved: acknowledge it,
     /// answered with [`Answer::BackupConfirmed`] (spec 03).
     ConfirmRunningBackup { entropy: Entropy, epoch: PinEpoch },
-    /// The words of this seed, a shop till's, are written down: acknowledge it and restart the
+    /// The words of this seed, a shop till's, are saved: acknowledge it and restart the
     /// board (spec 03); answered only if it cannot.
     ConfirmSeedBackup(Entropy),
     /// Draw a seed of this many words, store it with its backup shown, and answer with it

@@ -47,7 +47,7 @@ screen. One tap acknowledges the backup instead (Open questions, Backup check
 on mainnet).
 
 **Rejected: replacing or erasing the seed from the screen.** The board cannot
-know that a seed's words were written down: the acknowledgement is a tap. A
+know that a seed's words were saved: the acknowledgement is a tap. A
 replace or an erase could therefore destroy the only copy of a seed and the
 funds on it. Running another node needs no replace: each seed has its own VSS
 store (External evidence), so several seeds can sit side by side, each in its
@@ -66,10 +66,17 @@ restart (spec 00, External evidence), and a board without a seed fails at
 once, not after the join and the clock wait.
 
 **Rejected: a shop till that cannot open before its backup.** A café owner
-setting up at the counter may have nowhere to write twelve words, and a forced
+setting up at the counter may have nowhere to save twelve words, and a forced
 backup invites a photograph. A shop till may therefore put the backup off and
 take payments first (Failure modes, Device lost before the backup). A personal
 wallet may not.
+
+**Rejected: a paper-only and "Do not photograph." warning on a shop till.** A
+paper-only rule steers shop owners away from password managers, which are
+practical at a counter. Naming safe storage directly ("Save in a password
+manager or on paper.") keeps the prompt short and actionable on a 320x480
+screen, accepting that a person who chooses to photograph the screen is not
+separately warned against it.
 
 **Rejected: building the node in the boot that set up the seed.** A restart
 costs a few seconds and leaves one way to the node: from the seed read back
@@ -115,7 +122,7 @@ to the typed path and cannot replace it.
   and erases a blob whose data fails its CRC when reading it, returning not
   found (External evidence). The boot then opens the seed screen as on a board
   that never had a seed, and the firmware cannot tell the two apart. The
-  phrase on paper is the defence: restoring it brings back the node.
+  saved phrase is the defence: restoring it brings back the node.
 - The node is built only from a seed this boot read from NVS, never from one
   setup holds in memory.
 
@@ -201,7 +208,7 @@ boot halts, as a halt on the seed, without showing the words.
   backup shown, and answers with it. A slot already holding a shown seed
   answers with that one. Main takes this request only on the wallet screen.
 - Wallet ready then offers Back up later and Back up now.
-  - **Back up now** shows the words. "Written down" stores the backup as
+  - **Back up now** shows the words. "I saved it" stores the backup as
     acknowledged, erases the marker and restarts.
   - **Back up later** drops the words from the screen and asks main to restart.
     Main does so only if the slot holds a shown seed with its marker.
@@ -228,7 +235,7 @@ boot halts, as a halt on the seed, without showing the words.
   and the screen says why. Import writes none.
 - The seed is stored, with its backup marked shown, before any of its words is
   drawn.
-- The backup screen shows the words, then "Written down". Its tap stores the
+- The backup screen shows the words, then "I saved it". Its tap stores the
   backup as acknowledged and restarts. No screen shows the words after that.
 - A reset before the tap leaves the backup shown, so the next boot shows the
   same words again. The node starts on a seed whose backup is shown only where
@@ -243,7 +250,7 @@ boot halts, as a halt on the seed, without showing the words.
 - Main reads the slot again for each request. It gives the seed only while the
   slot holds it with its backup shown, and it never sends words formatted as
   text, only the entropy.
-- "Written down" asks main to confirm the seed on screen. Main writes it as
+- "I saved it" asks main to confirm the seed on screen. Main writes it as
   acknowledged, only over the same seed with its backup shown, then erases the
   marker. The node keeps running, and the menu drops the reminder with no
   restart. A reset between the two writes leaves an acknowledged seed, whose
@@ -306,16 +313,15 @@ boot halts, as a halt on the seed, without showing the words.
   refused Create's reason, or a 15 s timeout, shows under the text.
 - **Wallet.** "Create wallet", what a recovery phrase is for, Create wallet,
   Restore from words, and Back.
-- **Wallet ready.** "Write on paper. Do not photograph.", that losing the
-  device before the words are written down loses the funds, and Back up later
-  beside Back up now. A shop till's backup screen repeats the warning under the
-  words.
+- **Wallet ready.** "Save in a password manager or on paper.", that losing the
+  device before the words are saved loses the funds, and Back up later beside
+  Back up now. A shop till's backup screen repeats the note under the words.
 - **Backup.** Numbered words, twelve per page in two columns of six (24 words
-  page with More), a line saying they are shown only this once, and "Written
-  down" across the bottom (beside More with 24 words).
-- **Back up seed.** The same words under "Your recovery phrase." and "Write on
-  paper. Do not photograph.", with Back beside "Written down" (and More with 24
-  words). While main reads or stores, it shows a spinner. A refusal, or no
+  page with More), a line saying they are shown only this once, and "I saved
+  it" across the bottom (beside More with 24 words).
+- **Back up seed.** The same words under "Your recovery phrase." and "Save in a
+  password manager or on paper.", with Back beside "I saved it" (and More with
+  24 words). While main reads or stores, it shows a spinner. A refusal, or no
   answer within 15 s, says so and offers Back.
 - **Word count.** 12 words, 24 words, and Back to the seed screen (after both
   Create and Restore).
@@ -372,7 +378,7 @@ boot halts, as a halt on the seed, without showing the words.
   is the maintainer's, by hand: read the value out over USB, or erase the NVS
   partition and restore the phrase.
 - **NVS erases a damaged seed:** the boot finds no seed and opens the seed
-  screen. Restore brings back the node from the phrase on paper. Create makes
+  screen. Restore brings back the node from the saved phrase. Create makes
   another node, and the old one's funds stay with the phrase.
 - **NVS will not initialise:** the boot halts, names ESP-IDF's code, and shows
   no Wi-Fi button. Nothing is erased, so the seed is still on flash. Recovery
@@ -380,7 +386,7 @@ boot halts, as a halt on the seed, without showing the words.
   the image that wrote it; otherwise read the partition out over USB
   (`espflash read-flash 0x9000 0x6000`, the `nvs` row of `partitions.csv`) and
   read `seed0` with ESP-IDF's `nvs_tool.py`, or erase the partition and
-  restore the phrase from paper.
+  restore the saved phrase.
 - **A mistyped import whose checksum passes:** with one wrong word among the
   first 11 of 12, the written last word is still offered one time in 16
   (External evidence). The node is then another node: it opens its own empty
@@ -406,7 +412,7 @@ import are answered by the restart, or by why the seed could not be stored.
 NVS writes run on main, whose stack is in internal RAM (spec 02, Boundaries &
 constraints), in one blob write and commit, never on the UI's thread.
 
-Assumes: a person who creates a seed writes down its words before the tap, and
+Assumes: a person who creates a seed saves its words before the tap, and
 a person who restores types the words of a phrase they hold.
 
 Exposure: with flash encryption off, the seed's entropy is plain text in NVS,
@@ -414,8 +420,10 @@ as spec 02's Wi-Fi password is (spec 00, Open questions). Anyone holding the
 board can read it over USB with `espflash` (inferred, as for spec 02's
 credentials). Anyone who sees the screen during the backup or a restore sees
 the words, and until the tap a reset shows the backup again. A put-off backup
-can be shown again, behind the owner PIN, until it is confirmed. eFuses and flash
-encryption are the maintainer's.
+can be shown again, behind the owner PIN, until it is confirmed. Words saved
+in a password manager are exposed to whatever can read that manager, including
+its sync service and synced devices; words photographed from the screen are
+exposed in the camera roll. eFuses and flash encryption are the maintainer's.
 
 Constraints:
 

@@ -40,7 +40,7 @@ pub enum Seed {
     Review(Review),
     /// That the node has no seed, and why the last Create made none, if it did not.
     Start(Option<Uncreated>),
-    /// After Written down or Import, until the board restarts.
+    /// After "I saved it" or Import, until the board restarts.
     Storing(Storing),
     Word(Typing),
 }
@@ -83,7 +83,7 @@ impl Backup {
         &self.entropy
     }
 
-    /// Written down, beside More where the words take two pages.
+    /// "I saved it", beside More where the words take two pages.
     pub(crate) fn bar_after(&self, first: Option<Button>) -> Bar {
         match (first, self.pages() > 1) {
             (None, false) => Bar::one(Button::Written),
@@ -247,7 +247,7 @@ fn on_page(words: &[Word], page: usize) -> impl Iterator<Item = (usize, Word)> +
         .take(PER_PAGE)
 }
 
-/// The wait for the board to restart after Written down or Import, or why it did not, with
+/// The wait for the board to restart after "I saved it" or Import, or why it did not, with
 /// the screen to return to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Storing {
@@ -503,11 +503,11 @@ impl Seed {
     }
 }
 
-/// The words under the warning a shop till's carry.
+/// The words under the note a shop till's carry.
 pub(crate) fn draw_warned(backup: &Backup, body: Body, frame: &mut Frame) {
     draw_backup(backup, "Your recovery phrase.", frame);
     body.paragraph(
-        "Write on paper. Do not photograph.",
+        "Save in a password manager or on paper.",
         WAIT,
         BELOW_WORDS,
         frame,

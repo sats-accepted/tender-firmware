@@ -136,7 +136,7 @@ would save nothing and make desktop and device measurements incomparable.
   seed connects to Wi-Fi, chooses its currency and is offered an owner PIN
   before it creates or restores its wallet (spec 03). A currency that is absent
   or does not read is asked for again there.
-- A shop till may put off writing down its words. Until it does, the board
+- A shop till may put off saving its words. Until it does, the board
   holds the only copy of the seed, so losing the board loses the funds (spec
   03, Failure modes).
 - The firmware runs on chip revision v1.x; v3.x requires a separate build.
