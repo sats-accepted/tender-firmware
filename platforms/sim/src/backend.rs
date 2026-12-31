@@ -1,0 +1,1284 @@
+//! Specs 01, 02, 03 and 07: the simulated board behind the UI, its boot and each screen's requests
+//! served over the real boot, PIN, seed and Wi-Fi rules.
+
+use std::num::NonZeroU128;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tender_fw_boot::Station;
+use tender_fw_boot::opening::{self, Marker, Opening, Setup};
+use tender_fw_pin::{
+    FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
+    Unreadable as PinUnreadable, VerifyStep,
+};
+use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing, Unowed};
+use tender_fw_seed::words::Count;
+use tender_fw_seed::{Backup, Entropy, Stored as Seed, Unreadable as SeedUnreadable};
+use tender_fw_ui::{
+    Answer, Currency, CurrencyQuote, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, Network,
+    NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan,
+    NoSend, NoStore, NoUpdate, OnboardingStep, Pin, PinEpoch, PinOutcome, PinStatus, Preference,
+    Preferences, RateTable, Report, Request, Time, TzOffset, UnknownCode, Unlocked, chain,
+};
+use tender_fw_wifi::{AccessPoint, Auth, Credentials, Scan, Stored as Wifi};
+
+use crate::nvs::{NvsError, StateDir};
+use crate::wallet::Wallet;
+
+// The board's keys in its `tender` namespace.
+const BALANCE_KEY: &str = "hide_bal";
+const CURRENCY_KEY: &str = "currency";
+const MARKER_KEY: &str = "seed_bak";
+const MODE_KEY: &str = "mode";
+const PIN_KEY: &str = "pin";
+const PIN_MARKER_KEY: &str = "pin_on";
+const RESTARTS_KEY: &str = "boot_restarts";
+const SEED_KEY: &str = "seed0";
+const TZ_KEY: &str = "tz_min";
+const WIFI_KEY: &str = "wifi";
+
+/// The deferred backup's marker.
+const PENDING: [u8; 1] = [1];
+/// Between refreshes of the running screen's readings.
+const REFRESH: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub network: Network,
+    /// Of a PIN set from now on.
+    pub iterations: Iterations,
+    /// From an invoice or a send to its settlement.
+    pub settle_after: Duration,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Clock {
+    /// Since this boot.
+    pub mono: Duration,
+    pub wall: Time,
+}
+
+/// What the backend gives the UI.
+#[derive(Debug)]
+pub enum Output {
+    Answer(Answer),
+    BackupNeeded(bool),
+    PinStatus(PinStatus),
+    Preferences(Preferences),
+    Rates(RateTable),
+    /// Restart the board, once the reply due this pass is out.
+    Reboot,
+    Report(Report),
+    TimeZone(TzOffset),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SeedUnread {
+    #[error("reading the seed")]
+    Read(#[source] NvsError),
+    #[error("the stored seed does not parse")]
+    Unreadable(#[source] SeedUnreadable),
+}
+
+/// Why one of the PIN's keys could not be read; never its absence.
+#[derive(Debug, thiserror::Error)]
+enum PinUnread {
+    #[error("the PIN's marker is not the one written")]
+    MarkerValue,
+    #[error("reading the PIN's keys")]
+    Read(#[source] NvsError),
+    #[error("the stored PIN does not parse")]
+    Unreadable(#[source] PinUnreadable),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MerchantStep {
+    Currency,
+    Pin,
+    Wallet,
+}
+
+/// Which of the board's loops takes requests.
+#[derive(Debug)]
+enum Stage {
+    Halted,
+    Merchant(MerchantStep),
+    Running {
+        refreshed: Duration,
+    },
+    /// `locked` holds the seed whose words the owner PIN guards.
+    SeedSetup {
+        locked: Option<Entropy>,
+    },
+    Welcome,
+    WifiSetup {
+        back: bool,
+        filled: Option<Filled>,
+    },
+}
+
+#[derive(Debug)]
+pub struct Backend {
+    state: Arc<StateDir>,
+    options: Options,
+    wallet: Wallet,
+    gate: PinGate,
+    stage: Stage,
+}
+
+fn warned<T, E: std::error::Error + 'static>(read: Result<T, E>) -> Option<T> {
+    read.inspect_err(|error| log::warn!("{}", chain(error)))
+        .ok()
+}
+
+fn read_pin(state: &StateDir) -> Result<Option<StoredPin>, PinUnread> {
+    state
+        .read(PIN_KEY)
+        .map_err(PinUnread::Read)?
+        .map(|bytes| StoredPin::try_from(bytes.as_slice()))
+        .transpose()
+        .map_err(PinUnread::Unreadable)
+}
+
+fn read_pin_marker(state: &StateDir) -> Result<bool, PinUnread> {
+    match state.read(PIN_MARKER_KEY).map_err(PinUnread::Read)? {
+        None => Ok(false),
+        Some(value) if value == MARKER => Ok(true),
+        Some(_) => Err(PinUnread::MarkerValue),
+    }
+}
+
+fn read_gate(state: &StateDir, now: Duration) -> PinGate {
+    let pin = read_pin(state);
+    let marker = read_pin_marker(state);
+    [pin.as_ref().err(), marker.as_ref().err()]
+        .into_iter()
+        .flatten()
+        .for_each(|error| log::warn!("{}", chain(error)));
+    PinGate::from_nvs(&pin, &marker, now)
+}
+
+/// The unlock `request` was made under, if it carries one.
+const fn epoch(request: &Request) -> Option<PinEpoch> {
+    match request {
+        Request::Acknowledge(_)
+        | Request::Activity { .. }
+        | Request::Address
+        | Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
+        | Request::ChooseMode(_)
+        | Request::ConfirmSeedBackup(_)
+        | Request::Create(_)
+        | Request::CreateMerchantSeed
+        | Request::FinishOnboarding
+        | Request::Import(_)
+        | Request::Invoice { .. }
+        | Request::SaveTimeZone { .. }
+        | Request::SkipPin => None,
+        Request::ConfirmRunningBackup { epoch, .. }
+        | Request::EstimateFee { epoch, .. }
+        | Request::Join { epoch, .. }
+        | Request::ParseInvoice { epoch, .. }
+        | Request::ReadSeedForBackup { epoch }
+        | Request::RemovePin { epoch, .. }
+        | Request::Scan { epoch }
+        | Request::Send { epoch, .. }
+        | Request::SendOnchain { epoch, .. }
+        | Request::SetBalanceDisplay { epoch, .. }
+        | Request::SetCurrency { epoch, .. }
+        | Request::SetMode { epoch, .. }
+        | Request::SetPin { epoch, .. }
+        | Request::Setup { epoch }
+        | Request::UnlockSetup { epoch, .. }
+        | Request::Update { epoch }
+        | Request::VerifyPin { epoch, .. } => Some(*epoch),
+    }
+}
+
+const fn no_join(refusal: GateRefusal) -> NoJoin {
+    match refusal {
+        GateRefusal::Damaged => NoJoin::PinDamaged,
+        GateRefusal::Locked | GateRefusal::Unset => NoJoin::Locked,
+    }
+}
+
+const fn no_pin(refusal: GateRefusal) -> NoPin {
+    match refusal {
+        GateRefusal::Damaged => NoPin::Damaged,
+        GateRefusal::Locked | GateRefusal::Unset => NoPin::Locked,
+    }
+}
+
+const fn no_backup(refusal: GateRefusal) -> NoBackup {
+    match refusal {
+        GateRefusal::Damaged => NoBackup::PinDamaged,
+        GateRefusal::Locked => NoBackup::Locked,
+        GateRefusal::Unset => NoBackup::PinUnset,
+    }
+}
+
+/// The answer to `request` if the gate keeps it from a node or from Wi-Fi setup.
+fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
+    let check = match request {
+        Request::ConfirmRunningBackup { .. } | Request::ReadSeedForBackup { .. } => {
+            GateCheck::RequirePin
+        }
+        _ => GateCheck::RunningAction,
+    };
+    let refused = gate.check_gated(check, epoch(request)?).err()?;
+    match request {
+        Request::Acknowledge(_)
+        | Request::Activity { .. }
+        | Request::Address
+        | Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
+        | Request::ChooseMode(_)
+        | Request::ConfirmSeedBackup(_)
+        | Request::Create(_)
+        | Request::CreateMerchantSeed
+        | Request::FinishOnboarding
+        | Request::Import(_)
+        | Request::Invoice { .. }
+        | Request::RemovePin { .. }
+        | Request::SaveTimeZone { .. }
+        | Request::SetPin { .. }
+        | Request::SkipPin
+        | Request::VerifyPin { .. } => None,
+        Request::ConfirmRunningBackup { .. } => {
+            Some(Answer::BackupConfirmed(Err(no_backup(refused))))
+        }
+        Request::EstimateFee { ticket, .. } => Some(Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket: *ticket,
+        }),
+        Request::Join { .. } => Some(Answer::Join(no_join(refused))),
+        Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
+            parsed: Err(match refused {
+                GateRefusal::Damaged => NoParse::PinDamaged,
+                GateRefusal::Locked | GateRefusal::Unset => NoParse::Locked,
+            }),
+            ticket: *ticket,
+        }),
+        Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(no_backup(refused)))),
+        Request::Scan { .. } => Some(Answer::Scan(Err(match refused {
+            GateRefusal::Damaged => NoScan::PinDamaged,
+            GateRefusal::Locked | GateRefusal::Unset => NoScan::Locked,
+        }))),
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
+            outcome: Err(match refused {
+                GateRefusal::Damaged => NoSend::PinDamaged,
+                GateRefusal::Locked | GateRefusal::Unset => NoSend::Locked,
+            }),
+            ticket: *ticket,
+        }),
+        Request::SetBalanceDisplay { .. }
+        | Request::SetCurrency { .. }
+        | Request::SetMode { .. } => Some(Answer::Saved(Err(match refused {
+            GateRefusal::Damaged => NoSave::PinDamaged,
+            GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
+        }))),
+        Request::Setup { .. } => Some(Answer::Setup(no_join(refused))),
+        Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
+            outcome: Err(no_pin(refused)),
+            ticket: *ticket,
+        }),
+        Request::Update { .. } => Some(Answer::Update(match refused {
+            GateRefusal::Damaged => NoUpdate::PinDamaged,
+            GateRefusal::Locked | GateRefusal::Unset => NoUpdate::Locked,
+        })),
+    }
+}
+
+/// The answer to a request the current loop does not take; `None` for one that takes no answer.
+fn elsewhere(request: &Request, here: Elsewhere) -> Option<Answer> {
+    Some(match request {
+        Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
+            Answer::Acknowledge(NoStore::Elsewhere(here))
+        }
+        Request::Activity { ticket, .. } => Answer::Activity {
+            page: Err(NoActivity::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::Address => Answer::Address(Err(NoAddress::Elsewhere(here))),
+        Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
+        | Request::ChooseMode(_)
+        | Request::SetBalanceDisplay { .. }
+        | Request::SetCurrency { .. }
+        | Request::SetMode { .. }
+        | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
+        Request::ConfirmRunningBackup { .. } => {
+            Answer::BackupConfirmed(Err(NoBackup::Elsewhere(here)))
+        }
+        Request::Create(_) | Request::CreateMerchantSeed => {
+            Answer::Create(Err(NoCreate::Elsewhere(here)))
+        }
+        Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket: *ticket,
+        },
+        Request::Import(_) => Answer::Import(NoStore::Elsewhere(here)),
+        Request::Invoice { ticket, .. } => Answer::Invoice {
+            ticket: *ticket,
+            invoice: Err(NoInvoice::Elsewhere(here)),
+        },
+        Request::Join { .. } => Answer::Join(NoJoin::Elsewhere(here)),
+        Request::ParseInvoice { ticket, .. } => Answer::Parsed {
+            parsed: Err(NoParse::NotServing),
+            ticket: *ticket,
+        },
+        Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Elsewhere(here))),
+        Request::RemovePin { ticket, .. } => Answer::PinRemoved {
+            outcome: Err(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::SaveTimeZone { .. } => return None,
+        Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(here))),
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
+            outcome: Err(NoSend::NotServing),
+            ticket: *ticket,
+        },
+        Request::SetPin { ticket, .. } => Answer::PinSet {
+            outcome: Err(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::Setup { .. } => Answer::Setup(NoJoin::Elsewhere(here)),
+        Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
+            outcome: Err(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(here)),
+        Request::VerifyPin { ticket, .. } => Answer::PinVerified {
+            outcome: PinOutcome::Refused(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+    })
+}
+
+fn no_updater() -> Answer {
+    Answer::Update(NoUpdate::Erase {
+        reason: "the simulator has no updater".to_owned(),
+    })
+}
+
+/// The access points every simulated scan finds.
+fn access_points() -> Scan {
+    Scan::kept(
+        [
+            ("Cafe Guest", Auth::Wpa2, -48),
+            ("Back Office", Auth::Wpa2Wpa3, -61),
+            ("Open Hotspot", Auth::Open, -70),
+        ]
+        .into_iter()
+        .filter_map(|(ssid, auth, rssi)| {
+            Some(AccessPoint {
+                auth,
+                rssi,
+                ssid: ssid.parse().ok()?,
+            })
+        })
+        .collect(),
+    )
+}
+
+/// Made-up prices of a bitcoin, in each currency's minor unit.
+fn rates(quoted_at: Time) -> RateTable {
+    [
+        (Currency::Aud, 7_455_527),
+        (Currency::Cad, 6_600_000),
+        (Currency::Eur, 4_150_000),
+        (Currency::Gbp, 3_600_000),
+        (Currency::Jpy, 7_200_000),
+        (Currency::Krw, 67_500_000),
+        (Currency::Usd, 4_824_647),
+    ]
+    .into_iter()
+    .filter_map(|(currency, rate)| Some((currency, NonZeroU128::new(rate)?)))
+    .fold(RateTable::default(), |table, (currency, rate)| {
+        table.with(currency, CurrencyQuote { rate, quoted_at })
+    })
+}
+
+fn random<const N: usize>() -> Result<[u8; N], getrandom::Error> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn unsaved(error: &NvsError) -> NoSave {
+    NoSave::Write {
+        reason: chain(error),
+    }
+}
+
+fn unstored(error: &NvsError) -> NoStore {
+    NoStore::Write {
+        reason: chain(error),
+    }
+}
+
+fn uncreated(error: &NvsError) -> NoCreate {
+    NoCreate::Write {
+        reason: chain(error),
+    }
+}
+
+impl Backend {
+    /// Boots as the board does, from what the state directory holds, the node's `wallet` carried
+    /// over from the boot before.
+    pub fn boot(
+        state: Arc<StateDir>,
+        options: Options,
+        wallet: Option<Wallet>,
+        clock: Clock,
+    ) -> (Self, Vec<Output>) {
+        let gate = read_gate(&state, clock.mono);
+        let mut backend = Self {
+            wallet: wallet.unwrap_or_else(|| Wallet::new(options.network, clock.wall)),
+            state,
+            options,
+            gate,
+            stage: Stage::Halted,
+        };
+        let mut out = vec![
+            Output::Preferences(backend.preferences()),
+            Output::TimeZone(backend.time_zone()),
+            Output::PinStatus(backend.gate.status(clock.mono)),
+            Output::Rates(rates(clock.wall)),
+        ];
+        backend.open(clock, &mut out);
+        (backend, out)
+    }
+
+    /// The node's side of the board, which outlives a restart.
+    pub fn into_wallet(self) -> Wallet {
+        self.wallet
+    }
+
+    pub fn request(&mut self, request: Request, clock: Clock) -> Vec<Output> {
+        if let Some(epoch) = epoch(&request) {
+            self.gate.lock(epoch);
+        }
+        let mut out = Vec::new();
+        match &self.stage {
+            Stage::Halted => self.halted(request, clock, &mut out),
+            Stage::Merchant(MerchantStep::Currency) => {
+                self.currency_step(&request, clock, &mut out);
+            }
+            Stage::Merchant(MerchantStep::Pin) => self.pin_step(request, clock, &mut out),
+            Stage::Merchant(MerchantStep::Wallet) => self.wallet_step(request, clock, &mut out),
+            Stage::Running { .. } => self.running(request, clock, &mut out),
+            Stage::SeedSetup { .. } => self.seed_step(request, clock, &mut out),
+            Stage::Welcome => self.welcome_step(&request, clock, &mut out),
+            Stage::WifiSetup { .. } => self.wifi_step(request, clock, &mut out),
+        }
+        out
+    }
+
+    /// What has happened by `clock` with no request.
+    pub fn poll(&mut self, clock: Clock) -> Vec<Output> {
+        let Stage::Running { refreshed } = &mut self.stage else {
+            return Vec::new();
+        };
+        let mut out: Vec<Output> = self
+            .wallet
+            .settle(clock.mono, clock.wall)
+            .into_iter()
+            .map(Output::Answer)
+            .collect();
+        if !out.is_empty() || clock.mono.saturating_sub(*refreshed) >= REFRESH {
+            *refreshed = clock.mono;
+            out.push(Output::Report(Report::Running(
+                self.wallet.readings(clock.wall),
+            )));
+        }
+        out
+    }
+
+    fn halt(&mut self, error: String, on: Halt, out: &mut Vec<Output>) {
+        log::error!("halted: {error}");
+        self.stage = Stage::Halted;
+        out.push(Output::Report(Report::Halted { error, on }));
+    }
+
+    fn open(&mut self, clock: Clock, out: &mut Vec<Output>) {
+        let seed = match self.seed() {
+            Ok(seed) => seed,
+            Err(error) => return self.halt(chain(&error), Halt::Seed, out),
+        };
+        out.push(Output::BackupNeeded(slot::owed(seed.as_ref()).is_ok()));
+        match opening::opening(seed, self.marker(), self.gate.status(clock.mono)) {
+            Opening::Node {
+                entropy: _,
+                stale_marker,
+            } => {
+                if stale_marker {
+                    warned(self.state.remove(MARKER_KEY));
+                }
+                self.join(clock, out);
+            }
+            Opening::Setup(Setup::Backup(entropy)) => {
+                self.seed_setup(out, Some(entropy));
+            }
+            Opening::Setup(Setup::Locked(entropy)) => {
+                self.stage = Stage::SeedSetup {
+                    locked: Some(entropy),
+                };
+                out.push(Output::Report(Report::SeedLocked));
+            }
+            Opening::Setup(Setup::Onboard) => match self.choice(MODE_KEY) {
+                None => self.welcome(out),
+                Some(mode) => self.chosen(mode, clock, out),
+            },
+            Opening::Withheld => self.halt(
+                "not showing the seed's words: the owner PIN's storage is damaged".to_owned(),
+                Halt::Seed,
+                out,
+            ),
+        }
+    }
+
+    fn welcome(&mut self, out: &mut Vec<Output>) {
+        self.stage = Stage::Welcome;
+        out.push(Output::Report(Report::Welcome));
+    }
+
+    fn chosen(&mut self, mode: DeviceMode, clock: Clock, out: &mut Vec<Output>) {
+        match mode {
+            DeviceMode::Merchant => self.onboard(clock, out),
+            DeviceMode::Personal => self.seed_setup(out, None),
+        }
+    }
+
+    fn seed_setup(&mut self, out: &mut Vec<Output>, backup: Option<Entropy>) {
+        self.stage = Stage::SeedSetup { locked: None };
+        out.push(Output::Report(Report::Seed { backup }));
+    }
+
+    /// Joins with the stored credentials, which every simulated network takes, or opens setup.
+    fn join(&mut self, clock: Clock, out: &mut Vec<Output>) {
+        let stored = match self.wifi() {
+            Ok(stored) => stored,
+            Err(error) => return self.halt(chain(&error), Halt::Other, out),
+        };
+        match Station::from(stored.as_ref()) {
+            Station::Join(joining) => {
+                self.prove(joining);
+                self.stage = Stage::Running {
+                    refreshed: clock.mono,
+                };
+                out.push(Output::Report(Report::Running(
+                    self.wallet.readings(clock.wall),
+                )));
+            }
+            Station::Setup(asked) => self.wifi_setup(false, asked, clock, out),
+        }
+    }
+
+    fn onboard(&mut self, clock: Clock, out: &mut Vec<Output>) {
+        let stored = match self.wifi() {
+            Ok(stored) => stored,
+            Err(error) => return self.halt(chain(&error), Halt::Other, out),
+        };
+        match Station::from(stored.as_ref()) {
+            Station::Join(joining) => {
+                self.prove(joining);
+                self.merchant(false, clock, out);
+            }
+            Station::Setup(asked) => self.wifi_setup(true, asked, clock, out),
+        }
+    }
+
+    /// The first of onboarding's screens NVS does not answer, or the currency's when `revisiting`.
+    fn merchant(&mut self, revisiting: bool, clock: Clock, out: &mut Vec<Output>) {
+        if revisiting || self.choice::<Currency>(CURRENCY_KEY).is_none() {
+            self.merchant_screen(MerchantStep::Currency, out);
+        } else {
+            self.after_currency(clock, out);
+        }
+    }
+
+    fn after_currency(&mut self, clock: Clock, out: &mut Vec<Output>) {
+        match self.gate.status(clock.mono) {
+            PinStatus::Damaged => self.halt(
+                "onboarding cannot go on: the owner PIN's storage is damaged".to_owned(),
+                Halt::Other,
+                out,
+            ),
+            PinStatus::Set { .. } => self.merchant_screen(MerchantStep::Wallet, out),
+            PinStatus::Unknown | PinStatus::Unset => {
+                self.merchant_screen(MerchantStep::Pin, out);
+            }
+        }
+    }
+
+    fn merchant_screen(&mut self, step: MerchantStep, out: &mut Vec<Output>) {
+        self.stage = Stage::Merchant(step);
+        out.push(Output::Report(Report::Onboarding(match step {
+            MerchantStep::Currency => OnboardingStep::Currency,
+            MerchantStep::Pin => OnboardingStep::Pin,
+            MerchantStep::Wallet => OnboardingStep::Wallet,
+        })));
+    }
+
+    fn wifi_setup(
+        &mut self,
+        back: bool,
+        asked: Option<&Credentials>,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) {
+        let filled = asked.map(|credentials| Filled {
+            credentials: credentials.clone(),
+            reason: None,
+        });
+        out.push(Output::Report(match self.gate.status(clock.mono) {
+            PinStatus::Damaged | PinStatus::Set { .. } | PinStatus::Unknown => Report::SetupLocked,
+            PinStatus::Unset => Report::Setup {
+                back,
+                filled: filled.clone(),
+                scan: Ok(access_points()),
+            },
+        }));
+        self.stage = Stage::WifiSetup { back, filled };
+    }
+
+    fn halted(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
+        match request {
+            Request::SaveTimeZone { offset } => self.save_time_zone(offset),
+            Request::Setup { epoch } => match self.gate.check_gated(GateCheck::HaltedWifi, epoch) {
+                Err(refused) => out.push(Output::Answer(Answer::Setup(no_join(refused)))),
+                Ok(()) => self.ask_setup(out),
+            },
+            Request::Update { .. } => out.push(Output::Answer(no_updater())),
+            Request::VerifyPin { epoch, pin, ticket } => {
+                let outcome = self.verify(epoch, &pin, clock, out);
+                out.push(Output::Answer(Answer::PinVerified { outcome, ticket }));
+            }
+            other => out.extend(elsewhere(&other, Elsewhere::Halted).map(Output::Answer)),
+        }
+    }
+
+    fn welcome_step(&mut self, request: &Request, clock: Clock, out: &mut Vec<Output>) {
+        match request {
+            // A second tap of Back, already here.
+            Request::BackToWelcome => {}
+            Request::ChooseMode(mode) => match self.save(Preference::Mode(*mode)) {
+                Ok(_) => {
+                    out.push(Output::Preferences(self.preferences()));
+                    self.chosen(*mode, clock, out);
+                }
+                Err(error) => out.push(Output::Answer(Answer::Saved(Err(error)))),
+            },
+            other => out.extend(elsewhere(other, Elsewhere::SeedSetup).map(Output::Answer)),
+        }
+    }
+
+    fn currency_step(&mut self, request: &Request, clock: Clock, out: &mut Vec<Output>) {
+        match request {
+            // Second taps on the screens before and after this one.
+            Request::BackToCurrency | Request::ChooseMode(_) | Request::SkipPin => {}
+            Request::BackToWelcome => self.welcome(out),
+            Request::ChooseCurrency(currency) => match self.save(Preference::Currency(*currency)) {
+                Ok(_) => {
+                    out.push(Output::Preferences(self.preferences()));
+                    self.after_currency(clock, out);
+                }
+                Err(error) => out.push(Output::Answer(Answer::Saved(Err(error)))),
+            },
+            other => out.extend(elsewhere(other, Elsewhere::SeedSetup).map(Output::Answer)),
+        }
+    }
+
+    fn pin_step(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
+        match request {
+            Request::BackToCurrency => self.merchant(true, clock, out),
+            // Second taps on the screens before this one.
+            Request::ChooseCurrency(_) | Request::ChooseMode(_) => {}
+            Request::SetPin { epoch, pin, ticket } => {
+                let outcome = self.set_pin(epoch, &pin, clock, out);
+                let stored = outcome.is_ok();
+                out.push(Output::Answer(Answer::PinSet { outcome, ticket }));
+                if stored {
+                    self.merchant_screen(MerchantStep::Wallet, out);
+                }
+            }
+            Request::SkipPin => self.merchant_screen(MerchantStep::Wallet, out),
+            other => out.extend(elsewhere(&other, Elsewhere::SeedSetup).map(Output::Answer)),
+        }
+    }
+
+    fn wallet_step(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
+        let answer = match request {
+            Request::BackToCurrency => {
+                match self.seed() {
+                    Ok(None) => {
+                        // Back to the PIN's offer where it was skipped, else to the currency.
+                        let set = matches!(self.gate.status(clock.mono), PinStatus::Set { .. });
+                        self.merchant(set, clock, out);
+                    }
+                    Ok(Some(_)) => {
+                        log::warn!("refusing to step back from the wallet: a seed is stored");
+                    }
+                    Err(error) => log::warn!("{}", chain(&error)),
+                }
+                None
+            }
+            // Second taps on the screens before this one.
+            Request::ChooseCurrency(_) | Request::ChooseMode(_) | Request::SkipPin => None,
+            Request::ConfirmSeedBackup(entropy) => self
+                .store(&Store::Acknowledge(entropy), out)
+                .map(Answer::Acknowledge),
+            Request::CreateMerchantSeed => Some(Answer::Create(self.create_merchant())),
+            Request::FinishOnboarding => self.finish(out).map(Answer::Acknowledge),
+            Request::Import(entropy) => {
+                self.store(&Store::Import(entropy), out).map(Answer::Import)
+            }
+            other => elsewhere(&other, Elsewhere::SeedSetup),
+        };
+        out.extend(answer.map(Output::Answer));
+    }
+
+    fn seed_step(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
+        let locked = matches!(self.stage, Stage::SeedSetup { locked: Some(_) });
+        let answer = match request {
+            Request::VerifyPin { epoch, pin, ticket } if locked => {
+                let outcome = self.verify(epoch, &pin, clock, out);
+                let verified = outcome == PinOutcome::Verified;
+                out.push(Output::Answer(Answer::PinVerified { outcome, ticket }));
+                if verified && let Stage::SeedSetup { locked } = &mut self.stage {
+                    let backup = locked.take();
+                    out.push(Output::Report(Report::Seed { backup }));
+                }
+                None
+            }
+            other if locked => elsewhere(&other, Elsewhere::SeedSetup),
+            Request::Acknowledge(entropy) => self
+                .store(&Store::Acknowledge(entropy), out)
+                .map(Answer::Acknowledge),
+            // A seed, once stored, is left only by its backup screen.
+            Request::BackToWelcome => {
+                match self.seed() {
+                    Ok(None) => self.welcome(out),
+                    Ok(Some(_)) => log::warn!("refusing to leave seed setup: a seed is stored"),
+                    Err(error) => log::warn!("{}", chain(&error)),
+                }
+                None
+            }
+            Request::Create(count) => Some(Answer::Create(self.create(count))),
+            Request::Import(entropy) => {
+                self.store(&Store::Import(entropy), out).map(Answer::Import)
+            }
+            // Only the running node's screens ask for it.
+            Request::SaveTimeZone { .. } => None,
+            other => elsewhere(&other, Elsewhere::SeedSetup),
+        };
+        out.extend(answer.map(Output::Answer));
+    }
+
+    fn wifi_step(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
+        if let Some(refused) = refusal(&self.gate, &request) {
+            out.push(Output::Answer(refused));
+            return;
+        }
+        let Stage::WifiSetup { back, filled } = &self.stage else {
+            return;
+        };
+        let (back, filled) = (*back, filled.clone());
+        let answer = match request {
+            Request::BackToWelcome if back => {
+                self.welcome(out);
+                None
+            }
+            Request::Join { credentials, .. } => self.join_with(credentials, out).map(Answer::Join),
+            // Only the running node's screens ask for it.
+            Request::SaveTimeZone { .. } => None,
+            Request::Scan { .. } => Some(Answer::Scan(Ok(access_points()))),
+            Request::Setup { .. } => Some(Answer::Setup(NoJoin::Showing)),
+            Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
+                outcome: Ok(Box::new(Unlocked {
+                    filled,
+                    scan: Ok(access_points()),
+                })),
+                ticket,
+            }),
+            Request::VerifyPin { epoch, pin, ticket } => Some(Answer::PinVerified {
+                outcome: self.verify(epoch, &pin, clock, out),
+                ticket,
+            }),
+            other => elsewhere(&other, Elsewhere::WifiSetup),
+        };
+        out.extend(answer.map(Output::Answer));
+    }
+
+    fn running(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
+        if let Some(refused) = refusal(&self.gate, &request) {
+            out.push(Output::Answer(refused));
+            return;
+        }
+        let due = clock.mono.saturating_add(self.options.settle_after);
+        let answer = match request {
+            Request::Activity { cursor, ticket } => Some(Answer::Activity {
+                page: self.wallet.activity(cursor.as_ref()),
+                ticket,
+            }),
+            Request::Address => Some(Answer::Address(self.wallet.address())),
+            Request::ConfirmRunningBackup { entropy, .. } => {
+                Some(Answer::BackupConfirmed(self.confirm(&entropy)))
+            }
+            Request::EstimateFee {
+                parse_ticket,
+                ticket,
+                ..
+            } => Some(Answer::EstimatedFee {
+                estimate: self.wallet.estimate(parse_ticket),
+                ticket,
+            }),
+            Request::Invoice { ticket, amount } => Some(Answer::Invoice {
+                ticket,
+                invoice: self.wallet.invoice(ticket, amount, due, clock.wall),
+            }),
+            Request::Join { credentials, .. } => self.join_with(credentials, out).map(Answer::Join),
+            Request::ParseInvoice { raw, ticket, .. } => Some(Answer::Parsed {
+                parsed: self.wallet.parse(ticket, &raw, clock.wall),
+                ticket,
+            }),
+            Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed())),
+            Request::RemovePin { epoch, ticket } => Some(Answer::PinRemoved {
+                outcome: self.remove_pin(epoch, clock, out),
+                ticket,
+            }),
+            Request::SaveTimeZone { offset } => {
+                self.save_time_zone(offset);
+                None
+            }
+            Request::Scan { .. } => Some(Answer::Scan(Ok(access_points()))),
+            Request::Send {
+                amount,
+                max_fee,
+                parse_ticket,
+                ticket,
+                ..
+            } => self
+                .wallet
+                .send(parse_ticket, ticket, amount, max_fee, due)
+                .err()
+                .map(|refused| Answer::Sent {
+                    outcome: Err(refused),
+                    ticket,
+                }),
+            Request::SendOnchain {
+                amount,
+                parse_ticket,
+                ticket,
+                ..
+            } => self
+                .wallet
+                .send_onchain(parse_ticket, ticket, amount, due)
+                .err()
+                .map(|refused| Answer::Sent {
+                    outcome: Err(refused),
+                    ticket,
+                }),
+            Request::SetBalanceDisplay { balance, .. } => {
+                Some(Answer::Saved(self.save(Preference::Balance(balance))))
+            }
+            Request::SetCurrency { currency, .. } => {
+                Some(Answer::Saved(self.save(Preference::Currency(currency))))
+            }
+            Request::SetMode { mode, .. } => Some(Answer::Saved(self.save(Preference::Mode(mode)))),
+            Request::SetPin { epoch, pin, ticket } => Some(Answer::PinSet {
+                outcome: self.set_pin(epoch, &pin, clock, out),
+                ticket,
+            }),
+            Request::Setup { .. } => {
+                self.ask_setup(out);
+                None
+            }
+            Request::Update { .. } => Some(no_updater()),
+            Request::VerifyPin { epoch, pin, ticket } => Some(Answer::PinVerified {
+                outcome: self.verify(epoch, &pin, clock, out),
+                ticket,
+            }),
+            other => elsewhere(&other, Elsewhere::Running),
+        };
+        out.extend(answer.map(Output::Answer));
+    }
+
+    fn choice<T: TryFrom<u8, Error = UnknownCode>>(&self, key: &str) -> Option<T> {
+        let value = warned(self.state.read(key))??;
+        if let &[code] = value.as_slice() {
+            warned(T::try_from(code))
+        } else {
+            log::warn!("NVS key {key:?} holds {} bytes, not 1", value.len());
+            None
+        }
+    }
+
+    fn preferences(&self) -> Preferences {
+        Preferences {
+            balance: self.choice(BALANCE_KEY).unwrap_or_default(),
+            currency: self.choice(CURRENCY_KEY).unwrap_or_default(),
+            mode: self.choice(MODE_KEY).unwrap_or_default(),
+        }
+    }
+
+    fn save(&self, preference: Preference) -> Result<Preference, NoSave> {
+        let (key, code) = match preference {
+            Preference::Balance(balance) => (BALANCE_KEY, u8::from(balance)),
+            Preference::Currency(currency) => (CURRENCY_KEY, u8::from(currency)),
+            Preference::Mode(mode) => (MODE_KEY, u8::from(mode)),
+        };
+        self.state
+            .write(key, &[code])
+            .map_err(|error| unsaved(&error))?;
+        Ok(preference)
+    }
+
+    fn time_zone(&self) -> TzOffset {
+        warned(self.state.read(TZ_KEY))
+            .flatten()
+            .and_then(|value| warned(TzOffset::try_from(value.as_slice())))
+            .unwrap_or(TzOffset::UTC)
+    }
+
+    fn save_time_zone(&self, offset: TzOffset) {
+        warned(self.state.write(TZ_KEY, &offset.stored()));
+    }
+
+    fn wifi(&self) -> Result<Option<Wifi>, NvsError> {
+        Ok(self
+            .state
+            .read(WIFI_KEY)?
+            .and_then(|bytes| warned(Wifi::try_from(bytes.as_slice()))))
+    }
+
+    fn prove(&self, joined: &Wifi) {
+        if let Some(proven) = joined.proven() {
+            warned(self.state.write(WIFI_KEY, &Vec::from(&proven)));
+        }
+    }
+
+    fn zero_restarts(&self) -> Result<(), NvsError> {
+        self.state.write(RESTARTS_KEY, &[0])
+    }
+
+    /// Stores `credentials` and restarts, or says why not.
+    fn join_with(&self, credentials: Credentials, out: &mut Vec<Output>) -> Option<NoJoin> {
+        let written = self.wifi().and_then(|previous| {
+            let stored = Wifi::joined(previous.as_ref(), credentials);
+            self.zero_restarts()?;
+            self.state.write(WIFI_KEY, &Vec::from(&stored))
+        });
+        match written {
+            Ok(()) => {
+                out.push(Output::Reboot);
+                None
+            }
+            Err(error) => Some(NoJoin::Store {
+                reason: chain(&error),
+            }),
+        }
+    }
+
+    /// Marks the credentials as asking for setup and restarts, or says why not.
+    fn ask_setup(&self, out: &mut Vec<Output>) {
+        let asked = self.wifi().and_then(|stored| {
+            self.zero_restarts()?;
+            stored.as_ref().map(Wifi::asked).map_or(Ok(()), |asked| {
+                self.state.write(WIFI_KEY, &Vec::from(&asked))
+            })
+        });
+        out.push(match asked {
+            Ok(()) => Output::Reboot,
+            Err(error) => Output::Answer(Answer::Setup(NoJoin::Store {
+                reason: chain(&error),
+            })),
+        });
+    }
+
+    fn seed(&self) -> Result<Option<Seed>, SeedUnread> {
+        self.state
+            .read(SEED_KEY)
+            .map_err(SeedUnread::Read)?
+            .map(|bytes| Seed::try_from(bytes.as_slice()))
+            .transpose()
+            .map_err(SeedUnread::Unreadable)
+    }
+
+    fn marker(&self) -> Marker {
+        match warned(self.state.read(MARKER_KEY)) {
+            Some(None) => Marker::Absent,
+            Some(Some(value)) if value == PENDING => Marker::Pending,
+            Some(Some(_)) | None => Marker::Unreadable,
+        }
+    }
+
+    fn fresh(count: Count) -> Result<Entropy, NoCreate> {
+        let drawn = match count {
+            Count::Twelve => random().map(Entropy::Twelve),
+            Count::TwentyFour => random().map(Entropy::TwentyFour),
+        };
+        drawn.map_err(|error| NoCreate::Off {
+            reason: chain(&error),
+        })
+    }
+
+    fn keep(&self, entropy: Entropy) -> Result<Entropy, NoCreate> {
+        let stored = Seed {
+            backup: Backup::Shown,
+            entropy,
+        };
+        self.state
+            .write(SEED_KEY, &Vec::from(&stored))
+            .map_err(|error| uncreated(&error))?;
+        Ok(stored.entropy)
+    }
+
+    fn held(&self) -> Result<Option<Seed>, NoCreate> {
+        self.seed().map_err(|error| NoCreate::Read {
+            reason: chain(&error),
+        })
+    }
+
+    fn create(&self, count: Count) -> Result<Entropy, NoCreate> {
+        let erase = || {
+            self.state
+                .remove(MARKER_KEY)
+                .map_err(|error| uncreated(&error))
+        };
+        match slot::create(self.held()?.as_ref()) {
+            Create::Draw => {
+                erase()?;
+                self.keep(Self::fresh(count)?)
+            }
+            Create::Refused => Err(NoCreate::Stored),
+            Create::Show(entropy) => {
+                erase()?;
+                Ok(entropy)
+            }
+        }
+    }
+
+    /// A shop till's seed: 12 words, the marker written before it, so that no kill leaves the seed
+    /// without it.
+    fn create_merchant(&self) -> Result<Entropy, NoCreate> {
+        self.zero_restarts().map_err(|error| NoCreate::Count {
+            reason: chain(&error),
+        })?;
+        match slot::create(self.held()?.as_ref()) {
+            Create::Draw => {
+                let entropy = Self::fresh(Count::Twelve)?;
+                self.state
+                    .write(MARKER_KEY, &PENDING)
+                    .map_err(|error| uncreated(&error))?;
+                self.keep(entropy)
+            }
+            Create::Refused => Err(NoCreate::Stored),
+            Create::Show(entropy) => Ok(entropy),
+        }
+    }
+
+    /// Writes what `store` asks of the slot and restarts, or says why not.
+    fn store(&self, store: &Store, out: &mut Vec<Output>) -> Option<NoStore> {
+        let held = match self.seed() {
+            Ok(held) => held,
+            Err(error) => {
+                return Some(NoStore::Read {
+                    reason: chain(&error),
+                });
+            }
+        };
+        let write = match slot::store(held.as_ref(), store) {
+            Storing::Held => None,
+            Storing::Refused(Refusal::Absent) => return Some(NoStore::Absent),
+            Storing::Refused(Refusal::Differs) => return Some(NoStore::Differs),
+            Storing::Write(stored) => Some(stored),
+        };
+        if let Err(error) = self.zero_restarts() {
+            return Some(NoStore::Count {
+                reason: chain(&error),
+            });
+        }
+        if let Some(stored) = write
+            && let Err(error) = self.state.write(SEED_KEY, &Vec::from(&stored))
+        {
+            return Some(unstored(&error));
+        }
+        warned(self.state.remove(MARKER_KEY));
+        out.push(Output::Reboot);
+        None
+    }
+
+    /// Restarts into the node with the backup put off, or says why the seed is not so recorded.
+    fn finish(&self, out: &mut Vec<Output>) -> Option<NoStore> {
+        match self.seed() {
+            Err(error) => Some(NoStore::Read {
+                reason: chain(&error),
+            }),
+            Ok(None) => Some(NoStore::Absent),
+            Ok(Some(Seed {
+                backup: Backup::Shown,
+                ..
+            })) if self.marker() == Marker::Pending => match self.zero_restarts() {
+                Ok(()) => {
+                    out.push(Output::Reboot);
+                    None
+                }
+                Err(error) => Some(NoStore::Count {
+                    reason: chain(&error),
+                }),
+            },
+            Ok(Some(_)) => Some(NoStore::NotDeferred),
+        }
+    }
+
+    fn backup_slot(&self) -> Result<Option<Seed>, NoBackup> {
+        self.seed().map_err(|error| NoBackup::Read {
+            reason: chain(&error),
+        })
+    }
+
+    fn owed(&self) -> Result<Entropy, NoBackup> {
+        slot::owed(self.backup_slot()?.as_ref())
+            .cloned()
+            .map_err(unowed)
+    }
+
+    fn confirm(&self, entropy: &Entropy) -> Result<(), NoBackup> {
+        let stored = slot::confirm(self.backup_slot()?.as_ref(), entropy).map_err(unowed)?;
+        self.state
+            .write(SEED_KEY, &Vec::from(&stored))
+            .map_err(|error| NoBackup::Write {
+                reason: chain(&error),
+            })?;
+        warned(self.state.remove(MARKER_KEY));
+        Ok(())
+    }
+
+    fn write_pin(&self, key: &str, value: &[u8]) -> Result<(), NoPin> {
+        self.state.write(key, value).map_err(|error| NoPin::Write {
+            reason: chain(&error),
+        })
+    }
+
+    fn erase_pin(&self, key: &str) -> Result<(), NoPin> {
+        self.state.remove(key).map_err(|error| NoPin::Write {
+            reason: chain(&error),
+        })
+    }
+
+    /// Checks `pin`, its attempt counted in NVS before anything is compared.
+    fn verify(
+        &mut self,
+        epoch: PinEpoch,
+        pin: &Pin,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> PinOutcome {
+        let outcome = match self.gate.begin_verify(clock.mono) {
+            VerifyStep::Damaged => PinOutcome::Refused(NoPin::Damaged),
+            VerifyStep::Locked { retry_after, .. } => PinOutcome::Locked { retry_after },
+            VerifyStep::Verified => PinOutcome::Verified,
+            VerifyStep::WriteAttempt {
+                next_stored,
+                write_marker,
+            } => self
+                .compare(epoch, pin, clock, &next_stored, write_marker)
+                .unwrap_or_else(PinOutcome::Refused),
+        };
+        out.push(Output::PinStatus(self.gate.status(clock.mono)));
+        outcome
+    }
+
+    fn compare(
+        &mut self,
+        epoch: PinEpoch,
+        pin: &Pin,
+        clock: Clock,
+        next_stored: &StoredPin,
+        write_marker: bool,
+    ) -> Result<PinOutcome, NoPin> {
+        self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(next_stored))?;
+        // Before the marker's write, so a failure there leaves the count in RAM as NVS has it.
+        self.gate.record_attempt_written(next_stored.clone());
+        if write_marker {
+            self.write_pin(PIN_MARKER_KEY, &MARKER)?;
+            self.gate.apply_marker_written();
+        }
+        let matched = next_stored.matches(pin);
+        match self.gate.finish_verify(matched, clock.mono) {
+            None => Err(NoPin::Damaged),
+            Some(FinishStep::ResetAttempts { zeroed_stored }) => {
+                self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(&zeroed_stored))?;
+                self.gate.complete_unlock(epoch);
+                Ok(PinOutcome::Verified)
+            }
+            Some(FinishStep::Wrong { retry_after, .. }) => Ok(PinOutcome::Wrong { retry_after }),
+        }
+    }
+
+    fn set_pin(
+        &mut self,
+        epoch: PinEpoch,
+        pin: &Pin,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<(), NoPin> {
+        let outcome = self.store_pin(epoch, pin);
+        out.push(Output::PinStatus(self.gate.status(clock.mono)));
+        outcome
+    }
+
+    fn store_pin(&mut self, epoch: PinEpoch, pin: &Pin) -> Result<(), NoPin> {
+        self.gate
+            .check_gated(GateCheck::SetPin, epoch)
+            .map_err(no_pin)?;
+        let salt = random::<16>().map_err(|error| NoPin::Entropy {
+            reason: chain(&error),
+        })?;
+        let stored = StoredPin::new(pin, Salt::from(salt), self.options.iterations);
+        self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(&stored))?;
+        self.gate.apply_pin_written(stored, epoch);
+        self.write_pin(PIN_MARKER_KEY, &MARKER)?;
+        self.gate.apply_marker_written();
+        Ok(())
+    }
+
+    /// Erases the PIN, marker first, so a kill in between leaves it set.
+    fn remove_pin(
+        &mut self,
+        epoch: PinEpoch,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<(), NoPin> {
+        let outcome = self.erase_stored_pin(epoch);
+        out.push(Output::PinStatus(self.gate.status(clock.mono)));
+        outcome
+    }
+
+    fn erase_stored_pin(&mut self, epoch: PinEpoch) -> Result<(), NoPin> {
+        self.gate
+            .check_gated(GateCheck::RunningAction, epoch)
+            .map_err(no_pin)?;
+        self.erase_pin(PIN_MARKER_KEY)?;
+        self.gate.apply_marker_erased();
+        self.erase_pin(PIN_KEY)?;
+        self.gate.apply_pin_erased();
+        Ok(())
+    }
+}
+
+const fn unowed(unowed: Unowed) -> NoBackup {
+    match unowed {
+        Unowed::Absent => NoBackup::Absent,
+        Unowed::Acknowledged => NoBackup::Acknowledged,
+        Unowed::Differs => NoBackup::Differs,
+    }
+}
+
+#[cfg(test)]
+mod tests;

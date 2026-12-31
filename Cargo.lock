@@ -3094,6 +3094,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tender-fw-sim"
+version = "0.0.1"
+dependencies = [
+ "getrandom 0.3.4",
+ "log",
+ "rustix 1.1.6",
+ "serde",
+ "tender-core",
+ "tender-fw-boot",
+ "tender-fw-pin",
+ "tender-fw-remote",
+ "tender-fw-seed",
+ "tender-fw-ui",
+ "tender-fw-wifi",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tender-fw-ui"
 version = "0.0.1"
 dependencies = [

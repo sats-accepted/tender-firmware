@@ -131,11 +131,11 @@ for config in crates/{boot,config,pin,remote,seed,ui,update,wifi}/clippy.toml; d
     [ "$blob" = "$shared" ] || fail "$config differs from $reference"
 done
 
-# remote_crate <target> [cargo tree args]: whether the firmware's dependencies hold tender-fw-remote.
-remote_crate() {
+# links <crate> <target> [cargo tree args]: whether the firmware's dependencies hold <crate>.
+links() {
     local tree
-    tree=$(cargo tree --locked --offline -p tender-fw-esp32p4 --target "$1" --prefix none "${@:2}") || exit
-    grep -q '^tender-fw-remote ' <<< "$tree"
+    tree=$(cargo tree --locked --offline -p tender-fw-esp32p4 --target "$2" --prefix none "${@:3}") || exit
+    grep -q "^$1 " <<< "$tree"
 }
 # firmware_features <target> [cargo tree args]: comma-wrapped resolved feature list of tender-fw-esp32p4.
 firmware_features() {
@@ -148,15 +148,20 @@ default_features=$(firmware_features "$target")
 if [[ $default_features == *,remote,* || $default_features == *,regtest,* ]]; then
     fail "the node's default build enables remote or regtest ($default_features) (spec 05, Image)"
 fi
-if remote_crate "$target"; then
+if links tender-fw-remote "$target"; then
     fail "the node's image links tender-fw-remote (spec 05, Image)"
 fi
 # The same look with the features on, so a renamed crate or dropped implication cannot pass unseen.
-remote_crate "$target" --features remote || fail "tender-fw-remote not found behind the remote feature"
+links tender-fw-remote "$target" --features remote || fail "tender-fw-remote not found behind the remote feature"
 regtest_features=$(firmware_features "$target" --features regtest)
 if [[ $regtest_features != *,regtest,* || $regtest_features != *,remote,* ]]; then
     fail "the regtest feature does not enable both regtest and remote ($regtest_features) (spec 05, Image)"
 fi
-remote_crate "$target" --features regtest || fail "tender-fw-remote not found behind the regtest feature"
+links tender-fw-remote "$target" --features regtest || fail "tender-fw-remote not found behind the regtest feature"
+if links tender-fw-sim "$target" --all-features; then
+    fail "the firmware links tender-fw-sim, the host's fake board (spec 00)"
+fi
+# A renamed simulator would pass the look above unseen.
+cargo pkgid --locked --offline -p tender-fw-sim > /dev/null || fail "no package tender-fw-sim"
 
 exit "$status"

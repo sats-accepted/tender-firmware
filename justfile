@@ -79,7 +79,7 @@ pre-commit:
     @just test
     cargo deny --offline check --hide-inclusion-graph bans licenses sources
 
-# Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, a stale or missing clippy.toml, or remote/regtest drifting into the node's image
+# Fail on an eFuse write, a committed home path, MAC, key or env file, a specless module, a stale or missing clippy.toml, or remote/regtest or the simulator drifting into the node's image
 guard:
     scripts/guard.sh {{target}}
 

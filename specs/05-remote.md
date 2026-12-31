@@ -33,7 +33,9 @@ licences that `deny.toml` allows. The host program sets the reset's lines with
 
 **Rejected: a lock file.** A container can have its own `/tmp` and `/run`, and a
 checkout can have its own tree. Every program that opens the port has the device
-node, and `espflash` locks that node already (External evidence).
+node, and `espflash` locks that node already (External evidence). The
+simulator's lock file (The simulator) guards a directory, which has no device
+node to lock.
 
 ## Behaviour
 
@@ -287,6 +289,30 @@ node, and `espflash` locks that node already (External evidence).
   lock: its server admits one client with `SIM-HELLO` and refuses others with
   `SIM-BUSY`.
 
+### The simulator
+
+- `tender-fw-sim` (`platforms/sim`) stands in for the board on the host, for
+  mutinynet or regtest, never mainnet. It speaks the protocol above with the
+  same permissions and the same order of taps, scans and shots, over a socket
+  at `remote.sock` in its state directory.
+- Before it reads its stored settings or binds the socket, it takes an
+  exclusive `flock` on `sim.lock` in that directory. It removes a socket that an
+  earlier run left there, and fails on anything else at that path.
+- It admits one client with `SIM-HELLO` and answers others `SIM-BUSY`. A client
+  that has hung up makes way for the next.
+- The exact line `SIM-RESET` restarts the simulated board and never reaches the
+  protocol. A line over 512 B is passed on in pieces, and refused as any line
+  over 64 B is.
+- A restart drops everything held in memory, a partial command included, and
+  keeps the stored settings unless it is asked to erase them. A reply due from
+  the pass that caused it is written first, then a line starting
+  `rst:0x1 (POWERON)`.
+- Each line is written whole. At most 256 wait to be written: a full queue drops
+  log lines and later says how many, while replies and frame lines wait for
+  room. A boot line is not dropped for want of room. What it writes with no
+  client connected is discarded.
+- `just guard` fails if the firmware links the simulator.
+
 ### Image
 
 - The remote image is the node's binary with the firmware's `remote` feature,
@@ -386,6 +412,10 @@ node, and `espflash` locks that node already (External evidence).
   command, so nothing is tapped.
 - **A socket refuses or garbles the handshake:** the host sends nothing and
   exits 2, naming the socket and what came.
+- **The simulator's client stops reading:** a write that makes no progress for
+  5 s disconnects it, and what waited for it is discarded.
+- **Two simulators on one state directory:** the second exits 2, naming the lock
+  file.
 - **The faucet's answer is lost:** either the faucet still holds the funds or
   the node received them; the console and balance show which. Nothing is owed
   either way, and the persisted payment hash prevents re-paying.
@@ -394,7 +424,8 @@ node, and `espflash` locks that node already (External evidence).
 ## Boundaries & constraints
 
 Owns: the wire protocol, both permissions, the remote thread, the host program,
-and the remote/regtest image recipes and isolation checks.
+the simulator's socket, and the remote/regtest image recipes and isolation
+checks.
 
 Does not own: frame encoding, touch rules and the UI loop (spec 01), screens
 (specs 01 to 03), or update signing (spec 04).

@@ -11,6 +11,9 @@ Tender's library (`tender-node`, https://github.com/sats-accepted/tender) over
 The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: an ESP32-P4 with
 32 MB of PSRAM, 16 MB of flash, a microSD slot, and an ESP32-C6 for Wi-Fi. The
 workspace layout leaves room for other chip families under `platforms/`.
+`platforms/sim` is not a chip's firmware: it runs the screens and remote
+control on the host over a made-up node (specs 01 and 05), and the firmware
+never links it.
 
 The node manages its channels and signs for itself. It persists channel state
 to a VSS server, reaches Lightning peers over Wi-Fi, takes chain data from a

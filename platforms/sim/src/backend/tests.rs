@@ -1,0 +1,272 @@
+//! Specs 02, 03 and 07: onboarding, the PIN and the seed across simulated restarts.
+
+use tender_fw_pin::{MIN_ITERATIONS, Pin};
+use tender_fw_ui::{PinStatus, Ticket, Typed};
+
+use super::*;
+use crate::nvs::tests::Scratch;
+
+const CLOCK: Clock = Clock {
+    mono: Duration::ZERO,
+    wall: Time(Duration::from_hours(500_000)),
+};
+const EPOCH: PinEpoch = PinEpoch(1);
+
+fn options() -> Options {
+    Options {
+        network: Network::Regtest,
+        iterations: Iterations::try_from(MIN_ITERATIONS).unwrap(),
+        settle_after: Duration::from_secs(3),
+    }
+}
+
+fn boot(state: &Arc<StateDir>) -> (Backend, Vec<Output>) {
+    Backend::boot(Arc::clone(state), options(), None, CLOCK)
+}
+
+fn report(out: &[Output]) -> &Report {
+    out.iter()
+        .rev()
+        .find_map(|output| match output {
+            Output::Report(report) => Some(report),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn answer(out: &[Output]) -> &Answer {
+    out.iter()
+        .find_map(|output| match output {
+            Output::Answer(answer) => Some(answer),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn reboots(out: &[Output]) -> bool {
+    out.iter().any(|output| matches!(output, Output::Reboot))
+}
+
+fn status(out: &[Output]) -> PinStatus {
+    out.iter()
+        .rev()
+        .find_map(|output| match output {
+            Output::PinStatus(status) => Some(*status),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn credentials() -> Credentials {
+    Credentials {
+        ssid: "shop".parse().unwrap(),
+        password: "correct horse".parse().unwrap(),
+    }
+}
+
+fn pin(digits: [u8; 6]) -> Pin {
+    Pin::try_from(digits).unwrap()
+}
+
+fn join_request() -> Request {
+    Request::Join {
+        credentials: credentials(),
+        epoch: EPOCH,
+    }
+}
+
+#[test]
+fn a_shop_till_onboards_across_restarts_and_keeps_its_pin_and_seed() {
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+
+    let (mut till, out) = boot(&state);
+    assert_eq!(*report(&out), Report::Welcome);
+    let out = till.request(Request::ChooseMode(DeviceMode::Merchant), CLOCK);
+    assert!(matches!(report(&out), Report::Setup { back: true, .. }));
+    assert!(reboots(&till.request(join_request(), CLOCK)));
+
+    let (mut till, out) = boot(&state);
+    assert_eq!(*report(&out), Report::Onboarding(OnboardingStep::Currency));
+    let out = till.request(Request::ChooseCurrency(Currency::Usd), CLOCK);
+    assert_eq!(*report(&out), Report::Onboarding(OnboardingStep::Pin));
+    let out = till.request(
+        Request::SetPin {
+            epoch: EPOCH,
+            pin: pin(*b"314159"),
+            ticket: Ticket(1),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&out),
+        Answer::PinSet {
+            outcome: Ok(()),
+            ticket: Ticket(1)
+        }
+    );
+    assert_eq!(*report(&out), Report::Onboarding(OnboardingStep::Wallet));
+    let out = till.request(Request::CreateMerchantSeed, CLOCK);
+    let Answer::Create(Ok(entropy)) = answer(&out) else {
+        panic!("{:?}", answer(&out));
+    };
+    let entropy = entropy.clone();
+    assert_eq!(entropy.words(), 12);
+    assert!(reboots(&till.request(Request::FinishOnboarding, CLOCK)));
+
+    let (mut till, out) = boot(&state);
+    assert!(matches!(report(&out), Report::Running(_)));
+    assert!(out.iter().any(|o| matches!(o, Output::BackupNeeded(true))));
+    assert_eq!(
+        status(&out),
+        PinStatus::Set {
+            locked_for: Duration::ZERO
+        }
+    );
+    assert_eq!(
+        till.preferences(),
+        Preferences {
+            currency: Currency::Usd,
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        }
+    );
+    let read = Request::ReadSeedForBackup { epoch: EPOCH };
+    assert_eq!(
+        *answer(&till.request(read.clone(), CLOCK)),
+        Answer::SeedForBackup(Err(NoBackup::Locked))
+    );
+    let verify = |digits: [u8; 6]| Request::VerifyPin {
+        epoch: EPOCH,
+        pin: pin(digits),
+        ticket: Ticket(2),
+    };
+    assert!(matches!(
+        answer(&till.request(verify(*b"000000"), CLOCK)),
+        Answer::PinVerified {
+            outcome: PinOutcome::Wrong { .. },
+            ..
+        }
+    ));
+    assert_eq!(
+        *answer(&till.request(verify(*b"314159"), CLOCK)),
+        Answer::PinVerified {
+            outcome: PinOutcome::Verified,
+            ticket: Ticket(2)
+        }
+    );
+    assert_eq!(
+        *answer(&till.request(read, CLOCK)),
+        Answer::SeedForBackup(Ok(entropy))
+    );
+}
+
+#[test]
+fn a_personal_wallet_stores_its_seed_before_wifi() {
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+
+    let (mut wallet, _) = boot(&state);
+    let out = wallet.request(Request::ChooseMode(DeviceMode::Personal), CLOCK);
+    assert_eq!(*report(&out), Report::Seed { backup: None });
+    let out = wallet.request(Request::Create(Count::TwentyFour), CLOCK);
+    let Answer::Create(Ok(entropy)) = answer(&out) else {
+        panic!("{:?}", answer(&out));
+    };
+    let entropy = entropy.clone();
+    assert_eq!(entropy.words(), 24);
+
+    // A restart before the words are confirmed shows the same ones.
+    let (mut wallet, out) = boot(&state);
+    assert_eq!(
+        *report(&out),
+        Report::Seed {
+            backup: Some(entropy.clone())
+        }
+    );
+    assert!(reboots(
+        &wallet.request(Request::Acknowledge(entropy), CLOCK)
+    ));
+
+    let (mut wallet, out) = boot(&state);
+    assert!(matches!(report(&out), Report::Setup { back: false, .. }));
+    assert!(reboots(&wallet.request(join_request(), CLOCK)));
+
+    let (_, out) = boot(&state);
+    assert!(matches!(report(&out), Report::Running(_)));
+}
+
+#[test]
+fn a_damaged_pin_record_is_damaged_with_or_without_its_marker() {
+    for marked in [false, true] {
+        let scratch = Scratch::new();
+        let state = Arc::new(scratch.open());
+        state.write(PIN_KEY, b"not a pin").unwrap();
+        if marked {
+            state.write(PIN_MARKER_KEY, &MARKER).unwrap();
+        }
+        let (_, out) = boot(&state);
+        assert_eq!(status(&out), PinStatus::Damaged, "marked {marked}");
+    }
+}
+
+#[test]
+fn an_unreadable_seed_halts_the_boot() {
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    state.write(SEED_KEY, b"not a seed").unwrap();
+    let (_, out) = boot(&state);
+    assert!(matches!(
+        report(&out),
+        Report::Halted { on: Halt::Seed, .. }
+    ));
+}
+
+#[test]
+fn an_invoice_settles_after_its_delay() {
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    state
+        .write(MODE_KEY, &[u8::from(DeviceMode::Personal)])
+        .unwrap();
+    let seed = Seed {
+        backup: Backup::Acknowledged,
+        entropy: Entropy::Twelve([0; 16]),
+    };
+    state.write(SEED_KEY, &Vec::from(&seed)).unwrap();
+    state
+        .write(WIFI_KEY, &Vec::from(&Wifi::joined(None, credentials())))
+        .unwrap();
+    let (mut node, out) = boot(&state);
+    assert!(matches!(report(&out), Report::Running(_)));
+    let asked = Typed::try_from(tender_fw_ui::Sats(1_000)).unwrap();
+    let out = node.request(
+        Request::Invoice {
+            ticket: Ticket(7),
+            amount: asked,
+        },
+        CLOCK,
+    );
+    assert!(matches!(
+        answer(&out),
+        Answer::Invoice {
+            ticket: Ticket(7),
+            invoice: Ok(_)
+        }
+    ));
+    let at = |mono| Clock { mono, ..CLOCK };
+    assert!(node.poll(at(Duration::from_secs(2))).is_empty());
+    let out = node.poll(at(Duration::from_secs(3)));
+    assert!(matches!(
+        answer(&out),
+        Answer::Invoiced {
+            ticket: Ticket(7),
+            end: Ok(_),
+            ..
+        }
+    ));
+    let Report::Running(readings) = report(&out) else {
+        panic!("{out:?}");
+    };
+    assert_eq!(readings.spendable, tender_fw_ui::Sats(31_000));
+}

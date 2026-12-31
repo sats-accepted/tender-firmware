@@ -1,0 +1,25 @@
+[package]
+name = "tender-fw-sim"
+version.workspace = true
+edition.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+getrandom = { version = "0.3", features = ["std"] }
+log = "0.4"
+rustix = { version = "1.1", features = ["event", "fs"] }
+serde = { version = "1", features = ["derive"] }
+tender-core.workspace = true
+tender-fw-boot = { path = "../../crates/boot" }
+tender-fw-pin = { path = "../../crates/pin" }
+tender-fw-remote = { path = "../../crates/remote" }
+tender-fw-seed = { path = "../../crates/seed" }
+tender-fw-ui = { path = "../../crates/ui" }
+tender-fw-wifi = { path = "../../crates/wifi" }
+thiserror = "2"

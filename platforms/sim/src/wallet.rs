@@ -1,0 +1,530 @@
+//! Spec 01, Screens and Send flow: the simulated node behind the running screens.
+
+use std::time::Duration;
+
+use tender_core::network::Network as CoreNetwork;
+use tender_core::scan::{Destination, ScanError, destination};
+use tender_fw_ui::{
+    ActivityCursor, ActivityItem, ActivityPage, ActivityStatus, Address, Answer, FeeEstimate,
+    Invoice, InvoiceText, LnSendState, Msat, Network, NoActivity, NoAddress, NoInvoice, NoParse,
+    NoSend, OnchainAmount, Paid, ParsedDestination, ParsedInvoice, ParsedOnchain, PaymentHash,
+    Pending, Readings, Sats, ScanText, SendFee, SentPayment, Ticket, Time, Txid, Typed,
+    UnsupportedMethod, sample_address,
+};
+
+/// BIP 173's P2WPKH witness program, as a regtest address.
+const REGTEST_ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+/// The most activity entries kept, the oldest dropping off.
+const HISTORY_MAX: usize = 200;
+/// Entries a page holds.
+const PAGE: usize = 5;
+const HELD: Msat = Msat(30_000_000);
+/// The most a receive takes before the LSP must open a channel, and charge for it.
+const INBOUND: Msat = Msat(50_000_000);
+const LSP_FEE_PPM: u64 = 10_000;
+const SEND_FEE: Msat = Msat(1_000);
+const ONCHAIN_FEE: Sats = Sats(200);
+/// Bitcoin Core's dust limit for a P2WPKH output.
+const DUST: Sats = Sats(294);
+const INVOICE_LIFE: Duration = Duration::from_secs(3_600);
+/// Characters of a JIT invoice but its amount's (spec 01, External evidence).
+const JIT: usize = 6 + 7 + 55 + 55 + 3 + 13 + 5 + 6 + 85 + 42 + 104 + 6;
+const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+/// What a parse left for a send to pay.
+#[derive(Clone, Copy, Debug)]
+enum Payable {
+    Bolt11 { amount: Option<Msat> },
+    OnChain,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Flight {
+    OnChain { amount: Sats },
+    Payment { amount: Msat },
+    Receipt { amount: Msat, withheld: Msat },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Settling {
+    due: Duration,
+    ticket: Ticket,
+    hash: [u8; 32],
+    flight: Flight,
+}
+
+#[derive(Debug)]
+pub struct Wallet {
+    network: Network,
+    spendable: Msat,
+    /// Newest first.
+    history: Vec<ActivityItem>,
+    made: u64,
+    parsed: Option<(Ticket, Payable)>,
+    /// At most one, as the screens wait on one invoice.
+    receiving: Option<Settling>,
+    /// At most one, a second send being refused.
+    sending: Option<Settling>,
+}
+
+/// The amount in an invoice's prefix, with the largest multiplier that divides it (BOLT 11,
+/// Human-Readable Part).
+fn prefix_amount(sats: u64) -> String {
+    if sats % 100_000 == 0 {
+        format!("{}m", sats / 100_000)
+    } else if sats % 100 == 0 {
+        format!("{}u", sats / 100)
+    } else {
+        format!("{}n", sats.saturating_mul(10))
+    }
+}
+
+fn hash_of(n: u64) -> [u8; 32] {
+    let mut hash = [0x5a; 32];
+    hash.iter_mut()
+        .zip(n.to_le_bytes())
+        .for_each(|(byte, n)| *byte = n);
+    hash
+}
+
+const fn core_network(network: Network) -> CoreNetwork {
+    match network {
+        Network::Mutinynet => CoreNetwork::Signet,
+        Network::Regtest => CoreNetwork::Regtest,
+    }
+}
+
+fn refusal(error: &ScanError) -> NoParse {
+    use tender_core::scan::Method;
+
+    match error {
+        ScanError::Bolt12 { .. } => NoParse::UnsupportedBolt12,
+        ScanError::Expired { .. } | ScanError::ExpiredByParser { .. } => NoParse::Expired,
+        ScanError::Inconsistent { .. } => NoParse::Inconsistent,
+        ScanError::Malformed { .. } => NoParse::Malformed,
+        ScanError::OnChainOnly { .. } => NoParse::UnsupportedOnChain,
+        ScanError::Parser { .. } => NoParse::Parser,
+        ScanError::RequiredParameter { .. } => NoParse::RequiredParameter,
+        ScanError::UnsupportedMethod { method, .. } => NoParse::UnsupportedMethod(match method {
+            Method::Bark => UnsupportedMethod::Bark,
+            Method::Cashu => UnsupportedMethod::Cashu,
+            Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
+            Method::Lnurl => UnsupportedMethod::Lnurl,
+        }),
+        ScanError::WrongNetwork { .. } => NoParse::WrongNetwork,
+    }
+}
+
+/// Made-up entries, enough for three pages.
+fn past(now: Time) -> Vec<ActivityItem> {
+    (0_u64..12)
+        .map(|n| {
+            let at = now.0.as_secs().saturating_sub((n + 1) * 7_200);
+            let hash = hash_of(n);
+            match n % 4 {
+                0 => ActivityItem::LnReceive {
+                    at,
+                    amount: Msat(5_000_000),
+                    fee: Msat(0),
+                    payment_hash: PaymentHash(hash),
+                },
+                1 => ActivityItem::LnSend {
+                    at,
+                    amount: Msat(1_200_000),
+                    fee: Some(SEND_FEE),
+                    payment_hash: PaymentHash(hash),
+                    state: LnSendState::Settled,
+                },
+                2 => ActivityItem::OnchainDeposit {
+                    at,
+                    amount: Msat(20_000_000),
+                    confirmations: 6,
+                    status: ActivityStatus::Settled,
+                    txid: Txid(hash),
+                },
+                _ => ActivityItem::OnchainSend {
+                    at,
+                    amount: Some(Msat(2_500_000)),
+                    confirmations: 3,
+                    fee: Some(Msat(200_000)),
+                    status: ActivityStatus::Settled,
+                    txid: Some(Txid(hash)),
+                },
+            }
+        })
+        .collect()
+}
+
+impl Wallet {
+    pub(crate) fn new(network: Network, now: Time) -> Self {
+        Self {
+            network,
+            spendable: HELD,
+            history: past(now),
+            made: 100,
+            parsed: None,
+            receiving: None,
+            sending: None,
+        }
+    }
+
+    pub(crate) fn readings(&self, now: Time) -> Readings {
+        Readings {
+            held: None,
+            offline: false,
+            peers: 1,
+            pending: Pending {
+                closing: None,
+                incoming: None,
+                sending: None,
+            },
+            spendable: self.spendable.floored(),
+            synced: Some(now),
+            uncounted: false,
+        }
+    }
+
+    pub(crate) fn address(&self) -> Result<Address, NoAddress> {
+        match self.network {
+            Network::Mutinynet => sample_address(),
+            Network::Regtest => {
+                Address::new(REGTEST_ADDRESS, Network::Regtest).map_err(NoAddress::Invalid)
+            }
+        }
+    }
+
+    pub(crate) fn activity(
+        &self,
+        cursor: Option<&ActivityCursor>,
+    ) -> Result<ActivityPage, NoActivity> {
+        let from = cursor.map_or(Ok(0), |cursor| {
+            <[u8; 4]>::try_from(cursor.as_bytes())
+                .map(u32::from_le_bytes)
+                .map_err(|_| NoActivity::InvalidCursor)
+        })?;
+        let from = usize::try_from(from).map_err(|_| NoActivity::InvalidCursor)?;
+        let items = self.history.iter().skip(from).take(PAGE).cloned().collect();
+        let next = from.saturating_add(PAGE);
+        let next = u32::try_from(next)
+            .ok()
+            .filter(|_| next < self.history.len())
+            .and_then(|next| ActivityCursor::new(next.to_le_bytes().to_vec()).ok());
+        ActivityPage::new(items, next).map_err(NoActivity::TooMany)
+    }
+
+    fn draw_hash(&mut self) -> [u8; 32] {
+        self.made = self.made.wrapping_add(1);
+        hash_of(self.made)
+    }
+
+    /// An invoice nobody can pay, which settles at `due` regardless.
+    pub(crate) fn invoice(
+        &mut self,
+        ticket: Ticket,
+        asked: Typed,
+        due: Duration,
+        now: Time,
+    ) -> Result<Invoice, NoInvoice> {
+        let amount = Msat::from(asked);
+        let withheld = if amount.0 > INBOUND.0 {
+            Msat(amount.0.saturating_mul(LSP_FEE_PPM) / 1_000_000)
+        } else {
+            Msat(0)
+        };
+        let head = format!(
+            "{}{}1",
+            self.network.invoice_prefix(),
+            prefix_amount(Sats::from(asked).0)
+        );
+        let data = BECH32.iter().cycle().take(JIT - 6).map(|&c| char::from(c));
+        let bolt11: String = head.chars().chain(data).collect();
+        let qr = format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase());
+        let hash = self.draw_hash();
+        let invoice = Invoice::new(
+            InvoiceText {
+                bolt11: &bolt11,
+                qr: &qr,
+            },
+            Some(amount),
+            asked,
+            withheld,
+            Time(now.0.saturating_add(INVOICE_LIFE)),
+            PaymentHash(hash),
+            self.network,
+        )?;
+        self.receiving = Some(Settling {
+            due,
+            ticket,
+            hash,
+            flight: Flight::Receipt {
+                amount: Msat(amount.0.saturating_sub(withheld.0)),
+                withheld,
+            },
+        });
+        Ok(invoice)
+    }
+
+    pub(crate) fn parse(
+        &mut self,
+        ticket: Ticket,
+        raw: &ScanText,
+        now: Time,
+    ) -> Result<ParsedDestination, NoParse> {
+        self.parsed = None;
+        let found = destination(raw.as_str(), core_network(self.network), now.0)
+            .map_err(|error| refusal(&error))?;
+        let (payable, parsed) = match found {
+            Destination::Bolt11(payable) => {
+                let invoice = payable.invoice();
+                let amount = invoice.amount_milli_satoshis().map(Msat);
+                if amount == Some(Msat(0)) {
+                    return Err(NoParse::ZeroAmount);
+                }
+                let signed = invoice.clone().into_signed_raw();
+                let description = signed
+                    .raw_invoice()
+                    .description()
+                    .map(|desc| desc.as_inner().0.as_str());
+                let expires = Time(invoice.expires_at().unwrap_or(Duration::MAX));
+                (
+                    Payable::Bolt11 { amount },
+                    ParsedDestination::Bolt11(ParsedInvoice::new(amount, description, expires)),
+                )
+            }
+            Destination::OnChain(payee) => {
+                let asked = payee.asked().map(|sat| Sats(sat.0));
+                if asked == Some(Sats(0)) {
+                    return Err(NoParse::ZeroAmount);
+                }
+                let address = payee.address().to_string();
+                (
+                    Payable::OnChain,
+                    ParsedDestination::OnChain(ParsedOnchain { address, asked }),
+                )
+            }
+        };
+        self.parsed = Some((ticket, payable));
+        Ok(parsed)
+    }
+
+    fn payable(&self, parse_ticket: Ticket) -> Option<Payable> {
+        self.parsed
+            .filter(|(ticket, _)| *ticket == parse_ticket)
+            .map(|(_, payable)| payable)
+    }
+
+    pub(crate) fn estimate(&self, parse_ticket: Ticket) -> FeeEstimate {
+        match self.payable(parse_ticket) {
+            Some(Payable::Bolt11 { .. }) => FeeEstimate::from(SEND_FEE),
+            Some(Payable::OnChain) | None => FeeEstimate::Unavailable,
+        }
+    }
+
+    pub(crate) fn send(
+        &mut self,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+        typed: Option<Typed>,
+        max_fee: Msat,
+        due: Duration,
+    ) -> Result<(), NoSend> {
+        if self.sending.is_some() {
+            return Err(NoSend::AlreadyPending);
+        }
+        let amount = match (self.payable(parse_ticket), typed) {
+            (None | Some(Payable::OnChain), _) => return Err(NoSend::Stale),
+            (Some(Payable::Bolt11 { amount: Some(_) }), Some(_)) => {
+                return Err(NoSend::AmountGiven);
+            }
+            (Some(Payable::Bolt11 { amount: None }), None) => return Err(NoSend::AmountMissing),
+            (
+                Some(Payable::Bolt11 {
+                    amount: Some(amount),
+                }),
+                None,
+            ) => amount,
+            (Some(Payable::Bolt11 { amount: None }), Some(typed)) => Msat::from(typed),
+        };
+        if max_fee.0 < SEND_FEE.0 {
+            return Err(NoSend::NoRoute);
+        }
+        let limit = Msat(self.spendable.0.saturating_sub(SEND_FEE.0));
+        if amount.0 > limit.0 {
+            return Err(NoSend::AmountOverLimit { limit });
+        }
+        let hash = self.draw_hash();
+        self.sending = Some(Settling {
+            due,
+            ticket,
+            hash,
+            flight: Flight::Payment { amount },
+        });
+        Ok(())
+    }
+
+    pub(crate) fn send_onchain(
+        &mut self,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+        amount: OnchainAmount,
+        due: Duration,
+    ) -> Result<(), NoSend> {
+        if self.sending.is_some() {
+            return Err(NoSend::AlreadyPending);
+        }
+        if !matches!(self.payable(parse_ticket), Some(Payable::OnChain)) {
+            return Err(NoSend::Stale);
+        }
+        let max = Sats(self.spendable.floored().0.saturating_sub(ONCHAIN_FEE.0));
+        let amount = match amount {
+            OnchainAmount::All if max.0 == 0 => return Err(NoSend::NothingToSend),
+            OnchainAmount::All => max,
+            OnchainAmount::Exact(sats) => Sats::from(sats),
+        };
+        if amount.0 < DUST.0 {
+            return Err(NoSend::BelowDust { limit: DUST });
+        }
+        if amount.0 > max.0 {
+            return Err(NoSend::OverMaximum { max });
+        }
+        let hash = self.draw_hash();
+        self.sending = Some(Settling {
+            due,
+            ticket,
+            hash,
+            flight: Flight::OnChain { amount },
+        });
+        Ok(())
+    }
+
+    fn record(&mut self, item: ActivityItem) {
+        self.history.insert(0, item);
+        self.history.truncate(HISTORY_MAX);
+    }
+
+    fn debit(&mut self, amount: Msat) {
+        self.spendable = Msat(self.spendable.0.saturating_sub(amount.0));
+    }
+
+    fn settled(&mut self, settling: Settling, now: Time) -> Answer {
+        let Settling {
+            ticket,
+            hash,
+            flight,
+            ..
+        } = settling;
+        let at = now.0.as_secs();
+        match flight {
+            Flight::OnChain { amount } => {
+                let amount_msat = Msat(amount.0.saturating_mul(1_000));
+                let fee = Msat(ONCHAIN_FEE.0.saturating_mul(1_000));
+                self.debit(Msat(amount_msat.0.saturating_add(fee.0)));
+                self.record(ActivityItem::OnchainSend {
+                    at,
+                    amount: Some(amount_msat),
+                    confirmations: 0,
+                    fee: Some(fee),
+                    status: ActivityStatus::Pending,
+                    txid: Some(Txid(hash)),
+                });
+                Answer::Sent {
+                    outcome: Ok(SentPayment::OnChain {
+                        amount: Some(amount),
+                        fee: SendFee::from(Some(fee)),
+                        txid: Txid(hash),
+                    }),
+                    ticket,
+                }
+            }
+            Flight::Payment { amount } => {
+                self.debit(Msat(amount.0.saturating_add(SEND_FEE.0)));
+                self.record(ActivityItem::LnSend {
+                    at,
+                    amount,
+                    fee: Some(SEND_FEE),
+                    payment_hash: PaymentHash(hash),
+                    state: LnSendState::Settled,
+                });
+                Answer::Sent {
+                    outcome: Ok(SentPayment::Bolt11 {
+                        amount,
+                        fee: SendFee::from(Some(SEND_FEE)),
+                    }),
+                    ticket,
+                }
+            }
+            Flight::Receipt { amount, withheld } => {
+                self.spendable = Msat(self.spendable.0.saturating_add(amount.0));
+                self.record(ActivityItem::LnReceive {
+                    at,
+                    amount,
+                    fee: withheld,
+                    payment_hash: PaymentHash(hash),
+                });
+                Answer::Invoiced {
+                    ticket,
+                    payment_hash: PaymentHash(hash),
+                    end: Ok(Paid::new(amount, withheld)),
+                }
+            }
+        }
+    }
+
+    /// Drops in-flight parses, invoices, and sends across a simulated reboot while keeping settled
+    /// balance and activity.
+    pub(crate) fn clear_in_flight(&mut self) {
+        self.parsed = None;
+        self.receiving = None;
+        self.sending = None;
+    }
+
+    /// The answers of the receive and the send due by `at`.
+    pub(crate) fn settle(&mut self, at: Duration, now: Time) -> Vec<Answer> {
+        [
+            self.receiving.take_if(|settling| settling.due <= at),
+            self.sending.take_if(|settling| settling.due <= at),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|settling| self.settled(settling, now))
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tender_fw_ui::{Sats, Typed};
+
+    use super::*;
+
+    #[test]
+    fn clear_in_flight_drops_pending_work_and_keeps_settled_balance() {
+        let now = Time(Duration::from_hours(500_000));
+        let mut wallet = Wallet::new(Network::Regtest, now);
+        let amount = Typed::try_from(Sats(1_000)).unwrap();
+        let _ = wallet
+            .invoice(Ticket(1), amount, Duration::from_secs(120), now)
+            .unwrap();
+        let addr = wallet.address().unwrap().to_string();
+        let _ = wallet.parse(Ticket(2), &ScanText::new(addr).unwrap(), now);
+        wallet
+            .send_onchain(
+                Ticket(2),
+                Ticket(3),
+                OnchainAmount::Exact(amount.into()),
+                Duration::from_secs(120),
+            )
+            .unwrap();
+        assert!(wallet.receiving.is_some());
+        assert!(wallet.parsed.is_some());
+        assert!(wallet.sending.is_some());
+
+        wallet.clear_in_flight();
+
+        assert!(wallet.parsed.is_none());
+        assert!(wallet.receiving.is_none());
+        assert!(wallet.sending.is_none());
+        assert_eq!(wallet.settle(Duration::from_secs(200), now), []);
+        assert_eq!(wallet.readings(now).spendable, Sats(30_000));
+    }
+}
