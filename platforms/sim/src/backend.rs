@@ -469,9 +469,11 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::FinishOnboarding
         | Request::Import(_)
         | Request::Invoice { .. }
+        | Request::ReadBump { .. }
         | Request::SaveTimeZone { .. }
         | Request::SkipPin => None,
-        Request::ConfirmRunningBackup { epoch, .. }
+        Request::BumpOnchain { epoch, .. }
+        | Request::ConfirmRunningBackup { epoch, .. }
         | Request::EstimateFee { epoch, .. }
         | Request::ForceTakeover { epoch, .. }
         | Request::Join { epoch, .. }
@@ -542,12 +544,20 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::ForceTakeover { .. }
         | Request::Import(_)
         | Request::Invoice { .. }
+        | Request::ReadBump { .. }
         | Request::RemovePin { .. }
         | Request::SaveTimeZone { .. }
         | Request::SetPin { .. }
         | Request::SkipPin
         | Request::StartFreshStore { .. }
         | Request::VerifyPin { .. } => None,
+        Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Failed(match refused {
+                GateRefusal::Damaged => tender_fw_ui::NoBump::PinDamaged,
+                GateRefusal::Locked | GateRefusal::Unset => tender_fw_ui::NoBump::Locked,
+            }),
+            ticket: *ticket,
+        }),
         Request::ConfirmRunningBackup { .. } => {
             Some(Answer::BackupConfirmed(Err(no_backup(refused))))
         }
@@ -622,6 +632,10 @@ fn elsewhere(request: &Request, here: Elsewhere) -> Option<Answer> {
         | Request::SetMode { .. }
         | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(here))),
+        Request::BumpOnchain { ticket, .. } => Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
+            ticket: *ticket,
+        },
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(here)))
         }
@@ -651,6 +665,10 @@ fn elsewhere(request: &Request, here: Elsewhere) -> Option<Answer> {
         },
         Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
+        Request::ReadBump { ticket, .. } => Answer::BumpRead {
+            outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
             ticket: *ticket,
         },
         Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Elsewhere(here))),
@@ -1291,6 +1309,7 @@ impl Backend {
         out.extend(answer.map(Output::Answer));
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm per running request")]
     fn running(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
         if let Some(refused) = refusal(&self.gate, &request) {
             out.push(Output::Answer(refused));
@@ -1304,6 +1323,10 @@ impl Backend {
         let answer = match request {
             Request::Activity { cursor, ticket } => self.node.activity(cursor, ticket),
             Request::Address => self.node.address(),
+            Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
+                outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
+                ticket,
+            }),
             Request::ConfirmRunningBackup { entropy, .. } => {
                 Some(Answer::BackupConfirmed(self.confirm(&entropy)))
             }
@@ -1338,6 +1361,10 @@ impl Backend {
             } => self
                 .node
                 .preflight_onchain_tiers(amount, duplicate, parse_ticket, ticket),
+            Request::ReadBump { ticket, .. } => Some(Answer::BumpRead {
+                outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
+                ticket,
+            }),
             Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed())),
             Request::RemovePin { epoch, ticket } => Some(Answer::PinRemoved {
                 outcome: self.remove_pin(epoch, clock, out),

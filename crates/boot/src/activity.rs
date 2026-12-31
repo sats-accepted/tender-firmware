@@ -3,7 +3,7 @@
 
 use tender_fw_ui::{
     ActivityCursor, ActivityItem, ActivityPage, ActivityStatus, CloseState, Closing, LnSendState,
-    Msat, NoActivity, PaymentHash, SendFailReason, SignedMsat, Txid,
+    Msat, NoActivity, OnchainSendId, PaymentHash, SendFailReason, SignedMsat, Txid,
 };
 
 /// 1:1 mirror of Tender's `OnchainActivityStatus`.
@@ -79,6 +79,7 @@ pub enum RawKind {
         amount: Option<Msat>,
         confirmations: u32,
         fee: Option<Msat>,
+        id: OnchainSendId,
         status: RawOnchainSendStatus,
         txid: Option<Txid>,
     },
@@ -234,6 +235,7 @@ fn item(entry: RawEntry) -> ActivityItem {
             amount,
             confirmations,
             fee,
+            id,
             status,
             txid,
         } => ActivityItem::OnchainSend {
@@ -241,6 +243,7 @@ fn item(entry: RawEntry) -> ActivityItem {
             amount,
             confirmations,
             fee,
+            id,
             status: status.into(),
             txid,
         },
@@ -380,6 +383,7 @@ mod tests {
                 amount: None,
                 confirmations: 2,
                 fee: Some(Msat(4)),
+                id: OnchainSendId([0x22; 32]),
                 status: RawOnchainSendStatus::Negotiating,
                 txid: None,
             }),
@@ -442,6 +446,7 @@ mod tests {
                     amount: None,
                     confirmations: 2,
                     fee: Some(Msat(4)),
+                    id: OnchainSendId([0x22; 32]),
                     status: ActivityStatus::Pending,
                     txid: None,
                 },

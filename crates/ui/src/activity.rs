@@ -9,6 +9,7 @@ use embedded_graphics::primitives::{Line, PrimitiveStyle, Rectangle};
 
 use crate::amount::{Msat, Sats};
 use crate::boundary::{NoActivity, Request, Ticket};
+use crate::bump::{BumpOrigin, BumpTarget};
 use crate::button::{Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
@@ -17,6 +18,7 @@ use crate::layout::{
     Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, TOGGLE, figure, text, text_at, title, toggle,
 };
 use crate::model::{ANSWER_WITHIN, Time, waiting};
+use crate::onchain::OnchainSendId;
 use crate::pay::{SendFailReason, SendFee, failed_reason_copy};
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
@@ -159,6 +161,7 @@ pub enum ActivityItem {
         amount: Option<Msat>,
         confirmations: u32,
         fee: Option<Msat>,
+        id: OnchainSendId,
         status: ActivityStatus,
         txid: Option<Txid>,
     },
@@ -179,6 +182,27 @@ pub enum ActivityItem {
 }
 
 impl ActivityItem {
+    #[must_use]
+    pub(crate) const fn bumpable(&self) -> Option<BumpTarget> {
+        match *self {
+            Self::OnchainSend {
+                amount,
+                confirmations: 0,
+                fee,
+                id,
+                status: ActivityStatus::Pending,
+                txid: Some(txid),
+                ..
+            } => Some(BumpTarget {
+                amount,
+                fee,
+                id,
+                txid,
+            }),
+            _ => None,
+        }
+    }
+
     const fn created(&self) -> Option<u64> {
         match self {
             Self::AnchorBump { at, .. }
@@ -248,11 +272,7 @@ impl ActivityItem {
             let plural = if count == 1 { "" } else { "s" };
             format!("{count} confirmation{plural}")
         };
-        let txid = |txid: Txid| {
-            let mut bytes = txid.0;
-            bytes.reverse();
-            format!("Txid {}", truncated(&bytes))
-        };
+        let txid = format_txid;
         let hash = |hash: PaymentHash| format!("Hash {}", truncated(&hash.0));
         match self {
             Self::AnchorBump {
@@ -365,6 +385,12 @@ fn signed(SignedMsat(msat): SignedMsat) -> String {
         (_, false) => "+",
     };
     format!("{sign}{}", Sats(u64::try_from(sats).unwrap_or(u64::MAX)))
+}
+
+pub(crate) fn format_txid(txid: Txid) -> String {
+    let mut bytes = txid.0;
+    bytes.reverse();
+    format!("Txid {}", truncated(&bytes))
 }
 
 fn truncated(bytes: &[u8; 32]) -> String {
@@ -531,10 +557,23 @@ pub enum ActivityScreen {
 #[derive(Debug)]
 pub(crate) enum ActivityTap {
     Left,
+    SpeedUp(Box<BumpOrigin>),
     Stay(ActivityScreen, Option<Request>),
 }
 
 impl List {
+    #[cfg(test)]
+    pub(crate) fn from_page(page: ActivityPage, now: Time) -> Self {
+        Self {
+            page,
+            offset: 0,
+            history: Vec::new(),
+            cursor: None,
+            time: TimeFormat::default(),
+            now,
+        }
+    }
+
     fn visible(&self) -> impl Iterator<Item = &ActivityItem> {
         self.page.items.iter().skip(self.offset).take(ROWS)
     }
@@ -647,6 +686,13 @@ impl ActivityScreen {
             (Target::Button(Button::Back), Self::Detail { mut list, .. }) => {
                 list.now = now;
                 ActivityTap::Stay(Self::List(list), None)
+            }
+            (Target::Button(Button::SpeedUp), Self::Detail { list, row }) => {
+                if let Some(target) = list.item(row).and_then(ActivityItem::bumpable) {
+                    ActivityTap::SpeedUp(Box::new(BumpOrigin { list, row, target }))
+                } else {
+                    ActivityTap::Stay(Self::Detail { list, row }, None)
+                }
             }
             (Target::Button(Button::Back), _) => ActivityTap::Left,
             (Target::Button(Button::Next), Self::List(mut list)) => {
@@ -784,8 +830,31 @@ impl ActivityScreen {
         }
     }
 
-    pub(crate) fn bar(&self) -> Bar {
+    pub(crate) fn detail_bumpable(&self) -> bool {
         match self {
+            Self::Detail { list, row } => {
+                list.item(*row).and_then(ActivityItem::bumpable).is_some()
+            }
+            Self::Asking { .. }
+            | Self::Empty
+            | Self::Failed { .. }
+            | Self::List(_)
+            | Self::Unanswered => false,
+        }
+    }
+
+    pub(crate) fn bar(&self, gated: bool) -> Bar {
+        match self {
+            Self::Detail { list, row }
+                if list.item(*row).and_then(ActivityItem::bumpable).is_some() =>
+            {
+                let speed_up = if gated {
+                    Shown::Locked(Button::SpeedUp)
+                } else {
+                    Shown::Live(Button::SpeedUp)
+                };
+                Bar::Two(Shown::Live(Button::Back), speed_up)
+            }
             Self::List(list) if list.paged() => {
                 let shown = |live, button| {
                     if live {
@@ -979,6 +1048,7 @@ mod tests {
     fn tapped(screen: ActivityScreen, button: Button) -> (ActivityScreen, Option<Request>) {
         match screen.tapped(button.into(), NOW, Ticket(9)) {
             ActivityTap::Left => panic!("left"),
+            ActivityTap::SpeedUp(_) => panic!("speed up"),
             ActivityTap::Stay(screen, request) => (screen, request),
         }
     }
@@ -1124,7 +1194,7 @@ mod tests {
     #[test]
     fn a_page_is_sliced_locally_and_only_past_its_end_is_the_next_asked_for() {
         let screen = answered(opened(), page(12, Some(1)));
-        assert_eq!(screen.bar(), bar(false, true));
+        assert_eq!(screen.bar(false), bar(false, true));
         let (screen, request) = tapped(screen, Button::Next);
         assert_eq!((offset(&screen), request), (5, None));
         let (screen, request) = tapped(screen, Button::Next);
@@ -1138,7 +1208,7 @@ mod tests {
             })
         );
         let screen = answered(screen, page(3, None));
-        assert_eq!((offset(&screen), screen.bar()), (0, bar(true, false)));
+        assert_eq!((offset(&screen), screen.bar(false)), (0, bar(true, false)));
         let (screen, request) = tapped(screen, Button::Prev);
         assert_eq!(
             request,
@@ -1148,13 +1218,13 @@ mod tests {
             })
         );
         let screen = answered(screen, page(12, Some(1)));
-        assert_eq!((offset(&screen), screen.bar()), (10, bar(true, true)));
+        assert_eq!((offset(&screen), screen.bar(false)), (10, bar(true, true)));
     }
 
     #[test]
     fn one_screen_of_entries_with_no_next_page_has_only_back() {
         assert_eq!(
-            answered(opened(), page(ROWS, None)).bar(),
+            answered(opened(), page(ROWS, None)).bar(false),
             Bar::one(Button::Back)
         );
     }
@@ -1167,7 +1237,7 @@ mod tests {
                 assert!(request.is_some());
                 answered(screen, page(1, Some(1)))
             });
-        assert_eq!(screen.bar(), bar(true, false));
+        assert_eq!(screen.bar(false), bar(true, false));
         assert_eq!(tapped(screen, Button::Next).1, None);
     }
 

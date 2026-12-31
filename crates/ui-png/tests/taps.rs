@@ -36,6 +36,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::Activity { .. }
                     | Request::BackToCurrency
                     | Request::BackToWelcome
+                    | Request::BumpOnchain { .. }
                     | Request::ChooseCurrency(_)
                     | Request::ChooseMode(_)
                     | Request::ConfirmRunningBackup { .. }
@@ -51,6 +52,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::ParseInvoice { .. }
                     | Request::PreflightOnchainCustom { .. }
                     | Request::PreflightOnchainTiers { .. }
+                    | Request::ReadBump { .. }
                     | Request::ReadSeedForBackup { .. }
                     | Request::RemovePin { .. }
                     | Request::SaveTimeZone { .. }

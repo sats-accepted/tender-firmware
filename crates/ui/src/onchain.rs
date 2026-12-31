@@ -50,6 +50,13 @@ const MAX_RATE_FRAC_DIGITS: usize = 3;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct SatPerKvb(u64);
 
+/// Warning threshold above which fee-bump confirmation highlights the rate in amber (25 sat/vB).
+pub(crate) const HIGH_FEE_WARN: SatPerKvb = SatPerKvb(25_000);
+
+/// Identifier of an on-chain send record in Tender (32 opaque bytes).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct OnchainSendId(pub [u8; 32]);
+
 impl SatPerKvb {
     pub const MIN: Self = Self(100);
     pub const SAT_PER_VB: u64 = 1_000;
@@ -1614,7 +1621,7 @@ fn draw_confirm(
     }
 }
 
-fn fee_fiat_suffix(fee: Sats, local: LocalRate) -> Option<String> {
+pub(crate) fn fee_fiat_suffix(fee: Sats, local: LocalRate) -> Option<String> {
     let LocalRate::Offered(Offer {
         currency,
         freshness,
@@ -1917,22 +1924,13 @@ fn draw_custom_quote(quote: CustomQuote, limit: SatPerKvb, local: LocalRate, fra
     }
 }
 
-#[inline(never)]
-fn draw_custom_fee(entered: &DecimalRateEntry, normal_rate: SatPerKvb, frame: &mut Frame) {
-    title("Custom fee rate", TEXT, frame);
-    let (headline, color) = if entered.is_empty() {
-        ("0.1+ sat/vB".to_owned(), MUTED)
-    } else {
-        (format!("{} sat/vB", entered.as_str()), TEXT)
-    };
-    let _ = figure(&headline, color, 92, frame);
-    text(
-        &format!("Normal: {normal_rate}  (min 0.1)"),
-        SMALL_FONT,
-        MUTED,
-        148,
-        frame,
-    );
+pub(crate) fn rate_key_at(entered: &DecimalRateEntry, point: Point) -> Option<Target> {
+    custom_keys().into_iter().find_map(|(key, area)| {
+        (area.contains(point) && custom_key_live(entered, key)).then_some(Target::Key(key))
+    })
+}
+
+pub(crate) fn draw_rate_keypad(entered: &DecimalRateEntry, frame: &mut Frame) {
     for (key, area) in custom_keys() {
         draw_box(area, MUTED, frame);
         let mut glyph = [0; 4];
@@ -1954,6 +1952,25 @@ fn draw_custom_fee(entered: &DecimalRateEntry, normal_rate: SatPerKvb, frame: &m
             Baseline::Middle,
         );
     }
+}
+
+#[inline(never)]
+fn draw_custom_fee(entered: &DecimalRateEntry, normal_rate: SatPerKvb, frame: &mut Frame) {
+    title("Custom fee rate", TEXT, frame);
+    let (headline, color) = if entered.is_empty() {
+        ("0.1+ sat/vB".to_owned(), MUTED)
+    } else {
+        (format!("{} sat/vB", entered.as_str()), TEXT)
+    };
+    let _ = figure(&headline, color, 92, frame);
+    text(
+        &format!("Normal: {normal_rate}  (min 0.1)"),
+        SMALL_FONT,
+        MUTED,
+        148,
+        frame,
+    );
+    draw_rate_keypad(entered, frame);
 }
 
 /// The amount's headline at `top`, returning the next free row beneath it.

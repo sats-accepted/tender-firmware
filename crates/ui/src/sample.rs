@@ -19,6 +19,7 @@ use crate::boundary::{
     Answer, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoSave, NoScan,
     NoStore, NoUpdate, Paid, Pending, Readings, Report, Ticket,
 };
+use crate::bump::{BumpInfo, BumpScreen, NoBump};
 use crate::button::Button;
 use crate::fake::{Route, made, paid, sample_rates};
 use crate::invoice::PaymentHash;
@@ -30,8 +31,8 @@ use crate::model::{
 use crate::onboarding::OnboardingStep;
 use crate::onchain::{
     ConfirmPreflight, CustomQuote, DecimalRateEntry, FeeTier, NoPreflight, Onchain, OnchainAmount,
-    OnchainDuplicate, OnchainOrder, OnchainStage, ParsedOnchain, QuotedRate, SatPerKvb,
-    TierOutcome, TierQuote, TiersQuote,
+    OnchainDuplicate, OnchainOrder, OnchainSendId, OnchainStage, ParsedOnchain, QuotedRate,
+    SatPerKvb, TierOutcome, TierQuote, TiersQuote,
 };
 use crate::pay::{
     CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
@@ -364,7 +365,7 @@ pub fn samples() -> Vec<Sample> {
     let full = || listed(activity_items(), ActivityCursor::new(vec![1]).ok());
     let after = |screen: ActivityScreen, target: Target| match screen.tapped(target, NOW, Ticket(2))
     {
-        ActivityTap::Left => ActivityScreen::Unanswered,
+        ActivityTap::Left | ActivityTap::SpeedUp(_) => ActivityScreen::Unanswered,
         ActivityTap::Stay(screen, _) => screen,
     };
     push("activity-asking", activity(asked()));
@@ -411,6 +412,139 @@ pub fn samples() -> Vec<Sample> {
     push(
         "activity-detail-close",
         activity(after(full(), Target::ActivityRow(3))),
+    );
+    let pending_onchain = || {
+        let item = ActivityItem::OnchainSend {
+            at: NOW.0.as_secs().saturating_sub(600),
+            amount: Some(Msat(50_000_000)),
+            confirmations: 0,
+            fee: Some(Msat(141_000)),
+            id: OnchainSendId([0x44; 32]),
+            status: ActivityStatus::Pending,
+            txid: Some(Txid([0x44; 32])),
+        };
+        activity(after(listed(vec![item], None), Target::ActivityRow(0)))
+    };
+    push("activity-detail-onchain-pending", pending_onchain());
+    let mut pending_locked = pending_onchain();
+    pending_locked.pin_status(
+        PinStatus::Set {
+            locked_for: Duration::ZERO,
+        },
+        NOW.0,
+    );
+    push("activity-detail-onchain-pending-locked", pending_locked);
+    let bump_info = BumpInfo {
+        amount: Some(Sats(50_000)),
+        current_fee: Some(Sats(141)),
+        current_rate: SatPerKvb::new(1_000),
+        id: OnchainSendId([0x44; 32]),
+        txid: Txid([0x44; 32]),
+    };
+    let bump_screen = |bump: BumpScreen| {
+        running_on(
+            running(),
+            Screen::Bump {
+                bump: Box::new(bump),
+                kept: Kept::Nothing,
+            },
+        )
+    };
+    let mut typed_rate = DecimalRateEntry::empty();
+    for ch in ['2', '.', '5'] {
+        typed_rate.press(Key::Char(ch));
+    }
+    push(
+        "bump-rate",
+        bump_screen(BumpScreen::Rate {
+            entry: typed_rate.clone(),
+            info: bump_info,
+            min_hint: None,
+            origin: None,
+        }),
+    );
+    push(
+        "bump-rate-min",
+        bump_screen(BumpScreen::Rate {
+            entry: DecimalRateEntry::empty(),
+            info: bump_info,
+            min_hint: SatPerKvb::new(1_500),
+            origin: None,
+        }),
+    );
+    let usd_local = LocalRate::opened(
+        Preferences {
+            currency: Currency::Usd,
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        },
+        &sample_rates(NOW),
+        NOW,
+    );
+    let guarded_done = Time(NOW.0.saturating_sub(CONFIRM_GUARD));
+    let rate_2_5 = SatPerKvb::new(2_500).unwrap_or(SatPerKvb::MIN);
+    let rate_30 = SatPerKvb::new(30_000).unwrap_or(SatPerKvb::MIN);
+    let rate_1_5 = SatPerKvb::new(1_500).unwrap_or(SatPerKvb::MIN);
+    push(
+        "bump-confirm",
+        bump_screen(BumpScreen::Confirm {
+            entered_at: guarded_done,
+            entry: typed_rate.clone(),
+            info: bump_info,
+            local: usd_local,
+            min_hint: None,
+            origin: None,
+            rate: rate_2_5,
+            ready: true,
+        }),
+    );
+    push(
+        "bump-confirm-high",
+        bump_screen(BumpScreen::Confirm {
+            entered_at: guarded_done,
+            entry: typed_rate,
+            info: bump_info,
+            local: usd_local,
+            min_hint: None,
+            origin: None,
+            rate: rate_30,
+            ready: true,
+        }),
+    );
+    push(
+        "bump-sent",
+        bump_screen(BumpScreen::Bumped {
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(353)),
+            rate: rate_2_5,
+            txid: Txid([0x99; 32]),
+        }),
+    );
+    push(
+        "bump-confirmed",
+        bump_screen(BumpScreen::Confirmed {
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(141)),
+            txid: Txid([0x44; 32]),
+        }),
+    );
+    push(
+        "bump-failed",
+        bump_screen(BumpScreen::Failed {
+            entered_at: guarded_done,
+            error: NoBump::RateTooLow { min: rate_1_5 },
+            info: Some(bump_info),
+            ready: true,
+        }),
+    );
+    push(
+        "bump-unknown",
+        bump_screen(BumpScreen::Failed {
+            entered_at: guarded_done,
+            error: NoBump::Unknown,
+            info: Some(bump_info),
+            ready: true,
+        }),
     );
     push("update-restarting", update(Updating::asked(NOW)));
     push(
@@ -635,7 +769,6 @@ pub fn samples() -> Vec<Sample> {
     };
     let fixed_amount = Msat(500_500);
     let fixed_fee = default_routing_fee(fixed_amount);
-    let guarded_done = Time(NOW.0.saturating_sub(CONFIRM_GUARD));
     push("pay-camera", pay(PayScreen::Camera { started: NOW }));
     push(
         "pay-parsing",
@@ -1707,6 +1840,7 @@ pub(crate) fn activity_items() -> Vec<ActivityItem> {
             amount: Some(Msat(1_000_000_000)),
             confirmations: 6,
             fee: Some(Msat(0)),
+            id: OnchainSendId([0x7e; 32]),
             status: ActivityStatus::Settled,
             txid: Some(Txid([0x7e; 32])),
         },

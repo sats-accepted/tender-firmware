@@ -11,8 +11,10 @@ use tender_fw_pin::PIN_LEN;
 pub use tender_fw_pin::{Pin, PinEntry, PinEpoch, PinStatus};
 use tender_fw_wifi::Scan;
 
+use crate::activity::ActivityScreen;
 use crate::amount_entry;
 use crate::boundary::{Answer, Elsewhere, Filled, NoScan, Request, Ticket, Unsent};
+use crate::bump::{BumpOrigin, BumpScreen};
 use crate::button::{Bar, Button, Shown};
 use crate::causes::chain;
 use crate::frame::{Frame, WIDTH};
@@ -668,6 +670,10 @@ pub enum PinScreen {
         action: GatedAction,
         unlock: PinUnlock,
     },
+    UnlockBump {
+        origin: Box<BumpOrigin>,
+        unlock: PinUnlock,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -857,6 +863,12 @@ pub(crate) fn prompt(action: GatedAction, kept: Kept, session: &PinSession) -> S
     screen(PinScreen::Unlock { action, unlock }, kept)
 }
 
+#[inline(never)]
+pub(crate) fn prompt_bump(origin: Box<BumpOrigin>, kept: Kept, session: &PinSession) -> Screen {
+    let unlock = PinUnlock::new(session);
+    screen(PinScreen::UnlockBump { origin, unlock }, kept)
+}
+
 /// Menu, then PIN: a new PIN where there is none, else a fresh prompt.
 #[inline(never)]
 pub(crate) fn manage(kept: Kept, session: &mut PinSession) -> Screen {
@@ -908,6 +920,19 @@ pub(crate) fn tapped(
             session.relock();
             return (action.left(mode, kept), None);
         }
+        (Target::Button(Button::Back), PinScreen::UnlockBump { origin, .. }) => {
+            session.relock();
+            return (
+                Screen::Activity {
+                    activity: Box::new(ActivityScreen::Detail {
+                        list: origin.list,
+                        row: origin.row,
+                    }),
+                    kept,
+                },
+                None,
+            );
+        }
         (Target::Button(Button::Cancel), PinScreen::RemoveConfirm { .. }) => PinScreen::Manage,
         (Target::Button(Button::ChangePin), PinScreen::Manage) => PinScreen::Set(PinSetting::new()),
         (Target::Button(Button::Remove), PinScreen::RemoveConfirm { entered_at, ready }) => {
@@ -943,6 +968,10 @@ pub(crate) fn tapped(
             request = unlock.pressed(key, session, now, ticket);
             PinScreen::Unlock { action, unlock }
         }
+        (Target::Key(key), PinScreen::UnlockBump { origin, mut unlock }) => {
+            request = unlock.pressed(key, session, now, ticket);
+            PinScreen::UnlockBump { origin, unlock }
+        }
         (_, unchanged) => unchanged,
     };
     *pin = next;
@@ -956,6 +985,7 @@ pub(crate) fn answered(
     kept: Kept,
     answer: Answer,
     now: Time,
+    next_ticket: Ticket,
     session: &mut PinSession,
 ) -> (Screen, Option<Request>) {
     let done = |kind| PinScreen::Done { kind };
@@ -1012,6 +1042,13 @@ pub(crate) fn answered(
             }
             PinScreen::Unlock { action, unlock }
         }
+        (Answer::PinVerified { outcome, ticket }, PinScreen::UnlockBump { origin, mut unlock }) => {
+            if unlock.answered(outcome, ticket, now, session) {
+                let (bump, request) = BumpScreen::reading(origin, now, next_ticket);
+                return (Screen::Bump { bump, kept }, Some(request));
+            }
+            PinScreen::UnlockBump { origin, unlock }
+        }
         (_, unchanged) => unchanged,
     };
     *pin = next;
@@ -1024,12 +1061,12 @@ impl PinScreen {
             Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => false,
             Self::Removing { .. } => true,
             Self::Set(setting) | Self::SetForBackup(setting) => setting.saving(),
-            Self::Unlock { unlock, .. } => unlock.checking(),
+            Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => unlock.checking(),
         }
     }
 
     pub(crate) fn followed(&mut self, session: &PinSession) {
-        if let Self::Unlock { unlock, .. } = self {
+        if let Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } = self {
             *unlock = unlock.clone().followed(session);
         }
     }
@@ -1054,7 +1091,9 @@ impl PinScreen {
                     };
                 }
             }
-            Self::Unlock { unlock, .. } => unlock.ticked(now, session),
+            Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => {
+                unlock.ticked(now, session);
+            }
         }
     }
 
@@ -1063,13 +1102,15 @@ impl PinScreen {
             Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => None,
             Self::Removing { spinner, .. } => Some((SPINNER, spinner)),
             Self::Set(setting) | Self::SetForBackup(setting) => setting.spinner_mut(),
-            Self::Unlock { unlock, .. } => unlock.spinner_mut(),
+            Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => unlock.spinner_mut(),
         }
     }
 
     pub(crate) fn bar(&self) -> Bar {
         match self {
-            Self::Done { .. } | Self::Manage | Self::Unlock { .. } => Bar::one(Button::Back),
+            Self::Done { .. } | Self::Manage | Self::Unlock { .. } | Self::UnlockBump { .. } => {
+                Bar::one(Button::Back)
+            }
             Self::RemoveConfirm { ready, .. } => {
                 Bar::Two(Shown::Live(Button::Cancel), live_if(*ready, Button::Remove))
             }
@@ -1091,7 +1132,7 @@ impl PinScreen {
                 .find(|(_, area)| area.contains(point))
                 .map(|(button, _)| Target::Button(button)),
             Self::Set(setting) | Self::SetForBackup(setting) => setting.at(point),
-            Self::Unlock { unlock, .. } => unlock.at(point),
+            Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => unlock.at(point),
             Self::Done { .. } | Self::RemoveConfirm { .. } | Self::Removing { .. } => None,
         }
     }
@@ -1121,7 +1162,9 @@ impl PinScreen {
             }
             Self::Set(setting) => setting.draw(frame),
             Self::SetForBackup(setting) => setting.draw_for_backup(frame),
-            Self::Unlock { unlock, .. } => unlock.draw(body, frame),
+            Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => {
+                unlock.draw(body, frame);
+            }
         }
     }
 }
@@ -1784,5 +1827,90 @@ mod tests {
         crate::draw(&normal, &mut left);
         crate::draw(&flipped, &mut right);
         assert_eq!(left, right);
+    }
+
+    #[test]
+    fn speed_up_gates_behind_pin_preserves_kept_address_and_keeps_late_address_on_bump() {
+        let addr = crate::sample::address().unwrap();
+        let mut detail = sample("activity-detail-onchain-pending-locked");
+        detail.session.epoch = PinEpoch(7);
+        if let crate::Phase::Running {
+            screen: Screen::Activity { kept, .. },
+            ..
+        } = &mut detail.phase
+        {
+            *kept = Kept::Address(addr.clone());
+        }
+        let asked = tap(detail, Button::SpeedUp);
+        assert!(matches!(
+            screen_of(&asked),
+            Screen::Pin {
+                pin,
+                kept: Kept::Address(kept_addr),
+            } if matches!(**pin, PinScreen::UnlockBump { .. }) && *kept_addr == addr
+        ));
+        let mut slept = asked.clone();
+        slept.lock_now();
+        assert!(matches!(
+            screen_of(&slept),
+            Screen::Status(Kept::Address(kept_addr)) if *kept_addr == addr
+        ));
+        let back = tap(asked.clone(), Button::Back);
+        assert!(matches!(
+            screen_of(&back),
+            Screen::Activity {
+                kept: Kept::Address(kept_addr),
+                ..
+            } if *kept_addr == addr
+        ));
+        let (checking, request) = enter(asked);
+        let (mut bumping, read_req) = verified(checking, request.as_ref());
+        let Some(Request::ReadBump { id, ticket }) = read_req else {
+            panic!("expected ReadBump");
+        };
+        let expected_epoch = bumping.session.epoch;
+        assert_ne!(expected_epoch, PinEpoch::default());
+        if let crate::Phase::Running {
+            screen: Screen::Bump { kept, .. },
+            ..
+        } = &mut bumping.phase
+        {
+            *kept = Kept::Asking { since: NOW };
+        }
+        let (bumping, _) = bumping.answered(Answer::Address(Ok(addr.clone())), NOW);
+        assert!(matches!(
+            screen_of(&bumping),
+            Screen::Bump {
+                kept: Kept::Address(kept_addr),
+                ..
+            } if *kept_addr == addr
+        ));
+        let info = crate::bump::BumpInfo {
+            amount: Some(crate::amount::Sats(50_000)),
+            current_fee: Some(crate::amount::Sats(200)),
+            current_rate: crate::onchain::SatPerKvb::new(1_000),
+            id,
+            txid: crate::activity::Txid([0xAA; 32]),
+        };
+        let (rate_screen, _) = bumping.answered(
+            Answer::BumpRead {
+                outcome: crate::bump::BumpReadAnswer::Ready(info),
+                ticket,
+            },
+            NOW,
+        );
+        let (typed, _) = rate_screen.tapped(
+            crate::target::Target::Key(crate::keyboard::Key::Char('3')),
+            NOW,
+        );
+        let (confirm, _) = typed.tapped(Button::Next, NOW);
+        let confirm = confirm.ticked(Time(NOW.0 + crate::pay::CONFIRM_GUARD));
+        let (_, bump_req) =
+            confirm.tapped(Button::SpeedUp, Time(NOW.0 + crate::pay::CONFIRM_GUARD));
+        assert!(matches!(
+            bump_req,
+            Some(Request::BumpOnchain { epoch, id: req_id, .. })
+                if epoch == expected_epoch && req_id == id
+        ));
     }
 }

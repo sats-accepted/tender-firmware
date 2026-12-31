@@ -105,9 +105,11 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::FinishOnboarding
         | Request::Import(_)
         | Request::Invoice { .. }
+        | Request::ReadBump { .. }
         | Request::SaveTimeZone { .. }
         | Request::SkipPin => None,
-        Request::ConfirmRunningBackup { epoch, .. }
+        Request::BumpOnchain { epoch, .. }
+        | Request::ConfirmRunningBackup { epoch, .. }
         | Request::EstimateFee { epoch, .. }
         | Request::ForceTakeover { epoch, .. }
         | Request::Join { epoch, .. }
@@ -201,12 +203,20 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::ForceTakeover { .. }
         | Request::Import(_)
         | Request::Invoice { .. }
+        | Request::ReadBump { .. }
         | Request::RemovePin { .. }
         | Request::SaveTimeZone { .. }
         | Request::SetPin { .. }
         | Request::SkipPin
         | Request::StartFreshStore { .. }
         | Request::VerifyPin { .. } => None,
+        Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Failed(match refused {
+                GateRefusal::Damaged => tender_fw_ui::NoBump::PinDamaged,
+                GateRefusal::Locked | GateRefusal::Unset => tender_fw_ui::NoBump::Locked,
+            }),
+            ticket: *ticket,
+        }),
         Request::ConfirmRunningBackup { .. } => {
             Some(Answer::BackupConfirmed(Err(no_backup(refused))))
         }

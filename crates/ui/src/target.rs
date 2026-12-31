@@ -71,6 +71,10 @@ impl Target {
                     }
                 }
                 Phase::Running {
+                    screen: Screen::Bump { bump, .. },
+                    ..
+                } => bump.at(point),
+                Phase::Running {
                     screen:
                         Screen::Pay {
                             pay: PayScreen::SendAmount { amount, .. },

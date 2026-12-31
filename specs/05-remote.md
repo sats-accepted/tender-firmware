@@ -117,9 +117,11 @@ node to lock.
   - a fee's explanation
   - the network list opened from the menu screen
   - the time zone screen
-  - the activity screen and the send screens (`Parsing`, `SendAmount`,
-    `Confirm`, `CustomFee`, `PreflightFailed`, `Sending`, `Sent`, `SendFailed`,
-    and `CameraFailed`) on mutinynet and regtest
+  - the activity screen, the activity-detail fee-bump screens (`Reading`,
+    `Rate`, `Confirm`, `Bumping`, `Bumped`, `Confirmed`, and `Failed`), and the
+    send screens (`Parsing`, `SendAmount`, `Confirm`, `CustomFee`,
+    `PreflightFailed`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
+    mutinynet and regtest
   - a halt, with its recovery warnings
   - on regtest alone, Back up seed with the PIN screens that lead to it, the
     welcome screen, a shop till's onboarding with its wallet screens, seed
@@ -150,8 +152,11 @@ node to lock.
   - on the invoice screen: `Back` and a fee's rows
   - on a fee's explanation: `Back to code`
   - on the network list opened from the menu screen: `Back`, `More`, and `Scan`
-  - on the activity screen, on mutinynet and regtest: `Back`, `Prev`, `Next`, a
-    row, and the time toggle
+  - on the activity screen, on mutinynet and regtest: `Back`, `Prev`, `Next`,
+    `Speed up`, a row, and the time toggle
+  - on the fee-bump screens, on mutinynet and regtest: `Back`, `Next`,
+    `Speed up`, `Try again`, and the fee-rate keypad keys (`Key::Char(_)` and
+    `Key::Backspace`)
   - on the send screens (`Camera`, `Parsing`, `SendAmount`, `Confirm`,
     `CustomFee`, `PreflightFailed`, `Sending`, `Sent`, `SendFailed`, and
     `CameraFailed`), on mutinynet and regtest: `Back`, `Cancel`, `CustomFee`,

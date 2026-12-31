@@ -461,6 +461,8 @@ impl Setup {
             | Answer::Activity { .. }
             | Answer::Address(_)
             | Answer::BackupConfirmed(_)
+            | Answer::BumpRead { .. }
+            | Answer::Bumped { .. }
             | Answer::Create(_)
             | Answer::EstimatedFee { .. }
             | Answer::Import(_)

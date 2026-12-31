@@ -1459,7 +1459,9 @@ impl Outboxes {
             | Answer::PinSet { ticket, .. }
             | Answer::PinVerified { ticket, .. }
             | Answer::SetupUnlocked { ticket, .. } => Some((&mut self.pin, *ticket)),
-            Answer::Sent { ticket, .. } => Some((&mut self.send, *ticket)),
+            Answer::BumpRead { ticket, .. }
+            | Answer::Bumped { ticket, .. }
+            | Answer::Sent { ticket, .. } => Some((&mut self.send, *ticket)),
         };
         let Some((outbox, ticket)) = held else {
             if let Err(error) = backer.answer(answer) {
@@ -1541,6 +1543,10 @@ fn serve(
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Running)))),
+        Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
+            ticket,
+        }),
         Request::ConfirmRunningBackup { entropy, .. } => {
             Some(Answer::BackupConfirmed(seed::confirm(namespace, &entropy)))
         }
@@ -1630,6 +1636,10 @@ fn serve(
                 None
             }
         }
+        Request::ReadBump { ticket, .. } => Some(Answer::BumpRead {
+            outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
+            ticket,
+        }),
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
         Request::RemovePin { epoch, ticket } => {
             let outcome = pin::remove(namespace, &mut held.gate, epoch);
@@ -1818,6 +1828,10 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         | Request::SetMode { .. }
         | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted))),
+        Request::BumpOnchain { ticket, .. } => Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
+            ticket: *ticket,
+        },
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::Halted)))
         }
@@ -1850,6 +1864,10 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         },
         Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
+        Request::ReadBump { ticket, .. } => Answer::BumpRead {
+            outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
             ticket: *ticket,
         },
         Request::ReadSeedForBackup { .. } => {

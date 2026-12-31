@@ -11,12 +11,14 @@ use crate::activity::{ActivityCursor, ActivityPage, PageTooLarge};
 use crate::address::{Address, ParseAddressError};
 use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
+use crate::bump::{BumpAnswer, BumpReadAnswer};
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preference, QrOrientation};
 use crate::model::{Network, Step, Time};
 use crate::onboarding::OnboardingStep;
 use crate::onchain::{
-    CustomQuote, NoPreflight, OnchainAmount, OnchainDuplicate, QuotedRate, SatPerKvb, TiersQuote,
+    CustomQuote, NoPreflight, OnchainAmount, OnchainDuplicate, OnchainSendId, QuotedRate,
+    SatPerKvb, TiersQuote,
 };
 use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
 use crate::pin::{NoPin, Pin, PinEpoch, PinOutcome, Unlocked};
@@ -163,6 +165,13 @@ pub enum Request {
     /// Leave onboarding, its setup or seed setup for the welcome screen (spec 03); refused once
     /// a seed is stored.
     BackToWelcome,
+    /// Fee-bump a confirming on-chain send under `id` to `fee_rate`, answered with `ticket`.
+    BumpOnchain {
+        epoch: PinEpoch,
+        fee_rate: SatPerKvb,
+        id: OnchainSendId,
+        ticket: Ticket,
+    },
     /// Store the currency picked in onboarding; answered only if it cannot.
     ChooseCurrency(Currency),
     /// Store the mode picked on the welcome screen (spec 03); answered only if it cannot.
@@ -231,6 +240,8 @@ pub enum Request {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    /// Read live fee/rate state of an on-chain send before bumping, answered with `ticket`.
+    ReadBump { id: OnchainSendId, ticket: Ticket },
     /// The seed whose backup is owed, answered with [`Answer::SeedForBackup`] (spec 07).
     ReadSeedForBackup { epoch: PinEpoch },
     /// Remove the owner PIN, answered with `ticket` (spec 07).
@@ -315,9 +326,11 @@ impl Request {
             | Self::FinishOnboarding
             | Self::Import(_)
             | Self::Invoice { .. }
+            | Self::ReadBump { .. }
             | Self::SaveTimeZone { .. }
             | Self::SkipPin => {}
-            Self::ConfirmRunningBackup { epoch, .. }
+            Self::BumpOnchain { epoch, .. }
+            | Self::ConfirmRunningBackup { epoch, .. }
             | Self::EstimateFee { epoch, .. }
             | Self::ForceTakeover { epoch, .. }
             | Self::Join { epoch, .. }
@@ -371,11 +384,13 @@ impl Request {
             | Self::StartFreshStore { .. }
             | Self::Update { .. } => false,
             Self::Activity { .. }
+            | Self::BumpOnchain { .. }
             | Self::EstimateFee { .. }
             | Self::Invoice { .. }
             | Self::ParseInvoice { .. }
             | Self::PreflightOnchainCustom { .. }
             | Self::PreflightOnchainTiers { .. }
+            | Self::ReadBump { .. }
             | Self::RemovePin { .. }
             | Self::Send { .. }
             | Self::SendOnchain { .. }
@@ -398,6 +413,16 @@ pub enum Answer {
     Address(Result<Address, NoAddress>),
     /// Whether the running board stored the backup as acknowledged.
     BackupConfirmed(Result<(), NoBackup>),
+    /// The answer to the bump-read request that carried `ticket`.
+    BumpRead {
+        outcome: BumpReadAnswer,
+        ticket: Ticket,
+    },
+    /// The answer to the fee-bump request that carried `ticket`.
+    Bumped {
+        outcome: BumpAnswer,
+        ticket: Ticket,
+    },
     Create(Result<Entropy, NoCreate>),
     /// The answer to the fee estimate request that carried `ticket`.
     EstimatedFee {
@@ -489,6 +514,8 @@ impl Answer {
             | Self::Update(_) => false,
             Self::Activity { .. }
             | Self::Address(_)
+            | Self::BumpRead { .. }
+            | Self::Bumped { .. }
             | Self::EstimatedFee { .. }
             | Self::Invoice { .. }
             | Self::Invoiced { .. }
@@ -893,6 +920,14 @@ mod tests {
                 ticket,
             },
             Answer::Address(Err(NoAddress::Unsent(closed))),
+            Answer::BumpRead {
+                outcome: BumpReadAnswer::Refused(crate::NoBump::Unsent(closed)),
+                ticket,
+            },
+            Answer::Bumped {
+                outcome: BumpAnswer::Failed(crate::NoBump::Unsent(closed)),
+                ticket,
+            },
             Answer::EstimatedFee {
                 estimate: FeeEstimate::Unavailable,
                 ticket,

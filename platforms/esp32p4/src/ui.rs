@@ -234,6 +234,10 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
         | Request::SetMode { .. }
         | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Unsent(error))),
+        Request::BumpOnchain { ticket, .. } => Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::Unsent(error)),
+            ticket: *ticket,
+        },
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Unsent(error)))
         }
@@ -263,6 +267,10 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
         },
         Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
+        Request::ReadBump { ticket, .. } => Answer::BumpRead {
+            outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::Unsent(error)),
             ticket: *ticket,
         },
         Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Unsent(error))),

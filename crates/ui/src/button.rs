@@ -113,6 +113,8 @@ pub enum Button {
     Settings,
     /// Goes on with no owner PIN.
     SkipPin,
+    /// Opens or confirms an on-chain fee bump (RBF) from Activity Detail.
+    SpeedUp,
     /// Returns from a custom on-chain fee quote to the speed tiers.
     Speeds,
     /// Confirms starting a fresh store (spec 00).
@@ -222,11 +224,15 @@ impl Bar {
             Phase::Running {
                 screen: Screen::Activity { activity, .. },
                 ..
-            } => activity.bar(),
+            } => activity.bar(model.session.gated()),
             Phase::Running {
                 screen: Screen::Amount { entry, .. },
                 ..
             } => Self::amount(*entry, model.preferences.mode),
+            Phase::Running {
+                screen: Screen::Bump { bump, .. },
+                ..
+            } => bump.bar(),
             Phase::Running {
                 screen: Screen::Why { .. },
                 ..
@@ -541,6 +547,7 @@ impl Button {
             Self::SetPin => "Set PIN",
             Self::Settings => "Settings",
             Self::SkipPin => "Skip for now",
+            Self::SpeedUp => "Speed up",
             Self::Speeds => "Speeds",
             Self::StartFresh => "Start fresh",
             Self::StartFreshStore => "Start fresh store",
@@ -672,6 +679,25 @@ mod tests {
                 ("activity-unanswered", back),
                 ("activity-detail-send-failed", back),
                 ("activity-detail-close", back),
+                (
+                    "activity-detail-onchain-pending",
+                    Bar::two(Button::Back, Button::SpeedUp),
+                ),
+                (
+                    "activity-detail-onchain-pending-locked",
+                    Bar::Two(Shown::Live(Button::Back), Shown::Locked(Button::SpeedUp)),
+                ),
+                ("bump-rate", Bar::two(Button::Back, Button::Next)),
+                (
+                    "bump-rate-min",
+                    Bar::Two(Shown::Live(Button::Back), Shown::Muted(Button::Next)),
+                ),
+                ("bump-confirm", Bar::two(Button::Back, Button::SpeedUp)),
+                ("bump-confirm-high", Bar::two(Button::Back, Button::SpeedUp)),
+                ("bump-sent", back),
+                ("bump-confirmed", back),
+                ("bump-failed", Bar::two(Button::Back, Button::TryAgain)),
+                ("bump-unknown", back),
                 ("update-restarting", Bar::Empty),
                 ("update-not-done", back),
                 ("update-unanswered", back),

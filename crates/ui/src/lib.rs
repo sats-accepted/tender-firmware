@@ -7,6 +7,7 @@ mod amount;
 mod amount_entry;
 mod battery;
 mod boundary;
+mod bump;
 mod button;
 mod camera;
 mod causes;
@@ -63,6 +64,10 @@ pub use boundary::{
     NoInvoice, NoJoin, NoPayment, NoRecovery, NoSave, NoScan, NoStore, NoUpdate, Paid, Pending,
     ROOM, Readings, Reason, Recovery, Report, Request, Ticket, Unsent, Withheld,
 };
+pub use bump::{
+    BUMP_WAIT_TIMEOUT, BumpAnswer, BumpInfo, BumpOrigin, BumpReadAnswer, BumpScreen, BumpTarget,
+    BumpedPayment, NoBump, estimated_new_fee,
+};
 pub use button::{Bar, Button};
 pub use camera::{
     DecodedPayload, PREVIEW_PIXELS, PREVIEW_TOP, ROI_SIZE, classify_qr_payload, copy_center_roi_y,
@@ -80,8 +85,8 @@ pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, S
 pub use onboarding::{Onboarding, OnboardingStep};
 pub use onchain::{
     ConfirmPreflight, CustomQuote, DecimalRateEntry, FeeTier, NoPreflight, Onchain, OnchainAmount,
-    OnchainDuplicate, OnchainFailReason, OnchainOrder, OnchainStage, ParsedOnchain, QuotedRate,
-    SatPerKvb, TierOutcome, TierQuote, TiersQuote,
+    OnchainDuplicate, OnchainFailReason, OnchainOrder, OnchainSendId, OnchainStage, ParsedOnchain,
+    QuotedRate, SatPerKvb, TierOutcome, TierQuote, TiersQuote,
 };
 pub use pay::{
     CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice,
@@ -193,6 +198,10 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             screen: Screen::Amount { entry, local, .. },
             ..
         } => amount_entry::draw_entry(*entry, *local, frame),
+        Phase::Running {
+            screen: Screen::Bump { bump, .. },
+            ..
+        } => bump.draw(body, frame),
         Phase::Running {
             screen: Screen::Invoice { invoicing, .. },
             ..

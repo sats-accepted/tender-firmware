@@ -3,8 +3,9 @@
 use core::fmt;
 
 use tender_fw_ui::{
-    FeeEstimate, Msat, NoParse, NoPreflight, NoSend, OnchainAmount, OnchainFailReason, QuotedRate,
-    SatPerKvb, Sats, SendFailReason, SendFee, SentPayment, Ticket, Txid, Typed, UnsupportedMethod,
+    BumpInfo, BumpReadAnswer, BumpedPayment, FeeEstimate, Msat, NoBump, NoParse, NoPreflight,
+    NoSend, OnchainAmount, OnchainFailReason, OnchainSendId, QuotedRate, SatPerKvb, Sats,
+    SendFailReason, SendFee, SentPayment, Ticket, Txid, Typed, UnsupportedMethod,
     default_routing_fee,
 };
 
@@ -238,6 +239,8 @@ pub enum RawOnchainPayment {
         /// What arrives at the address.
         amount: Option<Sats>,
         fee: Option<Sats>,
+        /// Signed version's fee rate from `SignedSend.version.cost`, never `OnchainPayment.rate`.
+        rate: Option<SatPerKvb>,
         txid: Txid,
     },
 }
@@ -661,6 +664,7 @@ pub fn classify_onchain_payment(
             amount,
             fee,
             txid,
+            ..
         })) => match state {
             RawSignedState::Confirmed | RawSignedState::Confirming => {
                 OnchainPollOutcome::Sent(SentPayment::OnChain {
@@ -670,6 +674,107 @@ pub fn classify_onchain_payment(
                 })
             }
             RawSignedState::Conflicted => OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
+        },
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BumpReadOutcome {
+    Answer(BumpReadAnswer),
+    Halt(SendHalt),
+}
+
+/// Outcome of classifying a payment record against `baseline_txid` during a fee bump.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BumpPollOutcome {
+    Bumped(BumpedPayment),
+    Confirmed(BumpedPayment),
+    Halt(SendHalt),
+    Refused(NoBump),
+    StillPending,
+}
+
+/// Classifies `Wallet::onchain_payment` for `Request::ReadBump`, with fail-stop precedence.
+#[must_use]
+pub fn classify_bump_read(
+    id: OnchainSendId,
+    payment: Result<Option<RawOnchainPayment>, RawOnchainReadError>,
+    fail_stopped: bool,
+) -> BumpReadOutcome {
+    if fail_stopped {
+        return BumpReadOutcome::Halt(SendHalt::FailStopped);
+    }
+    match payment {
+        Err(RawOnchainReadError::FailStopped) => BumpReadOutcome::Halt(SendHalt::FailStopped),
+        Err(RawOnchainReadError::Other) => {
+            BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::ReadFailed))
+        }
+        Ok(None | Some(RawOnchainPayment::Failed(_) | RawOnchainPayment::Negotiating)) => {
+            BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
+        }
+        Ok(Some(RawOnchainPayment::Signed {
+            state,
+            amount,
+            fee,
+            rate,
+            txid,
+        })) => match state {
+            RawSignedState::Confirmed => {
+                BumpReadOutcome::Answer(BumpReadAnswer::Confirmed(BumpedPayment {
+                    amount,
+                    fee,
+                    txid,
+                }))
+            }
+            RawSignedState::Confirming => {
+                BumpReadOutcome::Answer(BumpReadAnswer::Ready(BumpInfo {
+                    amount,
+                    current_fee: fee,
+                    current_rate: rate,
+                    id,
+                    txid,
+                }))
+            }
+            RawSignedState::Conflicted => {
+                BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
+            }
+        },
+    }
+}
+
+/// Any `Confirmed` version maps to `Confirmed`; unchanged `Confirming` without `has_bump_id` is `Unknown`.
+#[must_use]
+pub fn classify_bump_payment(
+    baseline_txid: Txid,
+    has_bump_id: bool,
+    payment: Result<Option<RawOnchainPayment>, RawOnchainReadError>,
+    fail_stopped: bool,
+) -> BumpPollOutcome {
+    if fail_stopped {
+        return BumpPollOutcome::Halt(SendHalt::FailStopped);
+    }
+    match payment {
+        Err(RawOnchainReadError::FailStopped) => BumpPollOutcome::Halt(SendHalt::FailStopped),
+        Err(RawOnchainReadError::Other) | Ok(None) => BumpPollOutcome::Refused(NoBump::Unknown),
+        Ok(Some(RawOnchainPayment::Failed(_) | RawOnchainPayment::Negotiating)) => {
+            BumpPollOutcome::Refused(NoBump::NotConfirming)
+        }
+        Ok(Some(RawOnchainPayment::Signed {
+            state,
+            amount,
+            fee,
+            txid,
+            ..
+        })) => match state {
+            RawSignedState::Confirmed => {
+                BumpPollOutcome::Confirmed(BumpedPayment { amount, fee, txid })
+            }
+            RawSignedState::Confirming if txid != baseline_txid => {
+                BumpPollOutcome::Bumped(BumpedPayment { amount, fee, txid })
+            }
+            RawSignedState::Confirming if has_bump_id => BumpPollOutcome::StillPending,
+            RawSignedState::Confirming => BumpPollOutcome::Refused(NoBump::Unknown),
+            RawSignedState::Conflicted => BumpPollOutcome::Refused(NoBump::NotConfirming),
         },
     }
 }
@@ -2069,8 +2174,168 @@ mod tests {
             state,
             amount: Some(Sats(9_000)),
             fee: fee.map(Sats),
+            rate: SatPerKvb::new(1_000),
             txid: Txid([3; 32]),
         }
+    }
+
+    #[test]
+    fn bump_classifier_maps_confirmed_even_on_earlier_txid_and_enforces_fail_stop() {
+        let baseline = Txid([0xBB; 32]);
+        let original = Txid([0xAA; 32]);
+        let replacement = Txid([0xCC; 32]);
+        let rate_v1 = SatPerKvb::new(1_500);
+
+        let t0_confirmed = RawOnchainPayment::Signed {
+            state: RawSignedState::Confirmed,
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(141)),
+            rate: SatPerKvb::new(1_000),
+            txid: original,
+        };
+        assert_eq!(
+            classify_bump_payment(baseline, true, Ok(Some(t0_confirmed)), false),
+            BumpPollOutcome::Confirmed(BumpedPayment {
+                amount: Some(Sats(50_000)),
+                fee: Some(Sats(141)),
+                txid: original,
+            })
+        );
+
+        let t2_confirming = RawOnchainPayment::Signed {
+            state: RawSignedState::Confirming,
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(300)),
+            rate: SatPerKvb::new(2_500),
+            txid: replacement,
+        };
+        assert_eq!(
+            classify_bump_payment(baseline, true, Ok(Some(t2_confirming)), false),
+            BumpPollOutcome::Bumped(BumpedPayment {
+                amount: Some(Sats(50_000)),
+                fee: Some(Sats(300)),
+                txid: replacement,
+            })
+        );
+        let unchanged = RawOnchainPayment::Signed {
+            state: RawSignedState::Confirming,
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(200)),
+            rate: rate_v1,
+            txid: baseline,
+        };
+        assert_eq!(
+            classify_bump_payment(baseline, true, Ok(Some(unchanged)), false),
+            BumpPollOutcome::StillPending
+        );
+        assert_eq!(
+            classify_bump_payment(baseline, false, Ok(Some(unchanged)), false),
+            BumpPollOutcome::Refused(NoBump::Unknown)
+        );
+        let conflicted = RawOnchainPayment::Signed {
+            state: RawSignedState::Conflicted,
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(200)),
+            rate: rate_v1,
+            txid: baseline,
+        };
+        assert_eq!(
+            classify_bump_payment(baseline, true, Ok(Some(conflicted)), false),
+            BumpPollOutcome::Refused(NoBump::NotConfirming)
+        );
+        assert_eq!(
+            classify_bump_payment(
+                baseline,
+                true,
+                Ok(Some(RawOnchainPayment::Failed(
+                    RawOnchainFailReason::Unknown
+                ))),
+                false,
+            ),
+            BumpPollOutcome::Refused(NoBump::NotConfirming)
+        );
+        assert_eq!(
+            classify_bump_payment(
+                baseline,
+                true,
+                Ok(Some(RawOnchainPayment::Negotiating)),
+                false
+            ),
+            BumpPollOutcome::Refused(NoBump::NotConfirming)
+        );
+        assert_eq!(
+            classify_bump_payment(baseline, true, Ok(None), false),
+            BumpPollOutcome::Refused(NoBump::Unknown)
+        );
+        assert_eq!(
+            classify_bump_payment(baseline, true, Err(RawOnchainReadError::Other), false),
+            BumpPollOutcome::Refused(NoBump::Unknown)
+        );
+        assert_eq!(
+            classify_bump_payment(baseline, true, Err(RawOnchainReadError::FailStopped), false),
+            BumpPollOutcome::Halt(SendHalt::FailStopped)
+        );
+        assert_eq!(
+            classify_bump_payment(baseline, true, Ok(Some(t2_confirming)), true),
+            BumpPollOutcome::Halt(SendHalt::FailStopped)
+        );
+    }
+
+    #[test]
+    fn bump_read_classifier_maps_live_state_and_enforces_fail_stop() {
+        let baseline = Txid([0xBB; 32]);
+        let original = Txid([0xAA; 32]);
+        let id = OnchainSendId([0x11; 32]);
+        let rate_v1 = SatPerKvb::new(1_500);
+        let unchanged = RawOnchainPayment::Signed {
+            state: RawSignedState::Confirming,
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(200)),
+            rate: rate_v1,
+            txid: baseline,
+        };
+        let t0_confirmed = RawOnchainPayment::Signed {
+            state: RawSignedState::Confirmed,
+            amount: Some(Sats(50_000)),
+            fee: Some(Sats(141)),
+            rate: SatPerKvb::new(1_000),
+            txid: original,
+        };
+
+        assert_eq!(
+            classify_bump_read(id, Ok(Some(unchanged)), false),
+            BumpReadOutcome::Answer(BumpReadAnswer::Ready(BumpInfo {
+                amount: Some(Sats(50_000)),
+                current_fee: Some(Sats(200)),
+                current_rate: rate_v1,
+                id,
+                txid: baseline,
+            }))
+        );
+        assert_eq!(
+            classify_bump_read(id, Ok(Some(t0_confirmed)), false),
+            BumpReadOutcome::Answer(BumpReadAnswer::Confirmed(BumpedPayment {
+                amount: Some(Sats(50_000)),
+                fee: Some(Sats(141)),
+                txid: original,
+            }))
+        );
+        assert_eq!(
+            classify_bump_read(id, Ok(None), false),
+            BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
+        );
+        assert_eq!(
+            classify_bump_read(id, Err(RawOnchainReadError::Other), false),
+            BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::ReadFailed))
+        );
+        assert_eq!(
+            classify_bump_read(id, Err(RawOnchainReadError::FailStopped), false),
+            BumpReadOutcome::Halt(SendHalt::FailStopped)
+        );
+        assert_eq!(
+            classify_bump_read(id, Ok(Some(unchanged)), true),
+            BumpReadOutcome::Halt(SendHalt::FailStopped)
+        );
     }
 
     #[test]

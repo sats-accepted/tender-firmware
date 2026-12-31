@@ -433,12 +433,14 @@ impl Fake {
             // The fake runs no onboarding, so has no step to go back to or past, owes no backup,
             // and halts on no store.
             Request::BackToCurrency
+            | Request::BumpOnchain { .. }
             | Request::ConfirmRunningBackup { .. }
             | Request::CreateMerchantSeed
             | Request::ForceTakeover { .. }
             | Request::Invoice { .. }
             | Request::PreflightOnchainCustom { .. }
             | Request::PreflightOnchainTiers { .. }
+            | Request::ReadBump { .. }
             | Request::ReadSeedForBackup { .. }
             | Request::SaveTimeZone { .. }
             | Request::SkipPin

@@ -4,8 +4,9 @@
 use core::time::Duration;
 
 use tender_fw_ui::{
-    Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoPin, NoPreflight, NoRecovery, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
+    Answer, BumpAnswer, BumpReadAnswer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoBackup,
+    NoBump, NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoPreflight, NoRecovery, NoSave, NoScan,
+    NoSend, NoStore, PinOutcome, Request,
 };
 
 use crate::Phase;
@@ -131,6 +132,10 @@ fn refuse(request: &Request) -> Option<Answer> {
         | Request::SetMode { .. }
         | Request::SetQrOrientation { .. }
         | Request::SkipPin => Some(Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::Halted)))),
+        Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
+            outcome: BumpAnswer::Failed(NoBump::NotServing),
+            ticket: *ticket,
+        }),
         Request::ConfirmRunningBackup { .. } => Some(Answer::BackupConfirmed(Err(
             NoBackup::Elsewhere(Elsewhere::Halted),
         ))),
@@ -160,6 +165,10 @@ fn refuse(request: &Request) -> Option<Answer> {
         }),
         Request::PreflightOnchainTiers { ticket, .. } => Some(Answer::OnchainTiersPreflight {
             outcome: Err(NoPreflight::Unavailable),
+            ticket: *ticket,
+        }),
+        Request::ReadBump { ticket, .. } => Some(Answer::BumpRead {
+            outcome: BumpReadAnswer::Refused(NoBump::NotServing),
             ticket: *ticket,
         }),
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(NoBackup::Elsewhere(

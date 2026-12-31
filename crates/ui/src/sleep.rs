@@ -209,6 +209,7 @@ fn allows_sleep(model: &Model) -> bool {
             | Screen::Settings(_)
             | Screen::Status(_)
             | Screen::TimeZone { .. } => true,
+            Screen::Bump { bump, .. } => bump.allows_sleep(),
             Screen::Choosing { choosing, .. } => !choosing.saving(),
             Screen::Invoice { invoicing, .. } => match invoicing {
                 Invoicing::Asking { .. } | Invoicing::Lapsed { .. } | Invoicing::Shown { .. } => {
@@ -619,6 +620,10 @@ mod tests {
         "status-starting",
         "receive",
         "receive-asking",
+        "bump-rate",
+        "bump-rate-min",
+        "bump-confirm",
+        "bump-confirm-high",
         "update-restarting",
         "receive-address-amount",
         "invoice-asking",

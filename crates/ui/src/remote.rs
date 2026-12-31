@@ -141,7 +141,8 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
         Screen::Activity {
             activity: _,
             kept: _,
-        } => on_network(network),
+        }
+        | Screen::Bump { bump: _, kept: _ } => on_network(network),
         Screen::Amount {
             entry: _,
             local: _,
@@ -257,7 +258,8 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
         Screen::Activity {
             activity: _,
             kept: _,
-        } => on_network(network),
+        }
+        | Screen::Bump { bump: _, kept: _ } => on_network(network),
         Screen::Amount {
             entry: _,
             local: _,
@@ -384,7 +386,11 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
             spinner: _,
             ticket: _,
         }
-        | PinScreen::Set(_) => on_network(network),
+        | PinScreen::Set(_)
+        | PinScreen::UnlockBump {
+            origin: _,
+            unlock: _,
+        } => on_network(network),
         PinScreen::SetForBackup(_) => on_regtest(network),
         PinScreen::Unlock { action, unlock: _ } => match action {
             GatedAction::BalanceDisplay(_)
@@ -439,7 +445,11 @@ const fn pin_keys(pin: &PinScreen) -> Permission {
             ticket: _,
         }
         | PinScreen::Set(_)
-        | PinScreen::SetForBackup(_) => Permission::Open,
+        | PinScreen::SetForBackup(_)
+        | PinScreen::UnlockBump {
+            origin: _,
+            unlock: _,
+        } => Permission::Open,
         PinScreen::Unlock { action, unlock: _ } => match action {
             GatedAction::BalanceDisplay(_)
             | GatedAction::Currency
@@ -546,6 +556,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::SendAll
             | Button::SendAnyway
             | Button::Settings
+            | Button::SpeedUp
             | Button::Speeds
             | Button::StartFresh
             | Button::StartFreshStore
@@ -581,8 +592,13 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
         (
             Screen::Activity { .. },
             Target::ActivityRow(_)
-            | Target::Button(Button::Next | Button::Prev)
+            | Target::Button(Button::Next | Button::Prev | Button::SpeedUp)
             | Target::TimeFormat,
+        )
+        | (
+            Screen::Bump { .. },
+            Target::Button(Button::Back | Button::Next | Button::SpeedUp | Button::TryAgain)
+            | Target::Key(Key::Backspace | Key::Char(_)),
         )
         | (Screen::Amount { .. }, Target::Unit)
         | (
@@ -696,6 +712,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::SetPin
                 | Button::Settings
                 | Button::SkipPin
+                | Button::SpeedUp
                 | Button::Speeds
                 | Button::StartFresh
                 | Button::StartFreshStore
@@ -840,6 +857,16 @@ mod tests {
             ("activity-unanswered", Open, "Back blank"),
             ("activity-detail-send-failed", Open, "Back blank"),
             ("activity-detail-close", Open, "Back blank"),
+            ("activity-detail-onchain-pending", Open, "Back SpeedUp blank"),
+            ("activity-detail-onchain-pending-locked", Open, "Back SpeedUp blank"),
+            ("bump-rate", Open, "Back Next blank key"),
+            ("bump-rate-min", Open, "Back blank key"),
+            ("bump-confirm", Open, "Back SpeedUp blank"),
+            ("bump-confirm-high", Open, "Back SpeedUp blank"),
+            ("bump-sent", Open, "Back blank"),
+            ("bump-confirmed", Open, "Back blank"),
+            ("bump-failed", Open, "Back TryAgain blank"),
+            ("bump-unknown", Open, "Back blank"),
             ("update-restarting", Open, ""),
             ("update-not-done", Open, ""),
             ("update-unanswered", Open, ""),
@@ -1037,6 +1064,7 @@ mod tests {
             Request::Address => "address",
             Request::BackToCurrency => "back-to-currency",
             Request::BackToWelcome => "back-to-welcome",
+            Request::BumpOnchain { .. } => "bump-onchain",
             Request::ChooseCurrency(_) => "choose-currency",
             Request::ChooseMode(_) => "choose-mode",
             Request::ConfirmRunningBackup { .. } => "confirm-running-backup",
@@ -1052,6 +1080,7 @@ mod tests {
             Request::ParseInvoice { .. } => "parse",
             Request::PreflightOnchainCustom { .. } => "preflight-onchain-custom",
             Request::PreflightOnchainTiers { .. } => "preflight-onchain-tiers",
+            Request::ReadBump { .. } => "read-bump",
             Request::ReadSeedForBackup { .. } => "read-seed-for-backup",
             Request::RemovePin { .. } => "remove-pin",
             Request::SaveTimeZone { .. } => "save-time-zone",
@@ -1094,10 +1123,12 @@ mod tests {
             BTreeSet::from([
                 "activity",
                 "address",
+                "bump-onchain",
                 "estimate",
                 "invoice",
                 "preflight-onchain-custom",
                 "preflight-onchain-tiers",
+                "read-bump",
                 "save-time-zone",
                 "scan",
                 "send",

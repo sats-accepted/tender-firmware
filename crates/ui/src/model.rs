@@ -16,6 +16,7 @@ use crate::boundary::{
     Answer, Halt, NoAddress, NoBackup, NoInvoice, NoPayment, NoSave, Paid, Readings, Reason,
     Recovery, Report, Request, Ticket,
 };
+use crate::bump::{BumpScreen, BumpTap};
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
 use crate::mode::{DeviceMode, Preferences};
@@ -726,6 +727,7 @@ impl Model {
         if self.backup_needed != other.backup_needed
             || self.battery != other.battery
             || (self.shows_send() && self.session.guards() != other.session.guards())
+            || (self.phase.shows_speed_up() && self.session.gated() != other.session.gated())
             || self.network != other.network
             || self.preferences != other.preferences
             || self.time_zone != other.time_zone
@@ -836,6 +838,7 @@ impl Model {
                 | Screen::Status(_)
                 | Screen::TimeZone { .. }
                 | Screen::Why { .. } => None,
+                Screen::Bump { bump, .. } => bump.spinner_mut(),
                 Screen::Choosing { choosing, .. } => choosing.spinner_mut(),
                 Screen::Invoice { invoicing, .. } => match invoicing {
                     Invoicing::Asking { spinner, .. } => Some((receive::SPINNER, spinner)),
@@ -1193,7 +1196,8 @@ impl Phase {
                 | Screen::Status(_)
                 | Screen::TimeZone { .. }
                 | Screen::Why { .. } => Opened::Open,
-                Screen::Choosing { .. }
+                Screen::Bump { .. }
+                | Screen::Choosing { .. }
                 | Screen::Pay { .. }
                 | Screen::Pin { .. }
                 | Screen::Setup { .. }
@@ -1244,6 +1248,17 @@ impl Phase {
                 screen: Screen::Status(_),
                 ..
             }
+        )
+    }
+
+    /// Whether a bumpable Activity Detail screen shows, which draws a padlock when gated.
+    fn shows_speed_up(&self) -> bool {
+        matches!(
+            self,
+            Self::Running {
+                screen: Screen::Activity { activity, .. },
+                ..
+            } if activity.detail_bumpable()
         )
     }
 
@@ -1403,6 +1418,8 @@ pub enum Screen {
         local: LocalRate,
         kept: Kept,
     },
+    /// The activity-detail fee-bump flow, boxed to keep the model small, and what status kept.
+    Bump { bump: Box<BumpScreen>, kept: Kept },
     /// A screen that chooses a setting, and what the status screen kept.
     Choosing { choosing: Choosing, kept: Kept },
     /// The invoice screen, and what the status screen kept, for Back.
@@ -1470,6 +1487,9 @@ impl Screen {
                     ..
                 },
             ) => left_entry == right_entry && left_local == right_local,
+            (Self::Bump { bump: left, .. }, Self::Bump { bump: right, .. }) => {
+                left.same_shown(right)
+            }
             (
                 Self::Choosing { choosing: left, .. },
                 Self::Choosing {
@@ -1524,6 +1544,7 @@ impl Screen {
     /// update screen does.
     /// An invoice answer is shown only by the invoice screen waiting for its ticket then, and an
     /// invoice's end only by the screen of that ticket and payment hash, or its explanation.
+    #[expect(clippy::too_many_lines, reason = "one arm per answer/screen pair")]
     fn answered(
         self,
         answer: Answer,
@@ -1573,6 +1594,14 @@ impl Screen {
                 Self::Activity { activity, kept }
             }
             (Answer::Address(address), screen) => screen.address_answered(address, now),
+            (Answer::BumpRead { outcome, ticket }, Self::Bump { bump, kept }) => Self::Bump {
+                bump: Box::new((*bump).read_answered(outcome, ticket, now)),
+                kept,
+            },
+            (Answer::Bumped { outcome, ticket }, Self::Bump { bump, kept }) => Self::Bump {
+                bump: Box::new((*bump).bump_answered(outcome, ticket, now)),
+                kept,
+            },
             (
                 answer @ (Answer::EstimatedFee { .. }
                 | Answer::OnchainCustomPreflight { .. }
@@ -1601,7 +1630,7 @@ impl Screen {
                 | Answer::PinSet { .. }
                 | Answer::PinVerified { .. }),
                 Self::Pin { pin, kept },
-            ) => return pin::answered(pin, kept, answer, now, session),
+            ) => return pin::answered(pin, kept, answer, now, next_ticket, session),
             (
                 answer @ (Answer::BackupConfirmed(_) | Answer::SeedForBackup(_)),
                 Self::SeedBackup { reveal, kept },
@@ -1637,6 +1666,13 @@ impl Screen {
                 kept: Kept::Asking { since },
             } if waiting(since, now) => Self::Activity {
                 activity,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
+            Self::Bump {
+                bump,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Bump {
+                bump,
                 kept: address.map_or(Kept::Nothing, Kept::Address),
             },
             Self::Invoice {
@@ -1848,7 +1884,10 @@ impl Screen {
                 Self::address(entry, local, kept, now)
             }
             (target, Self::Activity { activity, kept }) => {
-                Self::activity(activity, kept, target, now, ticket)
+                Self::activity(activity, kept, target, now, ticket, session)
+            }
+            (target, Self::Bump { bump, kept }) => {
+                Self::bump(*bump, kept, target, now, ticket, local)
             }
             (
                 Target::Button(Button::Back),
@@ -2086,14 +2125,46 @@ impl Screen {
         target: Target,
         now: Time,
         ticket: Ticket,
+        session: &PinSession,
     ) -> (Self, Option<Request>) {
         let screen = core::mem::replace(&mut *activity, ActivityScreen::Empty);
         match screen.tapped(target, now, ticket) {
             ActivityTap::Left => (Self::Settings(kept), None),
+            ActivityTap::SpeedUp(origin) => {
+                if session.gated() {
+                    (pin::prompt_bump(origin, kept, session), None)
+                } else {
+                    let (bump, request) = BumpScreen::reading(origin, now, ticket);
+                    (Self::Bump { bump, kept }, Some(request))
+                }
+            }
             ActivityTap::Stay(screen, request) => {
                 *activity = screen;
                 (Self::Activity { activity, kept }, request)
             }
+        }
+    }
+
+    #[inline(never)]
+    fn bump(
+        bump: BumpScreen,
+        kept: Kept,
+        target: Target,
+        now: Time,
+        ticket: Ticket,
+        local: LocalRate,
+    ) -> (Self, Option<Request>) {
+        match bump.tapped(target, now, ticket, local) {
+            BumpTap::BackToDetail { list, row } => (
+                Self::Activity {
+                    activity: Box::new(ActivityScreen::Detail { list, row }),
+                    kept,
+                },
+                None,
+            ),
+            BumpTap::DoneToStatus => (Self::Status(kept), None),
+            BumpTap::RefreshActivity => Self::open_activity(kept, now, ticket),
+            BumpTap::Stay(bump, request) => (Self::Bump { bump, kept }, request),
         }
     }
 
@@ -2103,6 +2174,7 @@ impl Screen {
             Self::Activity { activity, .. } => {
                 matches!(**activity, ActivityScreen::Asking { .. })
             }
+            Self::Bump { bump, .. } => bump.in_flight(),
             Self::Choosing { choosing, .. } => choosing.saving(),
             Self::Invoice { invoicing, .. } => matches!(invoicing, Invoicing::Asking { .. }),
             Self::Pay { pay, .. } => match pay {
@@ -2137,6 +2209,7 @@ impl Screen {
         let kept = match screen {
             Self::Activity { kept, .. }
             | Self::Amount { kept, .. }
+            | Self::Bump { kept, .. }
             | Self::Choosing { kept, .. }
             | Self::Invoice { kept, .. }
             | Self::More(kept)
@@ -2166,6 +2239,10 @@ impl Screen {
             Self::Amount { entry, local, kept } => {
                 Self::amount(entry.aged(now), local.aged(now), kept.ticked(now))
             }
+            Self::Bump { bump, kept } => Self::Bump {
+                bump: Box::new((*bump).ticked(now)),
+                kept: kept.ticked(now),
+            },
             Self::Choosing { choosing, kept } => Self::Choosing {
                 choosing: choosing.ticked(now),
                 kept: kept.ticked(now),
@@ -3300,6 +3377,10 @@ mod tests {
                     | ActivityScreen::Detail { .. }
                     | ActivityScreen::List(_)
             ),
+            Phase::Running {
+                screen: Screen::Bump { bump, .. },
+                ..
+            } => bump.clone().spinner_mut().is_some(),
             Phase::Running {
                 screen: Screen::Invoice { invoicing, .. },
                 ..

@@ -190,6 +190,10 @@ fn handle_request(
         | Request::SetMode { .. }
         | Request::SetQrOrientation { .. }
         | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),
+        Request::BumpOnchain { ticket, .. } => Answer::Bumped {
+            outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
+            ticket,
+        },
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
         }
@@ -219,6 +223,10 @@ fn handle_request(
         },
         Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket,
+        },
+        Request::ReadBump { ticket, .. } => Answer::BumpRead {
+            outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
             ticket,
         },
         Request::ReadSeedForBackup { .. } => {

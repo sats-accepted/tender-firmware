@@ -150,6 +150,7 @@ fn past(now: Time) -> Vec<ActivityItem> {
                     amount: Some(Msat(2_500_000)),
                     confirmations: 3,
                     fee: Some(Msat(200_000)),
+                    id: tender_fw_ui::OnchainSendId(hash),
                     status: ActivityStatus::Settled,
                     txid: Some(Txid(hash)),
                 },
@@ -538,6 +539,7 @@ impl Wallet {
                     amount: Some(amount_msat),
                     confirmations: 0,
                     fee: Some(fee),
+                    id: tender_fw_ui::OnchainSendId(hash),
                     status: ActivityStatus::Pending,
                     txid: Some(Txid(hash)),
                 });

@@ -419,6 +419,7 @@ fn answer() -> BoxedStrategy<Answer> {
         no_store().prop_map(Answer::Acknowledge),
         activity_answer(),
         address.prop_map(Answer::Address),
+        bump_answer(),
         prop_oneof![entropy().prop_map(Ok), no_create().prop_map(Err)].prop_map(Answer::Create),
         no_store().prop_map(Answer::Import),
         invoice_answer(),
@@ -639,14 +640,24 @@ struct Ui {
 
 fn activity_answer() -> impl Strategy<Value = Answer> {
     let page = (
-        0..crate::sample::activity_items().len(),
+        0..=crate::sample::activity_items().len(),
         prop::option::of(any::<u8>()),
+        any::<bool>(),
     )
-        .prop_map(|(count, next)| {
-            let items = crate::sample::activity_items()
-                .into_iter()
-                .take(count)
-                .collect();
+        .prop_map(|(count, next, include_pending)| {
+            let mut items = Vec::new();
+            if include_pending {
+                items.push(crate::activity::ActivityItem::OnchainSend {
+                    amount: Some(Msat(50_000_000)),
+                    at: 10,
+                    confirmations: 0,
+                    fee: Some(Msat(200_000)),
+                    id: crate::onchain::OnchainSendId([0x11; 32]),
+                    status: crate::activity::ActivityStatus::Pending,
+                    txid: Some(crate::activity::Txid([0xAA; 32])),
+                });
+            }
+            items.extend(crate::sample::activity_items().into_iter().take(count));
             let next = next.and_then(|byte| ActivityCursor::new(vec![byte]).ok());
             ActivityPage::new(items, next).map_err(NoActivity::TooMany)
         });
@@ -658,6 +669,51 @@ fn activity_answer() -> impl Strategy<Value = Answer> {
     let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
     (ticket, prop_oneof![page, refused])
         .prop_map(|(ticket, page)| Answer::Activity { page, ticket })
+}
+
+fn bump_answer() -> impl Strategy<Value = Answer> {
+    let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    let payment = crate::bump::BumpedPayment {
+        amount: Some(Sats(50_000)),
+        fee: Some(Sats(350)),
+        txid: crate::activity::Txid([0xBB; 32]),
+    };
+    let info = crate::bump::BumpInfo {
+        amount: Some(Sats(50_000)),
+        current_fee: Some(Sats(200)),
+        current_rate: crate::onchain::SatPerKvb::new(1_000),
+        id: crate::onchain::OnchainSendId([0x11; 32]),
+        txid: crate::activity::Txid([0xAA; 32]),
+    };
+    let read = prop_oneof![
+        Just(crate::bump::BumpReadAnswer::Ready(info)),
+        Just(crate::bump::BumpReadAnswer::Confirmed(payment)),
+        Just(crate::bump::BumpReadAnswer::Refused(
+            crate::bump::NoBump::NotConfirming
+        )),
+        Just(crate::bump::BumpReadAnswer::Refused(
+            crate::bump::NoBump::ReadFailed
+        )),
+    ];
+    let bumped = prop_oneof![
+        Just(crate::bump::BumpAnswer::Bumped(payment)),
+        Just(crate::bump::BumpAnswer::Confirmed(payment)),
+        Just(crate::bump::BumpAnswer::Failed(
+            crate::bump::NoBump::Offline
+        )),
+        Just(crate::bump::BumpAnswer::Failed(
+            crate::bump::NoBump::RateTooLow {
+                min: crate::onchain::SatPerKvb::new(2_000).unwrap(),
+            }
+        )),
+        Just(crate::bump::BumpAnswer::Failed(
+            crate::bump::NoBump::Unknown
+        )),
+    ];
+    prop_oneof![
+        (ticket.clone(), read).prop_map(|(ticket, outcome)| Answer::BumpRead { outcome, ticket }),
+        (ticket, bumped).prop_map(|(ticket, outcome)| Answer::Bumped { outcome, ticket }),
+    ]
 }
 
 fn saved() -> impl Strategy<Value = Result<Preference, NoSave>> {
@@ -679,7 +735,7 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
         Request::Activity { .. } => matches!(
             phase,
             Phase::Running {
-                screen: Screen::Settings(_) | Screen::Activity { .. },
+                screen: Screen::Activity { .. } | Screen::Bump { .. } | Screen::Settings(_),
                 ..
             }
         ),
@@ -703,6 +759,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 )
                 || matches!(phase, Phase::Setup(setup) if setup.back)
         }
+        Request::BumpOnchain { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Bump { .. },
+                ..
+            }
+        ),
         Request::ChooseCurrency(_) => matches!(
             phase,
             Phase::Onboarding(screen) if matches!(**screen, Onboarding::Currency(_))
@@ -765,6 +828,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                     pay: PayScreen::Camera { .. },
                     ..
                 },
+                ..
+            }
+        ),
+        Request::ReadBump { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Activity { .. } | Screen::Pin { .. },
                 ..
             }
         ),
@@ -1181,6 +1251,8 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Activity { .. }
         | Answer::Address(_)
         | Answer::BackupConfirmed(_)
+        | Answer::BumpRead { .. }
+        | Answer::Bumped { .. }
         | Answer::Create(_)
         | Answer::EstimatedFee { .. }
         | Answer::Import(_)
@@ -1445,6 +1517,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::Activity { .. }
                 | Request::BackToCurrency
                 | Request::BackToWelcome
+                | Request::BumpOnchain { .. }
                 | Request::ChooseCurrency(_)
                 | Request::ChooseMode(_)
                 | Request::ConfirmRunningBackup { .. }
@@ -1459,6 +1532,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::ParseInvoice { .. }
                 | Request::PreflightOnchainCustom { .. }
                 | Request::PreflightOnchainTiers { .. }
+                | Request::ReadBump { .. }
                 | Request::ReadSeedForBackup { .. }
                 | Request::RemovePin { .. }
                 | Request::SaveTimeZone { .. }
@@ -1480,11 +1554,13 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
     let tickets = match request {
         Some(
             Request::Activity { .. }
+            | Request::BumpOnchain { .. }
             | Request::EstimateFee { .. }
             | Request::Invoice { .. }
             | Request::ParseInvoice { .. }
             | Request::PreflightOnchainCustom { .. }
             | Request::PreflightOnchainTiers { .. }
+            | Request::ReadBump { .. }
             | Request::RemovePin { .. }
             | Request::Send { .. }
             | Request::SendOnchain { .. }
@@ -1597,6 +1673,10 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
                 "{request:?} from an answer"
             );
             match request {
+                Request::ReadBump { ticket, .. } => {
+                    prop_assert_eq!(ticket, before.tickets);
+                    (before.tickets.next(), setup, update)
+                }
                 Request::Scan { .. }
                 | Request::SetBalanceDisplay { .. }
                 | Request::SetQrOrientation { .. } => (before.tickets, setup, update),

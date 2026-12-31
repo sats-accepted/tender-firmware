@@ -4115,6 +4115,7 @@ fn raw_kind(kind: &ActivityKind) -> RawKind {
             amount,
             confirmations,
             fee,
+            id: send_id,
             status,
             txid: id,
             ..
@@ -4122,6 +4123,7 @@ fn raw_kind(kind: &ActivityKind) -> RawKind {
             amount: amount.map(msat),
             confirmations,
             fee: fee.map(msat),
+            id: tender_fw_ui::OnchainSendId(send_id.0),
             status: match status {
                 OnchainSendActivityStatus::Confirmed => RawOnchainSendStatus::Confirmed,
                 OnchainSendActivityStatus::Confirming => RawOnchainSendStatus::Confirming,
@@ -4366,6 +4368,9 @@ fn raw_onchain_payment(payment: &OnchainPayment) -> RawOnchainPayment {
             },
             amount: payment.built_amount.map(|sat| Sats(sat.0)),
             fee: version.cost.map(|cost| Sats(cost.fee.0)),
+            rate: version
+                .cost
+                .and_then(|cost| tender_fw_ui::SatPerKvb::new(cost.rate.sat_per_kvb().get())),
             txid: tender_fw_ui::Txid(version.txid.to_byte_array()),
         },
     }
