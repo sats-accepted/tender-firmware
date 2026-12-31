@@ -98,7 +98,9 @@ would save nothing and make desktop and device measurements incomparable.
   `max_splice_in_fee_share` at 30%, `max_close_fee_rate` at 25 sat/vB with
   `allow_close_fee_above_limit` on, and `max_routing_fee` unset (defaulting to
   1% + 50 sat). `max_onchain_send_fee_rate` is set to 25 sat/vB, above Tender's
-  default of 15, as the send screen states (spec 01). Once a channel exists,
+  default of 15; because every on-chain send submits `FeeSelection::Custom` (which
+  Tender never checks against the cap), it drives only the over-cap warning on
+  `Confirm` (spec 01). Once a channel exists,
   Tender automatically splices confirmed on-chain deposits into it, so
   `max_splice_in_fee_rate` and `max_splice_in_fee_share` spend funds without
   user confirmation. While an invoice recorded as needing bought capacity is
@@ -456,9 +458,10 @@ A running node halts in a fixed order:
    and the PIN check that setup asks for (spec 07), routing send refusals
    through the retained send-answer slot (spec 01) so a waiting send screen never spins indefinitely.
 2. In-flight receive, send, and QR parse operations, the activity-page read and
-   the fee estimate drain within one shared 60 s deadline (`HALT_DRAIN`),
+   the shared quote lane (fee estimate or on-chain preflight) drain within one
+   shared 60 s deadline (`HALT_DRAIN`),
    logging those that finish and abandoning any that outlast it. The page read
-   and the estimate record nothing, but each holds a blocking thread that
+   and the quote lane record nothing, but each holds a blocking thread that
    aborting its task would not free. A request queued behind one is dropped. An
    in-flight send is never aborted on Back or a new scan because Tender runs
    hand-over on a blocking thread. An on-chain send stops waiting early on a
@@ -493,7 +496,8 @@ A running node halts in a fixed order:
    reads reflect the result. Detached Tender lookups poll no timer of the node
    runtime (External evidence).
 4. `Wallet::stop` runs, and the runtime is dropped unless the node fail-stopped
-   or abandoned a receive, send, parse, activity read, or fee estimate, in
+   or abandoned a receive, send, parse, activity read, or quote (fee estimate
+   or on-chain preflight), in
    which case the runtime is leaked
    (`core::mem::forget`) until reset so detached `ldk-node` futures polling
    tokio timers do not panic and reboot the board (External evidence;
@@ -604,8 +608,8 @@ during a VSS stall (while `event_handled` holds the worker), the blocking pool
 has 25 threads (`9 + 16`): 16 for abandoned invoice followers (one stranded
 lookup each), 4 baseline, 3 for the send path (single-slot QR
 parse, in-flight send, aborted send follower), 1 for the activity-page read and
-1 for the fee estimate. QR parse refuses concurrent scans as busy instead of
-aborting.
+1 for the shared quote lane (Lightning fee estimates and on-chain preflights).
+QR parse refuses concurrent scans as busy instead of aborting.
 
 A new invoice aborts the follower of the one before it if that follower is still
 running, and the aborted follower's lookup keeps its thread until it returns. A
@@ -616,8 +620,9 @@ approximate worst case of one VSS request with its retries (External evidence),
 not a limit on the lookup: one queued behind several stalled writes can outlast
 it.
 
-The activity-page read (`Wallet::activity`) and the fee-estimate dry run (spec
-01) are single-flight: aborting one would leave its blocking call running, so at
+The activity-page read (`Wallet::activity`) and the shared quote lane
+(Lightning fee estimates and on-chain preflights, spec 01) are single-flight:
+aborting one would leave its blocking call running, so at
 most one of each runs, the newest request waits behind it, and a newer one
 replaces that. The price is that during a VSS stall, where the live join of a
 page read waits on `mutation_lock`, a later read waits for the one in flight
@@ -1506,7 +1511,7 @@ bounded only by the socket timeouts.
   worst-case concurrent Esplora responses beside a mainnet graph are
   unmeasured. Settled by measuring both on the board.
 - **Blocking-pool sizing & `bitreq` header wrap:** the pool's allowance for the
-  send path, the activity-page read and the fee estimate is untested on device;
+  send path, the activity-page read and the shared quote lane is untested on device;
   `bitreq` 0.3.8's bare-LF header-budget wrap remains unmitigated for LDK sync,
   VSS and the exchange rate fetch. Settled by a board run under a VSS stall, and by fixing or replacing
   `bitreq`'s header-budget arithmetic.

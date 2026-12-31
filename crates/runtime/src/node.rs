@@ -3,7 +3,6 @@
 
 use core::fmt;
 use core::future::Future;
-use core::num::NonZeroU64;
 use core::pin::Pin;
 use core::task::Waker;
 use std::collections::HashMap;
@@ -26,21 +25,23 @@ use tender_fw_boot::outbox::{ABANDONED_MAX, Abandoned, Follower, Offered, Outbox
 use tender_fw_boot::pending::{PendingParts, PendingReason};
 use tender_fw_boot::send::{
     EstimateOutcome, FollowOutcome, IntentId, OnchainPollOutcome, ParseOutcome, PayOutcome,
-    RawFeeError, RawFeeEstimate, RawFollowError, RawFollowOutcome, RawOnchainFailReason,
-    RawOnchainNodeError, RawOnchainPayment, RawOnchainReadError, RawOnchainRefused,
-    RawOnchainSendReason, RawParseError, RawPayError, RawRateRefused, RawScanError, RawSendEnd,
-    RawSendNodeError, RawSendState, RawSignedState, SendHalt, SendSlot, classify_estimate,
-    classify_follow, classify_onchain_payment, classify_onchain_send, classify_parse, classify_pay,
-    fail_reason_tag, fee_error_tag, parse_refusal_tag, reject_zero_amount,
-    send_fail_reason_from_code, send_refusal_tag,
+    PreflightOutcome, RawFeeError, RawFeeEstimate, RawFollowError, RawFollowOutcome,
+    RawOnchainFailReason, RawOnchainNodeError, RawOnchainPayment, RawOnchainReadError,
+    RawOnchainRefused, RawOnchainSendReason, RawParseError, RawPayError, RawRateRefused,
+    RawScanError, RawSendEnd, RawSendNodeError, RawSendState, RawSignedState, SendHalt, SendSlot,
+    classify_estimate, classify_follow, classify_onchain_payment, classify_onchain_preflight,
+    classify_onchain_send, classify_parse, classify_pay, fail_reason_tag, fee_error_tag,
+    parse_refusal_tag, preflight_refusal, reject_zero_amount, send_fail_reason_from_code,
+    send_refusal_tag,
 };
 use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{
-    Answer, FeeEstimate, Halt, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice, NoParse,
-    NoPayment, NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, Paid,
-    ParsedDestination, ParsedInvoice, ParsedOnchain, Reason, Report, Sats, ScanText, SendFee,
-    SentPayment, Ticket, Time, Typed, UnsupportedMethod, chain,
+    Answer, CustomQuote, FeeEstimate, Halt, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice,
+    NoParse, NoPayment, NoPreflight, NoSend, OnchainAmount, OnchainDuplicate, OnchainOrder, Paid,
+    ParsedDestination, ParsedInvoice, ParsedOnchain, QuotedRate, Reason, Report,
+    SatPerKvb as UiSatPerKvb, Sats, ScanText, SendFee, SentPayment, Ticket, TierOutcome, TierQuote,
+    TiersQuote, Time, Typed, UnsupportedMethod, chain,
 };
 
 use tender_node::bitcoin::Address;
@@ -50,21 +51,21 @@ use tender_node::{
     ActivityCursor, ActivityEntry, ActivityKind, ActivityPage, ActivityPageEntry,
     ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
     DEFAULT_EXPIRY_SECS, Destination, DuplicateSend, EntropyError, EsploraLimits,
-    EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack,
-    FeePriority, FeeSelection, FollowError, FreshnessCell, FreshnessStartMode, InvoiceEnd,
-    InvoiceError, LeasePolicy, LnSendActivityStatus, LnurlTarget, LockReportError, LogSink,
-    MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee,
-    MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, NamedRate, Network,
-    NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus, OnchainAmount as SendAmount,
-    OnchainPayment, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
-    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState, ParseInvoiceError,
-    PayError, Payable, PaymentHash, PendingPart, PersistentDeviceId, RateRefused, Receivable,
-    ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerKvb, SatPerVb, ScanError, SendEnd,
-    SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
-    SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity, StuckSendAfter,
-    Subscription, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode,
-    VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus,
-    destination, receive_qr,
+    EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack, FeeRate,
+    FeeSelection, FollowError, FreshnessCell, FreshnessStartMode, InvoiceEnd, InvoiceError,
+    LeasePolicy, LnSendActivityStatus, LnurlTarget, LockReportError, LogSink, MaxActivityEntries,
+    MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate,
+    MaxSpliceInFeeShare, Method, Mnemonic, NamedRate, Network, NetworkGraphCapacity, Next,
+    NodeError, OnchainActivityStatus, OnchainAmount as SendAmount, OnchainPayment,
+    OnchainPreflight, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
+    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState, OnchainTierPreflight,
+    OnchainTierQuote, ParseInvoiceError, PayError, Payable, PaymentHash, PendingPart,
+    PersistentDeviceId, RateRefused, Receivable, ReceiveError, RoutingFeeError, RoutingFeeEstimate,
+    SatPerKvb, SatPerVb, ScanError, SendEnd, SendState, Settings, SettingsError, SettleError,
+    SignedSend, SignedState, SpliceInActivityStatus, StartError, StatusError, StopError,
+    StoreIdentity, StuckSendAfter, Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget,
+    VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl,
+    Wallet, WalletEvent, WalletStatus, destination, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -149,6 +150,19 @@ pub enum NodeAsk {
         raw: ScanText,
         ticket: Ticket,
     },
+    PreflightOnchainCustom {
+        amount: OnchainAmount,
+        duplicate: OnchainDuplicate,
+        parse_ticket: Ticket,
+        rate: UiSatPerKvb,
+        ticket: Ticket,
+    },
+    PreflightOnchainTiers {
+        amount: OnchainAmount,
+        duplicate: OnchainDuplicate,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     Send {
         amount: Option<Typed>,
         max_fee: Msat,
@@ -170,6 +184,8 @@ impl NodeAsk {
             Self::EstimateFee { .. } => "estimate",
             Self::Invoice { .. } => "invoice",
             Self::ParseInvoice { .. } => "parse",
+            Self::PreflightOnchainCustom { .. } => "preflight-onchain-custom",
+            Self::PreflightOnchainTiers { .. } => "preflight-onchain-tiers",
             Self::Send { .. } => "send",
             Self::SendOnchain { .. } => "send-onchain",
         }
@@ -683,9 +699,27 @@ struct Listing {
     ticket: Ticket,
 }
 
-/// The one fee estimate under way, for the request that took `ticket`.
+/// Output of the shared quote lane: Lightning routing fee estimate or on-chain preflight.
+enum QuoteOutput {
+    Lightning(Result<RoutingFeeEstimate, RoutingFeeError>),
+    OnchainCustom {
+        rate: SatPerKvb,
+        result: Result<OnchainPreflight, OnchainSendReason>,
+    },
+    OnchainTiers(Result<OnchainTierPreflight, OnchainSendReason>),
+}
+
+#[derive(Clone, Copy)]
+enum QuoteKind {
+    Lightning,
+    OnchainCustom,
+    OnchainTiers,
+}
+
+/// The one fee estimate or on-chain preflight under way, for the request that took `ticket`.
 struct Estimating {
-    handle: JoinHandle<Result<RoutingFeeEstimate, RoutingFeeError>>,
+    handle: JoinHandle<QuoteOutput>,
+    kind: QuoteKind,
     ticket: Ticket,
 }
 
@@ -828,11 +862,37 @@ struct ActivityLoop {
     pages: Outbox<Answer>,
 }
 
-struct PendingEstimate {
-    amount: Option<Typed>,
-    max_fee: Msat,
-    parse_ticket: Ticket,
-    ticket: Ticket,
+#[derive(Clone, Copy)]
+enum PendingEstimate {
+    Lightning {
+        amount: Option<Typed>,
+        max_fee: Msat,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
+    OnchainCustom {
+        amount: OnchainAmount,
+        duplicate: OnchainDuplicate,
+        parse_ticket: Ticket,
+        rate: UiSatPerKvb,
+        ticket: Ticket,
+    },
+    OnchainTiers {
+        amount: OnchainAmount,
+        duplicate: OnchainDuplicate,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
+}
+
+impl PendingEstimate {
+    const fn ticket(&self) -> Ticket {
+        match *self {
+            Self::Lightning { ticket, .. }
+            | Self::OnchainCustom { ticket, .. }
+            | Self::OnchainTiers { ticket, .. } => ticket,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1133,7 +1193,42 @@ fn drain_activity(runtime: &Runtime, activity: Option<Listing>, within: Duration
     drained
 }
 
-/// Waits up to `within` before aborting the fee estimate under way.
+#[inline(never)]
+fn note_drain_preflight_err(
+    reason: &OnchainSendReason,
+    ticket: Ticket,
+    fail_stop: &FailStopCell,
+) -> bool {
+    if let Some(stop) = carried_stop(reason) {
+        let _ = fail_stop.publish(stop);
+        log::warn!(
+            "onchain preflight for ticket {} hit fail-stop while stopping",
+            ticket.0
+        );
+        return true;
+    }
+    let raw = raw_onchain_reason(reason);
+    match classify_onchain_preflight(&raw, fail_stop.is_set()) {
+        PreflightOutcome::Halt => {
+            let _ = fail_stop_cause(fail_stop, None);
+            log::warn!(
+                "onchain preflight for ticket {} hit fail-stop while stopping",
+                ticket.0
+            );
+            true
+        }
+        PreflightOutcome::Refused(_) => {
+            log::warn!(
+                "onchain preflight for ticket {} failed while stopping: {}",
+                ticket.0,
+                onchain_reason_tag(&raw)
+            );
+            false
+        }
+    }
+}
+
+/// Waits up to `within` before aborting the quote under way.
 // Kept out of `stop_wallet` so `stop_wallet` stays under its 2048 B frame limit (`just frames`).
 #[inline(never)]
 fn drain_estimate(
@@ -1142,30 +1237,36 @@ fn drain_estimate(
     within: Duration,
     fail_stop: &FailStopCell,
 ) -> Drained {
-    let Some(Estimating { handle, ticket }) = estimate else {
+    let Some(Estimating { handle, ticket, .. }) = estimate else {
         return Drained::Clear;
     };
     let (joined, drained) = waited(runtime, handle, within);
     match (joined, drained) {
         (Err(_), Drained::Abandoned) => log::warn!(
-            "abandoned fee estimate for ticket {} after {HALT_DRAIN:?}",
+            "abandoned quote for ticket {} after {HALT_DRAIN:?}",
             ticket.0
         ),
         (Err(_), Drained::Clear) => log::warn!(
-            "fee estimate for ticket {} ended without result while stopping",
+            "quote for ticket {} ended without result while stopping",
             ticket.0
         ),
-        (Ok(Err(RoutingFeeError::FailStopped { stop, .. })), _) => {
+        (Ok(QuoteOutput::Lightning(Err(RoutingFeeError::FailStopped { stop, .. }))), _) => {
             let _ = fail_stop.publish(BoundedFailStop::from_stop(&stop));
-            log::warn!(
-                "fee estimate for ticket {} hit fail-stop while stopping",
-                ticket.0
-            );
+            log::warn!("quote for ticket {} hit fail-stop while stopping", ticket.0);
         }
-        (Ok(_), _) => log::info!(
-            "fee estimate for ticket {} finished while stopping",
-            ticket.0
-        ),
+        (
+            Ok(
+                QuoteOutput::OnchainCustom {
+                    result: Err(reason),
+                    ..
+                }
+                | QuoteOutput::OnchainTiers(Err(reason)),
+            ),
+            _,
+        ) => {
+            let _ = note_drain_preflight_err(&reason, ticket, fail_stop);
+        }
+        (Ok(_), _) => log::info!("quote for ticket {} finished while stopping", ticket.0),
     }
     drained
 }
@@ -2073,6 +2174,10 @@ fn flush_unless_fail_stopped<U: UiBridge>(
     clippy::too_many_arguments,
     reason = "dispatches one UI ask across the loop's task slots, outboxes, and fail-stop cell"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per NodeAsk forwarded from main"
+)]
 #[inline(never)]
 fn handle_ask<R: RuntimeHost, U: UiBridge>(
     host: &R,
@@ -2113,7 +2218,7 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
             parse_ticket,
             ticket,
         } => {
-            let request = PendingEstimate {
+            let request = PendingEstimate::Lightning {
                 amount,
                 max_fee,
                 parse_ticket,
@@ -2146,6 +2251,36 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
         }
         NodeAsk::ParseInvoice { raw, ticket } => {
             ask_parse(runtime, wallet, tasks, ui, fail_stop, ticket, &raw, network)?;
+        }
+        NodeAsk::PreflightOnchainCustom {
+            amount,
+            duplicate,
+            parse_ticket,
+            rate,
+            ticket,
+        } => {
+            let request = PendingEstimate::OnchainCustom {
+                amount,
+                duplicate,
+                parse_ticket,
+                rate,
+                ticket,
+            };
+            ask_estimate(runtime, wallet, tasks, send_loop, fail_stop, request)?;
+        }
+        NodeAsk::PreflightOnchainTiers {
+            amount,
+            duplicate,
+            parse_ticket,
+            ticket,
+        } => {
+            let request = PendingEstimate::OnchainTiers {
+                amount,
+                duplicate,
+                parse_ticket,
+                ticket,
+            };
+            ask_estimate(runtime, wallet, tasks, send_loop, fail_stop, request)?;
         }
         NodeAsk::Send {
             amount,
@@ -2343,7 +2478,7 @@ fn ask_estimate(
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
-    send_loop.estimates.supersede(request.ticket);
+    send_loop.estimates.supersede(request.ticket());
     match send_loop
         .estimate_flight
         .submit(tasks.estimate.is_some(), request)
@@ -2362,40 +2497,155 @@ fn ask_estimate(
     Ok(())
 }
 
-/// The dry run for `request`, or none, answered as unavailable, if its invoice is no longer held.
+/// Starts the quote dry run for `request`, or answers immediately if the held destination is gone.
+#[expect(
+    clippy::too_many_lines,
+    reason = "starts Lightning estimate, tiered on-chain preflight, or custom on-chain preflight"
+)]
 #[inline(never)]
 fn start_estimate(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     slot: &SendSlot<PendingDestination>,
     estimates: &mut Outbox<Answer>,
-    PendingEstimate {
-        amount,
-        max_fee,
-        parse_ticket,
-        ticket,
-    }: PendingEstimate,
+    request: PendingEstimate,
 ) -> Option<Estimating> {
-    let held = slot.payable(parse_ticket).and_then(|held| match held {
-        PendingDestination::Bolt11(payable) => Some(payable),
-        PendingDestination::OnChain { .. } => None,
-    });
-    let Some(payable) = held else {
-        log::warn!(
-            "fee estimate for ticket {}: invoice no longer held",
-            ticket.0
-        );
-        offer_estimate(estimates, ticket, FeeEstimate::Unavailable);
-        return None;
-    };
-    Some(spawn_estimate(
-        runtime,
-        wallet,
-        Payable::clone(payable),
-        amount.map(Msat::from),
-        max_fee,
-        ticket,
-    ))
+    match request {
+        PendingEstimate::Lightning {
+            amount,
+            max_fee,
+            parse_ticket,
+            ticket,
+        } => {
+            let held = slot.payable(parse_ticket).and_then(|held| match held {
+                PendingDestination::Bolt11(payable) => Some(payable),
+                PendingDestination::OnChain { .. } => None,
+            });
+            let Some(payable) = held else {
+                log::warn!(
+                    "fee estimate for ticket {}: invoice no longer held",
+                    ticket.0
+                );
+                offer_estimate(estimates, ticket, FeeEstimate::Unavailable);
+                return None;
+            };
+            Some(spawn_estimate(
+                runtime,
+                wallet,
+                Payable::clone(payable),
+                amount.map(Msat::from),
+                max_fee,
+                ticket,
+            ))
+        }
+        PendingEstimate::OnchainCustom {
+            amount,
+            duplicate,
+            parse_ticket,
+            rate,
+            ticket,
+        } => {
+            let Some(address) = slot.payable(parse_ticket).and_then(|held| match held {
+                PendingDestination::Bolt11(_) => None,
+                PendingDestination::OnChain { address, .. } => Some(address.clone()),
+            }) else {
+                log::warn!("onchain preflight refused: Stale for ticket {}", ticket.0);
+                offer(
+                    estimates,
+                    ticket,
+                    Answer::OnchainCustomPreflight {
+                        outcome: Err(NoPreflight::Stale),
+                        ticket,
+                    },
+                );
+                return None;
+            };
+            let Ok(send_amount) = to_send_amount(amount) else {
+                log::warn!(
+                    "onchain preflight refused: InvalidAmount for ticket {}",
+                    ticket.0
+                );
+                offer(
+                    estimates,
+                    ticket,
+                    Answer::OnchainCustomPreflight {
+                        outcome: Err(NoPreflight::Unavailable),
+                        ticket,
+                    },
+                );
+                return None;
+            };
+            let Ok(node_rate) = SatPerKvb::new(rate.get()) else {
+                log::warn!(
+                    "onchain preflight refused: InvalidRate for ticket {}",
+                    ticket.0
+                );
+                offer(
+                    estimates,
+                    ticket,
+                    Answer::OnchainCustomPreflight {
+                        outcome: Err(NoPreflight::Unavailable),
+                        ticket,
+                    },
+                );
+                return None;
+            };
+            Some(spawn_preflight_custom(
+                runtime,
+                wallet,
+                address,
+                send_amount,
+                node_rate,
+                to_duplicate(duplicate),
+                ticket,
+            ))
+        }
+        PendingEstimate::OnchainTiers {
+            amount,
+            duplicate,
+            parse_ticket,
+            ticket,
+        } => {
+            let Some(address) = slot.payable(parse_ticket).and_then(|held| match held {
+                PendingDestination::Bolt11(_) => None,
+                PendingDestination::OnChain { address, .. } => Some(address.clone()),
+            }) else {
+                log::warn!("onchain preflight refused: Stale for ticket {}", ticket.0);
+                offer(
+                    estimates,
+                    ticket,
+                    Answer::OnchainTiersPreflight {
+                        outcome: Err(NoPreflight::Stale),
+                        ticket,
+                    },
+                );
+                return None;
+            };
+            let Ok(send_amount) = to_send_amount(amount) else {
+                log::warn!(
+                    "onchain preflight refused: InvalidAmount for ticket {}",
+                    ticket.0
+                );
+                offer(
+                    estimates,
+                    ticket,
+                    Answer::OnchainTiersPreflight {
+                        outcome: Err(NoPreflight::Unavailable),
+                        ticket,
+                    },
+                );
+                return None;
+            };
+            Some(spawn_preflight_tiers(
+                runtime,
+                wallet,
+                address,
+                send_amount,
+                to_duplicate(duplicate),
+                ticket,
+            ))
+        }
+    }
 }
 
 #[expect(
@@ -2539,16 +2789,9 @@ fn log_refusal(refusal: NoSend) {
     );
 }
 
-/// What to ask of `Wallet::send_onchain` for `order`, under the held intent's id.
-fn onchain_attempt<R: RuntimeHost>(
-    host: &R,
-    slot: &mut SendSlot<PendingDestination>,
-    busy: bool,
-    parse_ticket: Ticket,
-    order: OnchainOrder,
-) -> Result<OnchainAttempt, NoSend> {
-    let amount = match order.amount {
-        OnchainAmount::All => SendAmount::All,
+fn to_send_amount(amount: OnchainAmount) -> Result<SendAmount, NoSend> {
+    match amount {
+        OnchainAmount::All => Ok(SendAmount::All),
         OnchainAmount::Exact(sats) => Sats::from(sats)
             .0
             .checked_mul(1_000)
@@ -2557,30 +2800,43 @@ fn onchain_attempt<R: RuntimeHost>(
             // Only an amount past every coin there is: its millisatoshis overflow.
             .ok_or(NoSend::AmountOverLimit {
                 limit: Msat(u64::MAX),
-            })?,
-    };
-    let fee_rate = match order.fee_rate {
-        OnchainFeeChoice::Default => FeeSelection::Priority(FeePriority::Medium),
-        OnchainFeeChoice::Named(rate) => FeeSelection::Custom(NamedRate {
-            // A `NonZeroU64` is never refused.
-            rate: SatPerKvb::from_sat_per_vb(
-                SatPerVb::new(rate.get()).map_err(|_| NoSend::SendFailed)?,
-            ),
-            below_estimate: false,
-        }),
-    };
+            }),
+    }
+}
+
+const fn to_duplicate(duplicate: OnchainDuplicate) -> DuplicateSend {
+    match duplicate {
+        OnchainDuplicate::Allow => DuplicateSend::Allow,
+        OnchainDuplicate::Refuse => DuplicateSend::Refuse,
+    }
+}
+
+/// What to ask of `Wallet::send_onchain` for `order`, under the held intent's id.
+fn onchain_attempt<R: RuntimeHost>(
+    host: &R,
+    slot: &mut SendSlot<PendingDestination>,
+    busy: bool,
+    parse_ticket: Ticket,
+    order: OnchainOrder,
+) -> Result<OnchainAttempt, NoSend> {
+    let amount = to_send_amount(order.amount)?;
+    let QuotedRate {
+        below_estimate,
+        rate,
+    } = order.fee_rate;
+    let fee_rate = FeeSelection::Custom(NamedRate {
+        rate: SatPerKvb::new(rate.get()).map_err(|_| NoSend::SendFailed)?,
+        below_estimate,
+    });
     let PendingDestination::OnChain { address, id } = slot.held_mut(busy, parse_ticket)? else {
         return Err(NoSend::Stale);
     };
     Ok(OnchainAttempt {
         address: address.clone(),
         amount,
-        duplicate: match order.duplicate {
-            OnchainDuplicate::Allow => DuplicateSend::Allow,
-            OnchainDuplicate::Refuse => DuplicateSend::Refuse,
-        },
+        duplicate: to_duplicate(order.duplicate),
         fee_rate,
-        id: id.attempt(order.fee_rate, || mint_onchain_send_id(host)),
+        id: id.attempt(order.amount, order.fee_rate, || mint_onchain_send_id(host)),
     })
 }
 
@@ -2590,15 +2846,15 @@ fn log_onchain_attempt(order: OnchainOrder) {
         OnchainAmount::All => "all".to_owned(),
         OnchainAmount::Exact(sats) => format!("{} sat", Sats::from(sats).0),
     };
-    let rate = match order.fee_rate {
-        OnchainFeeChoice::Default => "default".to_owned(),
-        OnchainFeeChoice::Named(rate) => format!("{rate} sat/vB"),
-    };
+    let rate = order.fee_rate.rate;
+    let below = order.fee_rate.below_estimate;
     let duplicate = match order.duplicate {
         OnchainDuplicate::Allow => "allow",
         OnchainDuplicate::Refuse => "refuse",
     };
-    log::info!("onchain send attempt: amount={amount} rate={rate} dup={duplicate}");
+    log::info!(
+        "onchain send attempt: amount={amount} rate={rate} below_estimate={below} dup={duplicate}"
+    );
 }
 
 /// Logs an on-chain send's end, no address (spec 05, Console observability and faucet safety).
@@ -2716,6 +2972,40 @@ fn mint_onchain_send_id<R: RuntimeHost>(host: &R) -> OnchainSendId {
     OnchainSendId(bytes)
 }
 
+fn quote_output_fail_stop(
+    joined: &Result<QuoteOutput, JoinError>,
+    fail_stop: &FailStopCell,
+) -> Option<FailStopReason> {
+    if let Some(cause) = fail_stop.get() {
+        return Some(FailStopReason::Recorded(cause));
+    }
+    match joined {
+        Ok(QuoteOutput::Lightning(Err(RoutingFeeError::FailStopped { stop, .. }))) => {
+            return Some(FailStopReason::Recorded(
+                fail_stop.publish(BoundedFailStop::from_stop(stop)),
+            ));
+        }
+        Ok(
+            QuoteOutput::OnchainCustom {
+                result: Err(reason),
+                ..
+            }
+            | QuoteOutput::OnchainTiers(Err(reason)),
+        ) => {
+            if let Some(stop) = carried_stop(reason) {
+                return Some(FailStopReason::Recorded(fail_stop.publish(stop)));
+            }
+            if classify_onchain_preflight(&raw_onchain_reason(reason), fail_stop.is_set())
+                == PreflightOutcome::Halt
+            {
+                return Some(fail_stop_cause(fail_stop, None));
+            }
+        }
+        _ => {}
+    }
+    fail_stop.check()
+}
+
 #[inline(never)]
 fn finish_estimate(
     runtime: &Runtime,
@@ -2736,25 +3026,100 @@ fn finish_estimate(
         &mut (&mut tasks.estimate, estimates),
         |(task, _)| take_ended(task, |estimating| &mut estimating.handle, waker),
         // A superseded run's own fail-stop halts too, before anything newer starts.
-        |(_, joined)| {
-            if let Some(cause) = fail_stop.get() {
-                return Some(FailStopReason::Recorded(cause));
-            }
-            if let Ok(Err(RoutingFeeError::FailStopped { stop, .. })) = joined {
-                return Some(FailStopReason::Recorded(
-                    fail_stop.publish(BoundedFailStop::from_stop(stop)),
-                ));
-            }
-            fail_stop.check()
-        },
+        |(_, joined)| quote_output_fail_stop(joined, fail_stop),
         |(task, estimates), next| {
             **task = start_estimate(runtime, wallet, slot, estimates, next);
         },
-        |(_, estimates), (Estimating { ticket, .. }, joined)| {
-            let raw = match &joined {
-                Err(_) => Err(RawFeeError::Shutdown),
-                Ok(Err(error)) => Err(raw_fee_error(error)),
-                Ok(Ok(estimate)) => Ok(raw_fee_estimate(*estimate)),
+        |(_, estimates), (Estimating { kind, ticket, .. }, joined)| {
+            finish_quote_output(estimates, kind, ticket, joined, fail_stop)
+        },
+    )
+}
+
+fn offer_aborted_quote(estimates: &mut Outbox<Answer>, kind: QuoteKind, ticket: Ticket) {
+    match kind {
+        QuoteKind::Lightning => offer_estimate(estimates, ticket, FeeEstimate::Unavailable),
+        QuoteKind::OnchainCustom => {
+            offer(
+                estimates,
+                ticket,
+                Answer::OnchainCustomPreflight {
+                    outcome: Err(NoPreflight::Unavailable),
+                    ticket,
+                },
+            );
+        }
+        QuoteKind::OnchainTiers => {
+            offer(
+                estimates,
+                ticket,
+                Answer::OnchainTiersPreflight {
+                    outcome: Err(NoPreflight::Unavailable),
+                    ticket,
+                },
+            );
+        }
+    }
+}
+
+const fn no_preflight_tag(err: NoPreflight) -> &'static str {
+    match err {
+        NoPreflight::BelowDust { .. } => "BelowDust",
+        NoPreflight::CloseUnresolved => "CloseUnresolved",
+        NoPreflight::DuplicateInFlight => "DuplicateInFlight",
+        NoPreflight::NoSpendableCoin => "NoSpendableCoin",
+        NoPreflight::NothingToSend => "NothingToSend",
+        NoPreflight::Offline => "Offline",
+        NoPreflight::OverMaximum { .. } => "OverMaximum",
+        NoPreflight::SpliceUnlocked => "SpliceUnlocked",
+        NoPreflight::Stale => "Stale",
+        NoPreflight::Unavailable => "Unavailable",
+        NoPreflight::Unusable => "Unusable",
+        NoPreflight::WrongNetwork => "WrongNetwork",
+    }
+}
+
+fn finish_preflight_err(
+    reason: &OnchainSendReason,
+    ticket: Ticket,
+    fail_stop: &FailStopCell,
+) -> Result<NoPreflight, FailStopReason> {
+    let raw = raw_onchain_reason(reason);
+    match classify_onchain_preflight(&raw, fail_stop.is_set()) {
+        PreflightOutcome::Halt => Err(fail_stop_cause(fail_stop, None)),
+        PreflightOutcome::Refused(err) => {
+            log::warn!(
+                "onchain preflight refused: {} ({}) for ticket {}",
+                no_preflight_tag(err),
+                onchain_reason_tag(&raw),
+                ticket.0
+            );
+            Ok(err)
+        }
+    }
+}
+
+#[inline(never)]
+fn finish_quote_output(
+    estimates: &mut Outbox<Answer>,
+    kind: QuoteKind,
+    ticket: Ticket,
+    joined: Result<QuoteOutput, JoinError>,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    match joined {
+        Err(_) => {
+            if fail_stop.is_set() {
+                return Err(fail_stop_cause(fail_stop, None));
+            }
+            log::warn!("quote task for ticket {} aborted", ticket.0);
+            offer_aborted_quote(estimates, kind, ticket);
+            Ok(())
+        }
+        Ok(QuoteOutput::Lightning(result)) => {
+            let raw = match &result {
+                Err(error) => Err(raw_fee_error(error)),
+                Ok(estimate) => Ok(raw_fee_estimate(*estimate)),
             };
             let estimate = match classify_estimate(raw, fail_stop.is_set()) {
                 EstimateOutcome::Failed(error) => {
@@ -2767,8 +3132,123 @@ fn finish_estimate(
             log::info!("{estimate} for ticket {}", ticket.0);
             offer_estimate(estimates, ticket, estimate);
             Ok(())
+        }
+        Ok(QuoteOutput::OnchainCustom { rate, result }) => {
+            let outcome = match result {
+                Ok(preflight) => {
+                    let mapped = map_custom_quote(rate, preflight);
+                    log::info!(
+                        "onchain preflight ok: custom={} for ticket {}",
+                        mapped.rate,
+                        ticket.0
+                    );
+                    Ok(mapped)
+                }
+                Err(reason) => Err(finish_preflight_err(&reason, ticket, fail_stop)?),
+            };
+            offer(
+                estimates,
+                ticket,
+                Answer::OnchainCustomPreflight { outcome, ticket },
+            );
+            Ok(())
+        }
+        Ok(QuoteOutput::OnchainTiers(result)) => {
+            let outcome = match result {
+                Ok(tiers) => {
+                    let mapped = map_tiers_quote(&tiers);
+                    log::info!(
+                        "onchain preflight ok: normal={} for ticket {}",
+                        mapped.normal.rate,
+                        ticket.0
+                    );
+                    Ok(Box::new(mapped))
+                }
+                Err(reason) => Err(finish_preflight_err(&reason, ticket, fail_stop)?),
+            };
+            offer(
+                estimates,
+                ticket,
+                Answer::OnchainTiersPreflight { outcome, ticket },
+            );
+            Ok(())
+        }
+    }
+}
+
+const fn onchain_reason_tag(raw: &RawOnchainSendReason) -> &'static str {
+    match raw {
+        RawOnchainSendReason::BuiltUnrecorded => "BuiltUnrecorded",
+        RawOnchainSendReason::CannotSendDirect { .. } => "CannotSendDirect",
+        RawOnchainSendReason::CannotSplice { .. } => "CannotSplice",
+        RawOnchainSendReason::Decide => "Decide",
+        RawOnchainSendReason::DirectRefused { .. } => "DirectRefused",
+        RawOnchainSendReason::DirectVersionExhausted => "DirectVersionExhausted",
+        RawOnchainSendReason::DuplicateInFlight => "DuplicateInFlight",
+        RawOnchainSendReason::Entropy => "Entropy",
+        RawOnchainSendReason::FailStopped => "FailStopped",
+        RawOnchainSendReason::Lost => "Lost",
+        RawOnchainSendReason::Offline => "Offline",
+        RawOnchainSendReason::OtherNetwork => "OtherNetwork",
+        RawOnchainSendReason::OtherRequest => "OtherRequest",
+        RawOnchainSendReason::Rate(_) => "Rate",
+        RawOnchainSendReason::Refused(_) => "Refused",
+        RawOnchainSendReason::SignedUnrecorded => "SignedUnrecorded",
+        RawOnchainSendReason::SlotTaken => "SlotTaken",
+        RawOnchainSendReason::SpliceRefused { .. } => "SpliceRefused",
+        RawOnchainSendReason::StateUnknown => "StateUnknown",
+        RawOnchainSendReason::Underway => "Underway",
+        RawOnchainSendReason::Unfinished => "Unfinished",
+        RawOnchainSendReason::Unread { .. } => "Unread",
+        RawOnchainSendReason::Unrecorded => "Unrecorded",
+        RawOnchainSendReason::Unsettled { .. } => "Unsettled",
+    }
+}
+
+fn ui_sat_per_kvb(rate: SatPerKvb) -> UiSatPerKvb {
+    UiSatPerKvb::new(rate.get()).unwrap_or(UiSatPerKvb::MIN)
+}
+
+fn map_tier_quote(quote: &OnchainTierQuote, medium: FeeRate) -> TierQuote {
+    let outcome = match &quote.outcome {
+        TierQuoteOutcome::Available { amount, fee } => TierOutcome::Available {
+            amount: Sats(amount.0),
+            fee: Sats(fee.0),
         },
-    )
+        TierQuoteOutcome::Refused(refused) => {
+            TierOutcome::Refused(preflight_refusal(raw_onchain_refused(refused)))
+        }
+    };
+    TierQuote {
+        below_estimate: FeeRate::from(quote.rate) < medium,
+        outcome,
+        over_limit: quote.over_limit,
+        rate: ui_sat_per_kvb(quote.rate),
+    }
+}
+
+fn map_tiers_quote(preflight: &OnchainTierPreflight) -> TiersQuote {
+    let [slow, normal, fast] = &preflight.tiers;
+    let medium = FeeRate::from(normal.rate);
+    TiersQuote {
+        all_tiers_equal: preflight.all_tiers_equal,
+        fast: map_tier_quote(fast, medium),
+        limit: ui_sat_per_kvb(SatPerKvb::from_sat_per_vb(preflight.limit.0)),
+        normal: map_tier_quote(normal, medium),
+        slow: map_tier_quote(slow, medium),
+    }
+}
+
+fn map_custom_quote(rate: SatPerKvb, preflight: OnchainPreflight) -> CustomQuote {
+    let rate_fee = FeeRate::from(rate);
+    CustomQuote {
+        amount: Sats(preflight.amount.0),
+        below_estimate: rate_fee < preflight.estimate,
+        estimate: ui_sat_per_kvb(preflight.estimate.sat_per_kvb()),
+        fee: Sats(preflight.fee.0),
+        over_limit: rate_fee > FeeRate::from(MAX_SEND_FEE_RATE),
+        rate: ui_sat_per_kvb(rate),
+    }
 }
 
 #[inline(never)]
@@ -3210,11 +3690,71 @@ fn spawn_estimate(
     let amount_arg = amount.map(|msat| tender_node::Msat(msat.0));
     let fee_arg = Some(MaxRoutingFee(tender_node::Msat(max_fee.0)));
     let handle = runtime.spawn(async move {
-        wallet
-            .estimate_routing_fee(&payable, amount_arg, fee_arg)
-            .await
+        QuoteOutput::Lightning(
+            wallet
+                .estimate_routing_fee(&payable, amount_arg, fee_arg)
+                .await,
+        )
     });
-    Estimating { handle, ticket }
+    Estimating {
+        handle,
+        kind: QuoteKind::Lightning,
+        ticket,
+    }
+}
+
+#[inline(never)]
+fn spawn_preflight_tiers(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    address: Address<NetworkUnchecked>,
+    amount: SendAmount,
+    duplicate: DuplicateSend,
+    ticket: Ticket,
+) -> Estimating {
+    let wallet = Arc::clone(wallet);
+    let handle = runtime.spawn(async move {
+        QuoteOutput::OnchainTiers(
+            wallet
+                .preflight_onchain_tiers(address, amount, duplicate)
+                .await,
+        )
+    });
+    Estimating {
+        handle,
+        kind: QuoteKind::OnchainTiers,
+        ticket,
+    }
+}
+
+#[inline(never)]
+fn spawn_preflight_custom(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    address: Address<NetworkUnchecked>,
+    amount: SendAmount,
+    rate: SatPerKvb,
+    duplicate: DuplicateSend,
+    ticket: Ticket,
+) -> Estimating {
+    let wallet = Arc::clone(wallet);
+    let handle = runtime.spawn(async move {
+        let selection = FeeSelection::Custom(NamedRate {
+            rate,
+            below_estimate: true,
+        });
+        QuoteOutput::OnchainCustom {
+            rate,
+            result: wallet
+                .preflight_onchain(address, amount, selection, duplicate)
+                .await,
+        }
+    });
+    Estimating {
+        handle,
+        kind: QuoteKind::OnchainCustom,
+        ticket,
+    }
 }
 
 #[expect(
@@ -3703,20 +4243,12 @@ fn carried_stop(reason: &OnchainSendReason) -> Option<BoundedFailStop> {
     }
 }
 
-/// A rate as whole sat/vB, rounded up; no estimate is zero.
-fn whole_rate(rate: SatPerVb) -> NonZeroU64 {
-    NonZeroU64::new(rate.get()).unwrap_or(NonZeroU64::MIN)
-}
-
 fn raw_rate_refused(refused: RateRefused) -> RawRateRefused {
     match refused {
         RateRefused::BelowEstimate { estimate, .. } => RawRateRefused::BelowEstimate {
-            estimate_sat_per_vb: whole_rate(estimate.sat_per_vb_ceil()),
+            estimate: ui_sat_per_kvb(estimate.sat_per_kvb()),
         },
-        RateRefused::OverLimit { estimate, limit } => RawRateRefused::OverLimit {
-            estimate_sat_per_vb: whole_rate(estimate.sat_per_vb_ceil()),
-            limit_sat_per_vb: whole_rate(limit.0),
-        },
+        RateRefused::OverLimit { .. } => RawRateRefused::OverLimit,
     }
 }
 
@@ -3914,7 +4446,7 @@ fn raw_send_end(end: SendEnd) -> RawSendEnd {
 fn offer(outbox: &mut Outbox<Answer>, ticket: Ticket, answer: Answer) -> Option<Offered> {
     match outbox.offer(ticket, answer) {
         Err(error) => {
-            log::warn!("holding an invoice's answer: {error}");
+            log::warn!("holding an answer: {error}");
             None
         }
         Ok(offered) => {
@@ -4216,5 +4748,158 @@ mod tests {
             ),
             ParseOutcome::Refused(NoParse::UnsupportedMethod(UnsupportedMethod::Lnurl))
         );
+    }
+
+    #[test]
+    fn map_tiers_quote_preserves_order_and_below_estimate_flags() {
+        let tier = |priority, rate_kvb, over_limit, fee| OnchainTierQuote {
+            outcome: TierQuoteOutcome::Available {
+                amount: tender_node::Sat(50_000),
+                fee: tender_node::Sat(fee),
+            },
+            over_limit,
+            priority,
+            rate: SatPerKvb::new(rate_kvb).unwrap(),
+        };
+        let preflight = OnchainTierPreflight {
+            all_tiers_equal: false,
+            at_minimum: false,
+            limit: MAX_SEND_FEE_RATE,
+            source: tender_node::OnchainSendSource::SpliceOut,
+            tiers: [
+                tier(tender_node::FeePriority::Low, 1_000, false, 180),
+                tier(tender_node::FeePriority::Medium, 2_000, false, 360),
+                tier(tender_node::FeePriority::High, 5_000, false, 900),
+            ],
+        };
+        let mapped = map_tiers_quote(&preflight);
+        assert_eq!(mapped.slow.rate.get(), 1_000);
+        assert!(mapped.slow.below_estimate);
+        assert!(!mapped.slow.over_limit);
+        assert_eq!(mapped.normal.rate.get(), 2_000);
+        assert!(!mapped.normal.below_estimate);
+        assert_eq!(mapped.fast.rate.get(), 5_000);
+        assert!(!mapped.fast.below_estimate);
+
+        let equal_slow = OnchainTierPreflight {
+            all_tiers_equal: true,
+            at_minimum: false,
+            limit: MAX_SEND_FEE_RATE,
+            source: tender_node::OnchainSendSource::SpliceOut,
+            tiers: [
+                tier(tender_node::FeePriority::Low, 2_000, false, 360),
+                tier(tender_node::FeePriority::Medium, 2_000, false, 360),
+                tier(tender_node::FeePriority::High, 2_000, false, 360),
+            ],
+        };
+        assert!(!map_tiers_quote(&equal_slow).slow.below_estimate);
+
+        let over_cap_slow = OnchainTierPreflight {
+            all_tiers_equal: false,
+            at_minimum: false,
+            limit: MAX_SEND_FEE_RATE,
+            source: tender_node::OnchainSendSource::SpliceOut,
+            tiers: [
+                tier(tender_node::FeePriority::Low, 30_000, true, 5_400),
+                tier(tender_node::FeePriority::Medium, 40_000, true, 7_200),
+                tier(tender_node::FeePriority::High, 50_000, true, 9_000),
+            ],
+        };
+        let mapped_over = map_tiers_quote(&over_cap_slow);
+        assert!(mapped_over.slow.over_limit);
+        assert!(mapped_over.slow.below_estimate);
+    }
+
+    #[test]
+    fn map_custom_quote_sets_below_estimate_and_over_limit_boundaries() {
+        let estimate = FeeRate::from(SatPerKvb::new(2_000).unwrap());
+        let preflight = |rate, fee| OnchainPreflight {
+            amount: tender_node::Sat(50_000),
+            estimate,
+            fee: tender_node::Sat(fee),
+            rate: tender_node::ResolvedRate::Named(rate),
+            source: tender_node::OnchainSendSource::SpliceOut,
+        };
+
+        let r_below = SatPerKvb::new(1_000).unwrap();
+        let below = map_custom_quote(r_below, preflight(r_below, 180));
+        assert!(below.below_estimate);
+        assert!(!below.over_limit);
+
+        let r_at_est = SatPerKvb::new(2_000).unwrap();
+        let at_est = map_custom_quote(r_at_est, preflight(r_at_est, 360));
+        assert!(!at_est.below_estimate);
+        assert!(!at_est.over_limit);
+
+        let r_at_cap = SatPerKvb::new(25_000).unwrap();
+        let at_cap = map_custom_quote(r_at_cap, preflight(r_at_cap, 4_500));
+        assert!(!at_cap.below_estimate);
+        assert!(!at_cap.over_limit);
+
+        let r_over_cap = SatPerKvb::new(25_001).unwrap();
+        let over_cap = map_custom_quote(r_over_cap, preflight(r_over_cap, 4_501));
+        assert!(!over_cap.below_estimate);
+        assert!(over_cap.over_limit);
+    }
+
+    #[test]
+    fn offer_aborted_quote_answers_unavailable_for_every_kind() {
+        let ticket = Ticket(7);
+        let mut outbox = Outbox::default();
+        outbox.supersede(ticket);
+        offer_aborted_quote(&mut outbox, QuoteKind::Lightning, ticket);
+        assert_eq!(
+            outbox.head(),
+            Some(&Answer::EstimatedFee {
+                estimate: FeeEstimate::Unavailable,
+                ticket,
+            })
+        );
+
+        let mut outbox = Outbox::default();
+        outbox.supersede(ticket);
+        offer_aborted_quote(&mut outbox, QuoteKind::OnchainTiers, ticket);
+        assert_eq!(
+            outbox.head(),
+            Some(&Answer::OnchainTiersPreflight {
+                outcome: Err(NoPreflight::Unavailable),
+                ticket,
+            })
+        );
+
+        let mut outbox = Outbox::default();
+        outbox.supersede(ticket);
+        offer_aborted_quote(&mut outbox, QuoteKind::OnchainCustom, ticket);
+        assert_eq!(
+            outbox.head(),
+            Some(&Answer::OnchainCustomPreflight {
+                outcome: Err(NoPreflight::Unavailable),
+                ticket,
+            })
+        );
+    }
+
+    #[test]
+    fn drain_preflight_err_classifies_nested_fail_stopped_as_halt() {
+        let fail_stop =
+            FailStopCell::new(Arc::new(Condvar::new()), Arc::new(AtomicBool::new(false)));
+        let ordinary = OnchainSendReason::Offline;
+        assert!(!note_drain_preflight_err(&ordinary, Ticket(10), &fail_stop));
+
+        let nested = OnchainSendReason::CannotSplice {
+            rate: tender_node::ResolvedRate::Named(SatPerKvb::MIN),
+            source: NodeError::FailStopped,
+        };
+        assert!(note_drain_preflight_err(&nested, Ticket(9), &fail_stop));
+
+        let superseded_fail_stop =
+            FailStopCell::new(Arc::new(Condvar::new()), Arc::new(AtomicBool::new(false)));
+        let superseded = Ok(QuoteOutput::OnchainTiers(Err(
+            OnchainSendReason::CannotSplice {
+                rate: tender_node::ResolvedRate::Named(SatPerKvb::MIN),
+                source: NodeError::FailStopped,
+            },
+        )));
+        assert!(quote_output_fail_stop(&superseded, &superseded_fail_stop).is_some());
     }
 }

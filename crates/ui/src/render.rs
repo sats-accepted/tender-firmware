@@ -122,7 +122,9 @@ mod tests {
     use crate::recovery::Behind;
     use crate::sample::{NOW, samples};
     use crate::spinner::{STEP, Spinner};
-    use crate::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, Ticket};
+    use crate::{
+        LocalRate, OnchainAmount, OnchainDuplicate, OnchainOrder, QuotedRate, SatPerKvb, Ticket,
+    };
 
     fn sample(name: &str) -> Model {
         samples()
@@ -199,10 +201,14 @@ mod tests {
         {
             onchain.stage = OnchainStage::Sending {
                 entered_at: NOW,
+                local: LocalRate::Unwanted,
                 order: OnchainOrder {
                     amount: OnchainAmount::All,
                     duplicate: OnchainDuplicate::Refuse,
-                    fee_rate: OnchainFeeChoice::Default,
+                    fee_rate: QuotedRate {
+                        below_estimate: false,
+                        rate: SatPerKvb::new(2_000).unwrap(),
+                    },
                 },
                 ready: false,
                 spinner: Spinner::at(NOW),
@@ -279,6 +285,7 @@ mod tests {
         let sampled = [
             "activity-asking",
             "invoice-asking",
+            "pay-onchain-confirm-loading",
             "pay-parsing",
             "pay-sending",
             "receive-asking",

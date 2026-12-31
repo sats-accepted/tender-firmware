@@ -847,6 +847,8 @@ class FakeOnchainBoard:
             asked = "50000" if "?amount=" in line else "none"
             self.screen = "amount" if asked == "none" else "confirm"
             self.lines.append(f"onchain parse ok: asked={asked} sat")
+            if asked != "none":
+                self.lines.append("onchain preflight ok: normal=1 sat/vB for ticket 1")
         return MOD.Report(True, at, "")
 
     def tap(self, point):
@@ -856,10 +858,14 @@ class FakeOnchainBoard:
             self.screen = "camera"
         elif self.screen == "amount" and point == MOD.ONCHAIN_NEXT:
             self.screen = "cancel"
+            self.lines.append("onchain preflight ok: normal=1 sat/vB for ticket 1")
         elif self.screen == "cancel" and point == MOD.LEFT:
             self.screen = "status"
             if self.cancel_pays:
-                self.lines.append("onchain send attempt: amount=1000 sat rate=default dup=refuse")
+                self.lines.append(
+                    "onchain send attempt: amount=1000 sat rate=1 sat/vB "
+                    "below_estimate=false dup=refuse"
+                )
         elif self.screen == "confirm" and point == MOD.RIGHT:
             self.pay()
         elif self.screen == "sent" and point == MOD.BACK:
@@ -868,7 +874,9 @@ class FakeOnchainBoard:
 
     def pay(self):
         self.screen = "sent"
-        self.lines.append("onchain send attempt: amount=50000 sat rate=default dup=refuse")
+        self.lines.append(
+            "onchain send attempt: amount=50000 sat rate=1 sat/vB below_estimate=false dup=refuse"
+        )
         self.lines.append("onchain send negotiating")
         self.lines.append(
             self.outcome
@@ -1018,7 +1026,7 @@ class TestRunOnchainSend(unittest.TestCase):
             MOD.parse_onchain_parse_ok_line(prefix + "send parse refused: Malformed")
         with self.assertRaisesRegex(MOD.ProtocolError, "no first on-chain attempt"):
             MOD.parse_onchain_attempt_line(
-                prefix + "onchain send attempt: amount=all rate=default dup=refuse"
+                prefix + "onchain send attempt: amount=all rate=1 sat/vB below_estimate=false dup=refuse"
             )
 
     def test_the_channels_funding_txid_is_read(self):

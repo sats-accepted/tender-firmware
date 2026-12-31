@@ -2,7 +2,6 @@
 //! answers and time drive the view model on the host, as the shell's loop does, behind an
 //! arbitrary backer or the fake node, and the rules below hold after every step.
 
-use core::num::NonZeroU64;
 use core::time::Duration;
 
 use proptest::prelude::*;
@@ -254,9 +253,8 @@ fn sent_answer() -> impl Strategy<Value = Answer> {
             })
         }),
         Just(Err(NoSend::DuplicateInFlight)),
-        Just(Err(NoSend::RateOverLimit {
-            estimate_sat_per_vb: NonZeroU64::MIN.saturating_add(39),
-            limit_sat_per_vb: NonZeroU64::MIN.saturating_add(24),
+        Just(Err(NoSend::RateBelowEstimate {
+            estimate: crate::onchain::SatPerKvb::new(40_000).unwrap(),
         })),
         Just(Err(NoSend::AlreadyPaid)),
         Just(Err(NoSend::Busy)),
@@ -279,6 +277,86 @@ fn estimate_answer() -> impl Strategy<Value = Answer> {
     ];
     let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
     (ticket, estimate).prop_map(|(ticket, estimate)| Answer::EstimatedFee { estimate, ticket })
+}
+
+fn onchain_preflight_answer() -> impl Strategy<Value = Answer> {
+    use crate::onchain::{CustomQuote, NoPreflight, SatPerKvb, TierOutcome, TierQuote, TiersQuote};
+
+    let ticket = || prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    let no_preflight = || {
+        prop_oneof![
+            Just(NoPreflight::BelowDust { limit: Sats(546) }),
+            Just(NoPreflight::DuplicateInFlight),
+            Just(NoPreflight::Offline),
+            Just(NoPreflight::OverMaximum { max: Sats(50_000) }),
+            Just(NoPreflight::Unavailable),
+        ]
+    };
+    let tier_quote = |rate_kvb: u64, below_estimate: bool| {
+        let rate = SatPerKvb::new(rate_kvb).unwrap_or(SatPerKvb::MIN);
+        prop_oneof![
+            3 => (1_000_u64..100_000, 100_u64..5_000, any::<bool>()).prop_map(
+                move |(amount, fee, over_limit)| TierQuote {
+                    below_estimate,
+                    outcome: TierOutcome::Available {
+                        amount: Sats(amount),
+                        fee: Sats(fee),
+                    },
+                    over_limit,
+                    rate,
+                }
+            ),
+            1 => no_preflight().prop_map(move |err| TierQuote {
+                below_estimate,
+                outcome: TierOutcome::Refused(err),
+                over_limit: false,
+                rate,
+            }),
+        ]
+    };
+    let tiers_ok = (
+        any::<bool>(),
+        tier_quote(1_000, true),
+        tier_quote(2_000, false),
+        tier_quote(5_000, false),
+    )
+        .prop_map(|(all_tiers_equal, slow, normal, fast)| {
+            Ok(Box::new(TiersQuote {
+                all_tiers_equal,
+                fast,
+                limit: SatPerKvb::new(25_000).unwrap_or(SatPerKvb::MIN),
+                normal,
+                slow,
+            }))
+        });
+    let tiers = (
+        ticket(),
+        prop_oneof![3 => tiers_ok, 1 => no_preflight().prop_map(Err)],
+    )
+        .prop_map(|(ticket, outcome)| Answer::OnchainTiersPreflight { outcome, ticket });
+    let custom_ok = (
+        100_u64..50_000,
+        1_000_u64..100_000,
+        100_u64..5_000,
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(|(rate, amount, fee, below_estimate, over_limit)| {
+            Ok(CustomQuote {
+                amount: Sats(amount),
+                below_estimate,
+                estimate: SatPerKvb::new(2_000).unwrap_or(SatPerKvb::MIN),
+                fee: Sats(fee),
+                over_limit,
+                rate: SatPerKvb::new(rate).unwrap_or(SatPerKvb::MIN),
+            })
+        });
+    let custom = (
+        ticket(),
+        prop_oneof![3 => custom_ok, 1 => no_preflight().prop_map(Err)],
+    )
+        .prop_map(|(ticket, outcome)| Answer::OnchainCustomPreflight { outcome, ticket });
+    prop_oneof![tiers, custom]
 }
 
 fn no_pin() -> impl Strategy<Value = NoPin> {
@@ -351,6 +429,7 @@ fn answer() -> BoxedStrategy<Answer> {
         saved().prop_map(Answer::Saved),
         sent_answer(),
         estimate_answer(),
+        onchain_preflight_answer(),
         no_join().prop_map(Answer::Setup),
         no_update().prop_map(Answer::Update),
         pin_answer(),
@@ -727,7 +806,17 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
-        Request::SendOnchain { .. } => matches!(
+        Request::PreflightOnchainCustom { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Onchain(onchain),
+                    ..
+                },
+                ..
+            } if matches!(onchain.stage, OnchainStage::CustomFee { .. })
+        ),
+        Request::PreflightOnchainTiers { .. } => matches!(
             phase,
             Phase::Running {
                 screen: Screen::Pay {
@@ -737,8 +826,26 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             } if matches!(
                 onchain.stage,
-                OnchainStage::Confirm { .. } | OnchainStage::Failed { .. }
+                OnchainStage::Amount { .. }
+                    | OnchainStage::Failed { .. }
+                    | OnchainStage::PreflightFailed { .. }
             )
+        ),
+        Request::SendOnchain { fee_rate, .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Onchain(onchain),
+                    ..
+                },
+                ..
+            } if match &onchain.stage {
+                OnchainStage::Confirm { preflight, .. } => {
+                    preflight.selected_rate() == Some(*fee_rate)
+                }
+                OnchainStage::Failed { .. } => true,
+                _ => false,
+            }
         ),
         Request::SetBalanceDisplay { .. } => matches!(
             phase,
@@ -922,6 +1029,40 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             },
         ) => ticket == asked,
         (
+            Answer::OnchainCustomPreflight { ticket, .. },
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Onchain(onchain),
+                        ..
+                    },
+                ..
+            },
+        ) => matches!(
+            &onchain.stage,
+            OnchainStage::Confirm {
+                preflight: crate::onchain::ConfirmPreflight::LoadingCustom { ticket: asked, .. },
+                ..
+            } if asked == ticket
+        ),
+        (
+            Answer::OnchainTiersPreflight { ticket, .. },
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Onchain(onchain),
+                        ..
+                    },
+                ..
+            },
+        ) => matches!(
+            &onchain.stage,
+            OnchainStage::Confirm {
+                preflight: crate::onchain::ConfirmPreflight::Loading { ticket: asked, .. },
+                ..
+            } if asked == ticket
+        ),
+        (
             Answer::Sent { ticket, .. },
             Phase::Running {
                 screen:
@@ -1045,6 +1186,8 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Import(_)
         | Answer::Invoice { .. }
         | Answer::Invoiced { .. }
+        | Answer::OnchainCustomPreflight { .. }
+        | Answer::OnchainTiersPreflight { .. }
         | Answer::Parsed { .. }
         | Answer::PinRemoved { .. }
         | Answer::PinSet { .. }
@@ -1314,6 +1457,8 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::Import(_)
                 | Request::Join { .. }
                 | Request::ParseInvoice { .. }
+                | Request::PreflightOnchainCustom { .. }
+                | Request::PreflightOnchainTiers { .. }
                 | Request::ReadSeedForBackup { .. }
                 | Request::RemovePin { .. }
                 | Request::SaveTimeZone { .. }
@@ -1337,6 +1482,8 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
             | Request::EstimateFee { .. }
             | Request::Invoice { .. }
             | Request::ParseInvoice { .. }
+            | Request::PreflightOnchainCustom { .. }
+            | Request::PreflightOnchainTiers { .. }
             | Request::RemovePin { .. }
             | Request::Send { .. }
             | Request::SendOnchain { .. }
@@ -1410,6 +1557,37 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
         Some(Request::EstimateFee { ticket, .. }) => {
             prop_assert_eq!(ticket, before.tickets);
             prop_assert!(!opens_confirm(&before) && opens_confirm(&model));
+            (before.tickets.next(), setup, update)
+        }
+        Some(Request::PreflightOnchainTiers { ticket, .. }) => {
+            prop_assert_eq!(ticket, before.tickets);
+            let from_parsing = matches!(
+                before.phase,
+                Phase::Running {
+                    screen: Screen::Pay {
+                        pay: PayScreen::Parsing { .. },
+                        ..
+                    },
+                    ..
+                }
+            );
+            let to_loading = matches!(
+                model.phase,
+                Phase::Running {
+                    screen: Screen::Pay {
+                        pay: PayScreen::Onchain(ref onchain),
+                        ..
+                    },
+                    ..
+                } if matches!(
+                    onchain.stage,
+                    OnchainStage::Confirm {
+                        preflight: crate::onchain::ConfirmPreflight::Loading { .. },
+                        ..
+                    }
+                )
+            );
+            prop_assert!(from_parsing && to_loading);
             (before.tickets.next(), setup, update)
         }
         Some(request) => {
@@ -1814,6 +1992,65 @@ fn the_explanation_returns_to_the_code_until_the_stated_expiry() -> Result<(), T
         prop_assert_eq!(explaining(&ui.model), None);
         Ok::<_, TestCaseError>(ui)
     })?;
+    Ok(())
+}
+
+#[test]
+fn parsed_onchain_with_amount_starts_tiered_preflight() -> Result<(), TestCaseError> {
+    let model = crate::sample::samples()
+        .into_iter()
+        .find(|sample| sample.name == "pay-parsing")
+        .expect("pay-parsing sample")
+        .model;
+    let parse_ticket = match &model.phase {
+        Phase::Running {
+            screen:
+                Screen::Pay {
+                    pay: PayScreen::Parsing { ticket, .. },
+                    ..
+                },
+            ..
+        } => *ticket,
+        other => panic!("expected Parsing, got {other:?}"),
+    };
+    let ui = Ui {
+        asked: None,
+        invoice: None,
+        model,
+        now: crate::sample::NOW,
+        setup: None,
+        touch: Touch::Up,
+        update: None,
+    };
+    let before_tickets = ui.model.tickets;
+    let (ui, _) = step(
+        ui,
+        Input::Answer(Answer::Parsed {
+            parsed: Ok(ParsedDestination::OnChain(ParsedOnchain {
+                address: "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg".to_owned(),
+                asked: Some(Sats(50_000)),
+            })),
+            ticket: parse_ticket,
+        }),
+    )?;
+    prop_assert_eq!(ui.model.tickets, before_tickets.next());
+    let loading = matches!(
+        ui.model.phase,
+        Phase::Running {
+            screen: Screen::Pay {
+                pay: PayScreen::Onchain(ref onchain),
+                ..
+            },
+            ..
+        } if matches!(
+            onchain.stage,
+            OnchainStage::Confirm {
+                preflight: crate::onchain::ConfirmPreflight::Loading { .. },
+                ..
+            }
+        )
+    );
+    prop_assert!(loading, "unexpected phase: {:?}", ui.model.phase);
     Ok(())
 }
 

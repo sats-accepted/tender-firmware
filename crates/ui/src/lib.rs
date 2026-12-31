@@ -77,8 +77,8 @@ pub use mode::{BalanceDisplay, Currency, DeviceMode, Preference, Preferences, Un
 pub use model::{Invoicing, Kept, Model, Network, Phase, Receive, Screen, Step, Synced, Time};
 pub use onboarding::{Onboarding, OnboardingStep};
 pub use onchain::{
-    CustomQuote, DecimalRateEntry, FeeTier, NoPreflight, Onchain, OnchainAmount, OnchainDuplicate,
-    OnchainFailReason, OnchainFeeChoice, OnchainOrder, OnchainStage, ParsedOnchain, QuotedRate,
+    ConfirmPreflight, CustomQuote, DecimalRateEntry, FeeTier, NoPreflight, Onchain, OnchainAmount,
+    OnchainDuplicate, OnchainFailReason, OnchainOrder, OnchainStage, ParsedOnchain, QuotedRate,
     SatPerKvb, TierOutcome, TierQuote, TiersQuote,
 };
 pub use pay::{

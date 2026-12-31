@@ -112,6 +112,8 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::ForceTakeover { epoch, .. }
         | Request::Join { epoch, .. }
         | Request::ParseInvoice { epoch, .. }
+        | Request::PreflightOnchainCustom { epoch, .. }
+        | Request::PreflightOnchainTiers { epoch, .. }
         | Request::ReadSeedForBackup { epoch }
         | Request::RemovePin { epoch, .. }
         | Request::Scan { epoch }
@@ -217,6 +219,14 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
                 GateRefusal::Damaged => NoParse::PinDamaged,
                 GateRefusal::Locked | GateRefusal::Unset => NoParse::Locked,
             }),
+            ticket: *ticket,
+        }),
+        Request::PreflightOnchainCustom { ticket, .. } => Some(Answer::OnchainCustomPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        }),
+        Request::PreflightOnchainTiers { ticket, .. } => Some(Answer::OnchainTiersPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         }),
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(no_backup(refused)))),

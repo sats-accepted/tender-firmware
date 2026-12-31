@@ -1,11 +1,11 @@
 //! Spec 01, Send flow: classifying parse, estimate, send and follow, and the pending invoice.
 
 use core::fmt;
-use core::num::NonZeroU64;
 
 use tender_fw_ui::{
-    FeeEstimate, Msat, NoParse, NoSend, OnchainFailReason, OnchainFeeChoice, Sats, SendFailReason,
-    SendFee, SentPayment, Ticket, Txid, Typed, UnsupportedMethod, default_routing_fee,
+    FeeEstimate, Msat, NoParse, NoPreflight, NoSend, OnchainAmount, OnchainFailReason, QuotedRate,
+    SatPerKvb, Sats, SendFailReason, SendFee, SentPayment, Ticket, Txid, Typed, UnsupportedMethod,
+    default_routing_fee,
 };
 
 /// 1:1 mirror of Tender's `SendState`, free of payloads and `Display` strings.
@@ -142,16 +142,11 @@ pub enum RawOnchainNodeError {
     Other,
 }
 
-/// 1:1 mirror of both Tender `RateRefused` variants, rates rounded up to whole sat/vB.
+/// 1:1 mirror of Tender's `RateRefused` variants.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawRateRefused {
-    BelowEstimate {
-        estimate_sat_per_vb: NonZeroU64,
-    },
-    OverLimit {
-        estimate_sat_per_vb: NonZeroU64,
-        limit_sat_per_vb: NonZeroU64,
-    },
+    BelowEstimate { estimate: SatPerKvb },
+    OverLimit,
 }
 
 /// 1:1 mirror of all 7 Tender on-chain `Refused` variants.
@@ -532,20 +527,85 @@ const fn unless_fail_stopped(source: RawOnchainNodeError, refusal: NoSend) -> Pa
     }
 }
 
+/// Classification of an on-chain fee preflight error, with fail-stop precedence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreflightOutcome {
+    Halt,
+    Refused(NoPreflight),
+}
+
+/// Maps a failed `Wallet::preflight_onchain*` with fail-stop precedence over every variant.
+#[must_use]
+pub fn classify_onchain_preflight(
+    reason: &RawOnchainSendReason,
+    fail_stopped: bool,
+) -> PreflightOutcome {
+    if fail_stopped {
+        return PreflightOutcome::Halt;
+    }
+    match reason {
+        RawOnchainSendReason::BuiltUnrecorded
+        | RawOnchainSendReason::Decide
+        | RawOnchainSendReason::DirectVersionExhausted
+        | RawOnchainSendReason::Entropy
+        | RawOnchainSendReason::Lost
+        | RawOnchainSendReason::Rate(_)
+        | RawOnchainSendReason::SignedUnrecorded
+        | RawOnchainSendReason::SlotTaken
+        | RawOnchainSendReason::StateUnknown
+        | RawOnchainSendReason::Underway
+        | RawOnchainSendReason::Unfinished
+        | RawOnchainSendReason::Unrecorded => PreflightOutcome::Refused(NoPreflight::Unavailable),
+        RawOnchainSendReason::CannotSendDirect { source }
+        | RawOnchainSendReason::CannotSplice { source }
+        | RawOnchainSendReason::DirectRefused { source }
+        | RawOnchainSendReason::SpliceRefused { source }
+        | RawOnchainSendReason::Unread { source } => match source {
+            RawOnchainNodeError::FailStopped => PreflightOutcome::Halt,
+            RawOnchainNodeError::Other => PreflightOutcome::Refused(NoPreflight::Unavailable),
+        },
+        RawOnchainSendReason::DuplicateInFlight => {
+            PreflightOutcome::Refused(NoPreflight::DuplicateInFlight)
+        }
+        RawOnchainSendReason::FailStopped => PreflightOutcome::Halt,
+        RawOnchainSendReason::Offline => PreflightOutcome::Refused(NoPreflight::Offline),
+        RawOnchainSendReason::OtherNetwork => PreflightOutcome::Refused(NoPreflight::WrongNetwork),
+        RawOnchainSendReason::OtherRequest => PreflightOutcome::Refused(NoPreflight::Stale),
+        RawOnchainSendReason::Refused(refused) => {
+            PreflightOutcome::Refused(preflight_refusal(*refused))
+        }
+        RawOnchainSendReason::Unsettled { why, source } => {
+            match classify_onchain_preflight(why, fail_stopped) {
+                PreflightOutcome::Halt => PreflightOutcome::Halt,
+                PreflightOutcome::Refused(_) => match source {
+                    RawOnchainNodeError::FailStopped => PreflightOutcome::Halt,
+                    RawOnchainNodeError::Other => {
+                        PreflightOutcome::Refused(NoPreflight::Unavailable)
+                    }
+                },
+            }
+        }
+    }
+}
+
+#[must_use]
+pub const fn preflight_refusal(refused: RawOnchainRefused) -> NoPreflight {
+    match refused {
+        RawOnchainRefused::BelowDust { limit } => NoPreflight::BelowDust { limit },
+        RawOnchainRefused::ChannelUnusable => NoPreflight::Unusable,
+        RawOnchainRefused::CloseUnresolved => NoPreflight::CloseUnresolved,
+        RawOnchainRefused::NoSpendableCoin => NoPreflight::NoSpendableCoin,
+        RawOnchainRefused::NothingToSend => NoPreflight::NothingToSend,
+        RawOnchainRefused::OverMaximum { max } => NoPreflight::OverMaximum { max },
+        RawOnchainRefused::SpliceUnlocked => NoPreflight::SpliceUnlocked,
+    }
+}
+
 const fn rate_refusal(refused: RawRateRefused) -> NoSend {
     match refused {
-        RawRateRefused::BelowEstimate {
-            estimate_sat_per_vb,
-        } => NoSend::RateBelowEstimate {
-            estimate_sat_per_vb,
-        },
-        RawRateRefused::OverLimit {
-            estimate_sat_per_vb,
-            limit_sat_per_vb,
-        } => NoSend::RateOverLimit {
-            estimate_sat_per_vb,
-            limit_sat_per_vb,
-        },
+        RawRateRefused::BelowEstimate { estimate } => NoSend::RateBelowEstimate { estimate },
+        // `tender-core` `onchain_send.rs` `rate()` skips the limit check for `FeeSelection::Custom`.
+        RawRateRefused::OverLimit => NoSend::SendFailed,
     }
 }
 
@@ -745,7 +805,6 @@ pub const fn send_refusal_tag(error: NoSend) -> &'static str {
         NoSend::PaymentRead => "PaymentRead",
         NoSend::PinDamaged => "PinDamaged",
         NoSend::RateBelowEstimate { .. } => "RateBelowEstimate",
-        NoSend::RateOverLimit { .. } => "RateOverLimit",
         NoSend::RecordFailed => "RecordFailed",
         NoSend::SendFailed => "SendFailed",
         NoSend::SendOverLimit { .. } => "SendOverLimit",
@@ -780,7 +839,7 @@ pub const fn fail_reason_tag(reason: Option<SendFailReason>) -> &'static str {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntentId<I> {
     id: I,
-    last_fee_rate: Option<OnchainFeeChoice>,
+    last_request: Option<(OnchainAmount, QuotedRate)>,
 }
 
 impl<I: Copy> IntentId<I> {
@@ -788,17 +847,23 @@ impl<I: Copy> IntentId<I> {
     pub const fn new(id: I) -> Self {
         Self {
             id,
-            last_fee_rate: None,
+            last_request: None,
         }
     }
 
-    /// The id of an attempt at `fee_rate`: a fresh one if the attempt before named another rate,
-    /// as Tender refuses an id of another request.
-    pub fn attempt(&mut self, fee_rate: OnchainFeeChoice, mint: impl FnOnce() -> I) -> I {
-        if self.last_fee_rate.is_some_and(|last| last != fee_rate) {
+    /// The id of an attempt for `(amount, fee_rate)`: a fresh one if the attempt before named
+    /// another amount or rate, as Tender refuses an id of another request.
+    pub fn attempt(
+        &mut self,
+        amount: OnchainAmount,
+        fee_rate: QuotedRate,
+        mint: impl FnOnce() -> I,
+    ) -> I {
+        let key = (amount, fee_rate);
+        if self.last_request.is_some_and(|last| last != key) {
             self.id = mint();
         }
-        self.last_fee_rate = Some(fee_rate);
+        self.last_request = Some(key);
         self.id
     }
 }
@@ -1024,7 +1089,6 @@ mod tests {
         | NoSend::PaymentRead
         | NoSend::PinDamaged
         | NoSend::RateBelowEstimate { .. }
-        | NoSend::RateOverLimit { .. }
         | NoSend::RecordFailed
         | NoSend::SendFailed
         | NoSend::SendOverLimit { .. }
@@ -1829,16 +1893,9 @@ mod tests {
             (NoSend::OverMaximum { max: Sats(1) }, "OverMaximum"),
             (
                 NoSend::RateBelowEstimate {
-                    estimate_sat_per_vb: NonZeroU64::MIN,
+                    estimate: SatPerKvb::MIN,
                 },
                 "RateBelowEstimate",
-            ),
-            (
-                NoSend::RateOverLimit {
-                    estimate_sat_per_vb: NonZeroU64::MIN,
-                    limit_sat_per_vb: NonZeroU64::MIN,
-                },
-                "RateOverLimit",
             ),
             (NoSend::SpliceUnlocked, "SpliceUnlocked"),
         ];
@@ -1862,7 +1919,7 @@ mod tests {
         | RawOnchainSendReason::OtherNetwork
         | RawOnchainSendReason::OtherRequest
         | RawOnchainSendReason::Rate(
-            RawRateRefused::BelowEstimate { .. } | RawRateRefused::OverLimit { .. },
+            RawRateRefused::BelowEstimate { .. } | RawRateRefused::OverLimit,
         )
         | RawOnchainSendReason::Refused(
             RawOnchainRefused::BelowDust { .. }
@@ -1888,7 +1945,7 @@ mod tests {
         use RawOnchainSendReason as Reason;
         let refused = PayOutcome::Refused;
         let other = RawOnchainNodeError::Other;
-        let rate = |sat_per_vb| NonZeroU64::new(sat_per_vb).expect("positive rate");
+        let rate = |kvb| SatPerKvb::new(kvb).expect("valid sat/kvB");
         let refusal = |raw, expected| (Reason::Refused(raw), refused(expected));
         vec![
             (Reason::BuiltUnrecorded, refused(NoSend::Unknown)),
@@ -1921,21 +1978,15 @@ mod tests {
             (Reason::OtherRequest, refused(NoSend::Stale)),
             (
                 Reason::Rate(RawRateRefused::BelowEstimate {
-                    estimate_sat_per_vb: rate(30),
+                    estimate: rate(30_000),
                 }),
                 refused(NoSend::RateBelowEstimate {
-                    estimate_sat_per_vb: rate(30),
+                    estimate: rate(30_000),
                 }),
             ),
             (
-                Reason::Rate(RawRateRefused::OverLimit {
-                    estimate_sat_per_vb: rate(40),
-                    limit_sat_per_vb: rate(25),
-                }),
-                refused(NoSend::RateOverLimit {
-                    estimate_sat_per_vb: rate(40),
-                    limit_sat_per_vb: rate(25),
-                }),
+                Reason::Rate(RawRateRefused::OverLimit),
+                refused(NoSend::SendFailed),
             ),
             refusal(
                 RawOnchainRefused::BelowDust { limit: Sats(330) },
@@ -2119,22 +2170,10 @@ mod tests {
 
     #[test]
     fn the_slot_outlives_every_refusal_that_offers_another_send() {
-        let rate = NonZeroU64::MIN;
+        let rate = SatPerKvb::MIN;
         let outcomes = [
             (NoSend::DuplicateInFlight, true),
-            (
-                NoSend::RateBelowEstimate {
-                    estimate_sat_per_vb: rate,
-                },
-                true,
-            ),
-            (
-                NoSend::RateOverLimit {
-                    estimate_sat_per_vb: rate,
-                    limit_sat_per_vb: rate,
-                },
-                true,
-            ),
+            (NoSend::RateBelowEstimate { estimate: rate }, true),
             (NoSend::LspOffline, true),
             (NoSend::OnchainConflicted, false),
             (NoSend::NothingToSend, false),
@@ -2148,19 +2187,72 @@ mod tests {
     }
 
     #[test]
-    fn an_onchain_id_is_reused_until_an_attempt_names_another_rate() {
-        let named = |rate| OnchainFeeChoice::Named(NonZeroU64::new(rate).unwrap());
+    fn an_onchain_id_is_reused_until_an_attempt_changes_amount_or_rate() {
+        let quoted = |kvb, below_estimate| QuotedRate {
+            below_estimate,
+            rate: SatPerKvb::new(kvb).unwrap(),
+        };
+        let exact = |s| OnchainAmount::Exact(tender_fw_ui::PositiveSats::new(Sats(s)).unwrap());
         let mut intent = IntentId::new(1);
         let attempts = [
-            (OnchainFeeChoice::Default, 2, 1),
-            (OnchainFeeChoice::Default, 3, 1),
-            (named(30), 4, 4),
-            (named(30), 5, 4),
-            (named(40), 6, 6),
+            (OnchainAmount::All, quoted(2_000, false), 2, 1),
+            (OnchainAmount::All, quoted(2_000, false), 3, 1),
+            (OnchainAmount::All, quoted(2_000, true), 4, 4),
+            (OnchainAmount::All, quoted(2_000, true), 5, 4),
+            (OnchainAmount::All, quoted(5_000, false), 6, 6),
+            (exact(50_000), quoted(5_000, false), 7, 7),
         ];
-        for (fee_rate, fresh, id) in attempts {
-            assert_eq!(intent.attempt(fee_rate, || fresh), id, "{fee_rate:?}");
+        for (amount, fee_rate, fresh, id) in attempts {
+            assert_eq!(
+                intent.attempt(amount, fee_rate, || fresh),
+                id,
+                "{amount:?} {fee_rate:?}"
+            );
         }
+    }
+
+    #[test]
+    fn classify_onchain_preflight_gives_fail_stop_precedence_and_maps_refusals() {
+        use RawOnchainSendReason as Reason;
+        let stopped = RawOnchainNodeError::FailStopped;
+        let other = RawOnchainNodeError::Other;
+        assert_eq!(
+            classify_onchain_preflight(&Reason::Offline, true),
+            PreflightOutcome::Halt
+        );
+        assert_eq!(
+            classify_onchain_preflight(&Reason::FailStopped, false),
+            PreflightOutcome::Halt
+        );
+        assert_eq!(
+            classify_onchain_preflight(&Reason::Unread { source: stopped }, false),
+            PreflightOutcome::Halt
+        );
+        assert_eq!(
+            classify_onchain_preflight(
+                &Reason::Unsettled {
+                    why: Box::new(Reason::FailStopped),
+                    source: other,
+                },
+                false,
+            ),
+            PreflightOutcome::Halt
+        );
+        assert_eq!(
+            classify_onchain_preflight(&Reason::Unread { source: other }, false),
+            PreflightOutcome::Refused(NoPreflight::Unavailable)
+        );
+        assert_eq!(
+            classify_onchain_preflight(&Reason::DuplicateInFlight, false),
+            PreflightOutcome::Refused(NoPreflight::DuplicateInFlight)
+        );
+        assert_eq!(
+            classify_onchain_preflight(
+                &Reason::Refused(RawOnchainRefused::OverMaximum { max: Sats(10_000) }),
+                false,
+            ),
+            PreflightOutcome::Refused(NoPreflight::OverMaximum { max: Sats(10_000) })
+        );
     }
 
     #[test]

@@ -2,7 +2,6 @@
 //! input-redacting error contract.
 
 use core::fmt;
-use core::num::NonZeroU64;
 use core::time::Duration;
 
 use embedded_graphics::Drawable;
@@ -11,13 +10,13 @@ use embedded_graphics::primitives::{Line, PrimitiveStyle};
 
 use crate::activity::Txid;
 use crate::amount::{Msat, PositiveSats, Sats};
-use crate::amount_entry::{self, Typed};
+use crate::amount_entry::{self, LocalRate, Typed};
 use crate::boundary::{Answer, Request, Ticket, Unsent};
 use crate::button::{Bar, Button, Shown};
 use crate::frame::{Frame, WIDTH};
 use crate::layout::{BODY, Body, LINE, LINE_HEIGHT, centred, figure, text, title};
 use crate::model::Time;
-use crate::onchain::{self, Onchain, OnchainFailReason, ParsedOnchain};
+use crate::onchain::{self, Onchain, OnchainFailReason, ParsedOnchain, SatPerKvb};
 use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
 use crate::style::{ACCENT, BAD, BODY_FONT, GOOD, MUTED, TEXT, WAIT};
@@ -249,7 +248,7 @@ pub enum NoSend {
     CloseUnresolved,
     #[error("Too many send attempts; scan again")]
     DirectVersionExhausted,
-    #[error("An identical on-chain send is already in flight")]
+    #[error("Same payment is already confirming. Send anyway pays twice.")]
     DuplicateInFlight,
     #[error("Payment was already made or is in flight")]
     DuplicateRaced,
@@ -295,13 +294,8 @@ pub enum NoSend {
     PaymentRead,
     #[error("PIN storage unreadable")]
     PinDamaged,
-    #[error("Fee rate is now {estimate_sat_per_vb} sat/vB")]
-    RateBelowEstimate { estimate_sat_per_vb: NonZeroU64 },
-    #[error("Fee rate is {estimate_sat_per_vb} sat/vB (over {limit_sat_per_vb} sat/vB cap)")]
-    RateOverLimit {
-        estimate_sat_per_vb: NonZeroU64,
-        limit_sat_per_vb: NonZeroU64,
-    },
+    #[error("Nothing was sent. Fee rate is now {estimate}.")]
+    RateBelowEstimate { estimate: SatPerKvb },
     #[error("Could not save payment state; try again")]
     RecordFailed,
     #[error("Payment could not be sent; try again")]
@@ -371,7 +365,6 @@ impl NoSend {
             | Self::OwnInvoice
             | Self::PinDamaged
             | Self::RateBelowEstimate { .. }
-            | Self::RateOverLimit { .. }
             | Self::Stale
             | Self::Stopping
             | Self::Unknown => false,
@@ -399,9 +392,7 @@ impl NoSend {
         self.retryable()
             || matches!(
                 self,
-                Self::DuplicateInFlight
-                    | Self::RateBelowEstimate { .. }
-                    | Self::RateOverLimit { .. }
+                Self::DuplicateInFlight | Self::RateBelowEstimate { .. }
             )
     }
 }
@@ -629,7 +620,7 @@ impl PayScreen {
         }
     }
 
-    pub(crate) const fn bar(&self) -> Bar {
+    pub(crate) fn bar(&self) -> Bar {
         match self {
             Self::Camera { .. } | Self::Parsing { .. } | Self::Sent { .. } => {
                 Bar::one(Button::Back)
@@ -774,10 +765,11 @@ impl PayScreen {
         }
     }
 
-    /// The screen once answered, and the fee estimate it asks for if that opens `Confirm`.
+    /// The screen once answered, and the fee estimate or preflight it asks for if that opens `Confirm`.
     pub(crate) fn answered(
         self,
         answer: Answer,
+        local: LocalRate,
         now: Time,
         next_ticket: Ticket,
     ) -> (Self, Option<Request>) {
@@ -815,6 +807,13 @@ impl PayScreen {
                 };
                 (screen, None)
             }
+            (Answer::OnchainCustomPreflight { outcome, ticket }, Self::Onchain(onchain)) => (
+                onchain.preflight_custom_answered(outcome, ticket, now),
+                None,
+            ),
+            (Answer::OnchainTiersPreflight { outcome, ticket }, Self::Onchain(onchain)) => {
+                (onchain.preflight_tiers_answered(outcome, ticket, now), None)
+            }
             (
                 Answer::Parsed { ticket, parsed },
                 Self::Parsing {
@@ -823,7 +822,7 @@ impl PayScreen {
                     ..
                 },
             ) if ticket == asked && !timed_out(since, now, PARSE_TIMEOUT) => {
-                opened(parsed, ticket, now, next_ticket)
+                opened(parsed, ticket, local, now, next_ticket)
             }
             (
                 Answer::Sent { ticket, outcome },
@@ -861,9 +860,15 @@ impl PayScreen {
     }
 
     #[inline(never)]
-    pub(crate) fn tapped(self, target: Target, now: Time, next_ticket: Ticket) -> PayTap {
+    pub(crate) fn tapped(
+        self,
+        target: Target,
+        local: LocalRate,
+        now: Time,
+        next_ticket: Ticket,
+    ) -> PayTap {
         match (target, self) {
-            (target, Self::Onchain(onchain)) => onchain.tapped(target, now, next_ticket),
+            (target, Self::Onchain(onchain)) => onchain.tapped(target, local, now, next_ticket),
             (
                 Target::Button(Button::Back),
                 Self::Camera { .. }
@@ -1055,6 +1060,7 @@ fn tap_amount_key(
 fn opened(
     parsed: Result<ParsedDestination, NoParse>,
     ticket: Ticket,
+    local: LocalRate,
     now: Time,
     next_ticket: Ticket,
 ) -> (PayScreen, Option<Request>) {
@@ -1064,8 +1070,10 @@ fn opened(
     };
     match parsed {
         Err(error) => refused(error),
-        Ok(ParsedDestination::OnChain(payee)) => onchain::opened(payee, ticket, now)
-            .map_or_else(|| refused(NoParse::ZeroAmount), |screen| (screen, None)),
+        Ok(ParsedDestination::OnChain(payee)) => {
+            onchain::opened(payee, ticket, local, now, next_ticket)
+                .unwrap_or_else(|| refused(NoParse::ZeroAmount))
+        }
         Ok(ParsedDestination::Bolt11(invoice)) => match invoice.amount {
             Some(Msat(0)) => refused(NoParse::ZeroAmount),
             Some(amount) => {
@@ -1752,6 +1760,7 @@ mod tests {
                 ))),
                 ticket: Ticket(1),
             },
+            LocalRate::Unwanted,
             T0,
             Ticket(2),
         );
@@ -1774,6 +1783,7 @@ mod tests {
                 ))),
                 ticket: Ticket(1),
             },
+            LocalRate::Unwanted,
             T0,
             Ticket(2),
         );
@@ -1810,6 +1820,7 @@ mod tests {
                 ))),
                 ticket: Ticket(1),
             },
+            LocalRate::Unwanted,
             T0,
             Ticket(2),
         );
@@ -1872,8 +1883,12 @@ mod tests {
             screen.bar(),
             Bar::Two(Shown::Live(Button::Cancel), Shown::Muted(Button::Pay))
         );
-        let PayTap::Stay(_, req) = screen.tapped(Target::Button(Button::Pay), earlier, Ticket(2))
-        else {
+        let PayTap::Stay(_, req) = screen.tapped(
+            Target::Button(Button::Pay),
+            LocalRate::Unwanted,
+            earlier,
+            Ticket(2),
+        ) else {
             panic!("expected stay");
         };
         assert_eq!(req, None);
@@ -1886,11 +1901,12 @@ mod tests {
             invoice: Box::new(ParsedInvoice::new(None, None, EXPIRES)),
             parse_ticket: Ticket(1),
         };
-        let PayTap::Stay(expired, req) =
-            amountless
-                .clone()
-                .tapped(Target::Button(Button::Next), EXPIRES, Ticket(2))
-        else {
+        let PayTap::Stay(expired, req) = amountless.clone().tapped(
+            Target::Button(Button::Next),
+            LocalRate::Unwanted,
+            EXPIRES,
+            Ticket(2),
+        ) else {
             panic!("expected stay");
         };
         assert_eq!(req, None);
@@ -1908,9 +1924,12 @@ mod tests {
         );
 
         let confirm = fixed_confirm(Msat(500_000), T0, EXPIRES, true);
-        let PayTap::Stay(expired_confirm, req) =
-            confirm.tapped(Target::Button(Button::Pay), EXPIRES, Ticket(2))
-        else {
+        let PayTap::Stay(expired_confirm, req) = confirm.tapped(
+            Target::Button(Button::Pay),
+            LocalRate::Unwanted,
+            EXPIRES,
+            Ticket(2),
+        ) else {
             panic!("expected stay");
         };
         assert_eq!(req, None);
@@ -1995,16 +2014,10 @@ mod tests {
 
     #[test]
     fn overrides_keep_the_destination_without_counting_as_retries() {
-        let rate = NonZeroU64::MIN;
+        let rate = SatPerKvb::MIN;
         for failure in [
             NoSend::DuplicateInFlight,
-            NoSend::RateBelowEstimate {
-                estimate_sat_per_vb: rate,
-            },
-            NoSend::RateOverLimit {
-                estimate_sat_per_vb: rate,
-                limit_sat_per_vb: rate,
-            },
+            NoSend::RateBelowEstimate { estimate: rate },
         ] {
             assert!(!failure.retryable(), "{failure:?}");
             assert!(failure.keeps_slot(), "{failure:?}");

@@ -160,7 +160,8 @@ REFUSED_RE = re.compile(r"send refused: ([A-Za-z0-9]+) retryable=(true|false)$")
 FAILED_RE = re.compile(r"send failed: reason=([A-Za-z0-9]+)$")
 ONCHAIN_PARSE_OK_RE = re.compile(r"onchain parse ok: asked=([0-9]+|none) sat$")
 ONCHAIN_ATTEMPT_RE = re.compile(
-    r"onchain send attempt: amount=([0-9]+) sat rate=default dup=refuse$"
+    r"onchain send attempt: amount=([0-9]+) sat "
+    r"rate=[0-9]+(?:\.[0-9]{1,3})? sat/vB below_estimate=(?:true|false) dup=refuse$"
 )
 ONCHAIN_CONFIRMING_RE = re.compile(
     r"onchain send confirming: amount=([0-9]+|unknown) sat fee=([0-9]+|unknown) sat "
@@ -1662,6 +1663,7 @@ def _expect_onchain_parsed(board, text, asked_sats):
     found = parse_onchain_parse_ok_line(board.wait(LOGGED_S, since, "parse "))
     if found != asked_sats:
         raise CaseFailed(f"expected an asked amount of {asked_sats} sat, got {found}")
+    return since
 
 
 def _onchain_outcome(board, since):
@@ -1695,7 +1697,8 @@ def run_onchain_send(session, clients, sleep=time.sleep):
     board.shot("onchain-amount")
     for point in amount_points(ONCHAIN_CANCEL_SATS):
         board.tap(point)
-    board.tap(ONCHAIN_NEXT)
+    since = board.tap(ONCHAIN_NEXT)
+    board.wait(LOGGED_S, since, "onchain preflight ok: ")
     sleep(GUARD_S)
     board.shot("onchain-confirm-cancel")
     since = board.tap(LEFT)
@@ -1704,9 +1707,10 @@ def run_onchain_send(session, clients, sleep=time.sleep):
 
     address = clients.new_address()
     board.tap(SEND)
-    _expect_onchain_parsed(
+    since = _expect_onchain_parsed(
         board, f"bitcoin:{address}?amount={ONCHAIN_SEND_BTC}", ONCHAIN_SEND_SATS
     )
+    board.wait(LOGGED_S, since, "onchain preflight ok: ")
     sleep(GUARD_S)
     board.shot("onchain-confirm")
     since = board.tap(RIGHT)

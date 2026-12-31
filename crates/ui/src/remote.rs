@@ -522,6 +522,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::ChangePin
             | Button::Code
             | Button::Currency(_)
+            | Button::CustomFee
             | Button::Deposit
             | Button::Earlier
             | Button::ForceTakeover
@@ -531,10 +532,10 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Later
             | Button::Mode(_)
             | Button::Pay
-            | Button::PayRate(_)
             | Button::Pin
             | Button::Prev
             | Button::Receive
+            | Button::RefreshFees
             | Button::Remove
             | Button::RemovePin
             | Button::Save
@@ -542,6 +543,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::SendAll
             | Button::SendAnyway
             | Button::Settings
+            | Button::Speeds
             | Button::StartFresh
             | Button::StartFreshStore
             | Button::TakeOver
@@ -551,6 +553,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Wifi,
         )
         | Target::Fee
+        | Target::FeeTier(_)
         | Target::TimeFormat
         | Target::Unit => Permission::Withheld,
     }
@@ -598,14 +601,17 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             Target::Button(
                 Button::Back
                 | Button::Cancel
+                | Button::CustomFee
                 | Button::Next
                 | Button::Pay
-                | Button::PayRate(_)
+                | Button::RefreshFees
                 | Button::ScanAgain
                 | Button::SendAll
                 | Button::SendAnyway
+                | Button::Speeds
                 | Button::TryAgain,
             )
+            | Target::FeeTier(_)
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
         | (
@@ -654,6 +660,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Create
                 | Button::CreateWallet
                 | Button::Currency(_)
+                | Button::CustomFee
                 | Button::Deposit
                 | Button::Earlier
                 | Button::ForceTakeover
@@ -666,11 +673,11 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Networks
                 | Button::Next
                 | Button::Pay
-                | Button::PayRate(_)
                 | Button::PickCurrency(_)
                 | Button::PickMode(_)
                 | Button::Pin
                 | Button::Prev
+                | Button::RefreshFees
                 | Button::Remove
                 | Button::RemovePin
                 | Button::Restore
@@ -684,6 +691,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::SetPin
                 | Button::Settings
                 | Button::SkipPin
+                | Button::Speeds
                 | Button::StartFresh
                 | Button::StartFreshStore
                 | Button::TakeOver
@@ -695,6 +703,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Wifi
                 | Button::Written,
             )
+            | Target::FeeTier(_)
             | Target::Key(Key::Layer | Key::Shift | Key::Show | Key::Space)
             | Target::Letter(_)
             | Target::Offered(_)
@@ -866,8 +875,45 @@ mod tests {
             ("pay-failed-retryable", Open, "Back TryAgain blank"),
             ("pay-failed-terminal", Open, "Back blank"),
             ("pay-onchain-amount", Open, "Back Next SendAll blank key"),
-            ("pay-onchain-confirm", Open, "Cancel Pay blank"),
-            ("pay-onchain-rate-over-limit", Open, "Back PayRate(40) blank"),
+            (
+                "pay-onchain-confirm",
+                Open,
+                "Cancel CustomFee FeeTier(Fast) FeeTier(Normal) FeeTier(Slow) Pay blank",
+            ),
+            ("pay-onchain-confirm-equal", Open, "Cancel CustomFee Pay blank"),
+            (
+                "pay-onchain-confirm-equal-warn",
+                Open,
+                "Cancel CustomFee Pay blank",
+            ),
+            ("pay-onchain-confirm-loading", Open, "Cancel blank"),
+            (
+                "pay-onchain-confirm-over-cap",
+                Open,
+                "Cancel CustomFee FeeTier(Fast) FeeTier(Normal) FeeTier(Slow) Pay blank",
+            ),
+            (
+                "pay-onchain-confirm-slow-err",
+                Open,
+                "Cancel CustomFee FeeTier(Fast) FeeTier(Normal) FeeTier(Slow) Pay blank",
+            ),
+            (
+                "pay-onchain-confirm-refused",
+                Open,
+                "Cancel CustomFee FeeTier(Fast) FeeTier(Normal) FeeTier(Slow) blank",
+            ),
+            (
+                "pay-onchain-confirm-custom-over-cap",
+                Open,
+                "Cancel CustomFee Pay Speeds blank",
+            ),
+            (
+                "pay-onchain-confirm-custom",
+                Open,
+                "Cancel CustomFee Pay Speeds blank",
+            ),
+            ("pay-onchain-custom-fee", Open, "Back Next blank key"),
+            ("pay-onchain-rate-risen", Open, "Back RefreshFees blank"),
             ("pay-onchain-duplicate", Open, "Back SendAnyway blank"),
             ("pay-onchain-sent", Open, "Back blank"),
             ("pay-camera-failed", Open, "Back ScanAgain blank"),
@@ -994,6 +1040,8 @@ mod tests {
             Request::Invoice { .. } => "invoice",
             Request::Join { .. } => "join",
             Request::ParseInvoice { .. } => "parse",
+            Request::PreflightOnchainCustom { .. } => "preflight-onchain-custom",
+            Request::PreflightOnchainTiers { .. } => "preflight-onchain-tiers",
             Request::ReadSeedForBackup { .. } => "read-seed-for-backup",
             Request::RemovePin { .. } => "remove-pin",
             Request::SaveTimeZone { .. } => "save-time-zone",
@@ -1037,6 +1085,8 @@ mod tests {
                 "address",
                 "estimate",
                 "invoice",
+                "preflight-onchain-custom",
+                "preflight-onchain-tiers",
                 "save-time-zone",
                 "scan",
                 "send",

@@ -1372,6 +1372,8 @@ impl Outboxes {
             | Answer::Invoice { .. }
             | Answer::Invoiced { .. }
             | Answer::Join(_)
+            | Answer::OnchainCustomPreflight { .. }
+            | Answer::OnchainTiersPreflight { .. }
             | Answer::Parsed { .. }
             | Answer::Recovery(_)
             | Answer::Saved(_)
@@ -1508,6 +1510,52 @@ fn serve(
                 parsed: Err(NoParse::Unsent(error)),
                 ticket,
             }),
+        Request::PreflightOnchainCustom {
+            amount,
+            duplicate,
+            parse_ticket,
+            rate,
+            ticket,
+            ..
+        } => {
+            if let Err(error) = forward.ask(node::NodeAsk::PreflightOnchainCustom {
+                amount,
+                duplicate,
+                parse_ticket,
+                rate,
+                ticket,
+            }) {
+                log::warn!("forwarding custom onchain preflight to the node: {error}");
+                Some(Answer::OnchainCustomPreflight {
+                    outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+                    ticket,
+                })
+            } else {
+                None
+            }
+        }
+        Request::PreflightOnchainTiers {
+            amount,
+            duplicate,
+            parse_ticket,
+            ticket,
+            ..
+        } => {
+            if let Err(error) = forward.ask(node::NodeAsk::PreflightOnchainTiers {
+                amount,
+                duplicate,
+                parse_ticket,
+                ticket,
+            }) {
+                log::warn!("forwarding tiered onchain preflight to the node: {error}");
+                Some(Answer::OnchainTiersPreflight {
+                    outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+                    ticket,
+                })
+            } else {
+                None
+            }
+        }
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
         Request::RemovePin { epoch, ticket } => {
             let outcome = pin::remove(namespace, &mut held.gate, epoch);
@@ -1714,6 +1762,14 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         Request::Join { .. } => Answer::Join(NoJoin::Elsewhere(Elsewhere::Halted)),
         Request::ParseInvoice { ticket, .. } => Answer::Parsed {
             parsed: Err(NoParse::NotServing),
+            ticket: *ticket,
+        },
+        Request::PreflightOnchainCustom { ticket, .. } => Answer::OnchainCustomPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
+        Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         },
         Request::ReadSeedForBackup { .. } => {

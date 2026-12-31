@@ -181,6 +181,92 @@ impl Node {
         not(feature = "live"),
         expect(
             unused_variables,
+            reason = "the simulated tiered preflight ignores duplicate policy"
+        )
+    )]
+    fn preflight_onchain_tiers(
+        &self,
+        amount: tender_fw_ui::OnchainAmount,
+        duplicate: tender_fw_ui::OnchainDuplicate,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    ) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::PreflightOnchainTiers {
+                    amount,
+                    duplicate,
+                    parse_ticket,
+                    ticket,
+                },
+                |error| {
+                    log::warn!(
+                        "forwarding tiered onchain preflight for ticket {}: {error}",
+                        ticket.0
+                    );
+                    Answer::OnchainTiersPreflight {
+                        outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+                        ticket,
+                    }
+                },
+            ),
+            Self::Simulated(wallet) => Some(Answer::OnchainTiersPreflight {
+                outcome: wallet
+                    .preflight_onchain_tiers(parse_ticket, amount)
+                    .map(Box::new),
+                ticket,
+            }),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "live"),
+        expect(
+            unused_variables,
+            reason = "the simulated custom preflight ignores duplicate policy"
+        )
+    )]
+    fn preflight_onchain_custom(
+        &self,
+        amount: tender_fw_ui::OnchainAmount,
+        duplicate: tender_fw_ui::OnchainDuplicate,
+        parse_ticket: Ticket,
+        rate: tender_fw_ui::SatPerKvb,
+        ticket: Ticket,
+    ) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::PreflightOnchainCustom {
+                    amount,
+                    duplicate,
+                    parse_ticket,
+                    rate,
+                    ticket,
+                },
+                |error| {
+                    log::warn!(
+                        "forwarding custom onchain preflight for ticket {}: {error}",
+                        ticket.0
+                    );
+                    Answer::OnchainCustomPreflight {
+                        outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+                        ticket,
+                    }
+                },
+            ),
+            Self::Simulated(wallet) => Some(Answer::OnchainCustomPreflight {
+                outcome: wallet.preflight_onchain_custom(parse_ticket, amount, rate),
+                ticket,
+            }),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "live"),
+        expect(
+            unused_variables,
             reason = "the simulated estimate takes only the parse"
         )
     )]
@@ -308,7 +394,7 @@ impl Node {
                 |error| refused(NoSend::Unsent(error)),
             ),
             Self::Simulated(wallet) => wallet
-                .send_onchain(parse_ticket, ticket, order.amount, due)
+                .send_onchain(parse_ticket, ticket, order.amount, order.fee_rate.rate, due)
                 .err()
                 .map(refused),
         }
@@ -387,6 +473,8 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::ForceTakeover { epoch, .. }
         | Request::Join { epoch, .. }
         | Request::ParseInvoice { epoch, .. }
+        | Request::PreflightOnchainCustom { epoch, .. }
+        | Request::PreflightOnchainTiers { epoch, .. }
         | Request::ReadSeedForBackup { epoch }
         | Request::RemovePin { epoch, .. }
         | Request::Scan { epoch }
@@ -471,6 +559,14 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
             }),
             ticket: *ticket,
         }),
+        Request::PreflightOnchainCustom { ticket, .. } => Some(Answer::OnchainCustomPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        }),
+        Request::PreflightOnchainTiers { ticket, .. } => Some(Answer::OnchainTiersPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        }),
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(no_backup(refused)))),
         Request::Scan { .. } => Some(Answer::Scan(Err(match refused {
             GateRefusal::Damaged => NoScan::PinDamaged,
@@ -541,6 +637,14 @@ fn elsewhere(request: &Request, here: Elsewhere) -> Option<Answer> {
         Request::Join { .. } => Answer::Join(NoJoin::Elsewhere(here)),
         Request::ParseInvoice { ticket, .. } => Answer::Parsed {
             parsed: Err(NoParse::NotServing),
+            ticket: *ticket,
+        },
+        Request::PreflightOnchainCustom { ticket, .. } => Answer::OnchainCustomPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
+        Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         },
         Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Elsewhere(here))),
@@ -1164,6 +1268,25 @@ impl Backend {
             }
             Request::Join { credentials, .. } => self.join_with(credentials, out).map(Answer::Join),
             Request::ParseInvoice { raw, ticket, .. } => self.node.parse(ticket, raw, clock.wall),
+            Request::PreflightOnchainCustom {
+                amount,
+                duplicate,
+                parse_ticket,
+                rate,
+                ticket,
+                ..
+            } => self
+                .node
+                .preflight_onchain_custom(amount, duplicate, parse_ticket, rate, ticket),
+            Request::PreflightOnchainTiers {
+                amount,
+                duplicate,
+                parse_ticket,
+                ticket,
+                ..
+            } => self
+                .node
+                .preflight_onchain_tiers(amount, duplicate, parse_ticket, ticket),
             Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed())),
             Request::RemovePin { epoch, ticket } => Some(Answer::PinRemoved {
                 outcome: self.remove_pin(epoch, clock, out),

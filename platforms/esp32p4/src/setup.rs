@@ -127,14 +127,7 @@ pub(crate) fn wait(
     filled: Option<&Filled>,
     gate: &mut PinGate,
 ) -> Left {
-    let &Waiting {
-        back,
-        backer,
-        boot,
-        namespace: nvs,
-        ..
-    } = setup;
-    let zero = || boot.zero();
+    let backer = setup.backer;
     let mut outboxes = Outboxes::default();
     loop {
         // No node runs during setup, so nothing can have fail-stopped.
@@ -149,82 +142,118 @@ pub(crate) fn wait(
             outboxes.answer(backer, false, refused);
             continue;
         }
-        let answer = match request {
-            Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
-                Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::WifiSetup))
-            }
-            Request::Activity { ticket, .. } => Answer::Activity {
-                page: Err(NoActivity::Elsewhere(Elsewhere::WifiSetup)),
-                ticket,
-            },
-            Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
-            Request::BackToWelcome if back => return Left::Back,
-            Request::BackToCurrency
-            | Request::BackToWelcome
-            | Request::ChooseCurrency(_)
-            | Request::ChooseMode(_)
-            | Request::SetBalanceDisplay { .. }
-            | Request::SetCurrency { .. }
-            | Request::SetMode { .. }
-            | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),
-            Request::ConfirmRunningBackup { .. } => {
-                Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
-            }
-            Request::Create(_) | Request::CreateMerchantSeed => {
-                Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup)))
-            }
-            Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
-                estimate: FeeEstimate::Unavailable,
-                ticket,
-            },
-            Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
-                Answer::Recovery(NoRecovery::Elsewhere(Elsewhere::WifiSetup))
-            }
-            Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::WifiSetup)),
-            Request::Invoice { ticket, .. } => Answer::Invoice {
-                ticket,
-                invoice: Err(NoInvoice::Elsewhere(Elsewhere::WifiSetup)),
-            },
-            Request::Join { credentials, .. } => join(nvs, credentials, stored, zero),
-            Request::ParseInvoice { ticket, .. } => Answer::Parsed {
-                parsed: Err(NoParse::NotServing),
-                ticket,
-            },
-            Request::ReadSeedForBackup { .. } => {
-                Answer::SeedForBackup(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
-            }
-            Request::RemovePin { ticket, .. } => Answer::PinRemoved {
-                outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
-                ticket,
-            },
-            // Only the running node's screens ask for it.
-            Request::SaveTimeZone { .. } => continue,
-            Request::Scan { .. } => Answer::Scan(scan(wifi)),
-            Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
-                outcome: Err(NoSend::NotServing),
-                ticket,
-            },
-            Request::SetPin { ticket, .. } => Answer::PinSet {
-                outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
-                ticket,
-            },
-            Request::Setup { .. } => Answer::Setup(NoJoin::Showing),
-            Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
-                outcome: Ok(Box::new(Unlocked {
-                    filled: filled.cloned(),
-                    scan: scan(wifi),
-                })),
-                ticket,
-            },
-            Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(Elsewhere::WifiSetup)),
-            Request::VerifyPin { epoch, pin, ticket } => {
-                let outcome = pin::verify(nvs, gate, epoch, &pin, boot.mono());
-                boot.publish_pin(gate);
-                Answer::PinVerified { outcome, ticket }
-            }
-        };
-        outboxes.answer(backer, false, answer);
+        match handle_request(wifi, setup, stored, filled, gate, request) {
+            Step::Answer(answer) => outboxes.answer(backer, false, answer),
+            Step::Back => return Left::Back,
+            Step::Ignore => {}
+        }
     }
+}
+
+enum Step {
+    Answer(Answer),
+    Back,
+    Ignore,
+}
+
+fn handle_request(
+    wifi: &mut EspWifi<'static>,
+    setup: &Waiting<'_>,
+    stored: Option<&Stored>,
+    filled: Option<&Filled>,
+    gate: &mut PinGate,
+    request: Request,
+) -> Step {
+    let &Waiting {
+        back,
+        boot,
+        namespace: nvs,
+        ..
+    } = setup;
+    let zero = || boot.zero();
+    let answer = match request {
+        Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
+            Answer::Acknowledge(NoStore::Elsewhere(Elsewhere::WifiSetup))
+        }
+        Request::Activity { ticket, .. } => Answer::Activity {
+            page: Err(NoActivity::Elsewhere(Elsewhere::WifiSetup)),
+            ticket,
+        },
+        Request::Address => Answer::Address(Err(NoAddress::Elsewhere(Elsewhere::WifiSetup))),
+        Request::BackToWelcome if back => return Step::Back,
+        Request::BackToCurrency
+        | Request::BackToWelcome
+        | Request::ChooseCurrency(_)
+        | Request::ChooseMode(_)
+        | Request::SetBalanceDisplay { .. }
+        | Request::SetCurrency { .. }
+        | Request::SetMode { .. }
+        | Request::SkipPin => Answer::Saved(Err(NoSave::Elsewhere(Elsewhere::WifiSetup))),
+        Request::ConfirmRunningBackup { .. } => {
+            Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
+        }
+        Request::Create(_) | Request::CreateMerchantSeed => {
+            Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::WifiSetup)))
+        }
+        Request::EstimateFee { ticket, .. } => Answer::EstimatedFee {
+            estimate: FeeEstimate::Unavailable,
+            ticket,
+        },
+        Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
+            Answer::Recovery(NoRecovery::Elsewhere(Elsewhere::WifiSetup))
+        }
+        Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::WifiSetup)),
+        Request::Invoice { ticket, .. } => Answer::Invoice {
+            ticket,
+            invoice: Err(NoInvoice::Elsewhere(Elsewhere::WifiSetup)),
+        },
+        Request::Join { credentials, .. } => join(nvs, credentials, stored, zero),
+        Request::ParseInvoice { ticket, .. } => Answer::Parsed {
+            parsed: Err(NoParse::NotServing),
+            ticket,
+        },
+        Request::PreflightOnchainCustom { ticket, .. } => Answer::OnchainCustomPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket,
+        },
+        Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket,
+        },
+        Request::ReadSeedForBackup { .. } => {
+            Answer::SeedForBackup(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
+        }
+        Request::RemovePin { ticket, .. } => Answer::PinRemoved {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
+            ticket,
+        },
+        // Only the running node's screens ask for it.
+        Request::SaveTimeZone { .. } => return Step::Ignore,
+        Request::Scan { .. } => Answer::Scan(scan(wifi)),
+        Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
+            outcome: Err(NoSend::NotServing),
+            ticket,
+        },
+        Request::SetPin { ticket, .. } => Answer::PinSet {
+            outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
+            ticket,
+        },
+        Request::Setup { .. } => Answer::Setup(NoJoin::Showing),
+        Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
+            outcome: Ok(Box::new(Unlocked {
+                filled: filled.cloned(),
+                scan: scan(wifi),
+            })),
+            ticket,
+        },
+        Request::Update { .. } => Answer::Update(NoUpdate::Elsewhere(Elsewhere::WifiSetup)),
+        Request::VerifyPin { epoch, pin, ticket } => {
+            let outcome = pin::verify(nvs, gate, epoch, &pin, boot.mono());
+            boot.publish_pin(gate);
+            Answer::PinVerified { outcome, ticket }
+        }
+    };
+    Step::Answer(answer)
 }
 
 /// Zeroes the restart count, stores `credentials` over `stored` as Join does, and restarts; the

@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
+    NoParse, NoPin, NoPreflight, NoRecovery, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
 };
 
 use crate::Phase;
@@ -148,6 +148,14 @@ fn refuse(request: &Request) -> Option<Answer> {
             parsed: Err(NoParse::NotServing),
             ticket: *ticket,
         }),
+        Request::PreflightOnchainCustom { ticket, .. } => Some(Answer::OnchainCustomPreflight {
+            outcome: Err(NoPreflight::Unavailable),
+            ticket: *ticket,
+        }),
+        Request::PreflightOnchainTiers { ticket, .. } => Some(Answer::OnchainTiersPreflight {
+            outcome: Err(NoPreflight::Unavailable),
+            ticket: *ticket,
+        }),
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(NoBackup::Elsewhere(
             Elsewhere::Halted,
         )))),
@@ -185,8 +193,8 @@ mod tests {
     use tender_fw_seed::words::Count;
     use tender_fw_ui::{Currency, DeviceMode, PinEpoch};
     use tender_fw_ui::{
-        Msat, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, Sats, ScanText, Ticket, Typed,
-        TzOffset,
+        Msat, OnchainAmount, OnchainDuplicate, QuotedRate, SatPerKvb, Sats, ScanText, Ticket,
+        Typed, TzOffset,
     };
     use tender_fw_wifi::Credentials;
 
@@ -253,7 +261,10 @@ mod tests {
                 epoch: PinEpoch::default(),
                 amount: OnchainAmount::All,
                 duplicate: OnchainDuplicate::Refuse,
-                fee_rate: OnchainFeeChoice::Default,
+                fee_rate: QuotedRate {
+                    below_estimate: false,
+                    rate: SatPerKvb::MIN,
+                },
                 parse_ticket: Ticket(5),
                 ticket: Ticket(9),
             },
@@ -431,7 +442,10 @@ mod tests {
                     epoch: PinEpoch::default(),
                     amount: OnchainAmount::All,
                     duplicate: OnchainDuplicate::Refuse,
-                    fee_rate: OnchainFeeChoice::Default,
+                    fee_rate: QuotedRate {
+                        below_estimate: false,
+                        rate: SatPerKvb::MIN,
+                    },
                     parse_ticket: Ticket(5),
                     ticket: Ticket(9),
                 },

@@ -2,8 +2,6 @@
 
 use std::borrow::Cow;
 
-use core::num::NonZeroU64;
-
 use crate::amount_entry::{Addressing, Entry};
 use crate::boundary::Halt;
 use crate::frame::Frame;
@@ -46,6 +44,8 @@ pub enum Button {
     CreateWallet,
     /// Opens the currency screen, naming the currency chosen.
     Currency(Currency),
+    /// Opens the custom on-chain fee-rate keypad.
+    CustomFee,
     /// Shows a shop till's on-chain address, from the menu's second page.
     Deposit,
     /// Moves the time zone offset half an hour west.
@@ -72,8 +72,6 @@ pub enum Button {
     Next,
     /// Confirms and initiates a send.
     Pay,
-    /// Repeats an on-chain send at this many sat/vB.
-    PayRate(NonZeroU64),
     /// Chooses this currency.
     PickCurrency(Currency),
     /// Chooses this mode.
@@ -83,6 +81,8 @@ pub enum Button {
     /// The activity list's screen before.
     Prev,
     Receive,
+    /// Re-fetches on-chain fee tiers after the mempool estimate rose.
+    RefreshFees,
     /// Confirms removing the owner PIN (spec 07).
     Remove,
     /// Asks whether to remove the owner PIN (spec 07).
@@ -110,6 +110,8 @@ pub enum Button {
     Settings,
     /// Goes on with no owner PIN.
     SkipPin,
+    /// Returns from a custom on-chain fee quote to the speed tiers.
+    Speeds,
     /// Confirms starting a fresh store (spec 00).
     StartFresh,
     /// Opens the warning before starting a fresh store, on the halted screen (spec 01).
@@ -493,6 +495,7 @@ impl Button {
             Self::Create => "Create",
             Self::CreateWallet => "Create wallet",
             Self::Currency(currency) => return Cow::Owned(format!("Currency: {currency}")),
+            Self::CustomFee => "Custom",
             Self::Deposit => "Deposit",
             Self::Earlier => "-30 min",
             Self::ForceTakeover => "Force takeover",
@@ -508,7 +511,6 @@ impl Button {
             Self::Networks => "Networks",
             Self::Next => "Next",
             Self::Pay => "Pay",
-            Self::PayRate(rate) => return Cow::Owned(format!("Pay {rate} sat/vB")),
             Self::PickCurrency(Currency::Sats) => "Sats only",
             Self::PickCurrency(currency) => return Cow::Owned(currency.to_string()),
             Self::PickMode(DeviceMode::Merchant) => "Shop Till",
@@ -516,6 +518,7 @@ impl Button {
             Self::Pin => "PIN",
             Self::Prev => "Prev",
             Self::Receive => "Receive",
+            Self::RefreshFees => "Refresh fees",
             Self::Remove => "Remove",
             Self::RemovePin => "Remove PIN",
             Self::Restore => "Restore",
@@ -530,6 +533,7 @@ impl Button {
             Self::SetPin => "Set PIN",
             Self::Settings => "Settings",
             Self::SkipPin => "Skip for now",
+            Self::Speeds => "Speeds",
             Self::StartFresh => "Start fresh",
             Self::StartFreshStore => "Start fresh store",
             Self::TakeOver => "Take over",
@@ -603,10 +607,7 @@ mod tests {
         let pay_retry = Bar::two(Button::Back, Button::TryAgain);
         let pay_scan_again = Bar::two(Button::Back, Button::ScanAgain);
         let onchain_amount = Bar::three(Button::Back, Button::SendAll, Button::Next);
-        let onchain_rate = Bar::two(
-            Button::Back,
-            Button::PayRate(NonZeroU64::MIN.saturating_add(39)),
-        );
+        let onchain_refresh = Bar::two(Button::Back, Button::RefreshFees);
         let onchain_duplicate = Bar::two(Button::Back, Button::SendAnyway);
         assert_eq!(
             bars,
@@ -707,7 +708,19 @@ mod tests {
                 ("pay-failed-terminal", back),
                 ("pay-onchain-amount", onchain_amount),
                 ("pay-onchain-confirm", pay_confirm),
-                ("pay-onchain-rate-over-limit", onchain_rate),
+                ("pay-onchain-confirm-equal", pay_confirm),
+                ("pay-onchain-confirm-equal-warn", pay_confirm),
+                ("pay-onchain-confirm-loading", pay_guarded),
+                ("pay-onchain-confirm-over-cap", pay_confirm),
+                ("pay-onchain-confirm-slow-err", pay_confirm),
+                ("pay-onchain-confirm-refused", pay_guarded),
+                ("pay-onchain-confirm-custom-over-cap", pay_confirm),
+                ("pay-onchain-confirm-custom", pay_confirm),
+                (
+                    "pay-onchain-custom-fee",
+                    Bar::two(Button::Back, Button::Next)
+                ),
+                ("pay-onchain-rate-risen", onchain_refresh),
                 ("pay-onchain-duplicate", onchain_duplicate),
                 ("pay-onchain-sent", back),
                 ("pay-camera-failed", pay_scan_again),

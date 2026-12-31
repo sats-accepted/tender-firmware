@@ -15,7 +15,9 @@ use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preference};
 use crate::model::{Network, Step, Time};
 use crate::onboarding::OnboardingStep;
-use crate::onchain::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice};
+use crate::onchain::{
+    CustomQuote, NoPreflight, OnchainAmount, OnchainDuplicate, QuotedRate, SatPerKvb, TiersQuote,
+};
 use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
 use crate::pin::{NoPin, Pin, PinEpoch, PinOutcome, Unlocked};
 use crate::text;
@@ -210,6 +212,25 @@ pub enum Request {
         raw: ScanText,
         ticket: Ticket,
     },
+    /// Quote a custom fee rate for the parsed on-chain address bound to `parse_ticket`, answered
+    /// with `ticket`.
+    PreflightOnchainCustom {
+        amount: OnchainAmount,
+        duplicate: OnchainDuplicate,
+        epoch: PinEpoch,
+        parse_ticket: Ticket,
+        rate: SatPerKvb,
+        ticket: Ticket,
+    },
+    /// Quote Slow, Normal, and Fast tiers for the parsed on-chain address bound to `parse_ticket`,
+    /// answered with `ticket`.
+    PreflightOnchainTiers {
+        amount: OnchainAmount,
+        duplicate: OnchainDuplicate,
+        epoch: PinEpoch,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     /// The seed whose backup is owed, answered with [`Answer::SeedForBackup`] (spec 07).
     ReadSeedForBackup { epoch: PinEpoch },
     /// Remove the owner PIN, answered with `ticket` (spec 07).
@@ -231,7 +252,7 @@ pub enum Request {
         amount: OnchainAmount,
         duplicate: OnchainDuplicate,
         epoch: PinEpoch,
-        fee_rate: OnchainFeeChoice,
+        fee_rate: QuotedRate,
         parse_ticket: Ticket,
         ticket: Ticket,
     },
@@ -296,6 +317,8 @@ impl Request {
             | Self::ForceTakeover { epoch, .. }
             | Self::Join { epoch, .. }
             | Self::ParseInvoice { epoch, .. }
+            | Self::PreflightOnchainCustom { epoch, .. }
+            | Self::PreflightOnchainTiers { epoch, .. }
             | Self::ReadSeedForBackup { epoch }
             | Self::RemovePin { epoch, .. }
             | Self::Scan { epoch }
@@ -344,6 +367,8 @@ impl Request {
             | Self::EstimateFee { .. }
             | Self::Invoice { .. }
             | Self::ParseInvoice { .. }
+            | Self::PreflightOnchainCustom { .. }
+            | Self::PreflightOnchainTiers { .. }
             | Self::RemovePin { .. }
             | Self::Send { .. }
             | Self::SendOnchain { .. }
@@ -385,6 +410,16 @@ pub enum Answer {
         end: Result<Paid, NoPayment>,
     },
     Join(NoJoin),
+    /// The answer to the custom on-chain preflight that carried `ticket`.
+    OnchainCustomPreflight {
+        outcome: Result<CustomQuote, NoPreflight>,
+        ticket: Ticket,
+    },
+    /// The answer to the tiered on-chain preflight that carried `ticket`.
+    OnchainTiersPreflight {
+        outcome: Result<Box<TiersQuote>, NoPreflight>,
+        ticket: Ticket,
+    },
     /// The answer to the parse request that carried `ticket`.
     Parsed {
         parsed: Result<ParsedDestination, NoParse>,
@@ -450,6 +485,8 @@ impl Answer {
             | Self::EstimatedFee { .. }
             | Self::Invoice { .. }
             | Self::Invoiced { .. }
+            | Self::OnchainCustomPreflight { .. }
+            | Self::OnchainTiersPreflight { .. }
             | Self::Parsed { .. }
             | Self::Sent { .. } => true,
         }

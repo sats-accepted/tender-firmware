@@ -437,6 +437,8 @@ impl Fake {
             | Request::CreateMerchantSeed
             | Request::ForceTakeover { .. }
             | Request::Invoice { .. }
+            | Request::PreflightOnchainCustom { .. }
+            | Request::PreflightOnchainTiers { .. }
             | Request::ReadSeedForBackup { .. }
             | Request::SaveTimeZone { .. }
             | Request::SkipPin

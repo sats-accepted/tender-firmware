@@ -324,6 +324,14 @@ pub fn elsewhere(request: &Request) -> Answer {
             parsed: Err(NoParse::NotServing),
             ticket: *ticket,
         },
+        Request::PreflightOnchainCustom { ticket, .. } => Answer::OnchainCustomPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
+        Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
         Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Elsewhere(here))),
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(here)),

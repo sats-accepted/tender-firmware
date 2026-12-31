@@ -256,6 +256,14 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             parsed: Err(NoParse::Unsent(error)),
             ticket: *ticket,
         },
+        Request::PreflightOnchainCustom { ticket, .. } => Answer::OnchainCustomPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
+        Request::PreflightOnchainTiers { ticket, .. } => Answer::OnchainTiersPreflight {
+            outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
+            ticket: *ticket,
+        },
         Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Unsent(error))),
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Unsent(error)),

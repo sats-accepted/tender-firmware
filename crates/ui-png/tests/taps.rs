@@ -49,6 +49,8 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::Invoice { .. }
                     | Request::Join { .. }
                     | Request::ParseInvoice { .. }
+                    | Request::PreflightOnchainCustom { .. }
+                    | Request::PreflightOnchainTiers { .. }
                     | Request::ReadSeedForBackup { .. }
                     | Request::RemovePin { .. }
                     | Request::SaveTimeZone { .. }

@@ -578,7 +578,8 @@ impl Model {
                     screen,
                 },
             ) => {
-                let (screen, asked) = screen.answered(answer, now, tickets, &mut session);
+                let local = LocalRate::opened(preferences, &rates, now);
+                let (screen, asked) = screen.answered(answer, now, tickets, &mut session, local);
                 request = asked;
                 Phase::Running {
                     age,
@@ -1509,6 +1510,7 @@ impl Screen {
         now: Time,
         next_ticket: Ticket,
         session: &mut PinSession,
+        local: LocalRate,
     ) -> (Self, Option<Request>) {
         let screen = match (answer, self) {
             (
@@ -1552,11 +1554,14 @@ impl Screen {
             }
             (Answer::Address(address), screen) => screen.address_answered(address, now),
             (
-                answer
-                @ (Answer::EstimatedFee { .. } | Answer::Parsed { .. } | Answer::Sent { .. }),
+                answer @ (Answer::EstimatedFee { .. }
+                | Answer::OnchainCustomPreflight { .. }
+                | Answer::OnchainTiersPreflight { .. }
+                | Answer::Parsed { .. }
+                | Answer::Sent { .. }),
                 Self::Pay { pay, kept },
             ) => {
-                let (pay, request) = pay.answered(answer, now, next_ticket);
+                let (pay, request) = pay.answered(answer, local, now, next_ticket);
                 return (Self::Pay { pay, kept }, request);
             }
             (Answer::Saved(outcome), Self::Choosing { choosing, kept }) => {
@@ -1596,7 +1601,7 @@ impl Screen {
                 },
             ) => {
                 let code = Self::explained(ticket, invoice, fiat, kept);
-                let (code, request) = code.answered(answer, now, next_ticket, session);
+                let (code, request) = code.answered(answer, now, next_ticket, session, local);
                 return (code.explaining(fee), request);
             }
             (_, screen) => screen,
@@ -1880,7 +1885,7 @@ impl Screen {
                 },
                 None,
             ),
-            (target, Self::Pay { pay, kept }) => match pay.tapped(target, now, ticket) {
+            (target, Self::Pay { pay, kept }) => match pay.tapped(target, local, now, ticket) {
                 PayTap::Back => (Self::Status(kept), None),
                 PayTap::Stay(pay, request) => (Self::Pay { pay, kept }, request),
             },
@@ -3255,7 +3260,7 @@ mod tests {
             Phase::Running {
                 screen: Screen::Pay { pay, .. },
                 ..
-            } => matches!(pay, PayScreen::Parsing { .. } | PayScreen::Sending { .. }),
+            } => pay.clone().spinner_mut().is_some(),
             Phase::Running {
                 screen: Screen::Receive { receive, .. },
                 ..
@@ -4504,5 +4509,124 @@ mod tests {
             .answered(ended(Ticket(0), hash, Ok(paid())), expires)
             .0;
         assert_eq!(invoicing(&late), Some(&received_fiat()));
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises parse -> tiers preflight -> custom keypad -> custom preflight through Model::answered"
+    )]
+    #[test]
+    fn screen_answered_routes_onchain_preflight_tiers_and_custom_answers() {
+        let model = status();
+        let (camera, _) = model.tapped(Button::Send, NOW);
+        let (parsing, parse_req) = camera.scanned(
+            crate::pay::ScanText::new(
+                "bitcoin:tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg?amount=0.0005",
+            )
+            .unwrap(),
+            NOW,
+        );
+        let Some(Request::ParseInvoice {
+            ticket: parse_t, ..
+        }) = parse_req
+        else {
+            panic!("expected ParseInvoice");
+        };
+        let (loading, preflight_req) = parsing.answered(
+            Answer::Parsed {
+                parsed: Ok(crate::pay::ParsedDestination::OnChain(
+                    crate::onchain::ParsedOnchain {
+                        address: "tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg".to_owned(),
+                        asked: Some(Sats(50_000)),
+                    },
+                )),
+                ticket: parse_t,
+            },
+            NOW,
+        );
+        let Some(Request::PreflightOnchainTiers {
+            ticket: tiers_t, ..
+        }) = preflight_req
+        else {
+            panic!("expected PreflightOnchainTiers");
+        };
+        let tier = |kvb, fee, below| crate::onchain::TierQuote {
+            below_estimate: below,
+            outcome: crate::onchain::TierOutcome::Available {
+                amount: Sats(50_000),
+                fee: Sats(fee),
+            },
+            over_limit: false,
+            rate: crate::onchain::SatPerKvb::new(kvb).unwrap(),
+        };
+        let quotes = Box::new(crate::onchain::TiersQuote {
+            all_tiers_equal: false,
+            fast: tier(5_000, 900, false),
+            limit: crate::onchain::SatPerKvb::new(25_000).unwrap(),
+            normal: tier(2_000, 360, false),
+            slow: tier(1_000, 180, true),
+        });
+        let (confirm, _) = loading.answered(
+            Answer::OnchainTiersPreflight {
+                outcome: Ok(quotes),
+                ticket: tiers_t,
+            },
+            NOW,
+        );
+        assert!(matches!(
+            &confirm.phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Onchain(onchain),
+                    ..
+                },
+                ..
+            } if matches!(
+                onchain.stage,
+                crate::onchain::OnchainStage::Confirm {
+                    preflight: crate::onchain::ConfirmPreflight::Tiers { .. },
+                    ..
+                }
+            )
+        ));
+        let (custom_pad, _) = confirm.tapped(Button::CustomFee, NOW);
+        let (typed, _) = custom_pad.tapped(Target::Key(Key::Char('1')), NOW);
+        let (loading_custom, custom_req) = typed.tapped(Button::Next, NOW);
+        let Some(Request::PreflightOnchainCustom {
+            ticket: custom_t, ..
+        }) = custom_req
+        else {
+            panic!("expected PreflightOnchainCustom");
+        };
+        let (custom_shown, _) = loading_custom.answered(
+            Answer::OnchainCustomPreflight {
+                outcome: Ok(crate::onchain::CustomQuote {
+                    amount: Sats(50_000),
+                    below_estimate: true,
+                    estimate: crate::onchain::SatPerKvb::new(2_000).unwrap(),
+                    fee: Sats(180),
+                    over_limit: false,
+                    rate: crate::onchain::SatPerKvb::new(1_000).unwrap(),
+                }),
+                ticket: custom_t,
+            },
+            NOW,
+        );
+        assert!(matches!(
+            &custom_shown.phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Onchain(onchain),
+                    ..
+                },
+                ..
+            } if matches!(
+                onchain.stage,
+                crate::onchain::OnchainStage::Confirm {
+                    preflight: crate::onchain::ConfirmPreflight::Custom { .. },
+                    ..
+                }
+            )
+        ));
     }
 }

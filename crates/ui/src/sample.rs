@@ -1,6 +1,5 @@
 //! Spec 01, UI-only image and frame dumps: fixed models to render and show.
 
-use core::num::NonZeroU64;
 use core::time::Duration;
 
 use tender_fw_seed::Entropy;
@@ -30,8 +29,9 @@ use crate::model::{
 };
 use crate::onboarding::OnboardingStep;
 use crate::onchain::{
-    Onchain, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, OnchainStage,
-    ParsedOnchain,
+    ConfirmPreflight, CustomQuote, DecimalRateEntry, FeeTier, NoPreflight, Onchain, OnchainAmount,
+    OnchainDuplicate, OnchainOrder, OnchainStage, ParsedOnchain, QuotedRate, SatPerKvb,
+    TierOutcome, TierQuote, TiersQuote,
 };
 use crate::pay::{
     CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
@@ -735,14 +735,47 @@ pub fn samples() -> Vec<Sample> {
             stage,
         })))
     };
+    let quoted_rate = |kvb, below_estimate| QuotedRate {
+        below_estimate,
+        rate: SatPerKvb::new(kvb).unwrap_or(SatPerKvb::MIN),
+    };
+    let sample_tiers = |all_tiers_equal| {
+        let rate = |kvb| SatPerKvb::new(kvb).unwrap_or(SatPerKvb::MIN);
+        let tier = |kvb, fee, below_estimate, over_limit| TierQuote {
+            below_estimate,
+            outcome: TierOutcome::Available {
+                amount: Sats(49_640),
+                fee: Sats(fee),
+            },
+            over_limit,
+            rate: rate(kvb),
+        };
+        Box::new(TiersQuote {
+            all_tiers_equal,
+            fast: tier(5_000, 900, false, false),
+            limit: rate(25_000),
+            normal: tier(2_000, 360, false, false),
+            slow: tier(1_000, 180, !all_tiers_equal, false),
+        })
+    };
+    let sample_local = LocalRate::opened(
+        Preferences {
+            currency: Currency::Usd,
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        },
+        &sample_rates(NOW),
+        NOW,
+    );
     let failed = |failure| {
         onchain(OnchainStage::Failed {
             entered_at: guarded_done,
             failure,
+            local: sample_local,
             order: OnchainOrder {
                 amount: OnchainAmount::All,
                 duplicate: OnchainDuplicate::Refuse,
-                fee_rate: OnchainFeeChoice::Default,
+                fee_rate: quoted_rate(2_000, false),
             },
             ready: true,
         })
@@ -757,18 +790,214 @@ pub fn samples() -> Vec<Sample> {
         "pay-onchain-confirm",
         onchain(OnchainStage::Confirm {
             amount: OnchainAmount::All,
+            duplicate: OnchainDuplicate::Refuse,
             entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Tiers {
+                custom_error: None,
+                quotes: sample_tiers(false),
+                selected: FeeTier::Normal,
+            },
             ready: true,
         }),
     );
     push(
-        "pay-onchain-rate-over-limit",
-        failed(NoSend::RateOverLimit {
-            estimate_sat_per_vb: NonZeroU64::MIN.saturating_add(39),
-            limit_sat_per_vb: NonZeroU64::MIN.saturating_add(24),
+        "pay-onchain-confirm-equal",
+        onchain(OnchainStage::Confirm {
+            amount: OnchainAmount::All,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Tiers {
+                custom_error: None,
+                quotes: sample_tiers(true),
+                selected: FeeTier::Normal,
+            },
+            ready: true,
         }),
     );
-    push("pay-onchain-duplicate", failed(NoSend::DuplicateInFlight));
+    let mut equal_warn = sample_tiers(true);
+    equal_warn.normal.rate = SatPerKvb::new(35_000).unwrap_or(SatPerKvb::MIN);
+    equal_warn.normal.outcome = TierOutcome::Available {
+        amount: Sats(43_700),
+        fee: Sats(6_300),
+    };
+    equal_warn.normal.over_limit = true;
+    let exact_50k = crate::amount::PositiveSats::new(Sats(50_000))
+        .map_or(OnchainAmount::All, OnchainAmount::Exact);
+    push(
+        "pay-onchain-confirm-equal-warn",
+        onchain(OnchainStage::Confirm {
+            amount: exact_50k,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Tiers {
+                custom_error: Some((
+                    SatPerKvb::new(9_999_000).unwrap_or(SatPerKvb::MIN),
+                    crate::onchain::NoPreflight::OverMaximum { max: Sats(0) },
+                )),
+                quotes: equal_warn,
+                selected: FeeTier::Normal,
+            },
+            ready: true,
+        }),
+    );
+    push(
+        "pay-onchain-confirm-loading",
+        onchain(OnchainStage::Confirm {
+            amount: OnchainAmount::All,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: NOW,
+            local: sample_local,
+            preflight: ConfirmPreflight::Loading {
+                spinner: Spinner::at(NOW),
+                started_at: NOW,
+                ticket: Ticket(2),
+            },
+            ready: false,
+        }),
+    );
+    let mut over_cap_tiers = sample_tiers(false);
+    over_cap_tiers.normal.rate = SatPerKvb::new(35_000).unwrap_or(SatPerKvb::MIN);
+    over_cap_tiers.normal.outcome = TierOutcome::Available {
+        amount: Sats(43_700),
+        fee: Sats(6_300),
+    };
+    over_cap_tiers.normal.over_limit = true;
+    over_cap_tiers.fast.rate = SatPerKvb::new(50_000).unwrap_or(SatPerKvb::MIN);
+    over_cap_tiers.fast.outcome = TierOutcome::Available {
+        amount: Sats(41_000),
+        fee: Sats(9_000),
+    };
+    over_cap_tiers.fast.over_limit = true;
+    push(
+        "pay-onchain-confirm-over-cap",
+        onchain(OnchainStage::Confirm {
+            amount: OnchainAmount::All,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Tiers {
+                custom_error: None,
+                quotes: over_cap_tiers,
+                selected: FeeTier::Normal,
+            },
+            ready: true,
+        }),
+    );
+    push(
+        "pay-onchain-confirm-slow-err",
+        onchain(OnchainStage::Confirm {
+            amount: exact_50k,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Tiers {
+                custom_error: Some((
+                    SatPerKvb::new(9_999_000).unwrap_or(SatPerKvb::MIN),
+                    crate::onchain::NoPreflight::OverMaximum { max: Sats(0) },
+                )),
+                quotes: sample_tiers(false),
+                selected: FeeTier::Slow,
+            },
+            ready: true,
+        }),
+    );
+    let mut refused_tiers = sample_tiers(false);
+    refused_tiers.fast.outcome =
+        TierOutcome::Refused(crate::onchain::NoPreflight::OverMaximum { max: Sats(49_100) });
+    push(
+        "pay-onchain-confirm-refused",
+        onchain(OnchainStage::Confirm {
+            amount: exact_50k,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Tiers {
+                custom_error: None,
+                quotes: refused_tiers,
+                selected: FeeTier::Fast,
+            },
+            ready: true,
+        }),
+    );
+    push(
+        "pay-onchain-confirm-custom-over-cap",
+        onchain(OnchainStage::Confirm {
+            amount: exact_50k,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Custom {
+                prior_selected: FeeTier::Normal,
+                prior_tiers: sample_tiers(false),
+                quote: CustomQuote {
+                    amount: Sats(50_000),
+                    below_estimate: false,
+                    estimate: SatPerKvb::new(2_000).unwrap_or(SatPerKvb::MIN),
+                    fee: Sats(9_000),
+                    over_limit: true,
+                    rate: SatPerKvb::new(50_000).unwrap_or(SatPerKvb::MIN),
+                },
+            },
+            ready: true,
+        }),
+    );
+    push(
+        "pay-onchain-confirm-custom",
+        onchain(OnchainStage::Confirm {
+            amount: OnchainAmount::All,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            local: sample_local,
+            preflight: ConfirmPreflight::Custom {
+                prior_selected: FeeTier::Normal,
+                prior_tiers: sample_tiers(false),
+                quote: CustomQuote {
+                    amount: Sats(49_964),
+                    below_estimate: true,
+                    estimate: SatPerKvb::new(2_000).unwrap_or(SatPerKvb::MIN),
+                    fee: Sats(36),
+                    over_limit: false,
+                    rate: SatPerKvb::new(200).unwrap_or(SatPerKvb::MIN),
+                },
+            },
+            ready: true,
+        }),
+    );
+    let mut typed_rate = DecimalRateEntry::empty();
+    for ch in "0.2".chars() {
+        typed_rate.press(Key::Char(ch));
+    }
+    push(
+        "pay-onchain-custom-fee",
+        onchain(OnchainStage::CustomFee {
+            amount: OnchainAmount::All,
+            duplicate: OnchainDuplicate::Refuse,
+            entered: typed_rate,
+            local: sample_local,
+            prior_selected: FeeTier::Normal,
+            prior_tiers: sample_tiers(false),
+        }),
+    );
+    push(
+        "pay-onchain-rate-risen",
+        failed(NoSend::RateBelowEstimate {
+            estimate: SatPerKvb::new(40_000).unwrap_or(SatPerKvb::MIN),
+        }),
+    );
+    push(
+        "pay-onchain-duplicate",
+        onchain(OnchainStage::PreflightFailed {
+            amount: OnchainAmount::All,
+            duplicate: OnchainDuplicate::Refuse,
+            entered_at: guarded_done,
+            failure: NoPreflight::DuplicateInFlight,
+            local: sample_local,
+            ready: true,
+        }),
+    );
     push(
         "pay-onchain-sent",
         onchain(OnchainStage::Sent {

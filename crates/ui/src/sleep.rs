@@ -222,9 +222,12 @@ fn allows_sleep(model: &Model) -> bool {
             },
             Screen::Pay { pay, .. } => match pay {
                 PayScreen::Onchain(onchain) => match onchain.stage {
-                    OnchainStage::Confirm { .. } | OnchainStage::Sending { .. } => false,
+                    OnchainStage::Confirm { .. }
+                    | OnchainStage::CustomFee { .. }
+                    | OnchainStage::Sending { .. } => false,
                     OnchainStage::Amount { .. }
                     | OnchainStage::Failed { .. }
+                    | OnchainStage::PreflightFailed { .. }
                     | OnchainStage::Sent { .. } => true,
                 },
                 PayScreen::Camera { .. }
@@ -632,6 +635,15 @@ mod tests {
         "pay-confirm-guarded",
         "pay-sending",
         "pay-onchain-confirm",
+        "pay-onchain-confirm-equal",
+        "pay-onchain-confirm-equal-warn",
+        "pay-onchain-confirm-loading",
+        "pay-onchain-confirm-over-cap",
+        "pay-onchain-confirm-slow-err",
+        "pay-onchain-confirm-refused",
+        "pay-onchain-confirm-custom-over-cap",
+        "pay-onchain-confirm-custom",
+        "pay-onchain-custom-fee",
         "setup-networks",
         "setup-networks-more",
         "setup-scanning",

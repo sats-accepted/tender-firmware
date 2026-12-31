@@ -7,7 +7,7 @@ use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
 use crate::model::{Invoicing, Model, Phase, Restart, Screen};
-use crate::onchain::OnchainStage;
+use crate::onchain::FeeTier;
 use crate::pay::PayScreen;
 use crate::receive;
 use crate::settings;
@@ -23,6 +23,8 @@ pub enum Target {
     Button(Button),
     /// The rows under an invoice's code that state the LSP's fee: a tap asks why.
     Fee,
+    /// A confirmation speed tier on the on-chain confirm screen.
+    FeeTier(FeeTier),
     /// A key of the setup keyboard (spec 02) or of the amount screen's keypad.
     Key(Key),
     /// A letter key of the word screen's keyboard (spec 03).
@@ -83,13 +85,7 @@ impl Target {
                             ..
                         },
                     ..
-                } => match onchain.stage {
-                    OnchainStage::Amount { typed } => amount_entry::at(typed, point).map(Self::Key),
-                    OnchainStage::Confirm { .. }
-                    | OnchainStage::Failed { .. }
-                    | OnchainStage::Sending { .. }
-                    | OnchainStage::Sent { .. } => None,
-                },
+                } => onchain.at(point),
                 Phase::Running {
                     screen:
                         Screen::Invoice {

@@ -466,6 +466,8 @@ impl Setup {
             | Answer::Import(_)
             | Answer::Invoice { .. }
             | Answer::Invoiced { .. }
+            | Answer::OnchainCustomPreflight { .. }
+            | Answer::OnchainTiersPreflight { .. }
             | Answer::Parsed { .. }
             | Answer::PinRemoved { .. }
             | Answer::PinSet { .. }

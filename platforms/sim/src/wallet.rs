@@ -24,7 +24,9 @@ const HELD: Msat = Msat(30_000_000);
 const INBOUND: Msat = Msat(50_000_000);
 const LSP_FEE_PPM: u64 = 10_000;
 const SEND_FEE: Msat = Msat(1_000);
-const ONCHAIN_FEE: Sats = Sats(200);
+fn simulated_onchain_fee(rate: tender_fw_ui::SatPerKvb) -> Sats {
+    Sats((180_u64.saturating_mul(rate.get())).div_ceil(1_000).max(1))
+}
 /// Bitcoin Core's dust limit for a P2WPKH output.
 const DUST: Sats = Sats(294);
 const INVOICE_LIFE: Duration = Duration::from_secs(3_600);
@@ -41,7 +43,7 @@ enum Payable {
 
 #[derive(Clone, Copy, Debug)]
 enum Flight {
-    OnChain { amount: Sats },
+    OnChain { amount: Sats, fee: Sats },
     Payment { amount: Msat },
     Receipt { amount: Msat, withheld: Msat },
 }
@@ -328,6 +330,108 @@ impl Wallet {
         }
     }
 
+    pub(crate) fn preflight_onchain_tiers(
+        &self,
+        parse_ticket: Ticket,
+        amount: OnchainAmount,
+    ) -> Result<tender_fw_ui::TiersQuote, tender_fw_ui::NoPreflight> {
+        if !matches!(self.payable(parse_ticket), Some(Payable::OnChain)) {
+            return Err(tender_fw_ui::NoPreflight::Stale);
+        }
+        let spendable = self.spendable.0 / 1_000;
+        let quote = |rate_kvb: u64, below_estimate: bool| {
+            let rate =
+                tender_fw_ui::SatPerKvb::new(rate_kvb).unwrap_or(tender_fw_ui::SatPerKvb::MIN);
+            let fee = simulated_onchain_fee(rate).0;
+            let outcome = match amount {
+                OnchainAmount::All => {
+                    let arriving = spendable.saturating_sub(fee);
+                    if arriving < DUST.0 {
+                        tender_fw_ui::TierOutcome::Refused(tender_fw_ui::NoPreflight::NothingToSend)
+                    } else {
+                        tender_fw_ui::TierOutcome::Available {
+                            amount: Sats(arriving),
+                            fee: Sats(fee),
+                        }
+                    }
+                }
+                OnchainAmount::Exact(sats) => {
+                    let want = Sats::from(sats).0;
+                    if want < DUST.0 {
+                        tender_fw_ui::TierOutcome::Refused(tender_fw_ui::NoPreflight::BelowDust {
+                            limit: DUST,
+                        })
+                    } else if want.saturating_add(fee) > spendable {
+                        tender_fw_ui::TierOutcome::Refused(tender_fw_ui::NoPreflight::OverMaximum {
+                            max: Sats(spendable.saturating_sub(fee)),
+                        })
+                    } else {
+                        tender_fw_ui::TierOutcome::Available {
+                            amount: Sats(want),
+                            fee: Sats(fee),
+                        }
+                    }
+                }
+            };
+            tender_fw_ui::TierQuote {
+                below_estimate,
+                outcome,
+                over_limit: rate_kvb > 25_000,
+                rate,
+            }
+        };
+        Ok(tender_fw_ui::TiersQuote {
+            all_tiers_equal: false,
+            fast: quote(5_000, false),
+            limit: tender_fw_ui::SatPerKvb::new(25_000).unwrap_or(tender_fw_ui::SatPerKvb::MIN),
+            normal: quote(2_000, false),
+            slow: quote(1_000, true),
+        })
+    }
+
+    pub(crate) fn preflight_onchain_custom(
+        &self,
+        parse_ticket: Ticket,
+        amount: OnchainAmount,
+        rate: tender_fw_ui::SatPerKvb,
+    ) -> Result<tender_fw_ui::CustomQuote, tender_fw_ui::NoPreflight> {
+        if !matches!(self.payable(parse_ticket), Some(Payable::OnChain)) {
+            return Err(tender_fw_ui::NoPreflight::Stale);
+        }
+        let spendable = self.spendable.0 / 1_000;
+        let fee = simulated_onchain_fee(rate).0;
+        let arriving = match amount {
+            OnchainAmount::All => {
+                let left = spendable.saturating_sub(fee);
+                if left < DUST.0 {
+                    return Err(tender_fw_ui::NoPreflight::NothingToSend);
+                }
+                left
+            }
+            OnchainAmount::Exact(sats) => {
+                let want = Sats::from(sats).0;
+                if want < DUST.0 {
+                    return Err(tender_fw_ui::NoPreflight::BelowDust { limit: DUST });
+                }
+                if want.saturating_add(fee) > spendable {
+                    return Err(tender_fw_ui::NoPreflight::OverMaximum {
+                        max: Sats(spendable.saturating_sub(fee)),
+                    });
+                }
+                want
+            }
+        };
+        let normal = tender_fw_ui::SatPerKvb::new(2_000).unwrap_or(tender_fw_ui::SatPerKvb::MIN);
+        Ok(tender_fw_ui::CustomQuote {
+            amount: Sats(arriving),
+            below_estimate: rate.get() < normal.get(),
+            estimate: normal,
+            fee: Sats(fee),
+            over_limit: rate.get() > 25_000,
+            rate,
+        })
+    }
+
     pub(crate) fn send(
         &mut self,
         parse_ticket: Ticket,
@@ -375,6 +479,7 @@ impl Wallet {
         parse_ticket: Ticket,
         ticket: Ticket,
         amount: OnchainAmount,
+        rate: tender_fw_ui::SatPerKvb,
         due: Duration,
     ) -> Result<(), NoSend> {
         if self.sending.is_some() {
@@ -383,7 +488,8 @@ impl Wallet {
         if !matches!(self.payable(parse_ticket), Some(Payable::OnChain)) {
             return Err(NoSend::Stale);
         }
-        let max = Sats(self.spendable.floored().0.saturating_sub(ONCHAIN_FEE.0));
+        let fee = simulated_onchain_fee(rate);
+        let max = Sats(self.spendable.floored().0.saturating_sub(fee.0));
         let amount = match amount {
             OnchainAmount::All if max.0 == 0 => return Err(NoSend::NothingToSend),
             OnchainAmount::All => max,
@@ -400,7 +506,7 @@ impl Wallet {
             due,
             ticket,
             hash,
-            flight: Flight::OnChain { amount },
+            flight: Flight::OnChain { amount, fee },
         });
         Ok(())
     }
@@ -423,9 +529,9 @@ impl Wallet {
         } = settling;
         let at = now.0.as_secs();
         match flight {
-            Flight::OnChain { amount } => {
+            Flight::OnChain { amount, fee } => {
                 let amount_msat = Msat(amount.0.saturating_mul(1_000));
-                let fee = Msat(ONCHAIN_FEE.0.saturating_mul(1_000));
+                let fee = Msat(fee.0.saturating_mul(1_000));
                 self.debit(Msat(amount_msat.0.saturating_add(fee.0)));
                 self.record(ActivityItem::OnchainSend {
                     at,
@@ -520,6 +626,7 @@ mod tests {
                 Ticket(2),
                 Ticket(3),
                 OnchainAmount::Exact(amount.into()),
+                tender_fw_ui::SatPerKvb::new(2_000).unwrap(),
                 Duration::from_secs(120),
             )
             .unwrap();
@@ -534,5 +641,55 @@ mod tests {
         assert!(wallet.sending.is_none());
         assert_eq!(wallet.settle(Duration::from_secs(200), now), []);
         assert_eq!(wallet.readings(now).spendable, Sats(30_000));
+    }
+
+    #[test]
+    fn simulated_preflight_fee_matches_debited_send_fee() {
+        let now = Time(Duration::from_hours(500_000));
+        let mut wallet = Wallet::new(Network::Regtest, now);
+        let addr = wallet.address().unwrap().to_string();
+        let _ = wallet.parse(Ticket(1), &ScanText::new(addr).unwrap(), now);
+        let tiers = wallet
+            .preflight_onchain_tiers(Ticket(1), OnchainAmount::All)
+            .unwrap();
+        let tender_fw_ui::TierOutcome::Available {
+            amount: quoted_amount,
+            fee: quoted_fee,
+        } = tiers.normal.outcome
+        else {
+            panic!("expected available normal tier");
+        };
+        let before = wallet.spendable;
+        wallet
+            .send_onchain(
+                Ticket(1),
+                Ticket(2),
+                OnchainAmount::All,
+                tiers.normal.rate,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        let answers = wallet.settle(Duration::from_secs(2), now);
+        let Some(Answer::Sent {
+            outcome:
+                Ok(SentPayment::OnChain {
+                    amount: Some(sent_amount),
+                    fee,
+                    ..
+                }),
+            ..
+        }) = answers.into_iter().next()
+        else {
+            panic!("expected settled on-chain send");
+        };
+        assert_eq!(sent_amount, quoted_amount);
+        assert_eq!(
+            fee,
+            SendFee::from(Some(Msat(quoted_fee.0.saturating_mul(1_000))))
+        );
+        assert_eq!(
+            before.0 - wallet.spendable.0,
+            (quoted_amount.0 + quoted_fee.0) * 1_000
+        );
     }
 }

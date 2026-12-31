@@ -118,8 +118,8 @@ node to lock.
   - the network list opened from the menu screen
   - the time zone screen
   - the activity screen and the send screens (`Parsing`, `SendAmount`,
-    `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
-    mutinynet and regtest
+    `Confirm`, `CustomFee`, `PreflightFailed`, `Sending`, `Sent`, `SendFailed`,
+    and `CameraFailed`) on mutinynet and regtest
   - a halt, with its recovery warnings
   - on regtest alone, Back up seed with the PIN screens that lead to it, the
     welcome screen, a shop till's onboarding with its wallet screens, seed
@@ -152,10 +152,11 @@ node to lock.
   - on the activity screen, on mutinynet and regtest: `Back`, `Prev`, `Next`, a
     row, and the time toggle
   - on the send screens (`Camera`, `Parsing`, `SendAmount`, `Confirm`,
-    `Sending`, `Sent`, `SendFailed`, and `CameraFailed`), on mutinynet and
-    regtest: `Back`, `Cancel`, `Next`, `Pay`, `PayRate`, `ScanAgain`,
-    `SendAll`, `SendAnyway`, `TryAgain`, and the amount keypad keys
-    (`Key::Char(_)` and `Key::Backspace`)
+    `CustomFee`, `PreflightFailed`, `Sending`, `Sent`, `SendFailed`, and
+    `CameraFailed`), on mutinynet and regtest: `Back`, `Cancel`, `CustomFee`,
+    `Next`, `Pay`, `RefreshFees`, `ScanAgain`, `SendAll`, `SendAnyway`,
+    `Speeds`, `TryAgain`, `Target::FeeTier(_)`, and the amount or fee keypad
+    keys (`Key::Char(_)` and `Key::Backspace`)
 
   - on regtest alone, on the welcome screen, on onboarding, on seed setup, on
     setup opened by the boot or from the menu screen, and on the boot's PIN
@@ -386,8 +387,11 @@ node to lock.
   - `send failed: reason=<variant|none>`
 - On-chain sends add these, none holding the scanned text or the address:
   - `onchain parse ok: asked=<N|none> sat`
-  - `onchain send attempt: amount=<all|N sat> rate=<default|R sat/vB>
-    dup=<refuse|allow>`
+  - `onchain preflight ok: <normal|custom>=<R sat/vB> for ticket <T>`
+  - `onchain preflight refused: <variant> (<raw>) for ticket <T>` (or
+    `<Stale|InvalidAmount|InvalidRate> for ticket <T>` on early checks)
+  - `onchain send attempt: amount=<all|N sat> rate=<R sat/vB>
+    below_estimate=<bool> dup=<refuse|allow>`
   - `onchain send negotiating`
   - `onchain send confirming: amount=<N|unknown> sat fee=<F|unknown> sat
     txid=<txid>`
