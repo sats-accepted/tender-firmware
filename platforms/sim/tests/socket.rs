@@ -32,10 +32,14 @@ mod tests {
     }
 
     impl Sim {
-        fn start(name: &str) -> Self {
+        fn start(name: &str, flags: &[&str]) -> Self {
             let state = std::env::temp_dir().join(format!("sim-{name}-{}", std::process::id()));
             fs::remove_dir_all(&state).ok();
-            let mut child = simulator(&state).stdout(Stdio::piped()).spawn().unwrap();
+            let mut child = simulator(&state)
+                .args(flags)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
             let mut ready = String::new();
             BufReader::new(child.stdout.take().unwrap())
                 .read_line(&mut ready)
@@ -112,10 +116,18 @@ mod tests {
 
     #[test]
     fn a_script_shoots_taps_scans_and_resets_the_board() {
-        let sim = Sim::start("script");
-        let mut client = Client::connect(&sim);
+        script(&Sim::start("script", &[]));
+    }
+
+    #[test]
+    fn a_script_drives_a_supervised_board_the_same() {
+        script(&Sim::start("supervised", &["--supervise"]));
+    }
+
+    fn script(sim: &Sim) {
+        let mut client = Client::connect(sim);
         assert_eq!(client.line(), "SIM-HELLO");
-        assert_eq!(Client::connect(&sim).line(), "SIM-BUSY");
+        assert_eq!(Client::connect(sim).line(), "SIM-BUSY");
 
         client.shot(1);
         client.command(2, Verb::Tap(Point::new(1, 1)));
@@ -133,14 +145,14 @@ mod tests {
         client.shot(5);
 
         drop(client);
-        let mut again = Client::connect(&sim);
+        let mut again = Client::connect(sim);
         assert_eq!(again.line(), "SIM-HELLO");
         again.shot(6);
     }
 
     #[test]
     fn a_second_simulator_on_one_state_directory_is_refused() {
-        let sim = Sim::start("locked");
+        let sim = Sim::start("locked", &[]);
         let second = simulator(&sim.state).output().unwrap();
         assert_eq!(second.status.code(), Some(2));
         let said = String::from_utf8_lossy(&second.stderr);

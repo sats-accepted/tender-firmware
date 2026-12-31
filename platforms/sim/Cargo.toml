@@ -26,3 +26,6 @@ tender-fw-seed = { path = "../../crates/seed" }
 tender-fw-ui = { path = "../../crates/ui" }
 tender-fw-wifi = { path = "../../crates/wifi" }
 thiserror = "2"
+
+[dev-dependencies]
+rustix = { version = "1.1", features = ["process"] }

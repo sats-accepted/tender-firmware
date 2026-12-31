@@ -1,14 +1,31 @@
 //! Specs 01 and 05: the simulator's command line.
 
+use std::convert::Infallible;
+use std::ffi::OsString;
 use std::num::ParseIntError;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
-use tender_fw_sim::{Config, Error, web};
+use tender_fw_sim::child::{self, ChildError};
+use tender_fw_sim::{Config, Error, supervisor, web};
 use tender_fw_ui::{Network, chain};
 
 const USAGE: &str = "usage: tender-fw-sim [--state-dir <dir>] [--network <mutinynet|regtest>] \
-                     [--port <port>] [--headless] [--fresh] [--no-sleep]";
+                     [--port <port>] [--headless] [--fresh] [--no-sleep] [--supervise]";
+
+/// Not for a person: what the supervisor starts its board child with.
+const CHILD_FLAG: &str = "--supervised-child";
+
+/// Which process this is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    /// A supervisor's board child.
+    Child,
+    /// The whole simulator, its restarts done in process.
+    Single,
+    /// The simulator with the board in a child that a restart kills.
+    Supervisor,
+}
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
 enum Usage {
@@ -26,7 +43,8 @@ enum Usage {
     Unknown { given: String },
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, Usage> {
+fn parse(mut args: impl Iterator<Item = String>) -> Result<(Mode, Config), Usage> {
+    let mut mode = Mode::Single;
     let mut config = Config {
         state_dir: PathBuf::from("target/sim-state"),
         network: Network::Mutinynet,
@@ -39,6 +57,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, Usage> {
     while let Some(arg) = args.next() {
         let mut value = |flag| args.next().ok_or(Usage::Missing { flag });
         match arg.as_str() {
+            CHILD_FLAG => mode = Mode::Child,
             "--fresh" => config.fresh = true,
             "--headless" => headless = true,
             "--network" => {
@@ -60,26 +79,70 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Config, Usage> {
                     .map_err(|source| Usage::Port { given, source })?;
             }
             "--state-dir" => config.state_dir = value("--state-dir")?.into(),
+            "--supervise" => mode = Mode::Supervisor,
             _ => return Err(Usage::Unknown { given: arg }),
         }
     }
     config.http = (!headless).then_some(port);
-    Ok(config)
+    Ok((mode, config))
+}
+
+/// The child's arguments: never `--fresh`, which the supervisor applies once.
+fn child_args(config: &Config) -> Vec<OsString> {
+    let network = match config.network {
+        Network::Mutinynet => "mutinynet",
+        Network::Regtest => "regtest",
+    };
+    [CHILD_FLAG, "--network", network, "--state-dir"]
+        .map(OsString::from)
+        .into_iter()
+        .chain([config.state_dir.clone().into_os_string()])
+        .chain(config.no_sleep.then(|| OsString::from("--no-sleep")))
+        .collect()
+}
+
+fn supervise(config: &Config) -> Result<Infallible, Error> {
+    let args = child_args(config);
+    supervisor::run(config, || {
+        // This very image, even once a rebuild has replaced the file it was started from.
+        let mut command = Command::new("/proc/self/exe");
+        command.args(&args);
+        command
+    })
 }
 
 fn main() -> ExitCode {
-    let config = match parse(std::env::args().skip(1)) {
-        Ok(config) => config,
+    let (mode, config) = match parse(std::env::args().skip(1)) {
+        Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
-    let Err(error) = tender_fw_sim::run(&config);
+    let ran = match mode {
+        Mode::Child => return board(&config),
+        Mode::Single => tender_fw_sim::run(&config),
+        Mode::Supervisor => supervise(&config),
+    };
+    let Err(error) = ran;
     eprintln!("{}", chain(&error));
     match error {
-        Error::Bind(_) | Error::Lock(_) | Error::Web(_) => ExitCode::from(2),
-        Error::Ui(_) | Error::Wipe(_) => ExitCode::from(1),
+        Error::Bind(_) | Error::Lock(_) | Error::Refused | Error::Share(_) | Error::Web(_) => {
+            ExitCode::from(2)
+        }
+        Error::Kill(_) | Error::Link(_) | Error::Spawn(_) | Error::Ui(_) | Error::Wipe(_) => {
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Exits 2 on what would fail every time, which the supervisor does not respawn.
+fn board(config: &Config) -> ExitCode {
+    let Err(error) = child::run(config);
+    eprintln!("{}", chain(&error));
+    match error {
+        ChildError::Socket(_) | ChildError::State(_) => ExitCode::from(2),
+        ChildError::Spawn { .. } | ChildError::Ui(_) => ExitCode::from(1),
     }
 }
 
@@ -88,7 +151,7 @@ mod tests {
     use super::*;
 
     fn parsed(args: &[&str]) -> Result<Config, Usage> {
-        parse(args.iter().map(ToString::to_string))
+        parse(args.iter().map(ToString::to_string)).map(|(_, config)| config)
     }
 
     #[test]
@@ -136,6 +199,31 @@ mod tests {
                 no_sleep: true,
                 http: None,
             })
+        );
+    }
+
+    #[test]
+    fn the_child_is_given_every_setting_but_fresh() {
+        let config = Config {
+            state_dir: "s".into(),
+            network: Network::Regtest,
+            fresh: true,
+            no_sleep: true,
+            http: Some(1),
+        };
+        let args = child_args(&config)
+            .into_iter()
+            .map(|arg| arg.into_string().unwrap());
+        assert_eq!(
+            parse(args),
+            Ok((
+                Mode::Child,
+                Config {
+                    fresh: false,
+                    http: Some(8090),
+                    ..config
+                }
+            ))
         );
     }
 

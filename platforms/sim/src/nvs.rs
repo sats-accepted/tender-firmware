@@ -38,6 +38,18 @@ pub enum LockError {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ShareError {
+    #[error("keeping the lock on {} open in the board child", path.display())]
+    Inherit {
+        path: PathBuf,
+        #[source]
+        source: rustix::io::Errno,
+    },
+    #[error("{} holds no lock to share", path.display())]
+    Unlocked { path: PathBuf },
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Op {
     List,
@@ -78,12 +90,14 @@ pub enum NvsError {
     TooLong { path: PathBuf, length: u64 },
 }
 
-/// The state directory, held exclusively until dropped.
+/// The state directory, held exclusively until dropped, or by a board child until its supervisor
+/// and it have both exited.
 #[derive(Debug)]
 pub struct StateDir {
     root: PathBuf,
     nvs: PathBuf,
-    _lock: File,
+    /// `None` in a board child, whose inherited descriptor holds the lock without being used.
+    lock: Option<File>,
 }
 
 fn is_key(key: &str) -> bool {
@@ -91,6 +105,17 @@ fn is_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn create(path: &Path) -> Result<(), LockError> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|source| LockError::Create {
+            path: path.to_owned(),
+            source,
+        })
 }
 
 fn io_error(op: Op, path: &Path) -> impl FnOnce(io::Error) -> NvsError {
@@ -101,16 +126,6 @@ fn io_error(op: Op, path: &Path) -> impl FnOnce(io::Error) -> NvsError {
 impl StateDir {
     /// Creates `root` if it is not there and locks it.
     pub fn open(root: &Path) -> Result<Self, LockError> {
-        let create = |path: &Path| {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(path)
-                .map_err(|source| LockError::Create {
-                    path: path.to_owned(),
-                    source,
-                })
-        };
         create(root)?;
         let path = root.join("sim.lock");
         let lock = OpenOptions::new()
@@ -130,13 +145,33 @@ impl StateDir {
                 LockError::Lock { path, source }
             }
         })?;
+        Self::unlocked(root, Some(lock))
+    }
+
+    /// Opens `root` for a board child, whose supervisor holds the lock the child inherited.
+    pub fn open_child(root: &Path) -> Result<Self, LockError> {
+        Self::unlocked(root, None)
+    }
+
+    fn unlocked(root: &Path, lock: Option<File>) -> Result<Self, LockError> {
         let nvs = root.join("nvs");
         create(&nvs)?;
         Ok(Self {
             root: root.to_owned(),
             nvs,
-            _lock: lock,
+            lock,
         })
+    }
+
+    /// Lets every process spawned from now on inherit the lock, which `flock` keeps until the last
+    /// descriptor of this open file is closed.
+    pub fn share_lock(&self) -> Result<(), ShareError> {
+        let path = self.root.join("sim.lock");
+        let Some(lock) = &self.lock else {
+            return Err(ShareError::Unlocked { path });
+        };
+        rustix::io::fcntl_setfd(lock, rustix::io::FdFlags::empty())
+            .map_err(|source| ShareError::Inherit { path, source })
     }
 
     pub fn path(&self) -> &Path {
@@ -230,6 +265,19 @@ impl StateDir {
         self.entries()?
             .into_iter()
             .try_for_each(|(_, path)| fs::remove_file(&path).map_err(io_error(Op::Remove, &path)))
+    }
+
+    /// Erases the NVS and then the freshness records, so that a kill between the two leaves no
+    /// marker without its record.
+    pub fn erase(&self) -> Result<(), NvsError> {
+        self.wipe_all()?;
+        let freshness = self.root.join("freshness");
+        match fs::remove_dir_all(&freshness) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                Err(io_error(Op::Remove, &freshness)(error))
+            }
+            Ok(()) | Err(_) => Ok(()),
+        }
     }
 
     /// Each key held and its length in bytes, by name; never a value.
@@ -360,6 +408,24 @@ pub(crate) mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, ["notes.txt"]);
+    }
+
+    #[test]
+    fn a_child_opens_a_held_state_directory_and_erase_takes_both_stores() {
+        let scratch = Scratch::new();
+        let parent = scratch.open();
+        let child = StateDir::open_child(&scratch.0).unwrap();
+        child.write("mode", &[1]).unwrap();
+        fs::create_dir(scratch.0.join("freshness")).unwrap();
+        fs::write(scratch.0.join("freshness/record.bin"), [1]).unwrap();
+        assert!(matches!(
+            child.share_lock(),
+            Err(ShareError::Unlocked { .. })
+        ));
+        parent.erase().unwrap();
+        assert_eq!(parent.list_keys().unwrap(), []);
+        assert!(!scratch.0.join("freshness").exists());
+        parent.erase().unwrap();
     }
 
     #[test]

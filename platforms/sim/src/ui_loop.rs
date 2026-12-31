@@ -560,19 +560,36 @@ impl UiLoop {
         );
     }
 
+    /// One wait and pass, its frame published if it changed.
+    fn turn(&self, boot: &mut Boot, count: u64) -> Result<(), Stopped> {
+        std::thread::sleep(if boot.power.is_asleep() {
+            SLEEP_POLL
+        } else {
+            POLL
+        });
+        if boot.pass(self)? {
+            self.snapshot(boot, count);
+        }
+        Ok(())
+    }
+
+    /// Boots and runs the UI until the boot ends, calling `passed` after each pass, and leaves the
+    /// restart to the caller.
+    pub fn run_boot(&self, mut passed: impl FnMut()) -> Result<(), Stopped> {
+        let mut boot = Boot::new(self, None, None);
+        while boot.end.is_none() {
+            self.turn(&mut boot, 0)?;
+            passed();
+        }
+        Ok(())
+    }
+
     /// Boots and runs the UI, restarting it in process, until the remote thread stops.
     pub fn run(self) -> Result<Infallible, Stopped> {
         let mut boot = Boot::new(&self, None, None);
         let mut count = 0;
         loop {
-            std::thread::sleep(if boot.power.is_asleep() {
-                SLEEP_POLL
-            } else {
-                POLL
-            });
-            if boot.pass(&self)? {
-                self.snapshot(&boot, count);
-            }
+            self.turn(&mut boot, count)?;
             let Some(end) = boot.end else {
                 continue;
             };

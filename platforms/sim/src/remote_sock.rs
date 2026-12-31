@@ -85,6 +85,8 @@ pub struct Desk {
     pub answers: SyncSender<FromUi>,
     /// The boot, which the UI advances before it writes a restart's end.
     pub boot: Arc<AtomicU64>,
+    /// Signalled once all that a [`FromUi`] has the remote thread write is queued. Holds one.
+    pub written: Receiver<()>,
 }
 
 #[derive(Debug)]
@@ -425,6 +427,7 @@ struct Port {
     answered: Receiver<FromUi>,
     boot: Arc<AtomicU64>,
     output: Output,
+    written: SyncSender<()>,
     inbox: Inbox,
     /// The connection and boot `inbox`'s partial input belongs to.
     of: (u64, u64),
@@ -455,6 +458,7 @@ impl Port {
                 Piece::Reset => {
                     if self.asked(FromRemote::Reset).is_some() {
                         self.output.banner(Some(conn));
+                        self.acknowledge();
                     }
                 }
             }
@@ -475,24 +479,30 @@ impl Port {
             ),
             Order::Tap(tap) => (tap.id, Ask::Tap(tap)),
         };
-        let (reply, then_reboot) = match self.asked(FromRemote::Ask(ask)) {
-            None => (
-                Reply::Answer {
-                    id,
-                    status: Status::Stopped,
-                },
-                false,
-            ),
+        match self.asked(FromRemote::Ask(ask)) {
+            None => {
+                let status = Status::Stopped;
+                let reply = Reply::Answer { id, status };
+                return self.output.protocol(conn, reply.to_string());
+            }
             Some(FromUi::Answer {
                 answer,
                 then_reboot,
-            }) => (self.settled(conn, answer), then_reboot),
-            Some(FromUi::Rebooted) => return self.output.banner(Some(conn)),
-        };
-        self.output.protocol(conn, reply.to_string());
-        if then_reboot {
-            self.output.banner(Some(conn));
+            }) => {
+                let reply = self.settled(conn, answer);
+                self.output.protocol(conn, reply.to_string());
+                if then_reboot {
+                    self.output.banner(Some(conn));
+                }
+            }
+            Some(FromUi::Rebooted) => self.output.banner(Some(conn)),
         }
+        self.acknowledge();
+    }
+
+    fn acknowledge(&self) {
+        // Full or closed only for a UI that does not wait.
+        self.written.try_send(()).ok();
     }
 
     /// The reply that ends `answer`, its frame's lines written first.
@@ -560,6 +570,7 @@ impl Server {
         let (ask, asks) = mpsc::sync_channel(1);
         let (answers, answered) = mpsc::sync_channel(1);
         let (piece, pieces) = mpsc::sync_channel(1);
+        let (acknowledge, written) = mpsc::sync_channel(1);
         let boot = Arc::new(AtomicU64::new(0));
         let output = Output::default();
 
@@ -570,6 +581,7 @@ impl Server {
             answered,
             boot: Arc::clone(&boot),
             output: output.clone(),
+            written: acknowledge,
             inbox: Inbox::default(),
             of: (0, 0),
         };
@@ -586,6 +598,7 @@ impl Server {
                 asks,
                 answers,
                 boot,
+                written,
             },
             output,
         })
