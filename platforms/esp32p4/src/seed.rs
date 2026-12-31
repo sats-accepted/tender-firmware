@@ -14,8 +14,8 @@ use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, STORED_MAX, Stored, Unreadable};
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep, PinOutcome, Report,
-    Request, chain,
+    NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep,
+    PinOutcome, Report, Request, chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
@@ -310,6 +310,9 @@ pub fn elsewhere(request: &Request) -> Answer {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
         },
+        Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
+            Answer::Recovery(NoRecovery::Elsewhere(here))
+        }
         Request::Import(_) => Answer::Import(NoStore::Elsewhere(here)),
         Request::Invoice { ticket, .. } => Answer::Invoice {
             ticket: *ticket,

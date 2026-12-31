@@ -24,6 +24,8 @@ pub enum PinStatus {
 /// What a request wants to do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GateCheck {
+    /// A way past a halt on the store, which changes what the next boot does with it (spec 00).
+    HaltedRecovery,
     /// An update from the halted screen, which its signature guards instead (spec 04).
     HaltedUpdate,
     HaltedWifi,
@@ -143,8 +145,11 @@ impl PinGate {
 
     pub fn check_gated(&self, action: GateCheck, epoch: PinEpoch) -> Result<(), GateRefusal> {
         let unset = match action {
+            GateCheck::HaltedRecovery
+            | GateCheck::HaltedWifi
+            | GateCheck::RunningAction
+            | GateCheck::SetPin => Ok(()),
             GateCheck::HaltedUpdate => return Ok(()),
-            GateCheck::HaltedWifi | GateCheck::RunningAction | GateCheck::SetPin => Ok(()),
             GateCheck::RequirePin => Err(GateRefusal::Unset),
         };
         match &self.state {
@@ -262,7 +267,8 @@ mod tests {
     use crate::{STORED_LEN, VERSION};
 
     const NOW: Duration = Duration::from_secs(10);
-    const GATED: [GateCheck; 3] = [
+    const GATED: [GateCheck; 4] = [
+        GateCheck::HaltedRecovery,
         GateCheck::HaltedWifi,
         GateCheck::RunningAction,
         GateCheck::SetPin,

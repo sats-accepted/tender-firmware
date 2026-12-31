@@ -16,9 +16,10 @@ use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, Stored as Seed, Unreadable as SeedUnreadable};
 use tender_fw_ui::{
     Answer, Currency, CurrencyQuote, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, Network,
-    NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan,
-    NoSend, NoStore, NoUpdate, OnboardingStep, Pin, PinEpoch, PinOutcome, PinStatus, Preference,
-    Preferences, RateTable, Report, Request, Time, TzOffset, UnknownCode, Unlocked, chain,
+    NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoRecovery,
+    NoSave, NoScan, NoSend, NoStore, NoUpdate, OnboardingStep, Pin, PinEpoch, PinOutcome,
+    PinStatus, Preference, Preferences, RateTable, Report, Request, Time, TzOffset, UnknownCode,
+    Unlocked, chain,
 };
 use tender_fw_wifi::{AccessPoint, Auth, Credentials, Scan, Stored as Wifi};
 
@@ -178,6 +179,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::SkipPin => None,
         Request::ConfirmRunningBackup { epoch, .. }
         | Request::EstimateFee { epoch, .. }
+        | Request::ForceTakeover { epoch, .. }
         | Request::Join { epoch, .. }
         | Request::ParseInvoice { epoch, .. }
         | Request::ReadSeedForBackup { epoch }
@@ -190,6 +192,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::SetMode { epoch, .. }
         | Request::SetPin { epoch, .. }
         | Request::Setup { epoch }
+        | Request::StartFreshStore { epoch }
         | Request::UnlockSetup { epoch, .. }
         | Request::Update { epoch }
         | Request::VerifyPin { epoch, .. } => Some(*epoch),
@@ -239,12 +242,14 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::Create(_)
         | Request::CreateMerchantSeed
         | Request::FinishOnboarding
+        | Request::ForceTakeover { .. }
         | Request::Import(_)
         | Request::Invoice { .. }
         | Request::RemovePin { .. }
         | Request::SaveTimeZone { .. }
         | Request::SetPin { .. }
         | Request::SkipPin
+        | Request::StartFreshStore { .. }
         | Request::VerifyPin { .. } => None,
         Request::ConfirmRunningBackup { .. } => {
             Some(Answer::BackupConfirmed(Err(no_backup(refused))))
@@ -320,6 +325,9 @@ fn elsewhere(request: &Request, here: Elsewhere) -> Option<Answer> {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
         },
+        Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
+            Answer::Recovery(NoRecovery::Elsewhere(here))
+        }
         Request::Import(_) => Answer::Import(NoStore::Elsewhere(here)),
         Request::Invoice { ticket, .. } => Answer::Invoice {
             ticket: *ticket,

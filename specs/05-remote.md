@@ -120,7 +120,7 @@ node to lock.
   - the activity screen and the send screens (`Parsing`, `SendAmount`,
     `Confirm`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
     mutinynet and regtest
-  - a halt
+  - a halt, with its recovery warnings
   - on regtest alone, Back up seed with the PIN screens that lead to it, the
     welcome screen, a shop till's onboarding with its wallet screens, seed
     setup, the PIN prompts the boot shows before setup and before a backup's
@@ -193,14 +193,16 @@ node to lock.
   - capture of the live camera viewfinder
   - `Update` on the menu screen and every tap on Update's screen (erases
     `otadata` and leaves the node image for the updater)
-  - a halt's buttons (Wi-Fi stores a setup request for the next boot)
+  - a halt's buttons (Wi-Fi stores a setup request for the next boot), and
+    every tap on a recovery warning and its PIN prompt (a recovery lets the next
+    boot take over a lease or start an empty store)
 - Both permissions are exhaustive matches naming every network, phase, screen,
   setup view, list state, button, and key kind. The networks are mutinynet and
   regtest, with no catch-all, so a future mainnet variant fails to compile
   until decided explicitly. An unknown network, as on a config halt, counts as
   neither: whatever needs mutinynet or regtest is withheld.
 - A halt's error is already logged on the console, so capturing it adds only
-  why a setup or update request failed.
+  a recovery warning or why a setup, recovery, or update request failed.
 - The remote image's console names no Wi-Fi network in text (spec 02), because
   the host logs the console to a file. A shot of the network list is the
   exception: SSIDs appear in its image and frame dump.

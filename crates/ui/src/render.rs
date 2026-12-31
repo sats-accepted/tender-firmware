@@ -115,10 +115,11 @@ mod tests {
     use super::*;
     use crate::battery::{Battery, BatteryPercent, ChargeState};
     use crate::camera::PREVIEW_PIXELS;
-    use crate::model::{Kept, Phase, Restart, Screen, Time, Wifi};
+    use crate::model::{Kept, Phase, Restart, Screen, Time};
     use crate::onchain::OnchainStage;
     use crate::pay::{CONFIRM_GUARD, PayScreen};
     use crate::pin::{GatedAction, PinScreen, PinSetting, PinUnlock, SetupGate, UnlockStage};
+    use crate::recovery::Behind;
     use crate::sample::{NOW, samples};
     use crate::spinner::{STEP, Spinner};
     use crate::{OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, Ticket};
@@ -223,7 +224,10 @@ mod tests {
         };
         let mut unlocking = sample("status-halted");
         if let Phase::Halted { restart, .. } = &mut unlocking.phase {
-            *restart = Restart::PinUnlock(Box::new(checking()));
+            *restart = Restart::PinUnlock {
+                behind: Behind::Wifi,
+                unlock: Box::new(checking()),
+            };
         }
         let setup = |setup| {
             running(Screen::Setup {
@@ -494,7 +498,7 @@ mod tests {
         stepped(&mut frames, &status, &settings, "menu");
         let mut halted = sample("status-halted");
         if let Phase::Halted { restart, .. } = &mut halted.phase {
-            *restart = Restart::Idle(Wifi::Withheld);
+            *restart = Restart::Idle;
         }
         stepped(&mut frames, &settings, &halted, "halt");
     }

@@ -17,9 +17,10 @@ use tender_fw_ui::Touch;
 use tender_fw_ui::draw;
 use tender_fw_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoBackup, NoCreate,
-    NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, PinOutcome,
-    PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, RateTable, Region,
-    Rendered, Report, Request, ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain, render,
+    NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoUpdate,
+    PinOutcome, PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, RateTable,
+    Region, Rendered, Report, Request, ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain,
+    render,
 };
 
 use crate::camera::{self, CameraHandle};
@@ -242,6 +243,9 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
         },
+        Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
+            Answer::Recovery(NoRecovery::Unsent(error))
+        }
         Request::Import(_) => Answer::Import(NoStore::Unsent(error)),
         Request::Invoice { ticket, .. } => Answer::Invoice {
             ticket: *ticket,

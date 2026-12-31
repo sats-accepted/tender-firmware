@@ -44,9 +44,9 @@ use tender_fw_pin::PinGate;
 use tender_fw_seed::slot;
 use tender_fw_ui::{
     Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoBackup,
-    NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate,
-    OnchainOrder, PinOutcome, PinStatus, Preference, Preferences, Report, Request, Step, Ticket,
-    chain,
+    NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore,
+    NoUpdate, OnchainOrder, PinOutcome, PinStatus, Preference, Preferences, Recovery, Report,
+    Request, Step, Ticket, chain,
 };
 use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
 
@@ -573,6 +573,8 @@ struct Boot {
     reporter: Reporter,
     /// Unset until `bring_up` has read it, and for good if it could not.
     count: OnceLock<Count>,
+    /// What the reported halt is on, which alone says which recovery a request may ask for.
+    halted_on: OnceLock<Halt>,
     fail_stop: node::FailStopCell,
     /// The start of the monotonic clock the PIN's lockout runs on.
     began: Instant,
@@ -590,6 +592,7 @@ impl Boot {
             left,
             reporter,
             count: OnceLock::new(),
+            halted_on: OnceLock::new(),
             fail_stop,
             began: Instant::now(),
             screen: ui::ScreenFlags::default(),
@@ -675,6 +678,7 @@ impl Boot {
             HaltAction::LogAfter => log::error!("after the halt: {}", chain(error)),
             HaltAction::Report => {
                 let on = halted_on(error);
+                self.halted_on.set(on).ok();
                 let error = chain(error);
                 log::error!("halted: {error}");
                 self.reporter.report(Report::Halted { error, on });
@@ -825,11 +829,12 @@ const fn halt_cause(error: &Error) -> HaltCause {
     }
 }
 
-const fn halted_on(error: &Error) -> Halt {
+fn halted_on(error: &Error) -> Halt {
     match error {
         Error::Config(_) => Halt::Config,
         Error::DeviceId(_) | Error::Freshness(_) | Error::StartMode(_) => Halt::Freshness,
         Error::Floor(_) => Halt::Floor,
+        Error::Node(error) => node::halted_on(error),
         Error::BackupWithheld
         | Error::Nvs(_)
         | Error::Provision(_)
@@ -1353,6 +1358,7 @@ impl Outboxes {
             | Answer::Invoiced { .. }
             | Answer::Join(_)
             | Answer::Parsed { .. }
+            | Answer::Recovery(_)
             | Answer::Saved(_)
             | Answer::Scan(_)
             | Answer::SeedForBackup(_)
@@ -1382,7 +1388,7 @@ impl Outboxes {
 /// activity page, address, invoice, parse, or send from the node, the rest from main, which owns
 /// Wi-Fi, NVS and `otadata` (specs 02, 04 and 07). While stopping for an update, refuses requests
 /// without forwarding; after a halt, answers as [`halted_answer`] does (serving PIN verify,
-/// `SaveTimeZone`, Setup, and Update only).
+/// `SaveTimeZone`, Setup, halted recovery, and Update only).
 #[inline(never)]
 #[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn serve(
@@ -1466,6 +1472,9 @@ fn serve(
                 ticket,
             },
         ),
+        Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
+            Some(Answer::Recovery(NoRecovery::Elsewhere(Elsewhere::Running)))
+        }
         Request::Import(_) => Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Running))),
         Request::Invoice { ticket, amount } => forward
             .ask(node::NodeAsk::Invoice { ticket, amount })
@@ -1616,8 +1625,8 @@ fn forward_send(
     })
 }
 
-/// Answers the UI after a halt: the halted screen's Wi-Fi and Update buttons, the PIN that
-/// guards the former, `SaveTimeZone`, and nothing else (specs 02, 04 and 07).
+/// Answers the UI after a halt: the halted screen's Wi-Fi, Update and recovery buttons, the PIN
+/// that guards them, `SaveTimeZone`, and nothing else (specs 00, 02, 04 and 07).
 fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot, outboxes: &mut Outboxes) -> ! {
     loop {
         outboxes.flush(backer, boot.fail_stop.is_set());
@@ -1637,9 +1646,11 @@ fn halted(backer: &Backer, mut held: Option<&mut Held>, boot: &Boot, outboxes: &
     }
 }
 
-/// The halted screen's Wi-Fi button gets the stored credentials, if `held`, Update restarts into
-/// the updater, a PIN is checked, a time zone saved before the halt is kept without an answer, and
-/// every other request gets the halt (specs 01, 02, 04 and 07).
+/// The halted screen's Wi-Fi button gets the stored credentials, if `held`, a confirmed recovery
+/// is stored and the board restarted, Update restarts into the updater, a PIN is checked, a time
+/// zone saved before the halt is kept without an answer, and every other request gets the halt
+/// (specs 00, 01, 02, 04 and 07).
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Option<Answer> {
     if let Some(refused) = held
         .as_ref()
@@ -1674,6 +1685,12 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
         },
+        Request::ForceTakeover { lease_epoch, .. } => {
+            let takeover = Recovery::ForceTakeover {
+                lease_epoch: *lease_epoch,
+            };
+            recover(takeover, held.as_deref(), boot)
+        }
         Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::Halted)),
         Request::Invoice { ticket, .. } => Answer::Invoice {
             ticket: *ticket,
@@ -1714,6 +1731,7 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             },
             |held| setup::ask(&held.namespace, held.stored.as_ref(), || boot.zero()),
         ),
+        Request::StartFreshStore { .. } => recover(Recovery::StartFresh, held.as_deref(), boot),
         Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
@@ -1737,6 +1755,53 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
                 ticket: *ticket,
             }
         }
+    })
+}
+
+/// Stores what `recovery` asks of the next start and restarts into it; the answer is why it could
+/// not.
+#[inline(never)]
+fn recover(recovery: Recovery, held: Option<&Held>, boot: &Boot) -> Answer {
+    match store_recovery(recovery, held, boot) {
+        Ok(()) => {
+            log::info!("stored the confirmed recovery, restarting");
+            reset::restart()
+        }
+        Err(error) => {
+            log::warn!("storing a confirmed recovery: {}", chain(&error));
+            Answer::Recovery(error)
+        }
+    }
+}
+
+/// Only for the recovery the halt offers. The restart count is cleared first, so no reset leaves
+/// the request stored beside a count that keeps the next boot from retrying.
+fn store_recovery(recovery: Recovery, held: Option<&Held>, boot: &Boot) -> Result<(), NoRecovery> {
+    let offered = boot.halted_on.get().copied().and_then(Halt::recovery);
+    let held = held
+        .filter(|_| offered == Some(recovery))
+        .ok_or(NoRecovery::NotOffered)?;
+    let entropy = seed::read(&held.namespace)
+        .map_err(|error| NoRecovery::Read {
+            reason: chain(&error),
+        })?
+        .ok_or(NoRecovery::Absent)?
+        .entropy;
+    let identity =
+        node::store_identity(&entropy, &held.config).map_err(|error| NoRecovery::Identity {
+            reason: chain(&error),
+        })?;
+    boot.zero().map_err(|error| NoRecovery::Count {
+        reason: error.to_string(),
+    })?;
+    match recovery {
+        Recovery::ForceTakeover { lease_epoch } => {
+            freshness::request_takeover(&held.namespace, &identity, lease_epoch)
+        }
+        Recovery::StartFresh => freshness::request_new_store(&held.namespace, &identity),
+    }
+    .map_err(|error| NoRecovery::Write {
+        reason: error.to_string(),
     })
 }
 

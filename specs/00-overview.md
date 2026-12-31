@@ -272,7 +272,8 @@ checks the store against the record, then Tender reads its `tender` schema key
 and builds `ldk-node`. If that fails, or outlasts the
 start's 60 s (below), which cuts the retries short, startup fails: the firmware
 logs the error, shows the halt screen (spec 01), drops Wi-Fi, and waits for a
-reset or a setup request (spec 02). Any leftover background work then fails on
+reset or a request from that screen: setup (spec 02), update (spec 04) or a
+recovery (Store lease and freshness). Any leftover background work then fails on
 its sockets (inferred).
 
 If Tender's event loop ends (`Wallet::events_ended()`), the first balance read
@@ -284,19 +285,32 @@ stops.
 ### Store lease and freshness
 
 The node holds its store's lease under the board's device ID, and renews it
-while it runs. A start the store refuses halts with the cause, and nothing on
-the board retries it:
+while it runs. A start the store refuses halts with the cause, and the board
+does not retry it by itself:
 
 - Another device holds the lease, or the store holds data and was never leased.
   The error names the lease epoch. A board whose `nvs` was erased has a new
-  device ID, so it is another device to its own lease.
+  device ID, so it is another device to its own lease. With an epoch of at least
+  1, the halt screen offers a takeover at that epoch. A store never leased
+  offers nothing.
 - The store is empty and no new-store request names it: a restored seed with no
-  store, a wiped server, or a changed VSS URL.
+  store, a wiped server, or a changed VSS URL. The halt screen offers to start a
+  fresh store, which is safe only if the seed has no channels. A board with a
+  record or marker for the store erases the request at its next boot (Freshness
+  partition), and the halt repeats.
 - The store is behind or diverged from the freshness record, or the record
-  cannot be read. Nothing resets the record. After a server is wiped on
-  purpose, both `freshness` and `nvs` must be erased, which loses the seed and
-  the owner PIN, and the seed restored; the store is then empty, as above.
+  cannot be read. Nothing resets the record, and the screen offers no way past.
+  After a server wipe on purpose (its `vss_db`, `vss_store_leases` and
+  `vss_key_fences` all cleared), both `freshness` and `nvs` must be erased,
+  which loses the seed and the owner PIN, and the seed restored; the store is
+  then empty, as above.
 - The server does not implement leases.
+
+A person confirms either way past on the halt screen (spec 01), after the owner
+PIN where one is set (spec 07). Main then zeroes the count of boot restarts,
+writes the takeover or new-store request for the stored seed's store (Freshness
+partition) and restarts. A failed read or write is shown on the halt screen,
+which offers the same recovery again.
 
 A store written by an image without leases is never adopted: it has no
 freshness manifest and its values are not sealed with their versions.
@@ -638,8 +652,8 @@ The Wi-Fi failures above and the 480 s boot deadline restart at most 3 times in
 a row (counted together in NVS), then halt and leave the count stored. The
 count persists across software resets (the board's own and ESP-Hosted's SDIO
 watchdog resets) and resets to 0 on manual, power, or panic resets, when the
-node starts running, or on Join (spec 02), Acknowledge/Import (spec 03), and
-Update (spec 04). If the count's NVS namespace cannot be opened, boot halts
+node starts running, or on Join (spec 02), Acknowledge/Import (spec 03), halted
+store recovery, and Update (spec 04). If the count's NVS namespace cannot be opened, boot halts
 (Wi-Fi credentials share it, spec 02); if the count cannot be read, boot logs
 and continues with 0 restarts allowed; if a restart cannot be recorded, boot
 halts with both errors.
@@ -1485,9 +1499,6 @@ bounded only by the socket timeouts.
   polling bandwidth. Settled once public services are chosen.
 - **VSS on mainnet:** TLS in place of plain HTTP (removing network-level
   24-hour token replay). Settled once public services are chosen.
-- **Recovering a refused start:** how a person confirms a takeover, or that an
-  empty server holds no earlier state for the wallet. Settled by a screen that
-  writes the takeover or new-store request (Freshness partition).
 - **Response cap:** the serialised size of a stored graph, and the PSRAM a read
   of one takes, are unmeasured against the 8 MiB cap. Settled by a board run.
 - **Wallet state on mainnet:** `bdk_wallet` keeps every history transaction and

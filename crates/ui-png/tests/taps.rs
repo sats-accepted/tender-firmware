@@ -44,6 +44,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::CreateMerchantSeed
                     | Request::EstimateFee { .. }
                     | Request::FinishOnboarding
+                    | Request::ForceTakeover { .. }
                     | Request::Import(_)
                     | Request::Invoice { .. }
                     | Request::Join { .. }
@@ -60,6 +61,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::SetPin { .. }
                     | Request::Setup { .. }
                     | Request::SkipPin
+                    | Request::StartFreshStore { .. }
                     | Request::UnlockSetup { .. }
                     | Request::Update { .. }
                     | Request::VerifyPin { .. },

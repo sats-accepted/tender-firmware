@@ -2,6 +2,7 @@
 //! records in NVS that say how a start takes the store's lease.
 
 use core::ffi::CStr;
+use core::num::NonZeroU64;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, EspNvsPartition, NvsCustom, NvsDefault};
@@ -46,7 +47,11 @@ const NEW_STORE_NAME: &str = match NEW_STORE_KEY.to_str() {
     Ok(name) => name,
     Err(_) => panic!("NEW_STORE_KEY is not UTF-8"),
 };
-const TAKEOVER_NAME: &str = "vss_tk";
+const TAKEOVER_KEY: &CStr = c"vss_tk";
+const TAKEOVER_NAME: &str = match TAKEOVER_KEY.to_str() {
+    Ok(name) => name,
+    Err(_) => panic!("TAKEOVER_KEY is not UTF-8"),
+};
 
 /// Why the partition or its thread did not come up.
 #[derive(Debug, thiserror::Error)]
@@ -336,6 +341,20 @@ pub fn request_new_store(
     identity: &StoreIdentity,
 ) -> Result<(), EspError> {
     nvs::put(namespace, NEW_STORE_KEY, &identity.to_bytes())
+}
+
+/// Records a person's consent to take the lease over, at the next start, from the holder at
+/// `epoch`.
+pub fn request_takeover(
+    namespace: &EspNvs<NvsDefault>,
+    identity: &StoreIdentity,
+    epoch: NonZeroU64,
+) -> Result<(), EspError> {
+    let record = TakeoverRecord {
+        identity: identity.to_bytes(),
+        epoch,
+    };
+    nvs::put(namespace, TAKEOVER_KEY, &record.encode())
 }
 
 /// Why the lease's records did not say how to start.

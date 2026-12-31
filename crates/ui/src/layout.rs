@@ -47,6 +47,7 @@ pub fn screen(right: &str, bar: Bar, frame: &mut Frame) -> Body {
         bottom: match bar {
             Bar::Empty => BOTTOM,
             Bar::One(_) | Bar::Three(..) | Bar::Two(..) => button::ABOVE,
+            Bar::Stacked(..) => button::ABOVE_STACKED,
         },
     }
 }

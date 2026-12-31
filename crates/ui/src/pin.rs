@@ -1191,9 +1191,10 @@ mod tests {
 
     use super::*;
     use crate::boundary::{Halt, Report};
+    use crate::button::Bar;
     use crate::mode::{Currency, DeviceMode, Preference, Preferences};
     use crate::model::{Model, Phase};
-    use crate::pay::ScanText;
+    use crate::pay::{CONFIRM_GUARD, ScanText};
     use crate::sample::{NOW, address, samples};
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -1443,6 +1444,40 @@ mod tests {
     }
 
     #[test]
+    fn a_recovery_with_a_pin_set_is_warned_of_and_asked_for_only_past_it() {
+        for (screen, opens, confirms) in [
+            ("halted-lease-held", Button::ForceTakeover, Button::TakeOver),
+            (
+                "halted-store-not-found",
+                Button::StartFreshStore,
+                Button::StartFresh,
+            ),
+        ] {
+            let prompt = tap(set(screen, Duration::ZERO), opens);
+            assert_eq!(Bar::on(&prompt), Bar::one(Button::Back), "{screen}");
+            let (checking, request) = enter(prompt);
+            let (warned, asked) = verified(checking, request.as_ref());
+            assert_eq!(asked, None, "{screen}");
+            let later = Time(NOW.0 + CONFIRM_GUARD);
+            let (asking, request) = warned.clone().ticked(later).tapped(confirms, later);
+            let epoch = asking.session.epoch;
+            assert!(
+                matches!(
+                    request,
+                    Some(
+                        Request::ForceTakeover { epoch: asked, .. }
+                        | Request::StartFreshStore { epoch: asked }
+                    ) if asked == epoch
+                ),
+                "{screen}: {request:?}"
+            );
+            let mut locked = warned;
+            locked.lock_now();
+            assert_eq!(Bar::on(&locked), Bar::on(&sample(screen)), "{screen}");
+        }
+    }
+
+    #[test]
     fn with_no_pin_set_nothing_is_gated_or_locked() {
         let mut model = tap(sample("status-running"), Button::Send);
         assert!(matches!(screen_of(&model), Screen::Pay { .. }));
@@ -1467,7 +1502,7 @@ mod tests {
         assert!(matches!(
             asking.phase,
             Phase::Halted {
-                restart: crate::model::Restart::PinUnlock(_),
+                restart: crate::model::Restart::PinUnlock { .. },
                 ..
             }
         ));

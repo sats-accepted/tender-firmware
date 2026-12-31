@@ -26,6 +26,7 @@ mod pay;
 mod pin;
 mod rate;
 mod receive;
+mod recovery;
 mod remote;
 mod render;
 mod reveal;
@@ -59,8 +60,8 @@ pub use battery::{
 };
 pub use boundary::{
     Answer, Elsewhere, Filled, Halt, InvalidInvoice, NoActivity, NoAddress, NoBackup, NoCreate,
-    NoInvoice, NoJoin, NoPayment, NoSave, NoScan, NoStore, NoUpdate, Paid, Pending, ROOM, Readings,
-    Reason, Report, Request, Ticket, Unsent, Withheld,
+    NoInvoice, NoJoin, NoPayment, NoRecovery, NoSave, NoScan, NoStore, NoUpdate, Paid, Pending,
+    ROOM, Readings, Reason, Recovery, Report, Request, Ticket, Unsent, Withheld,
 };
 pub use button::{Bar, Button};
 pub use camera::{
@@ -106,6 +107,7 @@ pub use updater::{
 };
 
 use model::{ANSWER_WITHIN, Restart};
+use recovery::Recovering;
 use settings::Updating;
 use setup::Joining;
 
@@ -121,31 +123,45 @@ pub fn draw(model: &Model, frame: &mut Frame) {
     }
     match &model.phase {
         Phase::Halted {
-            restart: Restart::PinUnlock(unlock),
+            restart: Restart::Confirming { recovery, .. },
+            ..
+        } => recovery.draw_warning(body, frame),
+        Phase::Halted {
+            restart: Restart::PinUnlock { unlock, .. },
             ..
         }
         | Phase::SeedLocked(unlock) => unlock.draw(body, frame),
+        Phase::Halted {
+            restart:
+                Restart::Recovering {
+                    state: state @ Recovering::Asking { .. },
+                    ..
+                },
+            ..
+        } => state.draw_restarting(frame),
         Phase::Halted {
             restart: Restart::Setup(restart @ Joining::Asking { .. }),
             ..
         } => setup::draw_joining(restart, body, frame),
         Phase::Halted {
-            restart:
-                Restart::Update {
-                    update: update @ Updating::Asking { .. },
-                    ..
-                },
+            restart: Restart::Update(update @ Updating::Asking { .. }),
             ..
         }
         | Phase::Running {
             screen: Screen::Update { update, .. },
             ..
         } => update.draw(body, frame),
-        Phase::Halted { error, restart } => {
+        Phase::Halted {
+            error, on, restart, ..
+        } => {
             let why = match restart {
-                Restart::Idle(_)
-                | Restart::PinUnlock(_)
+                Restart::Confirming { .. }
+                | Restart::Idle
+                | Restart::PinUnlock { .. }
                 | Restart::Setup(Joining::Asking { .. }) => None,
+                Restart::Recovering { state, .. } => {
+                    state.why().map(|why| format!("asking to recover: {why}"))
+                }
                 Restart::Setup(Joining::Failed { error }) => {
                     Some(format!("asking for setup: {}", chain(error)))
                 }
@@ -153,12 +169,16 @@ pub fn draw(model: &Model, frame: &mut Frame) {
                     "asking for setup: no answer from the board in {} s",
                     ANSWER_WITHIN.as_secs()
                 )),
-                Restart::Update { update, .. } => update
+                Restart::Update(update) => update
                     .why()
                     .map(|why| format!("asking for the updater: {why}")),
             };
-            let shown = why.map_or_else(|| error.clone(), |why| format!("{error}; {why}"));
-            status::halted(&shown, body, frame);
+            if on.recovery().is_some() {
+                recovery::draw_halted(*on, why.as_deref(), body, frame);
+            } else {
+                let shown = why.map_or_else(|| error.clone(), |why| format!("{error}; {why}"));
+                status::halted(&shown, body, frame);
+            }
         }
         Phase::Running {
             screen: Screen::Activity { activity, .. },

@@ -5,6 +5,7 @@ use tender_fw_seed::words::Count;
 use tender_fw_wifi::{Credentials, Scan};
 
 use core::fmt;
+use core::num::NonZeroU64;
 
 use crate::activity::{ActivityCursor, ActivityPage, PageTooLarge};
 use crate::address::{Address, ParseAddressError};
@@ -63,11 +64,48 @@ pub enum Halt {
     Config,
     /// Checking the image's version, before Wi-Fi (spec 04).
     Floor,
-    /// Opening the freshness partition or device-ID/start-mode records (spec 00).
+    /// Opening the freshness partition or the lease's records, or a store behind, diverged from
+    /// or unchecked against the freshness record (spec 00). No screen resets it.
     Freshness,
+    /// Another device holds the store's lease at `epoch` (spec 00).
+    LeaseHeld {
+        epoch: NonZeroU64,
+    },
     Other,
     /// Reading or setting up the seed, before Wi-Fi (spec 03).
     Seed,
+    /// The server has no store, and no new-store request names it (spec 00).
+    StoreNotFound,
+}
+
+impl Halt {
+    /// The halt on a store refused as leased. Only an epoch of at least 1 can be taken over:
+    /// with none, or 0 for a store never leased, it is [`Self::Other`].
+    #[must_use]
+    pub fn lease_refused(lease_epoch: Option<u64>) -> Self {
+        lease_epoch
+            .and_then(NonZeroU64::new)
+            .map_or(Self::Other, |epoch| Self::LeaseHeld { epoch })
+    }
+
+    /// The way past this halt the screen offers, if any.
+    #[must_use]
+    pub const fn recovery(self) -> Option<Recovery> {
+        match self {
+            Self::Config | Self::Floor | Self::Freshness | Self::Other | Self::Seed => None,
+            Self::LeaseHeld { epoch } => Some(Recovery::ForceTakeover { lease_epoch: epoch }),
+            Self::StoreNotFound => Some(Recovery::StartFresh),
+        }
+    }
+}
+
+/// A person's confirmed way past a store the node would not open.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Recovery {
+    /// Take the lease over from its holder at this epoch.
+    ForceTakeover { lease_epoch: NonZeroU64 },
+    /// Initialise an empty store.
+    StartFresh,
 }
 
 /// Stored credentials setup opens on: those a person asked to change, or those that never
@@ -150,6 +188,12 @@ pub enum Request {
     },
     /// Restart into the node with the backup put off (spec 03); answered only if it cannot.
     FinishOnboarding,
+    /// Have the next boot take the store's lease over from its holder at `lease_epoch`, and
+    /// restart the board (spec 00); answered only if it cannot.
+    ForceTakeover {
+        epoch: PinEpoch,
+        lease_epoch: NonZeroU64,
+    },
     /// Store this seed, its backup acknowledged, and restart the board (spec 03); answered only
     /// if it cannot.
     Import(Entropy),
@@ -211,6 +255,9 @@ pub enum Request {
     Setup { epoch: PinEpoch },
     /// Go on from onboarding's owner PIN without one (spec 07).
     SkipPin,
+    /// Have the next boot initialise an empty store, and restart the board (spec 00); answered
+    /// only if it cannot.
+    StartFreshStore { epoch: PinEpoch },
     /// The scan and stored credentials boot setup opens on, once the PIN is entered, answered
     /// with `ticket` (spec 07).
     UnlockSetup { epoch: PinEpoch, ticket: Ticket },
@@ -246,6 +293,7 @@ impl Request {
             | Self::SkipPin => {}
             Self::ConfirmRunningBackup { epoch, .. }
             | Self::EstimateFee { epoch, .. }
+            | Self::ForceTakeover { epoch, .. }
             | Self::Join { epoch, .. }
             | Self::ParseInvoice { epoch, .. }
             | Self::ReadSeedForBackup { epoch }
@@ -258,6 +306,7 @@ impl Request {
             | Self::SetMode { epoch, .. }
             | Self::SetPin { epoch, .. }
             | Self::Setup { epoch }
+            | Self::StartFreshStore { epoch }
             | Self::UnlockSetup { epoch, .. }
             | Self::Update { epoch }
             | Self::VerifyPin { epoch, .. } => *epoch = now,
@@ -278,6 +327,7 @@ impl Request {
             | Self::Create(_)
             | Self::CreateMerchantSeed
             | Self::FinishOnboarding
+            | Self::ForceTakeover { .. }
             | Self::Import(_)
             | Self::Join { .. }
             | Self::ReadSeedForBackup { .. }
@@ -288,6 +338,7 @@ impl Request {
             | Self::SetMode { .. }
             | Self::Setup { .. }
             | Self::SkipPin
+            | Self::StartFreshStore { .. }
             | Self::Update { .. } => false,
             Self::Activity { .. }
             | Self::EstimateFee { .. }
@@ -354,6 +405,7 @@ pub enum Answer {
         outcome: PinOutcome,
         ticket: Ticket,
     },
+    Recovery(NoRecovery),
     /// The setting stored, or why it was not.
     Saved(Result<Preference, NoSave>),
     Scan(Result<Scan, NoScan>),
@@ -386,6 +438,7 @@ impl Answer {
             | Self::PinRemoved { .. }
             | Self::PinSet { .. }
             | Self::PinVerified { .. }
+            | Self::Recovery(_)
             | Self::Saved(_)
             | Self::Scan(_)
             | Self::SeedForBackup(_)
@@ -664,6 +717,35 @@ pub enum NoJoin {
     Unsent(#[source] Unsent),
 }
 
+/// Why a recovery request was not stored, so the board did not restart.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum NoRecovery {
+    #[error("no seed is stored")]
+    Absent,
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
+    #[error("clearing the count of boot restarts: {reason}")]
+    Count { reason: String },
+    #[error("the board does not take it now")]
+    Elsewhere(#[source] Elsewhere),
+    /// The firmware's reason, as its text.
+    #[error("deriving the store's identity: {reason}")]
+    Identity { reason: String },
+    #[error("locked: enter the PIN again")]
+    Locked,
+    #[error("the halt does not offer this recovery")]
+    NotOffered,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
+    /// The firmware's reason, as its text.
+    #[error("reading the seed's slot: {reason}")]
+    Read { reason: String },
+    #[error("asking to recover the store")]
+    Unsent(#[source] Unsent),
+    /// ESP-IDF's error, as its text (spec 02, Boundaries & constraints).
+    #[error("writing the request to NVS: {reason}")]
+    Write { reason: String },
+}
+
 /// Why an imported seed, or a backup's acknowledgement, was not stored, so the board did not
 /// restart.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -808,6 +890,7 @@ mod tests {
                 outcome: PinOutcome::Refused(NoPin::Unsent(closed)),
                 ticket,
             },
+            Answer::Recovery(NoRecovery::Unsent(closed)),
             Answer::Saved(Err(NoSave::Unsent(closed))),
             Answer::Scan(Err(NoScan::Unsent(closed))),
             Answer::Setup(NoJoin::Unsent(closed)),
@@ -822,6 +905,34 @@ mod tests {
         }
         for answer in main {
             assert!(!answer.is_node_owned(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_lease_is_offered_for_takeover_only_at_an_epoch_of_1_or_more() {
+        assert_eq!(Halt::lease_refused(None), Halt::Other);
+        assert_eq!(Halt::lease_refused(Some(0)), Halt::Other);
+        for epoch in [NonZeroU64::MIN, NonZeroU64::MAX] {
+            let halt = Halt::lease_refused(Some(epoch.get()));
+            assert_eq!(halt, Halt::LeaseHeld { epoch });
+            assert_eq!(
+                halt.recovery(),
+                Some(Recovery::ForceTakeover { lease_epoch: epoch })
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_held_lease_and_a_missing_store_have_a_way_past() {
+        assert_eq!(Halt::StoreNotFound.recovery(), Some(Recovery::StartFresh));
+        for halt in [
+            Halt::Config,
+            Halt::Floor,
+            Halt::Freshness,
+            Halt::Other,
+            Halt::Seed,
+        ] {
+            assert_eq!(halt.recovery(), None, "{halt:?}");
         }
     }
 

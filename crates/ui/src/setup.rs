@@ -470,6 +470,7 @@ impl Setup {
             | Answer::PinRemoved { .. }
             | Answer::PinSet { .. }
             | Answer::PinVerified { .. }
+            | Answer::Recovery(_)
             | Answer::Saved(_)
             | Answer::SeedForBackup(_)
             | Answer::Sent { .. }

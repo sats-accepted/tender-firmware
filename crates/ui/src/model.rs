@@ -14,19 +14,20 @@ use crate::amount_entry::{Addressing, Entry, LocalRate, Typed};
 use crate::battery::Battery;
 use crate::boundary::{
     Answer, Halt, NoAddress, NoBackup, NoInvoice, NoPayment, NoSave, Paid, Readings, Reason,
-    Report, Request, Ticket,
+    Recovery, Report, Request, Ticket,
 };
 use crate::button::Button;
 use crate::invoice::{Invoice, PaymentHash};
 use crate::mode::{DeviceMode, Preferences};
 use crate::onboarding::Onboarding;
 use crate::onchain::OnchainStage;
-use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText};
+use crate::pay::{CameraError, CameraFail, PayScreen, PayTap, ScanText, guard_elapsed};
 use crate::pin::{
     self, GatedAction, IDLE_LOCK_TIMEOUT, PinEpoch, PinScreen, PinSession, PinStatus, PinUnlock,
     SEED_BACKUP_TIMEOUT, SetupGate,
 };
 use crate::rate::{FiatQuote, RateTable};
+use crate::recovery::{Behind, Recovering};
 use crate::reveal::{self, SeedReveal};
 use crate::seed::{Backup, Seed};
 use crate::settings::{Choosing, Pick, Updating};
@@ -161,8 +162,8 @@ impl Model {
         self.session.relock();
         match &mut self.phase {
             Phase::Halted { restart, .. } => {
-                if matches!(restart, Restart::PinUnlock(_)) {
-                    *restart = Restart::Idle(Wifi::Offered);
+                if restart.gated() {
+                    *restart = Restart::Idle;
                 }
             }
             Phase::Running { screen, .. } => match opened {
@@ -180,7 +181,7 @@ impl Model {
     fn follow_session(&mut self) {
         match &mut self.phase {
             Phase::Halted {
-                restart: Restart::PinUnlock(unlock),
+                restart: Restart::PinUnlock { unlock, .. },
                 ..
             }
             | Phase::SeedLocked(unlock) => **unlock = (**unlock).clone().followed(&self.session),
@@ -495,18 +496,20 @@ impl Model {
                 Answer::PinVerified { outcome, ticket },
                 Phase::Halted {
                     error: halt,
-                    restart: Restart::PinUnlock(mut unlock),
+                    on,
+                    restart: Restart::PinUnlock { behind, mut unlock },
                 },
             ) => {
                 let restart = if unlock.answered(outcome, ticket, now, &mut session) {
-                    let (restart, asked) = Restart::wifi_tapped(now, &session);
+                    let (restart, asked) = Restart::unlocked(behind, now);
                     request = asked;
                     restart
                 } else {
-                    Restart::PinUnlock(unlock)
+                    Restart::PinUnlock { behind, unlock }
                 };
                 Phase::Halted {
                     error: halt,
+                    on,
                     restart,
                 }
             }
@@ -520,13 +523,30 @@ impl Model {
                 Phase::SetupLocked(gate)
             }
             (
+                Answer::Recovery(error),
+                Phase::Halted {
+                    error: halt,
+                    on,
+                    restart: Restart::Recovering { recovery, state },
+                },
+            ) => Phase::Halted {
+                error: halt,
+                on,
+                restart: Restart::Recovering {
+                    recovery,
+                    state: state.answered(error, now),
+                },
+            },
+            (
                 Answer::Setup(error),
                 Phase::Halted {
                     error: halt,
+                    on,
                     restart: Restart::Setup(Joining::Asking { since, .. }),
                 },
             ) if waiting(since, now) => Phase::Halted {
                 error: halt,
+                on,
                 restart: Restart::Setup(Joining::Failed { error }),
             },
             (Answer::SetupUnlocked { outcome, ticket }, Phase::SetupLocked(mut gate)) => {
@@ -539,14 +559,13 @@ impl Model {
                 Answer::Update(error),
                 Phase::Halted {
                     error: halt,
-                    restart: Restart::Update { update, wifi },
+                    on,
+                    restart: Restart::Update(update),
                 },
             ) => Phase::Halted {
                 error: halt,
-                restart: Restart::Update {
-                    update: update.answered(error, now),
-                    wifi,
-                },
+                on,
+                restart: Restart::Update(update.answered(error, now)),
             },
             (answer, Phase::Onboarding(onboarding)) => {
                 Phase::Onboarding(Box::new(onboarding.answered(answer, now)))
@@ -603,6 +622,7 @@ impl Model {
         let phase = match (self.phase, report) {
             (Phase::Halted { restart, .. }, Report::Halted { error, on }) => Phase::Halted {
                 error,
+                on,
                 restart: restart.after(on),
             },
             (Phase::Onboarding(onboarding), Report::Onboarding(step))
@@ -647,41 +667,11 @@ impl Model {
     pub fn ticked(mut self, now: Time) -> Self {
         let session = &mut self.session;
         let phase = match self.phase {
-            Phase::Halted {
+            Phase::Halted { error, on, restart } => Phase::Halted {
                 error,
-                restart: Restart::PinUnlock(mut unlock),
-            } => {
-                unlock.ticked(now, session);
-                Phase::Halted {
-                    error,
-                    restart: Restart::PinUnlock(unlock),
-                }
-            }
-            Phase::Halted {
-                error,
-                restart: Restart::Setup(Joining::Asking { since, .. }),
-            } => Phase::Halted {
-                error,
-                restart: Restart::Setup(if waiting(since, now) {
-                    Joining::Asking {
-                        since,
-                        spinner: Spinner::at(now),
-                    }
-                } else {
-                    Joining::Unanswered
-                }),
+                on,
+                restart: restart.ticked(now, session),
             },
-            Phase::Halted {
-                error,
-                restart: Restart::Update { update, wifi },
-            } => Phase::Halted {
-                error,
-                restart: Restart::Update {
-                    update: update.ticked(now),
-                    wifi,
-                },
-            },
-            halted @ Phase::Halted { .. } => halted,
             Phase::Onboarding(onboarding) => Phase::Onboarding(Box::new(onboarding.ticked(now))),
             Phase::Running {
                 readings, screen, ..
@@ -808,12 +798,13 @@ impl Model {
     fn spinner_mut(&mut self) -> Option<(Point, &mut Spinner)> {
         match &mut self.phase {
             Phase::Halted { restart, .. } => match restart {
-                Restart::Idle(_) | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered) => {
-                    None
-                }
-                Restart::PinUnlock(unlock) => unlock.spinner_mut(),
+                Restart::Confirming { .. }
+                | Restart::Idle
+                | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered) => None,
+                Restart::PinUnlock { unlock, .. } => unlock.spinner_mut(),
+                Restart::Recovering { state, .. } => state.spinner_mut(),
                 Restart::Setup(Joining::Asking { spinner, .. }) => Some((status::SPINNER, spinner)),
-                Restart::Update { update, .. } => update.spinner_mut(),
+                Restart::Update(update) => update.spinner_mut(),
             },
             Phase::Onboarding(onboarding) => onboarding.spinner_mut(),
             Phase::Running { screen, .. } => match screen {
@@ -896,9 +887,13 @@ impl fmt::Display for Network {
 /// Where the node is in its life.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Phase {
-    /// The node returned this error and stopped, and the halted screen's last request and how it
-    /// went.
-    Halted { error: String, restart: Restart },
+    /// The node returned this error and stopped: what it halted on, which decides the halted
+    /// screen's buttons, and the screen's last request and how it went.
+    Halted {
+        error: String,
+        on: Halt,
+        restart: Restart,
+    },
     /// The boot waits on a step of a shop till's onboarding.
     Onboarding(Box<Onboarding>),
     Running {
@@ -923,113 +918,210 @@ pub enum Phase {
     Welcome(Option<NoSave>),
 }
 
-/// The halted screen's last request, for setup at the next boot or for the updater, and how it
-/// went.
+/// What the halted screen is doing: its last request, for setup at the next boot, a recovery or
+/// the updater, and how it went.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Restart {
+    /// A recovery's warning, its button live once [`crate::pay::CONFIRM_GUARD`] has passed (spec 01).
+    Confirming {
+        recovery: Recovery,
+        entered_at: Time,
+        ready: bool,
+    },
     /// Nothing asked since the halt.
-    Idle(Wifi),
-    /// Wi-Fi tapped with a PIN set, which is asked for first (spec 07).
-    PinUnlock(Box<PinUnlock>),
+    Idle,
+    /// Wi-Fi or a recovery tapped with a PIN set, which is asked for first (spec 07).
+    PinUnlock {
+        behind: Behind,
+        unlock: Box<PinUnlock>,
+    },
+    /// A confirmed recovery asked for (spec 00).
+    Recovering {
+        recovery: Recovery,
+        state: Recovering,
+    },
     /// Setup asked for from a screen that showed Wi-Fi (spec 02).
     Setup(Joining),
     /// The updater asked for (spec 04).
-    Update { update: Updating, wifi: Wifi },
+    Update(Updating),
 }
 
 impl Restart {
-    /// After another halt report: a request kept, but one for setup on a halt that withholds it.
+    /// After another halt report: a request for the updater is kept, and any other only where
+    /// that halt still offers it.
     fn after(self, on: Halt) -> Self {
-        match (self, on) {
-            (asked @ (Self::PinUnlock(_) | Self::Setup(_)), Halt::Other) => asked,
-            (Self::Idle(_) | Self::PinUnlock(_) | Self::Setup(_), on) => Self::Idle(Wifi::from(on)),
-            (Self::Update { update, .. }, on) => Self::Update {
-                update,
-                wifi: Wifi::from(on),
-            },
-        }
+        let offered = |behind| match behind {
+            Behind::Recovery(recovery) => on.recovery() == Some(recovery),
+            Behind::Wifi => Wifi::from(on) == Wifi::Offered,
+        };
+        let kept = match &self {
+            Self::Confirming { recovery, .. } | Self::Recovering { recovery, .. } => {
+                offered(Behind::Recovery(*recovery))
+            }
+            Self::Idle | Self::Update(_) => true,
+            Self::PinUnlock { behind, .. } => offered(*behind),
+            Self::Setup(_) => offered(Behind::Wifi),
+        };
+        if kept { self } else { Self::Idle }
     }
 
     /// The halted screen after a tap on `target`, and the request it makes, if any.
     #[inline(never)]
     fn tapped(
         self,
+        on: Halt,
         target: Target,
         now: Time,
         ticket: Ticket,
         session: &mut PinSession,
     ) -> (Self, Option<Request>) {
         match (target, self) {
-            (Target::Button(Button::Update), restart)
-                if !restart.asking() && !restart.prompting() =>
-            {
-                let restart = Self::Update {
-                    update: Updating::asked(now),
-                    wifi: restart.wifi(),
-                };
+            (Target::Button(Button::Update), restart) if restart.resting() => {
                 let request = Request::Update {
                     epoch: PinEpoch::default(),
                 };
-                (restart, Some(request))
+                (Self::Update(Updating::asked(now)), Some(request))
             }
             (Target::Button(Button::Wifi), restart)
-                if !restart.asking() && !restart.prompting() && restart.wifi() == Wifi::Offered =>
+                if restart.resting() && Wifi::from(on) == Wifi::Offered =>
             {
-                Self::wifi_tapped(now, session)
+                Self::guarded(Behind::Wifi, now, session)
             }
-            (target, Self::PinUnlock(unlock)) => {
-                halted_prompt_tapped(unlock, target, now, ticket, session)
+            (Target::Button(button), restart) if restart.resting() => {
+                match on
+                    .recovery()
+                    .filter(|recovery| recovery.opened_by() == button)
+                {
+                    Some(recovery) => Self::guarded(Behind::Recovery(recovery), now, session),
+                    None => (restart, None),
+                }
+            }
+            (Target::Button(Button::Cancel), Self::Confirming { .. }) => {
+                session.relock();
+                (Self::Idle, None)
+            }
+            (
+                Target::Button(button),
+                Self::Confirming {
+                    recovery,
+                    entered_at,
+                    ready: true,
+                },
+            ) if button == recovery.confirmed_by() && guard_elapsed(entered_at, now) => {
+                let asking = Self::Recovering {
+                    recovery,
+                    state: Recovering::asked(now),
+                };
+                (asking, Some(recovery.request()))
+            }
+            (target, Self::PinUnlock { behind, unlock }) => {
+                halted_prompt_tapped(behind, unlock, target, now, ticket, session)
             }
             (_, restart) => (restart, None),
         }
     }
 
-    /// Whether a request waits for its answer, which hides the screen's buttons.
-    pub(crate) const fn asking(&self) -> bool {
-        matches!(
-            self,
-            Self::Setup(Joining::Asking { .. })
-                | Self::Update {
-                    update: Updating::Asking { .. },
-                    ..
+    /// The halted screen at `now`: a warning past its guard, or a wait on its spinner's step or
+    /// given up on.
+    #[inline(never)]
+    fn ticked(self, now: Time, session: &mut PinSession) -> Self {
+        match self {
+            Self::Confirming {
+                recovery,
+                entered_at,
+                ready,
+            } => Self::Confirming {
+                recovery,
+                entered_at,
+                ready: ready || guard_elapsed(entered_at, now),
+            },
+            Self::Idle => Self::Idle,
+            Self::PinUnlock { behind, mut unlock } => {
+                unlock.ticked(now, session);
+                Self::PinUnlock { behind, unlock }
+            }
+            Self::Recovering { recovery, state } => Self::Recovering {
+                recovery,
+                state: state.ticked(now),
+            },
+            Self::Setup(Joining::Asking { since, .. }) => Self::Setup(if waiting(since, now) {
+                Joining::Asking {
+                    since,
+                    spinner: Spinner::at(now),
                 }
-        )
+            } else {
+                Joining::Unanswered
+            }),
+            Self::Setup(joining @ (Joining::Failed { .. } | Joining::Unanswered)) => {
+                Self::Setup(joining)
+            }
+            Self::Update(update) => Self::Update(update.ticked(now)),
+        }
     }
 
-    /// Whether the screen shows Wi-Fi beside Update.
-    pub(crate) const fn wifi(&self) -> Wifi {
+    /// Whether a request waits for its answer, which hides the screen's buttons.
+    pub(crate) const fn asking(&self) -> bool {
         match self {
-            Self::Idle(wifi) | Self::Update { wifi, .. } => *wifi,
-            Self::PinUnlock(_) | Self::Setup(_) => Wifi::Offered,
+            Self::Confirming { .. } | Self::Idle | Self::PinUnlock { .. } => false,
+            Self::Recovering { state, .. } => state.asking(),
+            Self::Setup(joining) => matches!(joining, Joining::Asking { .. }),
+            Self::Update(update) => update.asking(),
         }
+    }
+
+    /// Whether a lock ends what shows: the PIN prompt, or a warning it let through.
+    const fn gated(&self) -> bool {
+        matches!(self, Self::Confirming { .. } | Self::PinUnlock { .. })
+    }
+
+    /// Whether the halt's own buttons show, which take a new request.
+    const fn resting(&self) -> bool {
+        !self.asking() && !self.gated()
     }
 
     /// Whether a PIN prompt shows in place of the halted screen's buttons.
     const fn prompting(&self) -> bool {
-        matches!(self, Self::PinUnlock(_))
+        matches!(self, Self::PinUnlock { .. })
     }
 
     /// Whether a PIN check is out.
     pub(crate) fn checking(&self) -> bool {
-        matches!(self, Self::PinUnlock(unlock) if unlock.checking())
+        matches!(self, Self::PinUnlock { unlock, .. } if unlock.checking())
     }
 
-    /// The halted screen once Wi-Fi is tapped, or its PIN entered: the prompt where one is
-    /// needed, else setup asked for.
+    /// The halted screen once Wi-Fi or a recovery is tapped: the PIN prompt where one is needed.
     #[inline(never)]
-    fn wifi_tapped(now: Time, session: &PinSession) -> (Self, Option<Request>) {
+    fn guarded(behind: Behind, now: Time, session: &PinSession) -> (Self, Option<Request>) {
         if session.gated() {
-            let unlock = PinUnlock::new(session);
-            return (Self::PinUnlock(Box::new(unlock)), None);
+            let unlock = Box::new(PinUnlock::new(session));
+            return (Self::PinUnlock { behind, unlock }, None);
         }
-        let asking = Self::Setup(Joining::Asking {
-            since: now,
-            spinner: Spinner::at(now),
-        });
-        let request = Request::Setup {
-            epoch: PinEpoch::default(),
-        };
-        (asking, Some(request))
+        Self::unlocked(behind, now)
+    }
+
+    /// Past the PIN: setup asked for, or the recovery's warning.
+    #[inline(never)]
+    fn unlocked(behind: Behind, now: Time) -> (Self, Option<Request>) {
+        match behind {
+            Behind::Recovery(recovery) => {
+                let warning = Self::Confirming {
+                    recovery,
+                    entered_at: now,
+                    ready: false,
+                };
+                (warning, None)
+            }
+            Behind::Wifi => {
+                let asking = Self::Setup(Joining::Asking {
+                    since: now,
+                    spinner: Spinner::at(now),
+                });
+                let request = Request::Setup {
+                    epoch: PinEpoch::default(),
+                };
+                (asking, Some(request))
+            }
+        }
     }
 }
 
@@ -1045,7 +1137,7 @@ impl From<Halt> for Wifi {
     fn from(on: Halt) -> Self {
         match on {
             Halt::Config | Halt::Floor | Halt::Freshness | Halt::Seed => Self::Withheld,
-            Halt::Other => Self::Offered,
+            Halt::LeaseHeld { .. } | Halt::Other | Halt::StoreNotFound => Self::Offered,
         }
     }
 }
@@ -1064,7 +1156,7 @@ impl Phase {
     const fn opened(&self) -> Opened {
         match self {
             Self::Halted { restart, .. } => {
-                if matches!(restart, Restart::PinUnlock(_)) {
+                if restart.gated() {
                     Opened::Gated
                 } else {
                     Opened::Open
@@ -1139,7 +1231,8 @@ impl Phase {
         match report {
             Report::Halted { error, on } => Self::Halted {
                 error,
-                restart: Restart::Idle(Wifi::from(on)),
+                on,
+                restart: Restart::Idle,
             },
             Report::Onboarding(step) => Self::Onboarding(Box::new(step.into())),
             Report::Running(readings) => Self::Running {
@@ -1182,9 +1275,9 @@ impl Phase {
         mode: DeviceMode,
     ) -> (Self, Option<Request>) {
         match self {
-            Self::Halted { error, restart } => {
-                let (restart, request) = restart.tapped(target, now, tickets, session);
-                (Self::Halted { error, restart }, request)
+            Self::Halted { error, on, restart } => {
+                let (restart, request) = restart.tapped(on, target, now, tickets, session);
+                (Self::Halted { error, on, restart }, request)
             }
             Self::Onboarding(onboarding) => {
                 let (onboarding, request) = onboarding.tapped(target, now, tickets);
@@ -1254,6 +1347,7 @@ enum Locking {
 /// A tap on the halted screen's PIN prompt, Back leaving it, which locks.
 #[inline(never)]
 fn halted_prompt_tapped(
+    behind: Behind,
     mut unlock: Box<PinUnlock>,
     target: Target,
     now: Time,
@@ -1263,13 +1357,13 @@ fn halted_prompt_tapped(
     match target {
         Target::Button(Button::Back) => {
             session.relock();
-            (Restart::Idle(Wifi::Offered), None)
+            (Restart::Idle, None)
         }
         Target::Key(key) => {
             let request = unlock.pressed(key, session, now, ticket);
-            (Restart::PinUnlock(unlock), request)
+            (Restart::PinUnlock { behind, unlock }, request)
         }
-        _ => (Restart::PinUnlock(unlock), None),
+        _ => (Restart::PinUnlock { behind, unlock }, None),
     }
 }
 
@@ -2930,33 +3024,33 @@ mod tests {
     #[test]
     fn a_repeated_halt_report_keeps_a_request_for_the_updater() {
         let (asking, _) = sample("status-halted").unwrap().tapped(Button::Update, NOW);
-        for on in [
+        for halt in [
             Halt::Config,
             Halt::Floor,
             Halt::Freshness,
+            Halt::lease_refused(Some(1)),
             Halt::Other,
             Halt::Seed,
+            Halt::StoreNotFound,
         ] {
             let report = Report::Halted {
                 error: String::new(),
-                on,
+                on: halt,
             };
             let kept = asking.clone().reported(report, NOW);
             assert!(matches!(
                 kept.phase,
                 Phase::Halted {
-                    restart: Restart::Update {
-                        update: Updating::Asking { .. },
-                        wifi,
-                    },
+                    on,
+                    restart: Restart::Update(Updating::Asking { .. }),
                     ..
-                } if wifi == Wifi::from(on)
+                } if on == halt
             ));
         }
     }
 
     #[test]
-    fn a_halt_on_the_config_seed_or_version_withholds_wi_fi_but_offers_update() {
+    fn a_halt_on_the_config_seed_version_or_freshness_cell_offers_only_update() {
         for on in [Halt::Config, Halt::Floor, Halt::Freshness, Halt::Seed] {
             let report = Report::Halted {
                 error: "halted".to_owned(),
@@ -3011,7 +3105,7 @@ mod tests {
             restart(Halt::Other),
             Some(Restart::Setup(Joining::Asking { .. }))
         ));
-        assert_eq!(restart(Halt::Seed), Some(Restart::Idle(Wifi::Withheld)));
+        assert_eq!(restart(Halt::Seed), Some(Restart::Idle));
     }
 
     fn sample(name: &str) -> Option<Model> {

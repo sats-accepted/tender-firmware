@@ -17,8 +17,8 @@ use crate::battery::{Battery, BatteryPercent, ChargeState};
 use tender_fw_seed::words::Letter;
 
 use crate::boundary::{
-    Answer, Filled, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoSave, NoScan, NoStore,
-    NoUpdate, Paid, Pending, Readings, Report, Ticket,
+    Answer, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoSave, NoScan,
+    NoStore, NoUpdate, Paid, Pending, Readings, Report, Ticket,
 };
 use crate::button::Button;
 use crate::fake::{Route, made, paid, sample_rates};
@@ -26,7 +26,7 @@ use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
 use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preferences};
 use crate::model::{
-    Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time, Wifi,
+    Invoicing, Kept, Model, Network, Phase, Receive, Restart, Screen, Step, Synced, Time,
 };
 use crate::onboarding::OnboardingStep;
 use crate::onchain::{
@@ -134,7 +134,7 @@ pub fn samples() -> Vec<Sample> {
     };
 
     // Push directly into `Vec` (not `vec![...]`) so the array is never built on the stack.
-    let mut list = Vec::with_capacity(116);
+    let mut list = Vec::with_capacity(120);
     let mut push = |name, model| list.push(Sample { name, model });
     push(
         "status-starting",
@@ -1048,7 +1048,8 @@ pub fn samples() -> Vec<Sample> {
             error: "reading the seed: the seed in NVS key \"tender\"/\"seed0\" does not \
                     parse: the stored seed is format version 2, 18 bytes, not version 1"
                 .to_owned(),
-            restart: Restart::Idle(Wifi::Withheld),
+            on: Halt::Seed,
+            restart: Restart::Idle,
         }),
     );
     push(
@@ -1057,9 +1058,26 @@ pub fn samples() -> Vec<Sample> {
             network: None,
             ..model(Phase::Halted {
                 error: "reading the config partition: no configuration flashed".to_owned(),
-                restart: Restart::Idle(Wifi::Withheld),
+                on: Halt::Config,
+                restart: Restart::Idle,
             })
         },
+    );
+    push("halted-lease-held", lease_held());
+    push(
+        "halted-takeover-confirm",
+        lease_held()
+            .tapped(Button::ForceTakeover, NOW)
+            .0
+            .ticked(Time(NOW.0 + CONFIRM_GUARD)),
+    );
+    push("halted-store-not-found", store_not_found());
+    push(
+        "halted-start-fresh-confirm",
+        store_not_found()
+            .tapped(Button::StartFreshStore, NOW)
+            .0
+            .ticked(Time(NOW.0 + CONFIRM_GUARD)),
     );
     list
 }
@@ -1229,6 +1247,22 @@ fn words(words: &[&str]) -> Vec<Target> {
 
 /// The halted screen, after a build with VSS at an address from RFC 5737's documentation range.
 fn halted() -> Model {
+    halted_on(Halt::Other, "KVStoreSetupFailed")
+}
+
+/// [`halted`] on a store whose lease another node holds.
+fn lease_held() -> Model {
+    let on = Halt::lease_refused(Some(7));
+    halted_on(on, "the store's lease is held at epoch 7")
+}
+
+/// [`halted`] on a server that holds no store for the wallet.
+fn store_not_found() -> Model {
+    halted_on(Halt::StoreNotFound, "the server holds no store")
+}
+
+/// The halted screen on `on`, its error ending in `cause`.
+fn halted_on(on: Halt, cause: &str) -> Model {
     Model {
         backup_needed: false,
         battery: None,
@@ -1239,10 +1273,11 @@ fn halted() -> Model {
         session: Box::new(PinSession::unset()),
         network: Some(NETWORK),
         phase: Phase::Halted {
-            error: "building the node with its state in VSS at http://192.0.2.1:8080: \
-                    KVStoreSetupFailed"
-                .to_owned(),
-            restart: Restart::Idle(Wifi::Offered),
+            error: format!(
+                "building the node with its state in VSS at http://192.0.2.1:8080: {cause}"
+            ),
+            on,
+            restart: Restart::Idle,
         },
     }
 }

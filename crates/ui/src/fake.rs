@@ -430,14 +430,17 @@ impl Fake {
                     },
                 }
             }
-            // The fake runs no onboarding, so has no step to go back to or past, and owes no backup.
+            // The fake runs no onboarding, so has no step to go back to or past, owes no backup,
+            // and halts on no store.
             Request::BackToCurrency
             | Request::ConfirmRunningBackup { .. }
             | Request::CreateMerchantSeed
+            | Request::ForceTakeover { .. }
             | Request::Invoice { .. }
             | Request::ReadSeedForBackup { .. }
             | Request::SaveTimeZone { .. }
-            | Request::SkipPin => self,
+            | Request::SkipPin
+            | Request::StartFreshStore { .. } => self,
             Request::Join { .. } => self.restarting(setup, elapsed, Scenario::Boot),
             Request::ParseInvoice { raw, ticket, .. } => match self.parsing {
                 None => Self {

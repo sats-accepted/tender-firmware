@@ -38,8 +38,8 @@ use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
 use tender_fw_boot::stacks::Thread;
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{
-    Answer, FeeEstimate, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice, NoParse, NoPayment,
-    NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, Paid,
+    Answer, FeeEstimate, Halt, InvoiceText, Msat, NoActivity, NoAddress, NoInvoice, NoParse,
+    NoPayment, NoSend, OnchainAmount, OnchainDuplicate, OnchainFeeChoice, OnchainOrder, Paid,
     ParsedDestination, ParsedInvoice, ParsedOnchain, Reason, Report, Sats, ScanText, SendFee,
     SentPayment, Ticket, Time, Typed, UnsupportedMethod, chain,
 };
@@ -64,8 +64,9 @@ use tender_node::{
     RateRefused, Receivable, ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerVb,
     ScanError, SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
     SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity, StuckSendAfter,
-    Subscription, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode, VssStoreId,
-    VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus, destination, receive_qr,
+    Subscription, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode,
+    VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus,
+    destination, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -250,6 +251,26 @@ pub enum Error {
     },
     #[error("reading the node's status")]
     Status(#[source] StatusError),
+}
+
+/// What the halted screen shows for `error`: a way past only where the store's refusal has one.
+pub fn halted_on(error: &Error) -> Halt {
+    let Error::Start {
+        source: StartError::OpenVssStore { source, .. },
+        ..
+    } = error
+    else {
+        return Halt::Other;
+    };
+    match source.as_ref() {
+        VssStoreBuildError::FreshnessCellFailed { .. }
+        | VssStoreBuildError::FreshnessMismatch { .. } => Halt::Freshness,
+        VssStoreBuildError::KVStoreAlreadyInUse { lease_epoch, .. } => {
+            Halt::lease_refused(*lease_epoch)
+        }
+        VssStoreBuildError::RemoteStoreNotFound { .. } => Halt::StoreNotFound,
+        _ => Halt::Other,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

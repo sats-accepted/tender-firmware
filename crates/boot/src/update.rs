@@ -5,7 +5,7 @@ use core::time::Duration;
 
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin,
-    NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
+    NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, PinOutcome, Request,
 };
 
 use crate::Phase;
@@ -135,6 +135,9 @@ fn refuse(request: &Request) -> Option<Answer> {
             estimate: FeeEstimate::Unavailable,
             ticket: *ticket,
         }),
+        Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
+            Some(Answer::Recovery(NoRecovery::Elsewhere(Elsewhere::Halted)))
+        }
         Request::Import(_) => Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Halted))),
         Request::Invoice { ticket, .. } => Some(Answer::Invoice {
             ticket: *ticket,
@@ -176,7 +179,9 @@ fn refuse(request: &Request) -> Option<Answer> {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroU64;
     use tender_fw_seed::Entropy;
+
     use tender_fw_seed::words::Count;
     use tender_fw_ui::{Currency, DeviceMode, PinEpoch};
     use tender_fw_ui::{
@@ -213,6 +218,10 @@ mod tests {
                 epoch: PinEpoch::default(),
             },
             Request::FinishOnboarding,
+            Request::ForceTakeover {
+                epoch: PinEpoch::default(),
+                lease_epoch: NonZeroU64::MIN,
+            },
             Request::Import(entropy),
             Request::Invoice {
                 ticket: Ticket(3),
@@ -249,6 +258,9 @@ mod tests {
                 ticket: Ticket(9),
             },
             Request::Setup {
+                epoch: PinEpoch::default(),
+            },
+            Request::StartFreshStore {
                 epoch: PinEpoch::default(),
             },
             Request::Update {
@@ -347,6 +359,15 @@ mod tests {
                 ))))),
             ),
             (
+                Request::ForceTakeover {
+                    epoch: PinEpoch::default(),
+                    lease_epoch: NonZeroU64::MIN,
+                },
+                Incoming::Refuse(Some(Answer::Recovery(NoRecovery::Elsewhere(
+                    Elsewhere::Halted,
+                )))),
+            ),
+            (
                 Request::Import(entropy),
                 Incoming::Refuse(Some(Answer::Import(NoStore::Elsewhere(Elsewhere::Halted)))),
             ),
@@ -442,6 +463,14 @@ mod tests {
                     epoch: PinEpoch::default(),
                 },
                 Incoming::Refuse(Some(Answer::Setup(NoJoin::Elsewhere(Elsewhere::Halted)))),
+            ),
+            (
+                Request::StartFreshStore {
+                    epoch: PinEpoch::default(),
+                },
+                Incoming::Refuse(Some(Answer::Recovery(NoRecovery::Elsewhere(
+                    Elsewhere::Halted,
+                )))),
             ),
             (
                 Request::Update {

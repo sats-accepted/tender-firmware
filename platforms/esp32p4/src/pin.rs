@@ -13,8 +13,8 @@ use tender_fw_pin::{
     Unreadable, VerifyStep,
 };
 use tender_fw_ui::{
-    Answer, FeeEstimate, NoBackup, NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoUpdate,
-    OnboardingStep, Pin, PinEpoch, PinOutcome, PinStatus, Report, Request, chain,
+    Answer, FeeEstimate, NoBackup, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend,
+    NoUpdate, OnboardingStep, Pin, PinEpoch, PinOutcome, PinStatus, Report, Request, chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
@@ -109,6 +109,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::SkipPin => None,
         Request::ConfirmRunningBackup { epoch, .. }
         | Request::EstimateFee { epoch, .. }
+        | Request::ForceTakeover { epoch, .. }
         | Request::Join { epoch, .. }
         | Request::ParseInvoice { epoch, .. }
         | Request::ReadSeedForBackup { epoch }
@@ -121,6 +122,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::SetMode { epoch, .. }
         | Request::SetPin { epoch, .. }
         | Request::Setup { epoch }
+        | Request::StartFreshStore { epoch }
         | Request::UnlockSetup { epoch, .. }
         | Request::Update { epoch }
         | Request::VerifyPin { epoch, .. } => Some(*epoch),
@@ -145,6 +147,13 @@ const fn no_pin(refusal: GateRefusal) -> NoPin {
     match refusal {
         GateRefusal::Damaged => NoPin::Damaged,
         GateRefusal::Locked | GateRefusal::Unset => NoPin::Locked,
+    }
+}
+
+const fn no_recovery(refusal: GateRefusal) -> NoRecovery {
+    match refusal {
+        GateRefusal::Damaged => NoRecovery::PinDamaged,
+        GateRefusal::Locked | GateRefusal::Unset => NoRecovery::Locked,
     }
 }
 
@@ -186,12 +195,14 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::Create(_)
         | Request::CreateMerchantSeed
         | Request::FinishOnboarding
+        | Request::ForceTakeover { .. }
         | Request::Import(_)
         | Request::Invoice { .. }
         | Request::RemovePin { .. }
         | Request::SaveTimeZone { .. }
         | Request::SetPin { .. }
         | Request::SkipPin
+        | Request::StartFreshStore { .. }
         | Request::VerifyPin { .. } => None,
         Request::ConfirmRunningBackup { .. } => {
             Some(Answer::BackupConfirmed(Err(no_backup(refused))))
@@ -235,9 +246,13 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
     }
 }
 
-/// As [`refusal`], for the halted screen's Wi-Fi and Update buttons.
+/// As [`refusal`], for the halted screen's buttons.
 pub fn halted_refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
     match request {
+        Request::ForceTakeover { epoch, .. } | Request::StartFreshStore { epoch } => gate
+            .check_gated(GateCheck::HaltedRecovery, *epoch)
+            .err()
+            .map(|refused| Answer::Recovery(no_recovery(refused))),
         Request::Setup { epoch } => gate
             .check_gated(GateCheck::HaltedWifi, *epoch)
             .err()

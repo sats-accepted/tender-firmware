@@ -266,10 +266,10 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::boundary::{Answer, NoJoin, Ticket};
+    use crate::boundary::{Answer, Halt, NoJoin, Ticket};
     use crate::button::Button;
     use crate::mode::Currency;
-    use crate::model::{Kept, Restart, Wifi};
+    use crate::model::{Kept, Restart};
     use crate::sample::{NOW, Sample, samples};
     use crate::settings::Choosing;
     use crate::setup::Joining;
@@ -578,12 +578,13 @@ mod tests {
             time_zone: crate::time_zone::TzOffset::default(),
             phase: Phase::Halted {
                 error: "halted".to_owned(),
+                on: Halt::Other,
                 restart,
             },
             tickets: Ticket::default(),
             session: Box::default(),
         };
-        assert!(allows_sleep(&halted(Restart::Idle(Wifi::Withheld))));
+        assert!(allows_sleep(&halted(Restart::Idle)));
         assert!(allows_sleep(&halted(Restart::Setup(Joining::Unanswered))));
         let (refused, _) = named("status-halted")
             .tapped(Button::Wifi, NOW)

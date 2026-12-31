@@ -14,7 +14,7 @@ use crate::amount_entry;
 use crate::camera::PREVIEW_PIXELS;
 use crate::fake::{Route, made};
 use crate::invoice::{Invoice, PaymentHash};
-use crate::model::{Invoicing, Restart, Wifi};
+use crate::model::{Invoicing, Restart};
 use crate::onchain::{OnchainStage, ParsedOnchain};
 use crate::pay::{
     CONFIRM_GUARD, CameraError, FeeEstimate, NoParse, NoSend, PARSE_TIMEOUT, ParsedDestination,
@@ -25,6 +25,7 @@ use crate::pin::{
     IDLE_LOCK_TIMEOUT, NoPin, PinOutcome, PinScreen, PinStatus, SETUP_UNLOCK_WITHIN, SetStep,
     Unlocked,
 };
+use crate::recovery::{Behind, Recovering};
 use crate::render::{Rendered, check, render};
 use crate::seed::{Seed, Stored, Uncreated};
 use crate::settings::{self, Choosing, Updating};
@@ -34,9 +35,10 @@ use crate::update::Frames;
 use crate::{
     Answer, BalanceDisplay, Button, Currency, DeviceMode, Elsewhere, Fake, Filled, Frame, HEIGHT,
     Halt, Kept, Model, Msat, Network, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
-    NoPayment, NoSave, NoScan, NoStore, NoUpdate, Onboarding, OnboardingStep, Paid, Pending, Phase,
-    PinSetting, Point, Preference, Readings, Receive, Report, Request, Sats, Scenario, Screen,
-    Step, Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw, sample_address,
+    NoPayment, NoRecovery, NoSave, NoScan, NoStore, NoUpdate, Onboarding, OnboardingStep, Paid,
+    Pending, Phase, PinSetting, Point, Preference, Readings, Receive, Recovery, Report, Request,
+    Sats, Scenario, Screen, Step, Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw,
+    sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -352,8 +354,24 @@ fn answer() -> BoxedStrategy<Answer> {
         no_join().prop_map(Answer::Setup),
         no_update().prop_map(Answer::Update),
         pin_answer(),
+        no_recovery().prop_map(Answer::Recovery),
     ]
     .boxed()
+}
+
+fn no_recovery() -> impl Strategy<Value = NoRecovery> {
+    prop_oneof![
+        Just(NoRecovery::Absent),
+        text().prop_map(|reason| NoRecovery::Count { reason }),
+        elsewhere().prop_map(NoRecovery::Elsewhere),
+        text().prop_map(|reason| NoRecovery::Identity { reason }),
+        Just(NoRecovery::Locked),
+        Just(NoRecovery::NotOffered),
+        Just(NoRecovery::PinDamaged),
+        text().prop_map(|reason| NoRecovery::Read { reason }),
+        unsent().prop_map(NoRecovery::Unsent),
+        text().prop_map(|reason| NoRecovery::Write { reason }),
+    ]
 }
 
 fn report() -> BoxedStrategy<Report> {
@@ -405,8 +423,11 @@ fn report() -> BoxedStrategy<Report> {
                 Just(Halt::Config),
                 Just(Halt::Floor),
                 Just(Halt::Freshness),
+                Just(Halt::lease_refused(Some(1))),
+                Just(Halt::lease_refused(Some(7))),
                 Just(Halt::Other),
-                Just(Halt::Seed)
+                Just(Halt::Seed),
+                Just(Halt::StoreNotFound)
             ]
         )
             .prop_map(|(error, on)| Report::Halted { error, on }),
@@ -631,6 +652,12 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
+        Request::ForceTakeover { lease_epoch, .. } => confirms(
+            Recovery::ForceTakeover {
+                lease_epoch: *lease_epoch,
+            },
+            phase,
+        ),
         Request::Import(_) => {
             matches!(phase, Phase::Seed(_))
                 || matches!(
@@ -747,13 +774,18 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
         Request::Setup { .. } => matches!(
             phase,
             Phase::Halted {
-                restart: Restart::Idle(Wifi::Offered)
-                    | Restart::PinUnlock(_)
+                on: Halt::LeaseHeld { .. } | Halt::Other | Halt::StoreNotFound,
+                restart: Restart::Idle
+                    | Restart::PinUnlock {
+                        behind: Behind::Wifi,
+                        ..
+                    }
+                    | Restart::Recovering {
+                        state: Recovering::Failed { .. } | Recovering::Unanswered,
+                        ..
+                    }
                     | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered)
-                    | Restart::Update {
-                        update: Updating::Failed { .. } | Updating::Unanswered,
-                        wifi: Wifi::Offered,
-                    },
+                    | Restart::Update(Updating::Failed { .. } | Updating::Unanswered),
                 ..
             }
         ),
@@ -761,16 +793,18 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             phase,
             Phase::Onboarding(screen) if matches!(**screen, Onboarding::PinPrompt)
         ),
+        Request::StartFreshStore { .. } => confirms(Recovery::StartFresh, phase),
         Request::UnlockSetup { .. } => matches!(phase, Phase::SetupLocked(_)),
         Request::Update { .. } => matches!(
             phase,
             Phase::Halted {
-                restart: Restart::Idle(_)
-                    | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered)
-                    | Restart::Update {
-                        update: Updating::Failed { .. } | Updating::Unanswered,
+                restart: Restart::Idle
+                    | Restart::Recovering {
+                        state: Recovering::Failed { .. } | Recovering::Unanswered,
                         ..
-                    },
+                    }
+                    | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered)
+                    | Restart::Update(Updating::Failed { .. } | Updating::Unanswered),
                 ..
             } | Phase::Running {
                 screen: Screen::Settings(_) | Screen::Pin { .. },
@@ -781,7 +815,7 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             matches!(
                 phase,
                 Phase::Halted {
-                    restart: Restart::PinUnlock(_),
+                    restart: Restart::PinUnlock { .. },
                     ..
                 } | Phase::SeedLocked(_)
                     | Phase::SetupLocked(_)
@@ -794,6 +828,22 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             )
         }
     }
+}
+
+/// Spec 00: a recovery is asked for only from its own warning, on a halt that offers it.
+fn confirms(asked: Recovery, phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Halted {
+            on,
+            restart: Restart::Confirming {
+                recovery,
+                ready: true,
+                ..
+            },
+            ..
+        } if *recovery == asked && on.recovery() == Some(asked)
+    )
 }
 
 /// Whether the phase can take the answer; any other leaves the model as it was.
@@ -914,13 +964,20 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             },
         )
         | (
-            Answer::Update(_),
+            Answer::Recovery(_),
             Phase::Halted {
                 restart:
-                    Restart::Update {
-                        update: Updating::Asking { .. },
+                    Restart::Recovering {
+                        state: Recovering::Asking { .. },
                         ..
                     },
+                ..
+            },
+        )
+        | (
+            Answer::Update(_),
+            Phase::Halted {
+                restart: Restart::Update(Updating::Asking { .. }),
                 ..
             }
             | Phase::Running {
@@ -963,7 +1020,7 @@ fn takes(answer: &Answer, model: &Model) -> bool {
         (
             Answer::PinVerified { .. },
             Phase::Halted {
-                restart: restart @ Restart::PinUnlock(_),
+                restart: restart @ Restart::PinUnlock { .. },
                 ..
             },
         ) => restart.checking(),
@@ -992,6 +1049,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::PinRemoved { .. }
         | Answer::PinSet { .. }
         | Answer::PinVerified { .. }
+        | Answer::Recovery(_)
         | Answer::Saved(_)
         | Answer::SeedForBackup(_)
         | Answer::Sent { .. }
@@ -1063,6 +1121,10 @@ fn waits_for_an_address(model: &Model) -> bool {
                     ..
                 }
                 | Screen::Status(Kept::Asking { .. })
+                | Screen::TimeZone {
+                    kept: Kept::Asking { .. },
+                    ..
+                }
                 | Screen::Update {
                     kept: Kept::Asking { .. },
                     ..
@@ -1248,6 +1310,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::CreateMerchantSeed
                 | Request::EstimateFee { .. }
                 | Request::FinishOnboarding
+                | Request::ForceTakeover { .. }
                 | Request::Import(_)
                 | Request::Join { .. }
                 | Request::ParseInvoice { .. }
@@ -1262,6 +1325,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::SetMode { .. }
                 | Request::SetPin { .. }
                 | Request::SkipPin
+                | Request::StartFreshStore { .. }
                 | Request::UnlockSetup { .. }
                 | Request::VerifyPin { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
             }
@@ -1383,7 +1447,7 @@ fn reported(ui: Ui, report: Report) -> Result<Ui, TestCaseError> {
         matches!(
             report,
             Report::Halted {
-                on: Halt::Other,
+                on: Halt::LeaseHeld { .. } | Halt::Other | Halt::StoreNotFound,
                 ..
             }
         )
@@ -1460,10 +1524,7 @@ fn ticked(ui: Ui) -> Result<Ui, TestCaseError> {
     let updating = matches!(
         model.phase,
         Phase::Halted {
-            restart: Restart::Update {
-                update: Updating::Asking { .. },
-                ..
-            },
+            restart: Restart::Update(Updating::Asking { .. }),
             ..
         } | Phase::Running {
             screen: Screen::Update {

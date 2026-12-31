@@ -5,12 +5,13 @@ use std::borrow::Cow;
 use core::num::NonZeroU64;
 
 use crate::amount_entry::{Addressing, Entry};
+use crate::boundary::Halt;
 use crate::frame::Frame;
 use crate::layout::{BOTTOM, LINE, MARGIN};
 use crate::mode::{BalanceDisplay, Currency, DeviceMode};
 use crate::model::{Model, Phase, Restart, Screen, Wifi};
 use crate::setup::Opened;
-use crate::style::{ACCENT, BODY_FONT, HEADING_FONT, MUTED, SMALL_FONT};
+use crate::style::{ACCENT, BAD, BODY_FONT, HEADING_FONT, MUTED, SMALL_FONT};
 use embedded_graphics::Drawable;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::{Point, Primitive, Size};
@@ -49,6 +50,8 @@ pub enum Button {
     Deposit,
     /// Moves the time zone offset half an hour west.
     Earlier,
+    /// Opens the warning before taking a held lease over, on the halted screen (spec 01).
+    ForceTakeover,
     /// Hides or shows a shop till's balance, naming what it is now.
     HideBalance(BalanceDisplay),
     /// Stores the restored seed and restarts (spec 03).
@@ -107,6 +110,12 @@ pub enum Button {
     Settings,
     /// Goes on with no owner PIN.
     SkipPin,
+    /// Confirms starting a fresh store (spec 00).
+    StartFresh,
+    /// Opens the warning before starting a fresh store, on the halted screen (spec 01).
+    StartFreshStore,
+    /// Confirms taking a held lease over (spec 00).
+    TakeOver,
     /// Opens the time zone screen from the menu's second page.
     TimeZone,
     /// Retries a retryable definitive send failure.
@@ -121,20 +130,26 @@ pub enum Button {
     Written,
 }
 
-/// A button as a screen shows it: live, or muted and taking no taps.
+/// A button as a screen shows it: live, danger (destructive live), locked, or muted and taking no
+/// taps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shown {
+    /// Live, destructive or rare recovery action: drawn in red.
+    Danger(Button),
     Live(Button),
     /// Live, behind the owner PIN: drawn with a padlock beside its label.
     Locked(Button),
     Muted(Button),
 }
 
-/// The buttons across a screen's bottom: none, one across it, or two side by side.
+/// The buttons across a screen's bottom: none, one across it, two or three side by side, or two
+/// side by side above one across.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bar {
     Empty,
     One(Shown),
+    /// Two side by side, over one across.
+    Stacked(Shown, Shown, Shown),
     /// Three in thirds, left to right.
     Three(Shown, Shown, Shown),
     Two(Shown, Shown),
@@ -180,16 +195,25 @@ const THIRDS: [Rectangle; 3] = [
 ];
 /// The row text ends above on a screen with a button: a margin above the button.
 pub const ABOVE: i32 = AREA.top_left.y - MARGIN;
+/// Where the upper row of stacked buttons is drawn.
+pub const UPPER: Rectangle = Rectangle::new(
+    Point::new(AREA.top_left.x, ABOVE - HEIGHT.cast_signed()),
+    AREA.size,
+);
+/// Where the upper-left of stacked buttons is drawn and a tap on it lands.
+const UPPER_LEFT: Rectangle = Rectangle::new(UPPER.top_left, Size::new(HALF, HEIGHT));
+/// Where the upper-right of stacked buttons is drawn and a tap on it lands.
+const UPPER_RIGHT: Rectangle = Rectangle::new(
+    Point::new(RIGHT.top_left.x, UPPER.top_left.y),
+    Size::new(HALF, HEIGHT),
+);
+/// The row text ends above on a screen with stacked buttons.
+pub const ABOVE_STACKED: i32 = UPPER.top_left.y - MARGIN;
 
 impl Bar {
     pub(crate) fn on(model: &Model) -> Self {
         match &model.phase {
-            Phase::Halted { restart, .. } if restart.asking() => Self::Empty,
-            Phase::Halted { restart, .. } => match (restart, restart.wifi()) {
-                (Restart::PinUnlock(_), _) => Self::one(Button::Back),
-                (_, Wifi::Offered) => Self::two(Button::Wifi, Button::Update),
-                (_, Wifi::Withheld) => Self::one(Button::Update),
-            },
+            Phase::Halted { on, restart, .. } => Self::halted(*on, restart),
             Phase::Running {
                 screen: Screen::Activity { activity, .. },
                 ..
@@ -275,6 +299,37 @@ impl Bar {
         }
     }
 
+    /// The halted screen's: its halt decides what stands beside Update.
+    fn halted(on: Halt, restart: &Restart) -> Self {
+        if restart.asking() {
+            return Self::Empty;
+        }
+        match restart {
+            Restart::Confirming {
+                recovery, ready, ..
+            } => Self::Two(
+                Shown::Live(Button::Cancel),
+                if *ready {
+                    Shown::Danger(recovery.confirmed_by())
+                } else {
+                    Shown::Muted(recovery.confirmed_by())
+                },
+            ),
+            Restart::Idle | Restart::Recovering { .. } | Restart::Setup(_) | Restart::Update(_) => {
+                match (on.recovery(), Wifi::from(on)) {
+                    (None, Wifi::Offered) => Self::two(Button::Wifi, Button::Update),
+                    (None, Wifi::Withheld) => Self::one(Button::Update),
+                    (Some(recovery), _) => Self::Stacked(
+                        Shown::Live(Button::Wifi),
+                        Shown::Live(Button::Update),
+                        Shown::Danger(recovery.opened_by()),
+                    ),
+                }
+            }
+            Restart::PinUnlock { .. } => Self::one(Button::Back),
+        }
+    }
+
     /// The amount screen's: a shop till has no Address.
     fn amount(entry: Entry, mode: DeviceMode) -> Self {
         let back = Shown::Live(Button::Back);
@@ -312,6 +367,11 @@ impl Bar {
         let placed = match self {
             Self::Empty => [None, None, None],
             Self::One(button) => [Some((button, AREA)), None, None],
+            Self::Stacked(first, second, lower) => [
+                Some((first, UPPER_LEFT)),
+                Some((second, UPPER_RIGHT)),
+                Some((lower, AREA)),
+            ],
             Self::Three(first, second, third) => [
                 Some((first, left)),
                 Some((second, middle)),
@@ -327,13 +387,14 @@ impl Bar {
         self.placed()
             .find(|(_, area)| area.contains(point))
             .and_then(|(shown, _)| match shown {
-                Shown::Live(button) | Shown::Locked(button) => Some(button),
+                Shown::Danger(button) | Shown::Live(button) | Shown::Locked(button) => Some(button),
                 Shown::Muted(_) => None,
             })
     }
 
     pub(crate) fn draw(self, frame: &mut Frame) {
         self.placed().for_each(|(shown, area)| match shown {
+            Shown::Danger(button) => button.draw(area, BAD, frame),
             Shown::Live(button) => button.draw(area, ACCENT, frame),
             Shown::Locked(button) => button.draw_locked(area, ACCENT, frame),
             Shown::Muted(button) => button.draw(area, MUTED, frame),
@@ -434,6 +495,7 @@ impl Button {
             Self::Currency(currency) => return Cow::Owned(format!("Currency: {currency}")),
             Self::Deposit => "Deposit",
             Self::Earlier => "-30 min",
+            Self::ForceTakeover => "Force takeover",
             Self::HideBalance(BalanceDisplay::Hidden) => "Show balance",
             Self::HideBalance(BalanceDisplay::Shown) => "Hide balance",
             Self::Import => "Import",
@@ -468,6 +530,9 @@ impl Button {
             Self::SetPin => "Set PIN",
             Self::Settings => "Settings",
             Self::SkipPin => "Skip for now",
+            Self::StartFresh => "Start fresh",
+            Self::StartFreshStore => "Start fresh store",
+            Self::TakeOver => "Take over",
             Self::TimeZone => "Time zone",
             Self::TryAgain => "Try again",
             Self::TwelveWords => "12 words",
@@ -506,6 +571,14 @@ mod tests {
             .collect();
         let status = Bar::two(Button::Receive, Button::Send);
         let halted = Bar::two(Button::Wifi, Button::Update);
+        let [lease_held, store_not_found] =
+            [Button::ForceTakeover, Button::StartFreshStore].map(|recovery| {
+                Bar::Stacked(
+                    Shown::Live(Button::Wifi),
+                    Shown::Live(Button::Update),
+                    Shown::Danger(recovery),
+                )
+            });
         let back = Bar::one(Button::Back);
         let amount = Bar::three(Button::Back, Button::Address, Button::Invoice);
         let empty = Bar::Three(
@@ -734,6 +807,19 @@ mod tests {
                 ("seed-backup-more", Bar::two(Button::More, Button::Written)),
                 ("seed-halted", Bar::one(Button::Update)),
                 ("halted-config", Bar::one(Button::Update)),
+                ("halted-lease-held", lease_held),
+                (
+                    "halted-takeover-confirm",
+                    Bar::Two(Shown::Live(Button::Cancel), Shown::Danger(Button::TakeOver))
+                ),
+                ("halted-store-not-found", store_not_found),
+                (
+                    "halted-start-fresh-confirm",
+                    Bar::Two(
+                        Shown::Live(Button::Cancel),
+                        Shown::Danger(Button::StartFresh)
+                    )
+                ),
             ]
         );
     }

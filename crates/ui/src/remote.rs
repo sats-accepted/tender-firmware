@@ -24,11 +24,16 @@ impl Model {
     pub const fn capture(&self) -> Permission {
         match &self.phase {
             Phase::Halted {
-                restart: Restart::Idle(_) | Restart::Setup(_) | Restart::Update { .. },
+                restart:
+                    Restart::Confirming { .. }
+                    | Restart::Idle
+                    | Restart::Recovering { .. }
+                    | Restart::Setup(_)
+                    | Restart::Update(_),
                 ..
             } => Permission::Open,
             Phase::Halted {
-                restart: Restart::PinUnlock(_),
+                restart: Restart::PinUnlock { .. },
                 ..
             } => on_network(self.network),
             Phase::Running { screen, .. } => capture_running(self.network, screen),
@@ -519,6 +524,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Currency(_)
             | Button::Deposit
             | Button::Earlier
+            | Button::ForceTakeover
             | Button::HideBalance(_)
             | Button::Install
             | Button::Invoice
@@ -536,6 +542,9 @@ const fn onboarding(target: Target) -> Permission {
             | Button::SendAll
             | Button::SendAnyway
             | Button::Settings
+            | Button::StartFresh
+            | Button::StartFreshStore
+            | Button::TakeOver
             | Button::TimeZone
             | Button::TryAgain
             | Button::Update
@@ -647,6 +656,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Currency(_)
                 | Button::Deposit
                 | Button::Earlier
+                | Button::ForceTakeover
                 | Button::HideBalance(_)
                 | Button::Import
                 | Button::Install
@@ -674,6 +684,9 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::SetPin
                 | Button::Settings
                 | Button::SkipPin
+                | Button::StartFresh
+                | Button::StartFreshStore
+                | Button::TakeOver
                 | Button::TimeZone
                 | Button::TryAgain
                 | Button::TwelveWords
@@ -924,6 +937,10 @@ mod tests {
             ("seed-backup-more", Withheld, ""),
             ("seed-halted", Open, ""),
             ("halted-config", Open, ""),
+            ("halted-lease-held", Open, ""),
+            ("halted-takeover-confirm", Open, ""),
+            ("halted-store-not-found", Open, ""),
+            ("halted-start-fresh-confirm", Open, ""),
         ]
         .map(|(name, capture, open)| (name, capture, open.to_owned()));
         assert_eq!(found, expected);
@@ -972,6 +989,7 @@ mod tests {
             Request::CreateMerchantSeed => "create-merchant-seed",
             Request::EstimateFee { .. } => "estimate",
             Request::FinishOnboarding => "finish-onboarding",
+            Request::ForceTakeover { .. } => "force-takeover",
             Request::Import(_) => "import",
             Request::Invoice { .. } => "invoice",
             Request::Join { .. } => "join",
@@ -988,6 +1006,7 @@ mod tests {
             Request::SetPin { .. } => "set-pin",
             Request::Setup { .. } => "setup",
             Request::SkipPin => "skip-pin",
+            Request::StartFreshStore { .. } => "start-fresh-store",
             Request::UnlockSetup { .. } => "unlock-setup",
             Request::Update { .. } => "update",
             Request::VerifyPin { .. } => "verify-pin",
@@ -1213,7 +1232,7 @@ mod tests {
         assert!(matches!(
             model.phase,
             Phase::Halted {
-                restart: Restart::PinUnlock(_),
+                restart: Restart::PinUnlock { .. },
                 ..
             }
         ));

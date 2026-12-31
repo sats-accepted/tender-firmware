@@ -19,7 +19,8 @@ use tender_fw_boot::stacks::Thread;
 use tender_fw_pin::PinGate;
 use tender_fw_ui::{
     Answer, Elsewhere, FeeEstimate, Filled, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice,
-    NoJoin, NoParse, NoPin, NoSave, NoScan, NoSend, NoStore, NoUpdate, Request, Unlocked,
+    NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoUpdate, Request,
+    Unlocked,
 };
 use tender_fw_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 
@@ -176,6 +177,9 @@ pub(crate) fn wait(
                 estimate: FeeEstimate::Unavailable,
                 ticket,
             },
+            Request::ForceTakeover { .. } | Request::StartFreshStore { .. } => {
+                Answer::Recovery(NoRecovery::Elsewhere(Elsewhere::WifiSetup))
+            }
             Request::Import(_) => Answer::Import(NoStore::Elsewhere(Elsewhere::WifiSetup)),
             Request::Invoice { ticket, .. } => Answer::Invoice {
                 ticket,
