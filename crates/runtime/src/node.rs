@@ -51,19 +51,20 @@ use tender_node::{
     ActivityPageError, Attempt, BalanceError, CloseActivityStatus, ClosingType,
     DEFAULT_EXPIRY_SECS, Destination, DuplicateSend, EntropyError, EsploraLimits,
     EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop, FailStopCause, FailedBack,
-    FollowError, FreshnessCell, FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy,
-    LnSendActivityStatus, LockReportError, LogSink, MaxActivityEntries, MaxCloseFeeRate,
-    MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare,
-    Method, Mnemonic, NamedRate, Network, NetworkGraphCapacity, Next, NodeError,
-    OnchainActivityStatus, OnchainAmount as SendAmount, OnchainPayment, OnchainRefused,
-    OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendState, ParseInvoiceError, PayError, Payable, PaymentHash,
-    PendingPart, PersistentDeviceId, RateRefused, Receivable, ReceiveError, RoutingFeeError,
-    RoutingFeeEstimate, SatPerVb, ScanError, SendEnd, SendState, Settings, SettingsError,
-    SettleError, SignedSend, SignedState, SpliceInActivityStatus, StartError, StatusError,
-    StopError, StoreIdentity, StuckSendAfter, Subscription, ToSelfDelay, TxPrevoutBudget,
-    VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl,
-    Wallet, WalletEvent, WalletStatus, destination, receive_qr,
+    FeePriority, FeeSelection, FollowError, FreshnessCell, FreshnessStartMode, InvoiceEnd,
+    InvoiceError, LeasePolicy, LnSendActivityStatus, LnurlTarget, LockReportError, LogSink,
+    MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee,
+    MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method, Mnemonic, NamedRate, Network,
+    NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus, OnchainAmount as SendAmount,
+    OnchainPayment, OnchainRefused, OnchainSendActivityStatus, OnchainSendError,
+    OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState, ParseInvoiceError,
+    PayError, Payable, PaymentHash, PendingPart, PersistentDeviceId, RateRefused, Receivable,
+    ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerKvb, SatPerVb, ScanError, SendEnd,
+    SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
+    SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity, StuckSendAfter,
+    Subscription, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode,
+    VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus,
+    destination, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -767,7 +768,7 @@ struct OnchainAttempt {
     address: Address<NetworkUnchecked>,
     amount: SendAmount,
     duplicate: DuplicateSend,
-    fee_rate: Option<NamedRate>,
+    fee_rate: FeeSelection,
     id: OnchainSendId,
 }
 
@@ -777,6 +778,7 @@ enum ParseFailure {
     Invoice(ParseInvoiceError),
     Preflight(Box<PayError>),
     Scan(Box<ScanError>),
+    Unsupported(UnsupportedMethod),
     ZeroAmount,
 }
 
@@ -789,6 +791,9 @@ impl ParseFailure {
                 source: raw_pay_error(error),
             },
             Self::Scan(error) => RawParseError::Scan(raw_scan_error(error)),
+            Self::Unsupported(method) => {
+                RawParseError::Scan(RawScanError::UnsupportedMethod(*method))
+            }
             Self::ZeroAmount => RawParseError::ZeroAmount,
         }
     }
@@ -796,7 +801,11 @@ impl ParseFailure {
     fn pay_source(&self) -> Option<&PayError> {
         match self {
             Self::Invoice(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
-            Self::Clock | Self::Invoice(_) | Self::Scan(_) | Self::ZeroAmount => None,
+            Self::Clock
+            | Self::Invoice(_)
+            | Self::Scan(_)
+            | Self::Unsupported(_)
+            | Self::ZeroAmount => None,
             Self::Preflight(source) => Some(source),
         }
     }
@@ -2551,10 +2560,12 @@ fn onchain_attempt<R: RuntimeHost>(
             })?,
     };
     let fee_rate = match order.fee_rate {
-        OnchainFeeChoice::Default => None,
-        OnchainFeeChoice::Named(rate) => Some(NamedRate {
+        OnchainFeeChoice::Default => FeeSelection::Priority(FeePriority::Medium),
+        OnchainFeeChoice::Named(rate) => FeeSelection::Custom(NamedRate {
             // A `NonZeroU64` is never refused.
-            rate: SatPerVb::new(rate.get()).map_err(|_| NoSend::SendFailed)?,
+            rate: SatPerKvb::from_sat_per_vb(
+                SatPerVb::new(rate.get()).map_err(|_| NoSend::SendFailed)?,
+            ),
             below_estimate: false,
         }),
     };
@@ -2681,6 +2692,7 @@ fn hold<R: RuntimeHost>(
             slot.store(ticket, invoice.amount, held)?;
             Ok(ParsedDestination::Bolt11(invoice))
         }
+        Destination::Lnurl(target) => Err(NoParse::UnsupportedMethod(lnurl_method(&target))),
         Destination::OnChain(payee) => {
             let asked = payee.asked().map(|sat| Sats(sat.0));
             let held = PendingDestination::OnChain {
@@ -3161,6 +3173,9 @@ fn spawn_parse(
             })?;
         let payable = match destination(&raw, node_network(network), now) {
             Ok(Destination::Bolt11(payable)) => payable,
+            Ok(Destination::Lnurl(target)) => {
+                return Err(ParseFailure::Unsupported(lnurl_method(&target)));
+            }
             Ok(found @ Destination::OnChain(_)) => return Ok(found),
             // Tender's own parse also says whether an expired invoice was paid or is in flight.
             Err(ScanError::Expired { .. }) => wallet
@@ -3627,11 +3642,18 @@ const fn raw_send_state(state: SendState) -> RawSendState {
     }
 }
 
+const fn lnurl_method(target: &LnurlTarget) -> UnsupportedMethod {
+    match target {
+        LnurlTarget::Address(_) => UnsupportedMethod::HumanReadableName,
+        LnurlTarget::Url(_) => UnsupportedMethod::Lnurl,
+    }
+}
+
 const fn raw_method(method: Method) -> UnsupportedMethod {
     match method {
         Method::Bark => UnsupportedMethod::Bark,
+        Method::Bip353 | Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
         Method::Cashu => UnsupportedMethod::Cashu,
-        Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
         Method::Lnurl => UnsupportedMethod::Lnurl,
     }
 }
@@ -4161,5 +4183,38 @@ mod tests {
         drop(answers);
         flush_unless_fail_stopped(&mut outbox, &ui, &fail_stop).unwrap();
         assert!(outbox.head().is_none());
+    }
+
+    #[test]
+    fn bip353_and_lnurl_refuse_as_unsupported_methods() {
+        assert_eq!(
+            raw_method(Method::Bip353),
+            UnsupportedMethod::HumanReadableName
+        );
+        let address = destination("alice@example.com", Network::Regtest, Duration::ZERO).unwrap();
+        let Destination::Lnurl(target) = address else {
+            panic!("expected lightning address to parse as LnurlTarget::Address");
+        };
+        assert_eq!(
+            classify_parse(
+                ParseFailure::Unsupported(lnurl_method(&target)).raw(),
+                false
+            ),
+            ParseOutcome::Refused(NoParse::UnsupportedMethod(
+                UnsupportedMethod::HumanReadableName
+            ))
+        );
+        let lnurl = "LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS";
+        let url = destination(lnurl, Network::Regtest, Duration::ZERO).unwrap();
+        let Destination::Lnurl(url_target) = url else {
+            panic!("expected LUD-01 string to parse as LnurlTarget::Url");
+        };
+        assert_eq!(
+            classify_parse(
+                ParseFailure::Unsupported(lnurl_method(&url_target)).raw(),
+                false
+            ),
+            ParseOutcome::Refused(NoParse::UnsupportedMethod(UnsupportedMethod::Lnurl))
+        );
     }
 }

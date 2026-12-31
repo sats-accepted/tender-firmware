@@ -435,10 +435,11 @@ itself, as Tender's does not):
 - **Pre-`0624eff` owner-tracking downgrade:** an image that tracks owners but
   does not know `Unattributed` cannot decode a record with held coins; it keeps
   all locks, halts splice-ins, and leaves the record intact for a newer build.
-- **Tender schema 5 downgrade:** starting on Tender `d859ff4` upgrades
-  `tender / "" / schema_version` from 1 to 5 without altering records; an older
-  schema-1 firmware refuses the store at startup and names both versions
-  (External evidence).
+- **Tender schema 6 downgrade:** starting on Tender `1a0dc7d` upgrades
+  `tender / "" / schema_version` to 6 without altering older records (older
+  v1–3 on-chain send records are still read, with omitted rates read as medium);
+  any older schema 1–5 firmware refuses a schema-6 store at startup and names
+  both versions (External evidence).
 - **Bought-capacity invoice mark:** open invoices record whether capacity was
   bought (version 2 vs 1). An older build skips version-2 records (raising no
   expiry until paid or upgraded); an upgraded build sees version-1 records as
@@ -719,6 +720,8 @@ bounded only by the socket timeouts.
 - **LSP policy trust:** Tender trusts the configured LSP for zero-confirmation
   opens and inbound splices (`trusted_peers_0conf`,
   `inbound_splice_min_depth = 0`, risking double-spent unconfirmed funding).
+  It accepts inbound channels only from the configured LSP and only with
+  zero-fee commitments (refusing keyed anchors).
   With zero-fee commitments (requiring `submitpackage`), it keeps no on-chain
   anchor reserve (`per_channel_reserve_sats = 0`), relying on the LSP to
   publish a commitment if the node lacks on-chain coins (Failure modes).
@@ -1096,14 +1099,14 @@ bounded only by the socket timeouts.
 ### LDK & RGS
 
 - **Pinned fork (`amackillop/rust-lightning`, branch `wallet-0.3`, rev
-  `79ba40f`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender
+  `1e8a300c`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender
   firmware's graph sizing, boxed gossip announcements/updates, `compact-graph`
   feature, 32-bit atomic mutex fallbacks (`lightning-net-tokio`,
   `FilesystemStore`), splice broadcast on monitor update, output-sweeper
-  updates, open bump claims on `ChannelMonitor`, and the scorer's success
-  probability in `f32`. `std` changes hash seeding, lock types, and clock
-  access, not graph layout. Checked 2026-11-14, 2026-12-15, 2026-12-23, and
-  2026-12-31: fork git history and source.
+  updates, open bump claims on `ChannelMonitor`, static `to_remote` sweep
+  support, and the scorer's success probability in `f32`. `std` changes hash
+  seeding, lock types, and clock access, not graph layout. Checked 2026-11-14,
+  2026-12-15, 2026-12-23, and 2026-12-31: fork git history and source.
 - **Graph layout, sizing, and mainnet measurements:** upstream mainnet reserves
   63,000 channels / 20,000 nodes (60,000 in 0.2.8; 162 MB empty on desktop, 151
   MB OOM abort on board). With `compact-graph` on `riscv32imafc-esp-espidf`,
@@ -1168,15 +1171,18 @@ bounded only by the socket timeouts.
 
 ### ldk-node
 
-- **Pinned fork (`amackillop/ldk-node`, branch `wallet-0.3`, rev `a533ce2`):**
+- **Pinned fork (`amackillop/ldk-node`, branch `wallet-0.3`, rev `6d3123f`, on
+  `amackillop/rust-lightning` `1e8a300c`):**
   carries Tender firmware's graph sizing, the VSS lease fence, conditional
   per-key versions and freshness check, 32-bit `VssStore` and RGS counters,
   close-fee bumping, `Config::our_to_self_delay`, configurable RGS timeout
   (upstream `RGS_SYNC_TIMEOUT_SECS = 5` s; mainnet snapshot takes 9–68 s over
   the internet vs 1.5–1.9 s on LAN; `RGS_SNAPSHOT_MAX_SIZE = 15 MiB`; hourly
   sync; `IgnoringMessageHandler` for peer gossip), Esplora response limits and
-  raw walk, fail-stop guards, input-owner tracking, and sequential lazy
-  `VssStore` removals. `NodeEntropy` prints `"NODE ENTROPY"` for `Debug` and
+  raw walk, fail-stop guards, input-owner tracking, sequential lazy
+  `VssStore` removals, `ZeroFeeCommitmentsPolicy::RequiredForInbound` with an
+  LSP-only inbound channel allowlist, and `static_remote_sweeps` persistence
+  for static `to_remote` outputs. `NodeEntropy` prints `"NODE ENTROPY"` for `Debug` and
   `Display`. Fee estimates are capped at 2,000 sat/vB. `submitpackage` is
   checked at start when zero-fee commitments are enabled. LSPS2 client skips
   offers or leases whose `max_client_to_self_delay` is below
@@ -1218,25 +1224,30 @@ bounded only by the socket timeouts.
 
 ### Tender
 
-- **Pinned rev (`sats-accepted/tender`, rev `806a124d`, on `ldk-node`
-  `a533ce2`):** configures `trusted_peers_0conf`,
+- **Pinned rev (`sats-accepted/tender`, rev `1a0dc7d`, on `ldk-node`
+  `6d3123f`):** configures `trusted_peers_0conf`,
   `inbound_splice_min_depth = 0`, `outbound_splice_min_depth = 1`,
   `contribute_only_to_own_splices = true`, `per_channel_reserve_sats = 0`,
   `trusted_peers_no_reserve` empty (`ldk-node` skips `ChannelClose` CPFP bumps
   for any peer on that list, `src/event.rs`, so it must stay empty),
   `enable_zero_fee_commitments = true`,
+  `zero_fee_commitments_policy = RequiredForInbound` (requiring zero-fee
+  commitments for inbound channels and stopping keyed-anchor offers on
+  outbound opens), `inbound_channel_peer_allowlist = Some(lsp)`,
   `ToSelfDelay::default() = 1,440`, `max_activity_entries = 10,000`, and fee
   defaults (`MaxLiquidityFee` 2% / `total: None`, `MaxSpliceInFeeRate` 25
   sat/vB, `MaxOnchainSendFeeRate` 15 sat/vB, `MaxCloseFeeRate` 25 sat/vB with
   `allow_close_fee_above_limit` true, `MaxSpliceInFeeShare` 30%,
-  `max_routing_fee` `None` -> 1% + 50 sat). `Wallet::start_with_vss` opens the
+  `max_routing_fee` `None` -> 1% + 50 sat, default on-chain send priority
+  `Medium` targeting 6 blocks, custom on-chain send rates in `sat/kvB` down to
+  `100 sat/kvB` / `0.1 sat/vB`). `Wallet::start_with_vss` opens the
   store, leases it, and releases the lease when a stop or a failed start leaves
   nothing that can write; a session is freshness-proven only if it created the
   store or matched a record (`specs/05-vss-lease.md`,
   `specs/06-freshness.md`).
   `Mnemonic::vss_store_id` derives 64 lowercase hex chars via HMAC-SHA256 keyed
-  by `m/877'`. Store schema is version 5 (in-place upgrade from 1–4 without
-  altering records; older builds refuse schema 5; refuses LDK keys without
+  by `m/877'`. Store schema is version 6 (in-place upgrade from 1–5 without
+  altering older records; older builds refuse schema 6; refuses LDK keys without
   `tender` namespace). Open-invoice records are v2 when capacity was bought and
   v1 otherwise (pre-`1efadb0` skips v2 with a warning). Activity feed is
   persisted before event ack, reconciled after syncs, and indexed in background

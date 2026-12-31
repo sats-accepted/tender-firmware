@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use tender_core::lnurl::LnurlTarget;
 use tender_core::network::Network as CoreNetwork;
 use tender_core::scan::{Destination, ScanError, destination};
 use tender_fw_ui::{
@@ -107,8 +108,8 @@ fn refusal(error: &ScanError) -> NoParse {
         ScanError::RequiredParameter { .. } => NoParse::RequiredParameter,
         ScanError::UnsupportedMethod { method, .. } => NoParse::UnsupportedMethod(match method {
             Method::Bark => UnsupportedMethod::Bark,
+            Method::Bip353 | Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
             Method::Cashu => UnsupportedMethod::Cashu,
-            Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
             Method::Lnurl => UnsupportedMethod::Lnurl,
         }),
         ScanError::WrongNetwork { .. } => NoParse::WrongNetwork,
@@ -290,6 +291,13 @@ impl Wallet {
                     Payable::Bolt11 { amount },
                     ParsedDestination::Bolt11(ParsedInvoice::new(amount, description, expires)),
                 )
+            }
+            Destination::Lnurl(target) => {
+                let method = match target {
+                    LnurlTarget::Address(_) => UnsupportedMethod::HumanReadableName,
+                    LnurlTarget::Url(_) => UnsupportedMethod::Lnurl,
+                };
+                return Err(NoParse::UnsupportedMethod(method));
             }
             Destination::OnChain(payee) => {
                 let asked = payee.asked().map(|sat| Sats(sat.0));
