@@ -623,6 +623,10 @@ remote port="/dev/ttyACM0" log="target/remote.log":
 receive-test amount="1000" fee_amount="0" port="/dev/ttyACM0" log="target/remote.log":
     python3 scripts/receive-test.py --amount {{quote(amount)}} --fee-amount {{quote(fee_amount)}} --ledger receive-test.paid --shots target/receive-test -- just remote {{quote(port)}} {{quote(log)}}
 
+# Start a regtest-vm flake app on the host LAN IPv4 and write .env.regtest (spec 05); pass flake or set TENDER_FW_REGTEST_FLAKE
+regtest-up flake="" offset="1000" bind="":
+    scripts/regtest-up.sh --offset {{quote(offset)}} {{ if flake != "" { "--flake " + quote(flake) } else { "" } }} {{ if bind != "" { "--bind " + quote(bind) } else { "" } }}
+
 # Regtest board smoke test: JIT receive, splice-in, and clean restart (spec 05)
 regtest-smoke env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py smoke --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}

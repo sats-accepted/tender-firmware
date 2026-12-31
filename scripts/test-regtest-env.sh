@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Spec 05, Image: unit tests for scripts/regtest-env.sh.
+# Spec 05, Image: unit tests for scripts/regtest-env.sh and scripts/regtest-up.sh.
 set -euo pipefail
 
 script=$(cd "$(dirname "$0")" && pwd)/regtest-env.sh
@@ -244,6 +244,71 @@ printf "TENDER_FW_VSS_URL='\xff\xfe'\n" >"$tmp/local-bad-utf8"
 run_case "$tmp/regtest" "$tmp/local-bad-utf8"
 [ "$rc" -eq 1 ] || fail "case 18b expected exit 1, got $rc"
 [[ $err == *UTF-8* && $err != *Traceback* ]] || fail "case 18b unexpected err: $err"
+ok
+
+up_script=$(cd "$(dirname "$0")" && pwd)/regtest-up.sh
+cat >"$tmp/lsp-env" <<EOF
+export REGTEST_ESPLORA_URL='http://192.0.2.10:4003'
+export REGTEST_RGS_URL='http://192.0.2.10:4004/snapshot/v2'
+export REGTEST_VSS_URL='http://192.0.2.10:4005/vss'
+export REGTEST_LSP_P2P='192.0.2.10:10735'
+export REGTEST_LSP_NODE_ID='$node_a'
+EOF
+out_env="$tmp/generated.env.regtest"
+rc=0
+"$up_script" --from-env "$tmp/lsp-env" --out "$out_env" --local-env "$tmp/local" >"$tmp/up-out" 2>"$tmp/up-err" || rc=$?
+[ "$rc" -eq 0 ] || fail "case 19a exit $rc: $(<"$tmp/up-err")"
+expected_up=$(cat <<EOF
+TENDER_FW_VSS_URL='http://192.0.2.10:4005/vss'
+TENDER_FW_ESPLORA_URL='http://192.0.2.10:4003'
+TENDER_FW_RGS_URL='http://192.0.2.10:4004/snapshot/v2'
+TENDER_FW_LSP_NODE_ID='$node_a'
+TENDER_FW_LSP_ADDRESS='192.0.2.10:10735'
+EOF
+)
+[ "$(<"$out_env")" = "$expected_up" ] || fail "case 19a generated env mismatch: $(<"$out_env")"
+ok
+
+grep -v '^export REGTEST_LSP_P2P=' "$tmp/lsp-env" >"$tmp/lsp-env-missing"
+rc=0
+"$up_script" --from-env "$tmp/lsp-env-missing" --out "$tmp/missing.env" --local-env "$tmp/local" >"$tmp/up-out" 2>"$tmp/up-err" || rc=$?
+[ "$rc" -eq 1 ] || fail "case 19b expected exit 1, got $rc"
+[[ $(<"$tmp/up-err") == *REGTEST_LSP_P2P* ]] || fail "case 19b missing key name: $(<"$tmp/up-err")"
+[ ! -e "$tmp/missing.env" ] || fail "case 19b left output file behind"
+[ -z "$(find "$tmp" -maxdepth 1 -name 'missing.env.tmp.*')" ] || fail "case 19b left temp file behind"
+ok
+
+rc=0
+"$up_script" --bind 0.0.0.0 --flake "$tmp/no-repo" >"$tmp/up-out" 2>"$tmp/up-err" || rc=$?
+[ "$rc" -eq 1 ] || fail "case 19c expected exit 1, got $rc"
+[[ $(<"$tmp/up-err") == *"0.0.0.0"* ]] || fail "case 19c expected 0.0.0.0 refusal: $(<"$tmp/up-err")"
+ok
+
+# Symlinked --out preserves the link and updates its target.
+printf "old\n" >"$tmp/real.env.regtest"
+ln -s "$tmp/real.env.regtest" "$tmp/link.env.regtest"
+rc=0
+"$up_script" --from-env "$tmp/lsp-env" --out "$tmp/link.env.regtest" --local-env "$tmp/local" >"$tmp/up-out" 2>"$tmp/up-err" || rc=$?
+[ "$rc" -eq 0 ] || fail "case 19d exit $rc: $(<"$tmp/up-err")"
+[ -L "$tmp/link.env.regtest" ] || fail "case 19d broke worktree symlink"
+[ "$(<"$tmp/real.env.regtest")" = "$expected_up" ] || fail "case 19d target mismatch"
+ok
+
+# Validation failure leaves an existing output file untouched and cleans up temp files.
+sed "s|4003'|4003/'|" "$tmp/lsp-env" >"$tmp/lsp-env-bad"
+rc=0
+"$up_script" --from-env "$tmp/lsp-env-bad" --out "$tmp/real.env.regtest" --local-env "$tmp/local" >"$tmp/up-out" 2>"$tmp/up-err" || rc=$?
+[ "$rc" -eq 1 ] || fail "case 19e expected exit 1, got $rc"
+[ "$(<"$tmp/real.env.regtest")" = "$expected_up" ] || fail "case 19e overwrote valid env on failure"
+[ -z "$(find "$tmp" -maxdepth 1 -name 'real.env.regtest.tmp.*')" ] || fail "case 19e left temp file behind"
+ok
+
+# Bad quoting in source produces a clean error without a Python traceback.
+printf "export REGTEST_VSS_URL='unclosed\n" >"$tmp/lsp-env-quote"
+rc=0
+"$up_script" --from-env "$tmp/lsp-env-quote" --out "$tmp/quote.env" --local-env "$tmp/local" >"$tmp/up-out" 2>"$tmp/up-err" || rc=$?
+[ "$rc" -eq 1 ] || fail "case 19f expected exit 1, got $rc"
+[[ $(<"$tmp/up-err") == *"invalid quoting"* && $(<"$tmp/up-err") != *Traceback* ]] || fail "case 19f unexpected err: $(<"$tmp/up-err")"
 ok
 
 echo "regtest-env tests: $passed passed"
