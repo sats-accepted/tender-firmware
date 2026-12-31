@@ -1494,12 +1494,78 @@ class TestRunPin(unittest.TestCase):
     def test_parse_args_takes_pin(self):
         self.assertEqual(MOD.parse_args(["pin", "--env-file", "e"]).command, "pin")
 
+    def test_bump_lines_and_rate_points_and_args(self):
+        prefix = "I (500) tender_fw_runtime::node: "
+        self.assertEqual(
+            MOD.parse_bump_outcome_line(prefix + f"onchain-bumped txid={TXID} fee_msat=350000\r"),
+            MOD.Bumped(350_000, TXID),
+        )
+        self.assertEqual(
+            MOD.parse_bump_outcome_line(prefix + f"onchain-bumped txid={TXID} fee_msat=unknown"),
+            MOD.Bumped(None, TXID),
+        )
+        self.assertEqual(
+            MOD.parse_bump_outcome_line(prefix + f"onchain-bump-confirmed txid={TXID}"),
+            MOD.BumpConfirmed(TXID),
+        )
+        self.assertEqual(
+            MOD.parse_bump_outcome_line(
+                prefix + "bump refused: RateTooLow (FeeRateBelowMinimum) retryable=true"
+            ),
+            MOD.BumpRefused(True, "RateTooLow"),
+        )
+        self.assertEqual(
+            MOD.parse_bump_outcome_line(
+                prefix + "bump refused: SpliceFailed reason=FeeRateTooLow retryable=true"
+            ),
+            MOD.BumpRefused(True, "SpliceFailed"),
+        )
+        self.assertIsNone(MOD.parse_bump_outcome_line(prefix + "onchain bump negotiating"))
+        self.assertEqual(
+            MOD.rate_points("0.5"),
+            [MOD.RATE_KEYS["0"], MOD.RATE_KEYS["."], MOD.RATE_KEYS["5"]],
+        )
+        self.assertEqual(MOD.parse_args(["onchain-rbf", "--env-file", "e"]).command, "onchain-rbf")
+
+    def test_bump_outcome_polls_single_needle_for_refusal_and_bumped(self):
+        class StubBoard:
+            def __init__(self, lines):
+                self.lines = lines
+                self.needles = []
+
+            def find(self, _timeout, cursor, needle):
+                self.needles.append(needle)
+                for index in range(cursor, len(self.lines)):
+                    if needle in self.lines[index]:
+                        return self.lines[index], index + 1
+                return None
+
+        refused_board = StubBoard(
+            [
+                "bump-onchain rate=2.5 sat/vB",
+                "bump refused: RateTooLow (FeeRateBelowMinimum) retryable=true",
+            ]
+        )
+        self.assertEqual(MOD._bump_outcome(refused_board, 0), MOD.BumpRefused(True, "RateTooLow"))
+        self.assertEqual(set(refused_board.needles), {"bump"})
+
+        bumped_board = StubBoard(
+            [
+                "bump-onchain rate=2.5 sat/vB",
+                "onchain bump negotiating",
+                f"onchain-bumped txid={TXID} fee_msat=350000",
+            ]
+        )
+        self.assertEqual(MOD._bump_outcome(bumped_board, 0), MOD.Bumped(350_000, TXID))
+        self.assertEqual(set(bumped_board.needles), {"bump"})
+
 
 class TestRunSuite(unittest.TestCase):
     STAGES = (
         "run_smoke",
         "run_send",
         "run_onchain_send",
+        "run_onchain_rbf",
         "run_activity",
         "run_pin",
         "run_force_close",

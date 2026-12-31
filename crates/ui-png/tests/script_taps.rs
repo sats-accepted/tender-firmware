@@ -26,7 +26,7 @@ const SHARED: [Aim; 6] = [
     ("ADDRESS", "amount-typed", Target::Button(Button::Address)),
 ];
 
-const REGTEST_ONLY: [Aim; 44] = [
+const REGTEST_ONLY: [Aim; 47] = [
     ("ACTIVITY", "settings", Target::Button(Button::Activity)),
     (
         "ACTIVITY_BACK_PAGED",
@@ -155,6 +155,17 @@ const REGTEST_ONLY: [Aim; 44] = [
         "more-backup-words",
         Target::Button(Button::Written),
     ),
+    (
+        "ONCHAIN_CUSTOM_SINGLE",
+        "pay-onchain-confirm-equal",
+        Target::Button(Button::CustomFee),
+    ),
+    (
+        "RIGHT",
+        "activity-detail-onchain-pending",
+        Target::Button(Button::SpeedUp),
+    ),
+    ("RIGHT", "bump-confirm", Target::Button(Button::SpeedUp)),
 ];
 
 #[test]

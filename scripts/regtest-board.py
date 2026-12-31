@@ -59,6 +59,11 @@ ONCHAIN_SEND_BTC = "0.0005"
 ONCHAIN_CANCEL_SATS = 1000
 # The on-chain send, its fee bound and the channel reserve.
 MIN_ONCHAIN_SPENDABLE_MSAT = 65_000_000
+ONCHAIN_RBF_SATS = 10_000
+ONCHAIN_RBF_BTC = "0.0001"
+ONCHAIN_RBF_INITIAL_RATE = "0.5"
+ONCHAIN_RBF_BUMP_RATE = "2.5"
+MIN_ONCHAIN_RBF_SPENDABLE_MSAT = 15_000_000
 # Past the 400 ms guard on `Pay` (spec 01) and the redraws before and after it.
 GUARD_S = 2.0
 GARBAGE_QR = "not-a-payment-request"
@@ -80,6 +85,22 @@ LEFT = (83, 444)
 RIGHT = (237, 444)
 # `Next`, the right of `Back`, `Send all` and `Next` on the on-chain amount screen.
 ONCHAIN_NEXT = (263, 444)
+# `Custom` on the single-tier regtest Confirm screen (`CUSTOM_BTN_SINGLE_Y = 255`, h=36).
+ONCHAIN_CUSTOM_SINGLE = (160, 273)
+# Decimal fee-rate keypad shared by CustomFee and Bump Rate (`KEYPAD_TOP = 192`, h=48, gap=6).
+RATE_KEYS = {
+    ".": (59, 378),
+    "0": (160, 378),
+    "1": (59, 216),
+    "2": (160, 216),
+    "3": (261, 216),
+    "4": (59, 270),
+    "5": (160, 270),
+    "6": (261, 270),
+    "7": (59, 324),
+    "8": (160, 324),
+    "9": (261, 324),
+}
 # The status screen's menu icon, the menu's Activity button, and the activity list's controls.
 MENU = (284, 72)
 ACTIVITY = (160, 104)
@@ -166,6 +187,12 @@ ONCHAIN_ATTEMPT_RE = re.compile(
 ONCHAIN_CONFIRMING_RE = re.compile(
     r"onchain send confirming: amount=([0-9]+|unknown) sat fee=([0-9]+|unknown) sat "
     r"txid=([0-9a-f]{64})$"
+)
+BUMP_BUMPED_RE = re.compile(r"onchain-bumped txid=([0-9a-f]{64}) fee_msat=([0-9]+|unknown)$")
+BUMP_CONFIRMED_RE = re.compile(r"onchain-bump-confirmed txid=([0-9a-f]{64})$")
+BUMP_REFUSED_RE = re.compile(
+    r"bump refused: ([A-Za-z0-9]+)(?: \([A-Za-z0-9]+\)| reason=[A-Za-z0-9]+)? "
+    r"retryable=(true|false)$"
 )
 
 ESTIMATE_RE = re.compile(r"Est\. fee (<1 sat|[0-9,]+ sat|unavailable) for ticket [0-9]+$")
@@ -286,6 +313,23 @@ class Confirming:
     amount_sats: int | None
     fee_sats: int | None
     txid: str
+
+
+@dataclass(frozen=True)
+class Bumped:
+    fee_msat: int | None
+    txid: str
+
+
+@dataclass(frozen=True)
+class BumpConfirmed:
+    txid: str
+
+
+@dataclass(frozen=True)
+class BumpRefused:
+    retryable: bool
+    variant: str
 
 
 @dataclass(frozen=True)
@@ -660,7 +704,7 @@ def parse_onchain_parse_ok_line(line):
 
 
 def parse_onchain_attempt_line(line):
-    """The exact amount of a first on-chain attempt, at the default rate."""
+    """The exact amount of a first on-chain attempt."""
     return int(_fields(ONCHAIN_ATTEMPT_RE, line, "first on-chain attempt")[0])
 
 
@@ -671,6 +715,24 @@ def parse_onchain_outcome_line(line):
         amount, fee = (None if word == "unknown" else int(word) for word in match.group(1, 2))
         return Confirming(amount, fee, match[3])
     return parse_outcome_line(line)
+
+
+def parse_bump_outcome_line(line):
+    """How an on-chain fee bump ended, `None` for a line that ends none."""
+    line = line.rstrip()
+    if match := BUMP_BUMPED_RE.search(line):
+        fee = None if match[2] == "unknown" else int(match[2])
+        return Bumped(fee, match[1])
+    if match := BUMP_CONFIRMED_RE.search(line):
+        return BumpConfirmed(match[1])
+    if match := BUMP_REFUSED_RE.search(line):
+        return BumpRefused(match[2] == "true", match[1])
+    return None
+
+
+def rate_points(text):
+    """The tap points on the decimal fee-rate keypad for `text`."""
+    return [RATE_KEYS[ch] for ch in text]
 
 
 def parse_estimate_line(line):
@@ -964,6 +1026,11 @@ def parse_args(argv):
         help="a cancelled and a paid on-chain send, on a funded board",
     )
     sub.add_parser(
+        "onchain-rbf",
+        parents=[shared],
+        help="a sub-1 sat/vB on-chain send sped up via Activity Detail RBF",
+    )
+    sub.add_parser(
         "activity", parents=[shared], help="the activity screens, after smoke and send"
     )
     sub.add_parser(
@@ -973,7 +1040,9 @@ def parse_args(argv):
         "sleep", parents=[shared], help="the screen sleeps, and a tap wakes it"
     )
     sub.add_parser(
-        "suite", parents=[shared], help="smoke, send, onchain-send, activity, pin, then force-close"
+        "suite",
+        parents=[shared],
+        help="smoke, send, onchain-send, onchain-rbf, activity, pin, then force-close",
     )
     sub.add_parser(
         "onboarding",
@@ -1770,6 +1839,120 @@ def run_onchain_send(session, clients, sleep=time.sleep):
     )
 
 
+def _bump_outcome(board, since):
+    """The next line after `since` that ends a fee bump."""
+    cursor = since
+    deadline = time.monotonic() + PAYMENT_S
+    while (left := int(deadline - time.monotonic())) > 0:
+        found = board.find(left, cursor, "bump")
+        if found is None:
+            break
+        line, cursor = found
+        outcome = parse_bump_outcome_line(line)
+        if outcome is not None:
+            return outcome
+    raise CaseFailed(f"the on-chain fee bump did not end in {PAYMENT_S} s")
+
+
+def run_onchain_rbf(session, clients, sleep=time.sleep):
+    board = session.board
+    initial, cursor = session.home()
+    if initial.spendable_msat < MIN_ONCHAIN_RBF_SPENDABLE_MSAT:
+        raise CaseFailed(
+            f"spendable {initial.spendable_msat} msat is under {MIN_ONCHAIN_RBF_SPENDABLE_MSAT}: "
+            "fund the board first, as `just regtest-smoke` does"
+        )
+
+    address = clients.new_address()
+    board.tap(WAKE)
+    board.tap(SEND)
+    since = _expect_onchain_parsed(
+        board, f"bitcoin:{address}?amount={ONCHAIN_RBF_BTC}", ONCHAIN_RBF_SATS
+    )
+    board.wait(LOGGED_S, since, "onchain preflight ok: ")
+    sleep(SETTLE_S)
+    board.tap(ONCHAIN_CUSTOM_SINGLE)
+    for point in rate_points(ONCHAIN_RBF_INITIAL_RATE):
+        board.tap(point)
+    since = board.tap(RIGHT)
+    board.wait(LOGGED_S, since, "onchain preflight ok: custom=")
+    sleep(GUARD_S)
+    board.shot("onchain-rbf-confirm-sub1")
+    since = board.tap(RIGHT)
+    attempt_line = board.wait(LOGGED_S, since, "onchain send attempt: ")
+    attempted = parse_onchain_attempt_line(attempt_line)
+    if attempted != ONCHAIN_RBF_SATS:
+        raise CaseFailed(f"expected an attempt of {ONCHAIN_RBF_SATS} sat, got {attempted}")
+    expected_rate = f"rate={ONCHAIN_RBF_INITIAL_RATE} sat/vB"
+    if expected_rate not in attempt_line:
+        raise CaseFailed(f"expected {expected_rate!r} in {attempt_line!r}")
+    sent = _onchain_outcome(board, since)
+    if not isinstance(sent, Confirming) or sent.amount_sats != ONCHAIN_RBF_SATS:
+        raise CaseFailed(f"expected {ONCHAIN_RBF_SATS} sat confirming, got {sent}")
+    sleep(SETTLE_S)
+    board.tap(BACK)
+
+    poll_until(
+        lambda: sent.txid in clients.get_raw_mempool(),
+        MEMPOOL_S,
+        POLL_S,
+        f"initial sub-1 send {sent.txid} in mempool",
+    )
+
+    board.tap(MENU)
+    since = board.tap(ACTIVITY)
+    board.wait(LOGGED_S, since, "activity page of ")
+    sleep(SETTLE_S)
+    board.tap(ACTIVITY_ROW_0)
+    sleep(SETTLE_S)
+    board.shot("onchain-rbf-detail")
+    board.tap(RIGHT)
+    sleep(SETTLE_S)
+    board.shot("onchain-rbf-rate")
+    for point in rate_points(ONCHAIN_RBF_BUMP_RATE):
+        board.tap(point)
+    board.tap(RIGHT)
+    sleep(GUARD_S)
+    board.shot("onchain-rbf-confirm")
+    since = board.tap(RIGHT)
+    board.wait(LOGGED_S, since, f"bump-onchain rate={ONCHAIN_RBF_BUMP_RATE} sat/vB")
+    bumped = _bump_outcome(board, since)
+    if not isinstance(bumped, Bumped):
+        raise CaseFailed(f"expected Bumped outcome, got {bumped}")
+    if bumped.txid == sent.txid:
+        raise CaseFailed(f"expected a replacement txid different from {sent.txid}")
+    sleep(SETTLE_S)
+    board.shot("onchain-rbf-sent")
+    board.tap(BACK)
+
+    poll_until(
+        lambda: bumped.txid in clients.get_raw_mempool(),
+        MEMPOOL_S,
+        POLL_S,
+        f"replacement tx {bumped.txid} in mempool",
+    )
+    mined = clients.mine(1)
+    poll_until(
+        lambda: any(
+            channel.counterparty_node_id == initial.node_id
+            and channel.funding_txid == bumped.txid
+            for channel in clients.lsp_list_channels()
+        ),
+        SPLICE_S,
+        POLL_S,
+        f"bumped splice-out {bumped.txid} locked at the LSP",
+    )
+    received = clients.received_sats(bumped.txid, mined[-1], address)
+    if received != ONCHAIN_RBF_SATS:
+        raise CaseFailed(f"{address} received {received} sat, not {ONCHAIN_RBF_SATS}")
+    session.unasked_reset()
+    print(
+        f"PASS onchain-rbf: amount={ONCHAIN_RBF_SATS} sat initial={sent.txid} "
+        f"bumped={bumped.txid} fee_msat={bumped.fee_msat}",
+        flush=True,
+    )
+
+
 def _shot_png(board, name):
     """Shots the screen; the PNG's bytes."""
     board.shot(name)
@@ -2083,6 +2266,7 @@ def run_suite(session, clients, sleep=time.sleep):
         ("smoke", lambda: run_smoke(session, clients)),
         ("send", lambda: run_send(session, clients, sleep=sleep)),
         ("onchain-send", lambda: run_onchain_send(session, clients, sleep=sleep)),
+        ("onchain-rbf", lambda: run_onchain_rbf(session, clients, sleep=sleep)),
         ("activity", lambda: run_activity(session, clients, sleep=sleep)),
         ("pin", lambda: run_pin(session, sleep=sleep)),
         ("force-close", lambda: run_force_close(session, clients)),
@@ -2107,6 +2291,7 @@ def main(argv):
             "activity": run_activity,
             "force-close": run_force_close,
             "onboarding": lambda session, _clients: run_onboarding(session, env.wifi_qr),
+            "onchain-rbf": run_onchain_rbf,
             "onchain-send": run_onchain_send,
             "pin": lambda session, _clients: run_pin(session),
             "send": run_send,
