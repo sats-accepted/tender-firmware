@@ -84,6 +84,7 @@ struct Sinks {
     output: Output,
     frames: Arc<FrameHub>,
     network: Network,
+    live: bool,
     boot: u64,
 }
 
@@ -137,6 +138,7 @@ impl Sinks {
             rgb565,
             SimStatus {
                 network: self.network.to_string(),
+                live: self.live,
                 asleep,
                 camera,
                 boot: self.boot,
@@ -214,6 +216,7 @@ struct Supervisor {
     controls: Receiver<Control>,
     frames: Arc<FrameHub>,
     network: Network,
+    live: bool,
     /// The viewer's last battery, which each new child is told.
     battery: Option<Battery>,
     /// The remote thread waits for one [`FromUi`].
@@ -256,6 +259,7 @@ impl Supervisor {
             output: self.output.clone(),
             frames: Arc::clone(&self.frames),
             network: self.network,
+            live: self.live,
             boot: self.boot,
         }
     }
@@ -438,6 +442,7 @@ pub fn run(config: &Config, command: impl Fn() -> Command) -> Result<Infallible,
         controls,
         frames,
         network: config.network,
+        live: config.live,
         battery: None,
         owed: false,
         unwritten: false,

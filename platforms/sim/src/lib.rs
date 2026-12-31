@@ -14,6 +14,9 @@ pub mod ui_loop;
 mod wallet;
 pub mod web;
 
+#[cfg(test)]
+mod logs;
+
 use std::convert::Infallible;
 use std::io;
 use std::path::PathBuf;
@@ -36,6 +39,8 @@ const SETTLE_AFTER: Duration = Duration::from_secs(3);
 pub struct Config {
     pub state_dir: PathBuf,
     pub network: Network,
+    /// The board's node is the real one, which only a supervised child runs.
+    pub live: bool,
     /// Erase the simulated NVS before the first boot.
     pub fresh: bool,
     pub no_sleep: bool,

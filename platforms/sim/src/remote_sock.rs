@@ -21,8 +21,9 @@ use crate::nvs::StateDir;
 
 /// The longest line held before it is passed on in pieces.
 pub const SIM_LINE_MAX: usize = 512;
-/// The most lines waiting to be written, a boot banner aside.
-pub const QUEUE_MAX: usize = 256;
+/// The most lines waiting to be written, a boot banner aside. A shot's dump is some 650 lines,
+/// and a log line logged behind a full queue is dropped.
+pub const QUEUE_MAX: usize = 1_024;
 /// A client that takes nothing for this long is disconnected.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -686,6 +687,18 @@ mod tests {
         assert_eq!(
             lines.last().map(String::as_str),
             Some("W (sim) dropped 2 log lines")
+        );
+    }
+
+    #[test]
+    fn the_queue_holds_1024_lines_behind_a_shot_dump() {
+        let mut queue = Queue::default();
+        (0..650).for_each(|n| queue.protocol(n.to_string()));
+        (650..1_025).for_each(|n| queue.log(n.to_string()));
+        let lines = drained(&mut queue);
+        assert_eq!(
+            lines.get(1_023..),
+            Some(["1023".to_owned(), "W (sim) dropped 1 log lines".to_owned()].as_slice())
         );
     }
 

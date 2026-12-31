@@ -39,10 +39,12 @@ Two targets, one workspace.
   crate, the thin shell, std on ESP-IDF. It never runs on the host and holds no
   logic worth a test.
 
-`crates/` holds code that runs on any platform, and `platforms/<chip>/` the
-firmware for one chip (`platforms/esp32p4/` is the only one). `platforms/sim/`
-is the exception, a host program that runs the screens and remote control over a
-made-up node (specs 01 and 05). The firmware never links it.
+`crates/` holds code that runs on any platform, `crates/runtime` among it: the
+node's loop, which the firmware and the simulator both run over `tender-node`.
+`platforms/<chip>/` holds the firmware for one chip (`platforms/esp32p4/` is the
+only one). `platforms/sim/` is the exception, a host program that runs the
+screens and remote control over a made-up node, or with `--live` over the real
+node on mutinynet or regtest (specs 01 and 05). The firmware never links it.
 
 The board's P4 is chip revision v1.3. An image runs on v1.x or v3.x, never
 both. ESP-IDF v5.5.6, like v6.0, builds v3.x images by default: a v1.x image

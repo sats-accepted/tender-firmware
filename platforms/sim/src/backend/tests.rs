@@ -4,6 +4,7 @@ use tender_fw_pin::{MIN_ITERATIONS, Pin};
 use tender_fw_ui::{PinStatus, Ticket, Typed};
 
 use super::*;
+use crate::logs;
 use crate::nvs::tests::Scratch;
 
 const CLOCK: Clock = Clock {
@@ -269,4 +270,114 @@ fn an_invoice_settles_after_its_delay() {
         panic!("{out:?}");
     };
     assert_eq!(readings.spendable, tender_fw_ui::Sats(31_000));
+}
+
+/// The lines since the last call, each duration in one as `N`.
+fn logged() -> Vec<String> {
+    logs::take()
+        .into_iter()
+        .map(|line| match line.split_once('(') {
+            Some((head, tail)) if tail.ends_with(" ms)") => format!("{head}(N ms)"),
+            _ => line,
+        })
+        .collect()
+}
+
+/// The lines the regtest driver waits for, none of which holds a PIN, seed word, network name or
+/// password: each boot's and request's lines are pinned whole.
+#[test]
+fn onboarding_and_the_pin_log_the_boards_lines_and_no_secret() {
+    logs::capture();
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+
+    let (mut till, _) = boot(&state);
+    assert_eq!(
+        logged(),
+        ["owner PIN: unset", "seed: none in NVS, opening seed setup"]
+    );
+    till.request(Request::ChooseMode(DeviceMode::Merchant), CLOCK);
+    assert_eq!(logged(), ["scan found 3 access points, kept 3"]);
+    till.request(join_request(), CLOCK);
+    assert_eq!(
+        logged(),
+        ["storing the credentials entered, then restarting"]
+    );
+
+    let (mut till, _) = boot(&state);
+    assert_eq!(
+        logged(),
+        [
+            "owner PIN: unset",
+            "seed: none in NVS, opening seed setup",
+            "joining the stored network"
+        ]
+    );
+    till.request(Request::ChooseCurrency(Currency::Usd), CLOCK);
+    till.request(
+        Request::SetPin {
+            epoch: EPOCH,
+            pin: pin(*b"314159"),
+            ticket: Ticket(1),
+        },
+        CLOCK,
+    );
+    assert_eq!(logged(), ["pin stored (N ms)"]);
+    let out = till.request(Request::CreateMerchantSeed, CLOCK);
+    let Answer::Create(Ok(entropy)) = answer(&out) else {
+        panic!("{:?}", answer(&out));
+    };
+    let entropy = entropy.clone();
+    assert_eq!(logged(), ["storing a new seed of 12 words, backup shown"]);
+    till.request(Request::FinishOnboarding, CLOCK);
+    assert_eq!(logged(), ["seed backup put off; restarting"]);
+
+    let (mut till, _) = boot(&state);
+    assert_eq!(logged(), ["owner PIN: set", "joining the stored network"]);
+    let verify = |digits: [u8; 6]| Request::VerifyPin {
+        epoch: EPOCH,
+        pin: pin(digits),
+        ticket: Ticket(2),
+    };
+    till.request(verify(*b"000000"), CLOCK);
+    assert_eq!(logged(), ["pin wrong: attempts=1, cooldown=0s (N ms)"]);
+    till.request(verify(*b"314159"), CLOCK);
+    assert_eq!(logged(), ["pin verified (N ms)"]);
+    till.request(
+        Request::ConfirmRunningBackup {
+            entropy,
+            epoch: EPOCH,
+        },
+        CLOCK,
+    );
+    assert_eq!(logged(), ["storing the seed's backup as acknowledged"]);
+    till.request(
+        Request::RemovePin {
+            epoch: EPOCH,
+            ticket: Ticket(3),
+        },
+        CLOCK,
+    );
+    assert_eq!(logged(), ["pin removed"]);
+}
+
+#[test]
+fn a_damaged_pin_is_logged_as_damaged() {
+    logs::capture();
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    state.write(PIN_KEY, b"not a pin").unwrap();
+    boot(&state);
+    assert!(logged().contains(&"owner PIN: damaged".to_owned()));
+}
+
+#[test]
+fn a_24_word_seed_is_logged_by_its_length() {
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    let (mut wallet, _) = boot(&state);
+    wallet.request(Request::ChooseMode(DeviceMode::Personal), CLOCK);
+    logs::capture();
+    wallet.request(Request::Create(Count::TwentyFour), CLOCK);
+    assert_eq!(logged(), ["storing a new seed of 24 words, backup shown"]);
 }

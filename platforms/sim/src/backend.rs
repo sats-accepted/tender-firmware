@@ -1,9 +1,9 @@
-//! Specs 01, 02, 03 and 07: the simulated board behind the UI, its boot and each screen's requests
+//! Specs 00, 01, 02, 03 and 07: the simulated board behind the UI, its boot and each screen's requests
 //! served over the real boot, PIN, seed and Wi-Fi rules.
 
 use std::num::NonZeroU128;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tender_fw_boot::Station;
 use tender_fw_boot::opening::{self, Marker, Opening, Setup};
@@ -353,7 +353,15 @@ fn read_gate(state: &StateDir, now: Duration) -> PinGate {
         .into_iter()
         .flatten()
         .for_each(|error| log::warn!("{}", chain(error)));
-    PinGate::from_nvs(&pin, &marker, now)
+    let gate = PinGate::from_nvs(&pin, &marker, now);
+    let state = match gate.status(now) {
+        PinStatus::Damaged => "damaged",
+        PinStatus::Set { .. } => "set",
+        PinStatus::Unknown => "unknown",
+        PinStatus::Unset => "unset",
+    };
+    log::info!("owner PIN: {state}");
+    gate
 }
 
 /// The unlock `request` was made under, if it carries one.
@@ -571,22 +579,23 @@ fn no_updater() -> Answer {
 
 /// The access points every simulated scan finds.
 fn access_points() -> Scan {
-    Scan::kept(
-        [
-            ("Cafe Guest", Auth::Wpa2, -48),
-            ("Back Office", Auth::Wpa2Wpa3, -61),
-            ("Open Hotspot", Auth::Open, -70),
-        ]
-        .into_iter()
-        .filter_map(|(ssid, auth, rssi)| {
-            Some(AccessPoint {
-                auth,
-                rssi,
-                ssid: ssid.parse().ok()?,
-            })
+    let found: Vec<_> = [
+        ("Cafe Guest", Auth::Wpa2, -48),
+        ("Back Office", Auth::Wpa2Wpa3, -61),
+        ("Open Hotspot", Auth::Open, -70),
+    ]
+    .into_iter()
+    .filter_map(|(ssid, auth, rssi)| {
+        Some(AccessPoint {
+            auth,
+            rssi,
+            ssid: ssid.parse().ok()?,
         })
-        .collect(),
-    )
+    })
+    .collect();
+    let count = found.len();
+    log::info!("scan found {count} access points, kept {count}");
+    Scan::kept(found)
 }
 
 /// Made-up prices of a bitcoin, in each currency's minor unit.
@@ -661,6 +670,11 @@ impl Backend {
         }
         backend.open(clock, &mut out);
         (backend, out)
+    }
+
+    /// Whether the node behind the screens is the real one.
+    pub(crate) const fn is_live(&self) -> bool {
+        !matches!(self.node, Node::Simulated(_))
     }
 
     /// The node's side of the board, which outlives a restart.
@@ -770,10 +784,13 @@ impl Backend {
                 };
                 out.push(Output::Report(Report::SeedLocked));
             }
-            Opening::Setup(Setup::Onboard) => match self.choice(MODE_KEY) {
-                None => self.welcome(out),
-                Some(mode) => self.chosen(mode, clock, out),
-            },
+            Opening::Setup(Setup::Onboard) => {
+                log::info!("seed: none in NVS, opening seed setup");
+                match self.choice(MODE_KEY) {
+                    None => self.welcome(out),
+                    Some(mode) => self.chosen(mode, clock, out),
+                }
+            }
             Opening::Withheld => self.halt(
                 "not showing the seed's words: the owner PIN's storage is damaged".to_owned(),
                 Halt::Seed,
@@ -807,7 +824,7 @@ impl Backend {
         };
         match Station::from(stored.as_ref()) {
             Station::Join(joining) => {
-                self.prove(joining);
+                self.join_stored(joining);
                 self.start(entropy, clock, out);
             }
             Station::Setup(asked) => self.wifi_setup(false, asked, clock, out),
@@ -844,7 +861,7 @@ impl Backend {
         };
         match Station::from(stored.as_ref()) {
             Station::Join(joining) => {
-                self.prove(joining);
+                self.join_stored(joining);
                 self.merchant(false, clock, out);
             }
             Station::Setup(asked) => self.wifi_setup(true, asked, clock, out),
@@ -1254,7 +1271,9 @@ impl Backend {
             .and_then(|bytes| warned(Wifi::try_from(bytes.as_slice()))))
     }
 
-    fn prove(&self, joined: &Wifi) {
+    /// Marks the credentials proven, as every simulated join succeeds.
+    fn join_stored(&self, joined: &Wifi) {
+        log::info!("joining the stored network");
         if let Some(proven) = joined.proven() {
             warned(self.state.write(WIFI_KEY, &Vec::from(&proven)));
         }
@@ -1266,6 +1285,7 @@ impl Backend {
 
     /// Stores `credentials` and restarts, or says why not.
     fn join_with(&self, credentials: Credentials, out: &mut Vec<Output>) -> Option<NoJoin> {
+        log::info!("storing the credentials entered, then restarting");
         let written = self.wifi().and_then(|previous| {
             let stored = Wifi::joined(previous.as_ref(), credentials);
             self.zero_restarts()?;
@@ -1332,6 +1352,10 @@ impl Backend {
             node.new_store(&self.state, &entropy)
                 .map_err(|reason| NoCreate::NewStore { reason })?;
         }
+        log::info!(
+            "storing a new seed of {} words, backup shown",
+            entropy.words()
+        );
         let stored = Seed {
             backup: Backup::Shown,
             entropy,
@@ -1429,6 +1453,7 @@ impl Backend {
                 ..
             })) if self.marker() == Marker::Pending => match self.zero_restarts() {
                 Ok(()) => {
+                    log::info!("seed backup put off; restarting");
                     out.push(Output::Reboot);
                     None
                 }
@@ -1454,6 +1479,7 @@ impl Backend {
 
     fn confirm(&self, entropy: &Entropy) -> Result<(), NoBackup> {
         let stored = slot::confirm(self.backup_slot()?.as_ref(), entropy).map_err(unowed)?;
+        log::info!("storing the seed's backup as acknowledged");
         self.state
             .write(SEED_KEY, &Vec::from(&stored))
             .map_err(|error| NoBackup::Write {
@@ -1513,15 +1539,25 @@ impl Backend {
             self.write_pin(PIN_MARKER_KEY, &MARKER)?;
             self.gate.apply_marker_written();
         }
+        let begun = Instant::now();
         let matched = next_stored.matches(pin);
+        let ms = begun.elapsed().as_millis();
         match self.gate.finish_verify(matched, clock.mono) {
             None => Err(NoPin::Damaged),
             Some(FinishStep::ResetAttempts { zeroed_stored }) => {
                 self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(&zeroed_stored))?;
                 self.gate.complete_unlock(epoch);
+                log::info!("pin verified ({ms} ms)");
                 Ok(PinOutcome::Verified)
             }
-            Some(FinishStep::Wrong { retry_after, .. }) => Ok(PinOutcome::Wrong { retry_after }),
+            Some(FinishStep::Wrong {
+                attempts,
+                retry_after,
+            }) => {
+                let cooldown_s = retry_after.as_secs();
+                log::info!("pin wrong: attempts={attempts}, cooldown={cooldown_s}s ({ms} ms)");
+                Ok(PinOutcome::Wrong { retry_after })
+            }
         }
     }
 
@@ -1544,11 +1580,14 @@ impl Backend {
         let salt = random::<16>().map_err(|error| NoPin::Entropy {
             reason: chain(&error),
         })?;
+        let begun = Instant::now();
         let stored = StoredPin::new(pin, Salt::from(salt), self.options.iterations);
+        let ms = begun.elapsed().as_millis();
         self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(&stored))?;
         self.gate.apply_pin_written(stored, epoch);
         self.write_pin(PIN_MARKER_KEY, &MARKER)?;
         self.gate.apply_marker_written();
+        log::info!("pin stored ({ms} ms)");
         Ok(())
     }
 
@@ -1572,6 +1611,7 @@ impl Backend {
         self.gate.apply_marker_erased();
         self.erase_pin(PIN_KEY)?;
         self.gate.apply_pin_erased();
+        log::info!("pin removed");
         Ok(())
     }
 }

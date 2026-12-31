@@ -12,6 +12,7 @@
   h1 { font-size: 18px; margin: 0; }
   h2 { font-size: 13px; margin: 0 0 8px; text-transform: uppercase; color: #9aa3ad; }
   .badge { background: #ffb000; color: #111; font-weight: 700; padding: 4px 10px; border-radius: 4px; }
+  .badge.live { background: #ff4d4d; }
   main { display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }
   .panel { position: relative; padding: 12px; background: #000; border-radius: 12px; }
   canvas { display: block; width: 320px; height: 480px; image-rendering: pixelated; touch-action: none; }
@@ -38,7 +39,7 @@
 <body>
 <header>
   <h1>Tender</h1>
-  <span class="badge">SIMULATED WALLET</span>
+  <span class="badge" id="badge" hidden></span>
 </header>
 <main>
   <div class="panel">
@@ -133,6 +134,10 @@ function cell(text) {
 }
 
 function show(status) {
+  const badge = byId("badge");
+  badge.textContent = status.live ? `LIVE NODE (${status.network})` : "SIMULATED WALLET";
+  badge.classList.toggle("live", status.live);
+  badge.hidden = false;
   byId("network").textContent = status.network;
   byId("boot").textContent = status.boot;
   byId("power").textContent = status.asleep ? "asleep" : "awake";

@@ -90,6 +90,8 @@ impl PointerQueue {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct SimStatus {
     pub network: String,
+    /// Whether the node behind the screens is the real one.
+    pub live: bool,
     pub asleep: bool,
     /// Whether a camera screen is open, and so takes a scan.
     pub camera: bool,
@@ -197,6 +199,8 @@ struct Boot {
     published: Published,
     frames: Frames,
     power: ScreenPower,
+    /// Whether the last pass ended on a camera screen.
+    camera: bool,
     script: Script,
     pointer: PointerQueue,
     /// Where the finger is.
@@ -239,6 +243,7 @@ impl Boot {
             published: Published::default(),
             frames: Frames::default(),
             power: ScreenPower::new(Duration::ZERO),
+            camera: false,
             script: Script::default(),
             pointer: PointerQueue::default(),
             finger: None,
@@ -447,9 +452,13 @@ impl Boot {
         let can_sleep = !self.script.pressing();
         let transition = input.then(self.power.observe(&self.model, can_sleep, clock.mono));
         match transition {
-            PowerTransition::Slept => self.model.lock_now(),
+            PowerTransition::Slept => {
+                log::info!("screen asleep");
+                self.model.lock_now();
+            }
             PowerTransition::Unchanged => {}
             PowerTransition::Woke => {
+                log::info!("screen awake");
                 self.frames.invalidate();
                 self.shown = None;
             }
@@ -474,6 +483,11 @@ impl Boot {
                 redrawn = true;
             }
             self.reply(&ui.desk, false);
+        }
+        let camera = self.model.is_camera_open();
+        if std::mem::replace(&mut self.camera, camera) && !camera {
+            // The board's line as its camera thread ends, which the regtest driver waits for.
+            log::info!("camera thread exiting");
         }
         Ok(redrawn)
     }
@@ -551,6 +565,7 @@ impl UiLoop {
             rgb565,
             SimStatus {
                 network: self.options.network.to_string(),
+                live: boot.backend.is_live(),
                 asleep: boot.power.is_asleep(),
                 camera: boot.model.is_camera_open(),
                 boot: count,
@@ -610,7 +625,16 @@ impl UiLoop {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::{self, SyncSender};
+
+    use tender_fw_pin::Iterations;
+    use tender_fw_seed::{Backup, Entropy, Stored};
+    use tender_fw_ui::DeviceMode;
+    use tender_fw_wifi::{Credentials, Stored as Wifi};
+
     use super::*;
+    use crate::logs;
+    use crate::nvs::tests::Scratch;
 
     const A: Point = Point::new(1, 1);
     const B: Point = Point::new(2, 2);
@@ -682,11 +706,99 @@ mod tests {
         assert_eq!(request, None);
     }
 
+    /// A board on its running screen, and the ends its viewer holds.
+    fn running_board() -> (Scratch, UiLoop, Boot, SyncSender<Control>) {
+        let scratch = Scratch::new();
+        let state = Arc::new(scratch.open());
+        state
+            .write("mode", &[u8::from(DeviceMode::Personal)])
+            .unwrap();
+        let seed = Stored {
+            backup: Backup::Acknowledged,
+            entropy: Entropy::Twelve([0; 16]),
+        };
+        state.write("seed0", &Vec::from(&seed)).unwrap();
+        let credentials = Credentials {
+            ssid: "shop".parse().unwrap(),
+            password: "correct horse".parse().unwrap(),
+        };
+        let wifi = Wifi::joined(None, credentials);
+        state.write("wifi", &Vec::from(&wifi)).unwrap();
+        let (to_board, controls) = mpsc::sync_channel(CONTROLS_MAX);
+        let ui = UiLoop {
+            state,
+            options: Options {
+                network: tender_fw_ui::Network::Regtest,
+                iterations: Iterations::default(),
+                settle_after: Duration::from_secs(3),
+            },
+            no_sleep: false,
+            desk: Desk {
+                asks: mpsc::sync_channel(1).1,
+                answers: mpsc::sync_channel(1).0,
+                boot: Arc::default(),
+                written: mpsc::sync_channel(1).1,
+            },
+            output: Output::default(),
+            controls,
+            frames: Arc::default(),
+        };
+        // A closed channel of asks reads as the remote thread having stopped.
+        let mut boot = Boot::new(&ui, None, None);
+        boot.owed = true;
+        (scratch, ui, boot, to_board)
+    }
+
+    #[test]
+    fn a_screen_logs_as_it_sleeps_and_wakes() {
+        logs::capture();
+        let (_scratch, ui, mut boot, controls) = running_board();
+        boot.pass(&ui).unwrap();
+        logs::take();
+        controls.send(Control::Sleep).unwrap();
+        boot.pass(&ui).unwrap();
+        assert_eq!(logs::take(), ["screen asleep"]);
+        controls.send(Control::Wake).unwrap();
+        boot.pass(&ui).unwrap();
+        assert_eq!(logs::take(), ["screen awake"]);
+    }
+
+    #[test]
+    fn leaving_the_camera_screen_logs_it_once_and_never_the_scan() {
+        logs::capture();
+        let (_scratch, ui, mut boot, controls) = running_board();
+        let now = wall();
+        boot.model = Model::new(
+            Some(tender_fw_ui::Network::Regtest),
+            Report::Starting(Step::Wifi),
+            now,
+        )
+        .reported(
+            Report::Setup {
+                back: false,
+                filled: None,
+                scan: Err(tender_fw_ui::NoScan::Locked),
+            },
+            now,
+        )
+        .tapped(tender_fw_ui::Button::ScanQr, now)
+        .0;
+        boot.published = Published::default();
+        boot.pass(&ui).unwrap();
+        logs::take();
+        let qr = ScanText::new("WIFI:T:WPA;S:ShopWifi;P:correct horse;;").unwrap();
+        controls.send(Control::Scan(qr)).unwrap();
+        boot.pass(&ui).unwrap();
+        boot.pass(&ui).unwrap();
+        assert_eq!(logs::take(), ["camera thread exiting"]);
+    }
+
     #[test]
     fn a_viewer_gets_each_newer_frame_once() {
         let hub = FrameHub::default();
         let status = SimStatus {
             network: "regtest".to_owned(),
+            live: false,
             asleep: false,
             camera: false,
             boot: 0,

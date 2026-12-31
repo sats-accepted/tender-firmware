@@ -65,7 +65,7 @@ On first boot with a blank `tender` NVS namespace, the board guides you through 
 
 ## Host simulator
 
-The board's screens run on Linux without hardware, over a made-up node that holds no funds and reaches no network ([01-ui.md](specs/01-ui.md), Host simulator):
+The board's screens run on Linux without hardware, by default over a made-up node that holds no funds and reaches no network ([01-ui.md](specs/01-ui.md), Host simulator):
 
 ```sh
 just sim                                # then open http://127.0.0.1:8090
@@ -74,6 +74,15 @@ just remote target/sim-state/remote.sock
 ```
 
 Click the screen to touch it, and paste QR text where the board would use its camera. `--port <port>` moves the viewer, and `--fresh` erases the simulated storage first.
+
+With `--live` the simulator runs the board's own node, against real endpoints ([05-remote.md](specs/05-remote.md), The simulator):
+
+```sh
+just sim-live      # mutinynet, with .env.local's endpoints
+just sim-regtest   # regtest, with .env.regtest's endpoints, checked against .env.local
+```
+
+> **Test seeds only. Never import a mainnet seed into the simulator**, which keeps its seed in a plain file under `target/sim-state`. Never run one test seed on `platforms/sim --live` and on a physical board at the same time: both would contend for the same VSS store.
 
 ## Reproducible Nix builds
 
@@ -157,12 +166,13 @@ For browsers without Web Serial (Firefox, Safari) and for air-gapped machines. Y
 - `crates/frames`: stack-frame budget checker run against the built RISC-V ELF images
 - `crates/pin`: salted PBKDF2-HMAC-SHA256 owner PIN hashing, constant-time verification, and lockout schedule
 - `crates/remote` / `crates/remote-host`: gated serial remote-control protocol and host runner for hardware tests
+- `crates/runtime`: the node's loop over `tender-node` and its start-mode rules, shared by the firmware and the live simulator
 - `crates/seed`: BIP 39 entropy, mnemonic generation and import, and NVS encoding
 - `crates/ui` / `crates/ui-png`: pure view model, RGB565 renderer, screen-sleep state machine, and host golden PNG runner
 - `crates/update`: signed update container (`TENDERUP`), SLH-DSA-SHA2-128s verification, and version-floor checks
 - `crates/wifi`: Wi-Fi credential validation and NVS encoding
 - `platforms/esp32p4`: ESP32-P4 node firmware shell, board support crate (`board/`), and standalone signed updater (`updater/`)
-- `platforms/sim`: host simulator of the board's screens and remote control, with a browser viewer
+- `platforms/sim`: host simulator of the board's screens and remote control, with a browser viewer and an optional live node
 
 ## Design specifications
 

@@ -349,7 +349,7 @@ serve-flasher port="8080":
 
 # Run tests matching a name (e.g. just test-one password)
 test-one name:
-    PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}} {{name}}
+    PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}} {{sim_live}} {{name}}
 
 # Run the host tests with the property tests on a random seed, cases each; failures save a replayed <test>.proptest-regressions, or proptest-regressions/<module>.txt for a test in src
 test-explore cases="4096":
@@ -359,6 +359,23 @@ test-explore cases="4096":
 [positional-arguments]
 sim *args:
     cargo run --release -p tender-fw-sim -- "$@"
+
+# Run the simulator over the real node on mutinynet with .env.local's endpoints, passing its flags; test seeds only (spec 05)
+[positional-arguments]
+sim-live *args:
+    cargo run --release -p tender-fw-sim --features live -- --live --network mutinynet "$@"
+
+# Run the simulator over the real node on regtest with .env.regtest's endpoints, checked against .env.local, passing its flags (spec 05)
+[positional-arguments]
+sim-regtest *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    unset TENDER_FW_VSS_URL TENDER_FW_ESPLORA_URL TENDER_FW_RGS_URL TENDER_FW_LSP_NODE_ID TENDER_FW_LSP_ADDRESS
+    regtest_exports="$(scripts/regtest-env.sh .env.regtest .env.local)"
+    set -a
+    eval "$regtest_exports"
+    set +a
+    cargo run --release -p tender-fw-sim --features live -- --live --network regtest "$@"
 
 # Write every sample screen as a PNG into dir, as the host renders it
 screens dir="target/screens":

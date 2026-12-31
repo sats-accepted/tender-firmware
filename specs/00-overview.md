@@ -12,8 +12,8 @@ The first board is the Waveshare ESP32-P4-WIFI6-Touch-LCD-3.5: an ESP32-P4 with
 32 MB of PSRAM, 16 MB of flash, a microSD slot, and an ESP32-C6 for Wi-Fi. The
 workspace layout leaves room for other chip families under `platforms/`.
 `platforms/sim` is not a chip's firmware: it runs the screens and remote
-control on the host over a made-up node (specs 01 and 05), and the firmware
-never links it.
+control on the host over a made-up node, or over the real one (specs 01 and 05),
+and the firmware never links it.
 
 The node manages its channels and signs for itself. It persists channel state
 to a VSS server, reaches Lightning peers over Wi-Fi, takes chain data from a
@@ -172,6 +172,14 @@ would save nothing and make desktop and device measurements incomparable.
   thread `bitreq` starts to time a request out inherits both, but for the size,
   which is `std`'s 256 KiB. Priority 1 preempts the node's threads.
 
+### Shared runtime
+
+The node's loop, its handling of the screens' requests and the rules for how a
+start takes the VSS store's lease live in `crates/runtime`. The firmware and the
+live simulator (spec 05) each give it their platform: threads, randomness, the
+key-value store, the freshness cell, the way to the UI and what a lost lease
+does.
+
 ### Config partition
 
 The partition named `config` (spec 04, The partition table) holds the network
@@ -249,6 +257,13 @@ A store is named by its 32-byte identity.
 - A board keeps a 32-byte device ID in `nvs` under `dev_id`, drawn from the RNG
   at the first boot that finds none. A boot that cannot read it, finds another
   length, or finds the RNG's entropy source off while drawing one halts.
+
+The live simulator has no flash partition. Its `FileFreshnessCell` keeps each
+store's record in a file of its own under `freshness/` in the state directory,
+replaced atomically and synced, and the marker in its file-backed NVS. The
+record is written before the marker, so a kill between the two leaves no marker
+without its record. Losing `freshness/` alone halts the node, as losing the
+partition does.
 
 ## Failure modes
 
@@ -657,6 +672,10 @@ store recovery, and Update (spec 04). If the count's NVS namespace cannot be ope
 (Wi-Fi credentials share it, spec 02); if the count cannot be read, boot logs
 and continues with 0 restarts allowed; if a restart cannot be recorded, boot
 halts with both errors.
+
+The live simulator has neither the 480 s deadline nor this count: nothing
+restarts a boot that hangs, and a crashed board is respawned without limit
+(spec 05).
 
 ### Exchange rate fetch
 

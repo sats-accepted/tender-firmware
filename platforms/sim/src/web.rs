@@ -1009,6 +1009,7 @@ mod tests {
     fn snapshot_status() -> SimStatus {
         SimStatus {
             network: "regtest".to_owned(),
+            live: true,
             asleep: false,
             camera: true,
             boot: 2,
@@ -1096,6 +1097,8 @@ mod tests {
         );
         assert!(page.ends_with(PAGE));
         assert!(PAGE.contains("SIMULATED WALLET"));
+        assert!(PAGE.contains("LIVE NODE (${status.network})"));
+        assert!(PAGE.contains(".badge.live { background: #ff4d4d; }"));
     }
 
     #[test]
@@ -1153,7 +1156,7 @@ mod tests {
         assert_eq!(first, 0x81);
         assert_eq!(
             String::from_utf8(status).unwrap(),
-            r#"{"network":"regtest","asleep":false,"camera":true,"boot":2,"nvs":[["mode",1]]}"#
+            r#"{"network":"regtest","live":true,"asleep":false,"camera":true,"boot":2,"nvs":[["mode",1]]}"#
         );
         let (first, pixels) = received(&mut stream);
         assert_eq!((first, pixels.len()), (0x82, 307_200));

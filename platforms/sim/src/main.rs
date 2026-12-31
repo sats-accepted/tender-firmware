@@ -50,18 +50,16 @@ enum Usage {
 #[derive(Debug, Eq, PartialEq)]
 struct Cli {
     config: Config,
-    /// The real node, whose board is always a supervised child.
-    live: bool,
     mode: Mode,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Usage> {
     let mut mode = Mode::Single;
-    let mut live = false;
     let mut network_given = false;
     let mut config = Config {
         state_dir: PathBuf::from("target/sim-state"),
         network: Network::Mutinynet,
+        live: false,
         fresh: false,
         no_sleep: false,
         http: None,
@@ -74,7 +72,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Usage> {
             CHILD_FLAG => mode = Mode::Child,
             "--fresh" => config.fresh = true,
             "--headless" => headless = true,
-            "--live" => live = true,
+            "--live" => config.live = true,
             "--network" => {
                 network_given = true;
                 config.network = match value("--network")?.as_str() {
@@ -100,17 +98,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Usage> {
         }
     }
     config.http = (!headless).then_some(port);
-    if live && !network_given {
+    if config.live && !network_given {
         return Err(Usage::LiveNetwork);
     }
-    if live && mode == Mode::Single {
+    if config.live && mode == Mode::Single {
         mode = Mode::Supervisor;
     }
-    Ok(Cli { config, live, mode })
+    Ok(Cli { config, mode })
 }
 
 /// The child's arguments: never `--fresh`, which the supervisor applies once.
-fn child_args(config: &Config, live: bool) -> Vec<OsString> {
+fn child_args(config: &Config) -> Vec<OsString> {
     let network = match config.network {
         Network::Mutinynet => "mutinynet",
         Network::Regtest => "regtest",
@@ -120,12 +118,12 @@ fn child_args(config: &Config, live: bool) -> Vec<OsString> {
         .into_iter()
         .chain([config.state_dir.clone().into_os_string()])
         .chain(config.no_sleep.then(|| OsString::from("--no-sleep")))
-        .chain(live.then(|| OsString::from("--live")))
+        .chain(config.live.then(|| OsString::from("--live")))
         .collect()
 }
 
-fn supervise(config: &Config, live: bool) -> Result<Infallible, Error> {
-    let args = child_args(config, live);
+fn supervise(config: &Config) -> Result<Infallible, Error> {
+    let args = child_args(config);
     supervisor::run(config, || {
         // This very image, even once a rebuild has replaced the file it was started from.
         let mut command = Command::new("/proc/self/exe");
@@ -135,7 +133,7 @@ fn supervise(config: &Config, live: bool) -> Result<Infallible, Error> {
 }
 
 fn main() -> ExitCode {
-    let Cli { config, live, mode } = match parse(std::env::args().skip(1)) {
+    let Cli { config, mode } = match parse(std::env::args().skip(1)) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("{error}\n{USAGE}");
@@ -143,15 +141,17 @@ fn main() -> ExitCode {
         }
     };
     // Before the supervisor takes anything, as no respawn would fix it.
-    if live && let Err(error) = check_live(&config) {
+    if config.live
+        && let Err(error) = check_live(&config)
+    {
         eprintln!("{error}");
         return ExitCode::from(2);
     }
     let ran = match mode {
-        Mode::Child if live => return live_board(&config),
+        Mode::Child if config.live => return live_board(&config),
         Mode::Child => return board(&config),
         Mode::Single => tender_fw_sim::run(&config),
-        Mode::Supervisor => supervise(&config, live),
+        Mode::Supervisor => supervise(&config),
     };
     let Err(error) = ran;
     eprintln!("{}", chain(&error));
@@ -222,6 +222,7 @@ mod tests {
             Ok(Config {
                 state_dir: "target/sim-state".into(),
                 network: Network::Mutinynet,
+                live: false,
                 fresh: false,
                 no_sleep: false,
                 http: Some(8090),
@@ -256,6 +257,7 @@ mod tests {
             Ok(Config {
                 state_dir: "s".into(),
                 network: Network::Regtest,
+                live: false,
                 fresh: true,
                 no_sleep: true,
                 http: None,
@@ -265,26 +267,26 @@ mod tests {
 
     #[test]
     fn the_child_is_given_every_setting_but_fresh() {
-        let config = Config {
-            state_dir: "s".into(),
-            network: Network::Regtest,
-            fresh: true,
-            no_sleep: true,
-            http: Some(1),
-        };
         for live in [false, true] {
-            let args = child_args(&config, live)
+            let config = Config {
+                state_dir: "s".into(),
+                network: Network::Regtest,
+                live,
+                fresh: true,
+                no_sleep: true,
+                http: Some(1),
+            };
+            let args = child_args(&config)
                 .into_iter()
                 .map(|arg| arg.into_string().unwrap());
             assert_eq!(
                 parse(args),
                 Ok(Cli {
                     mode: Mode::Child,
-                    live,
                     config: Config {
                         fresh: false,
                         http: Some(8090),
-                        ..config.clone()
+                        ..config
                     },
                 })
             );
@@ -297,7 +299,7 @@ mod tests {
         assert_eq!(cli(&["--live"]), Err(Usage::LiveNetwork));
         for network in ["mutinynet", "regtest"] {
             let found = cli(&["--live", "--network", network]).unwrap();
-            assert_eq!((found.live, found.mode), (true, Mode::Supervisor));
+            assert_eq!((found.config.live, found.mode), (true, Mode::Supervisor));
         }
     }
 

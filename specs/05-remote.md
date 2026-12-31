@@ -305,12 +305,29 @@ node to lock.
 - The exact line `SIM-RESET` restarts the simulated board and never reaches the
   protocol. A line over 512 B is passed on in pieces, and refused as any line
   over 64 B is.
+- With `--supervise`, which `--live` implies, the board runs as a child process
+  of the simulator. The parent keeps the lock, the socket and the viewer. A
+  restart kills the child and waits for it, then reads what it left to the end
+  before the boot line. A child that panics or loses its VSS lease aborts and
+  is respawned, after 200 ms, 1 s and then 5 s while it keeps failing within
+  10 s. A child that exits 2 is not respawned, and the simulator exits 2. A
+  child whose parent dies exits.
+- `--live` runs the real node (spec 00, Shared runtime). It needs an explicit
+  `--network`, never mainnet, and takes its endpoints from the five
+  `TENDER_FW_*` variables, validated as for the config partition. `just
+  sim-live` passes `.env.local`'s for mutinynet. `just sim-regtest` passes
+  `.env.regtest`'s, checked against `.env.local` as `flash-regtest` checks them.
+  It keeps freshness records as files (spec 00, Freshness partition) and has no
+  480 s boot deadline or restart count.
+- The simulator logs the board's lines that the regtest driver waits for around
+  the owner PIN, onboarding, screen sleep and the camera. None holds a PIN, a
+  seed word, a network name or a password.
 - A restart drops everything held in memory, a partial command included, and
   keeps the stored settings unless it is asked to erase them. A reply due from
   the pass that caused it is written first, then a line starting
   `rst:0x1 (POWERON)`.
-- Each line is written whole. At most 256 wait to be written: a full queue drops
-  log lines and later says how many, while replies and frame lines wait for
+- Each line is written whole. At most 1,024 wait to be written, more than a
+  shot's frame takes: a full queue drops log lines and later says how many, while replies and frame lines wait for
   room. A boot line is not dropped for want of room. What it writes with no
   client connected is discarded.
 - `just guard` fails if the firmware links the simulator.
@@ -418,6 +435,8 @@ node to lock.
   5 s disconnects it, and what waited for it is discarded.
 - **Two simulators on one state directory:** the second exits 2, naming the lock
   file.
+- **One test seed on a live simulator and a board at once:** both claim one VSS
+  store, whose lease only one holds (spec 00, Store lease and freshness).
 - **The faucet's answer is lost:** either the faucet still holds the funds or
   the node received them; the console and balance show which. Nothing is owed
   either way, and the persisted payment hash prevents re-paying.
