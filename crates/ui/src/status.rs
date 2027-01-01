@@ -243,7 +243,13 @@ mod tests {
             synced: None,
             uncounted: true,
         };
-        let ages = [Synced::Ago { minutes: u64::MAX }, Synced::Never];
+        let ages = [
+            Synced::Ago {
+                minutes: u64::MAX,
+                stale: true,
+            },
+            Synced::Never,
+        ];
         assert!(ages.into_iter().all(|age| {
             details(&readings, age, View::Wallet)
                 .iter()
@@ -266,7 +272,15 @@ mod tests {
             synced: None,
             uncounted: true,
         };
-        let lines = details(&readings, Synced::Ago { minutes: 1 }, View::Wallet).len();
+        let lines = details(
+            &readings,
+            Synced::Ago {
+                minutes: 1,
+                stale: false,
+            },
+            View::Wallet,
+        )
+        .len();
         assert_eq!(lines, 11);
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
@@ -368,8 +382,14 @@ mod tests {
         };
         assert_eq!(
             [
-                Synced::Ago { minutes: 4 },
-                Synced::Ago { minutes: 5 },
+                Synced::Ago {
+                    minutes: 5,
+                    stale: false,
+                },
+                Synced::Ago {
+                    minutes: 5,
+                    stale: true,
+                },
                 Synced::Never
             ]
             .map(colors),
@@ -579,7 +599,10 @@ mod tests {
             routing_paused: true,
             ..link(1, false)
         };
-        let fresh = Synced::Ago { minutes: 1 };
+        let fresh = Synced::Ago {
+            minutes: 1,
+            stale: false,
+        };
         assert_eq!(Readiness::of(&paused, fresh), Readiness::Ready);
         let expected: Vec<_> = routing_paused_lines(true)
             .iter()
@@ -611,9 +634,27 @@ mod tests {
         let send_only = ("Sending may fail - contact support".to_owned(), WAIT);
         let receive = ("You can still receive payments.".to_owned(), WAIT);
         let cases = [
-            (link(0, true), Synced::Ago { minutes: 1 }),
-            (link(0, false), Synced::Ago { minutes: 1 }),
-            (link(1, false), Synced::Ago { minutes: 5 }),
+            (
+                link(0, true),
+                Synced::Ago {
+                    minutes: 1,
+                    stale: false,
+                },
+            ),
+            (
+                link(0, false),
+                Synced::Ago {
+                    minutes: 1,
+                    stale: false,
+                },
+            ),
+            (
+                link(1, false),
+                Synced::Ago {
+                    minutes: 5,
+                    stale: true,
+                },
+            ),
             (link(1, false), Synced::Never),
         ];
         for (base, age) in cases {
@@ -632,8 +673,14 @@ mod tests {
 
     #[test]
     fn a_till_is_ready_only_with_a_peer_and_a_fresh_sync() {
-        let fresh = Synced::Ago { minutes: 4 };
-        let stale = Synced::Ago { minutes: 5 };
+        let fresh = Synced::Ago {
+            minutes: 5,
+            stale: false,
+        };
+        let stale = Synced::Ago {
+            minutes: 5,
+            stale: true,
+        };
         let cases = [
             (1, false, fresh, Readiness::Ready),
             (1, false, stale, Readiness::Connecting),

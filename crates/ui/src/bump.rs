@@ -991,6 +991,31 @@ mod tests {
         assert_eq!(estimated_new_fee(cur, r1, r2), Sats(353));
     }
 
+    proptest::proptest! {
+        #[test]
+        fn estimated_new_fee_matches_tender_core(
+            fee in proptest::prop_oneof![
+                0_u64..=10_000_u64,
+                10_000_u64..=100_000_000_u64,
+                (u64::MAX - 10_000)..=u64::MAX,
+            ],
+            cur_raw in proptest::prop_oneof![100_u64..=2_000_u64, 2_000_u64..=10_000_000_u64],
+            new_raw in proptest::prop_oneof![100_u64..=2_000_u64, 2_000_u64..=10_000_000_u64],
+        ) {
+            let ours = estimated_new_fee(
+                Sats(fee),
+                SatPerKvb::new(cur_raw).unwrap(),
+                SatPerKvb::new(new_raw).unwrap(),
+            );
+            let upstream = tender_core::onchain_send::estimated_replacement_fee(
+                tender_core::amount::Sat(fee),
+                tender_core::fee_rate::SatPerKvb::new(cur_raw).unwrap(),
+                tender_core::fee_rate::SatPerKvb::new(new_raw).unwrap(),
+            );
+            proptest::prop_assert_eq!(ours.0, upstream.0);
+        }
+    }
+
     #[test]
     fn reading_timeout_is_not_ambiguous_and_clears_in_flight() {
         let (screen, _) = BumpScreen::reading(sample_origin(), T0, Ticket(1));

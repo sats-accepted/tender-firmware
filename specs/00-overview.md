@@ -1308,7 +1308,7 @@ bounded only by the socket timeouts.
 
 ### `tender-ldk-engine` (extracted from `ldk-node`)
 
-- **Pinned engine (`sats-accepted/tender`, rev `37e6d3b4`, on
+- **Pinned engine (`sats-accepted/tender`, rev `8580992`, on
   `amackillop/rust-lightning` `6e32e1fa`):**
   carries Tender firmware's graph sizing, `persist_network_graph = false`
   RAM-only mode, `RgsLimits` / `RgsSyncStatus` with in-place full-snapshot
@@ -1363,7 +1363,7 @@ bounded only by the socket timeouts.
 
 ### Tender
 
-- **Pinned rev (`sats-accepted/tender`, rev `37e6d3b4`, with vendored
+- **Pinned rev (`sats-accepted/tender`, rev `8580992`, with vendored
   `tender-ldk-engine`):** configures `trusted_peers_0conf`,
   `inbound_splice_min_depth = 0`, `outbound_splice_min_depth = 1`,
   `contribute_only_to_own_splices = true`, `per_channel_reserve_sats = 0`,

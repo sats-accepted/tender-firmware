@@ -2869,12 +2869,17 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn sat_per_kvb_matches_tender_core(
-            raw in proptest::prop_oneof![0_u64..200_u64, 200_u64..100_000_000_u64]
+            raw in proptest::prop_oneof![
+                0_u64..200_u64,
+                990_u64..=1_010_u64,
+                200_u64..100_000_000_u64,
+            ]
         ) {
             let ours = SatPerKvb::new(raw);
             let upstream = tender_core::fee_rate::SatPerKvb::new(raw).ok();
             proptest::prop_assert_eq!(ours.is_some(), upstream.is_some());
             if let (Some(ours), Some(upstream)) = (ours, upstream) {
+                proptest::prop_assert_eq!(ours.is_sub_one(), upstream.is_sub_one());
                 proptest::prop_assert_eq!(ours.to_string(), upstream.to_string());
             }
         }

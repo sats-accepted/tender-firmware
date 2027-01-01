@@ -2786,7 +2786,7 @@ impl fmt::Display for Step {
 /// How long ago the chain view behind the balance last synced, the older wallet's sync.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Synced {
-    Ago { minutes: u64 },
+    Ago { minutes: u64, stale: bool },
     Never,
 }
 
@@ -2794,31 +2794,37 @@ impl Synced {
     /// The age at `now` of a sync at `synced`, in whole minutes, zero if the clock reads earlier.
     #[must_use]
     pub fn at(synced: Option<Time>, now: Time) -> Self {
-        synced.map_or(Self::Never, |synced| Self::Ago {
-            minutes: now.0.saturating_sub(synced.0).as_secs() / 60,
+        // Whole seconds, matching `tender_core::balance::freshness`.
+        let now = Duration::from_secs(now.0.as_secs());
+        synced.map_or(Self::Never, |synced| {
+            let age = now.saturating_sub(synced.0);
+            Self::Ago {
+                minutes: age.as_secs() / 60,
+                stale: age > STALE_AFTER,
+            }
         })
     }
 
-    /// Whether the age is a warning: from 5 whole minutes, or until both wallets have synced.
+    /// Whether the age is a warning: past 300 s, or until both wallets have synced.
     #[must_use]
     pub const fn warns(self) -> bool {
         match self {
-            Self::Ago { minutes } => minutes >= STALE_MINUTES,
+            Self::Ago { stale, .. } => stale,
             Self::Never => true,
         }
     }
 }
 
-/// Minutes from which a sync is stale: Tender's 300 s default (spec 01, External evidence).
-const STALE_MINUTES: u64 = 5;
+/// Age past which a sync is stale: Tender's `DEFAULT_MAX_AGE_SECS` (spec 01, External evidence).
+const STALE_AFTER: Duration = Duration::from_secs(300);
 
 impl fmt::Display for Synced {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Ago { minutes } if self.warns() => {
+            Self::Ago { minutes, stale } if *stale => {
                 write!(f, "stale: synced {minutes} min ago")
             }
-            Self::Ago { minutes } => write!(f, "wallet synced {minutes} min ago"),
+            Self::Ago { minutes, .. } => write!(f, "wallet synced {minutes} min ago"),
             Self::Never => f.write_str("wallet not yet synced"),
         }
     }
@@ -3164,24 +3170,49 @@ mod tests {
     #[test]
     fn the_sync_age_is_whole_minutes_and_zero_when_the_clock_reads_earlier() {
         let synced = Some(NOW);
-        assert_eq!(Synced::at(synced, at(59)), Synced::Ago { minutes: 0 });
-        assert_eq!(Synced::at(synced, at(60)), Synced::Ago { minutes: 1 });
-        assert_eq!(Synced::at(synced, at(3_599)), Synced::Ago { minutes: 59 });
-        assert_eq!(Synced::at(Some(at(60)), NOW), Synced::Ago { minutes: 0 });
+        assert_eq!(
+            Synced::at(synced, at(59)),
+            Synced::Ago {
+                minutes: 0,
+                stale: false
+            }
+        );
+        assert_eq!(
+            Synced::at(synced, at(60)),
+            Synced::Ago {
+                minutes: 1,
+                stale: false
+            }
+        );
+        assert_eq!(
+            Synced::at(synced, at(3_599)),
+            Synced::Ago {
+                minutes: 59,
+                stale: true
+            }
+        );
+        assert_eq!(
+            Synced::at(Some(at(60)), NOW),
+            Synced::Ago {
+                minutes: 0,
+                stale: false
+            }
+        );
         assert_eq!(Synced::at(None, NOW), Synced::Never);
     }
 
     #[test]
-    fn the_sync_age_warns_from_5_whole_minutes() {
+    fn the_sync_age_warns_past_300_seconds() {
         let synced = Some(NOW);
         let shown = |seconds| {
             let age = Synced::at(synced, at(seconds));
             (age.warns(), age.to_string())
         };
         assert_eq!(
-            [299, 300].map(shown),
+            [299, 300, 301].map(shown),
             [
                 (false, "wallet synced 4 min ago".to_owned()),
+                (false, "wallet synced 5 min ago".to_owned()),
                 (true, "stale: synced 5 min ago".to_owned()),
             ]
         );
@@ -3189,16 +3220,48 @@ mod tests {
         assert_eq!(Synced::Never.to_string(), "wallet not yet synced");
     }
 
+    proptest::proptest! {
+        #[test]
+        fn synced_warns_matches_tender_core(
+            synced_secs in proptest::option::of(0_u64..1_000_000_u64),
+            synced_nanos in 0_u32..1_000_000_000_u32,
+            delta in proptest::prop_oneof![
+                -10_i64..=10_i64,
+                298_i64..=302_i64,
+                -10_000_i64..=10_000_i64,
+            ],
+            now_nanos in 0_u32..1_000_000_000_u32,
+        ) {
+            let synced_dur = synced_secs.map(|s| Duration::new(s, synced_nanos));
+            let base = synced_secs.unwrap_or(1_000);
+            let now_secs = base.saturating_add_signed(delta);
+            let now_dur = Duration::new(now_secs, now_nanos);
+
+            let ours = Synced::at(synced_dur.map(Time), Time(now_dur)).warns();
+            let upstream = tender_core::balance::freshness(
+                now_dur,
+                synced_dur,
+                tender_core::balance::MaxAge(Duration::from_secs(
+                    tender_core::balance::DEFAULT_MAX_AGE_SECS,
+                )),
+            );
+            proptest::prop_assert_eq!(
+                ours,
+                !matches!(upstream, tender_core::balance::Freshness::Current)
+            );
+        }
+    }
+
     #[test]
-    fn time_alone_changes_a_running_model_at_most_once_a_minute() {
+    fn time_alone_changes_a_running_model_once_a_minute_plus_once_when_stale() {
         let model = status().reported(Report::Running(readings(Some(at(30)))), at(30));
-        let changes = (30..=150)
+        let changes = (30..=390)
             .map(|second| model.clone().ticked(at(second)))
             .collect::<Vec<_>>()
             .windows(2)
             .filter(|pair| pair[0] != pair[1])
             .count();
-        assert_eq!(changes, 2);
+        assert_eq!(changes, 7);
     }
 
     #[test]

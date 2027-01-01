@@ -124,6 +124,15 @@ fine, such as `cargo tree` to inspect the dependency graph or `cargo update -p
   (https://github.com/lightning/blips) repositories.
 - **Money is integers.** Millisatoshis or satoshis, the unit in the type. No
   floats anywhere in the money path.
+- **Layering with Tender.** Shared protocol, fee, parse, follow, and error logic
+  lands in `sats-accepted/tender` first, never re-implemented in firmware. Pure
+  host-tested crates (`crates/boot`) depend directly on `tender-core`; effectful
+  runtime code (`crates/runtime`) uses `tender-node`; `crates/ui` and
+  `crates/ui-png` keep zero `bitcoin` or `tender-core` runtime dependencies. Do
+  not add 1:1 `Raw*` mirror enums of `tender-core` types in `crates/boot`, and
+  never parse `.code()` strings when a typed `tender-core` enum exists. Any
+  intentionally mirrored type or formula in `crates/ui` is pinned by a
+  `tender-core` `dev-dependency` `proptest` oracle so drift fails `just test`.
 - **Rust error conventions.** Keep rich causes as `#[source]`, use
   `#[error(transparent)]` + `#[from]` only for complete internal errors, and
   never `#[from]` a foreign type whose meaning depends on where it occurs.
