@@ -15,7 +15,7 @@ use tender_fw_boot::sweep::{
 use tender_fw_boot::sweep_loop::SweepPolicy;
 use tender_fw_boot::sweep_loop::SweepStatus;
 use tender_fw_pin::{
-    FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
+    FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, PinPolicy, Salt, StoredPin,
     Unreadable as PinUnreadable, VerifyStep,
 };
 #[cfg(feature = "live")]
@@ -62,6 +62,7 @@ const REFRESH: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
+    pub fused: bool,
     pub network: Network,
     /// Of a PIN set from now on.
     pub iterations: Iterations,
@@ -81,6 +82,7 @@ pub struct Clock {
 pub enum Output {
     Answer(Answer),
     BackupNeeded(bool),
+    PinMandatory(bool),
     PinStatus(PinStatus),
     Preferences(Preferences),
     Rates(RateTable),
@@ -526,6 +528,7 @@ pub struct Backend {
     options: Options,
     node: Node,
     gate: PinGate,
+    pending_pin: Option<(StoredPin, PinEpoch)>,
     stage: Stage,
     sweep: SweepPersistence,
     sim_pending_sweep: Option<SimPendingSweep>,
@@ -554,14 +557,19 @@ fn read_pin_marker(state: &StateDir) -> Result<bool, PinUnread> {
     }
 }
 
-fn read_gate(state: &StateDir, now: Duration) -> PinGate {
+fn read_gate(
+    state: &StateDir,
+    seed_entropy: Option<&[u8]>,
+    now: Duration,
+    policy: PinPolicy,
+) -> PinGate {
     let pin = read_pin(state);
     let marker = read_pin_marker(state);
     [pin.as_ref().err(), marker.as_ref().err()]
         .into_iter()
         .flatten()
         .for_each(|error| log::warn!("{}", chain(error)));
-    let gate = PinGate::from_nvs(&pin, &marker, now);
+    let gate = PinGate::from_nvs_with_policy(policy, &pin, &marker, seed_entropy, now);
     let state = match gate.status(now) {
         PinStatus::Damaged => "damaged",
         PinStatus::Set { .. } => "set",
@@ -627,7 +635,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
 const fn no_join(refusal: GateRefusal) -> NoJoin {
     match refusal {
         GateRefusal::Damaged => NoJoin::PinDamaged,
-        GateRefusal::Locked | GateRefusal::Unset => NoJoin::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoJoin::Locked,
     }
 }
 
@@ -635,13 +643,14 @@ const fn no_pin(refusal: GateRefusal) -> NoPin {
     match refusal {
         GateRefusal::Damaged => NoPin::Damaged,
         GateRefusal::Locked | GateRefusal::Unset => NoPin::Locked,
+        GateRefusal::Mandatory => NoPin::Mandatory,
     }
 }
 
 const fn no_backup(refusal: GateRefusal) -> NoBackup {
     match refusal {
         GateRefusal::Damaged => NoBackup::PinDamaged,
-        GateRefusal::Locked => NoBackup::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory => NoBackup::Locked,
         GateRefusal::Unset => NoBackup::PinUnset,
     }
 }
@@ -649,7 +658,7 @@ const fn no_backup(refusal: GateRefusal) -> NoBackup {
 const fn no_sweep(refusal: GateRefusal) -> NoSweep {
     match refusal {
         GateRefusal::Damaged => NoSweep::PinDamaged,
-        GateRefusal::Locked => NoSweep::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory => NoSweep::Locked,
         GateRefusal::Unset => NoSweep::PinUnset,
     }
 }
@@ -693,7 +702,9 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
             outcome: tender_fw_ui::BumpAnswer::Failed(match refused {
                 GateRefusal::Damaged => tender_fw_ui::NoBump::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => tender_fw_ui::NoBump::Locked,
+                GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => {
+                    tender_fw_ui::NoBump::Locked
+                }
             }),
             ticket: *ticket,
         }),
@@ -708,7 +719,9 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
             parsed: Err(match refused {
                 GateRefusal::Damaged => NoParse::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => NoParse::Locked,
+                GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => {
+                    NoParse::Locked
+                }
             }),
             ticket: *ticket,
         }),
@@ -737,12 +750,12 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         }),
         Request::Scan { .. } => Some(Answer::Scan(Err(match refused {
             GateRefusal::Damaged => NoScan::PinDamaged,
-            GateRefusal::Locked | GateRefusal::Unset => NoScan::Locked,
+            GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoScan::Locked,
         }))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
             outcome: Err(match refused {
                 GateRefusal::Damaged => NoSend::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => NoSend::Locked,
+                GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoSend::Locked,
             }),
             ticket: *ticket,
         }),
@@ -751,7 +764,7 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::SetMode { .. }
         | Request::SetQrOrientation { .. } => Some(Answer::Saved(Err(match refused {
             GateRefusal::Damaged => NoSave::PinDamaged,
-            GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
+            GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoSave::Locked,
         }))),
         Request::Setup { .. } => Some(Answer::Setup(no_join(refused))),
         Request::SweepNow { ticket, .. } => Some(Answer::SweepTriggered {
@@ -764,7 +777,7 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         }),
         Request::Update { .. } => Some(Answer::Update(match refused {
             GateRefusal::Damaged => NoUpdate::PinDamaged,
-            GateRefusal::Locked | GateRefusal::Unset => NoUpdate::Locked,
+            GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoUpdate::Locked,
         })),
     }
 }
@@ -953,7 +966,22 @@ impl Backend {
         node: Option<Node>,
         clock: Clock,
     ) -> (Self, Vec<Output>) {
-        let gate = read_gate(&state, clock.mono);
+        let seed_entropy = state
+            .read(SEED_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| Seed::try_from(bytes.as_slice()).ok());
+        let policy = if options.fused {
+            PinPolicy::MandatoryBound
+        } else {
+            PinPolicy::Optional
+        };
+        let gate = read_gate(
+            &state,
+            seed_entropy.as_ref().map(|seed| seed.entropy.reveal()),
+            clock.mono,
+            policy,
+        );
         let (sweep, sweep_err) = SweepPersistence::load_and_repair(
             &SimSweepKv(&state),
             None,
@@ -976,6 +1004,7 @@ impl Backend {
             state,
             options,
             gate,
+            pending_pin: None,
             stage: Stage::Halted,
             sweep,
             sim_pending_sweep: None,
@@ -984,6 +1013,7 @@ impl Backend {
         let mut out = vec![
             Output::Preferences(backend.preferences()),
             Output::TimeZone(backend.time_zone()),
+            Output::PinMandatory(options.fused),
             Output::PinStatus(backend.gate.status(clock.mono)),
             Output::SweepConfigured(backend.sweep.is_configured()),
         ];
@@ -1201,6 +1231,9 @@ impl Backend {
     fn chosen(&mut self, mode: DeviceMode, clock: Clock, out: &mut Vec<Output>) {
         match mode {
             DeviceMode::Merchant => self.onboard(clock, out),
+            DeviceMode::Personal if self.options.fused && self.pending_pin.is_none() => {
+                self.merchant_screen(MerchantStep::Pin, out);
+            }
             DeviceMode::Personal => self.seed_setup(out, None),
         }
     }
@@ -1367,7 +1400,9 @@ impl Backend {
             .check_gated(GateCheck::HaltedRecovery, epoch)
             .map_err(|refused| match refused {
                 GateRefusal::Damaged => NoRecovery::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => NoRecovery::Locked,
+                GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => {
+                    NoRecovery::Locked
+                }
             })?;
         let node = match &self.node {
             Node::Live(node) if node.halted_on.and_then(Halt::recovery) == Some(recovery) => node,
@@ -1419,18 +1454,37 @@ impl Backend {
 
     fn pin_step(&mut self, request: Request, clock: Clock, out: &mut Vec<Output>) {
         match request {
-            Request::BackToCurrency => self.merchant(true, clock, out),
+            Request::BackToCurrency => {
+                self.pending_pin = None;
+                if self.preferences().mode == DeviceMode::Personal {
+                    self.welcome(out);
+                } else {
+                    self.merchant(true, clock, out);
+                }
+            }
             // Second taps on the screens before this one.
             Request::ChooseCurrency(_) | Request::ChooseMode(_) => {}
             Request::SetPin { epoch, pin, ticket } => {
-                let outcome = self.set_pin(epoch, &pin, clock, out);
+                let outcome = if self.options.fused {
+                    self.stage_pending_pin(epoch, &pin)
+                } else {
+                    self.set_pin(epoch, &pin, clock, out)
+                };
                 let stored = outcome.is_ok();
                 out.push(Output::Answer(Answer::PinSet { outcome, ticket }));
                 if stored {
+                    if self.preferences().mode == DeviceMode::Personal {
+                        self.seed_setup(out, None);
+                    } else {
+                        self.merchant_screen(MerchantStep::Wallet, out);
+                    }
+                }
+            }
+            Request::SkipPin => {
+                if !self.options.fused {
                     self.merchant_screen(MerchantStep::Wallet, out);
                 }
             }
-            Request::SkipPin => self.merchant_screen(MerchantStep::Wallet, out),
             other => out.extend(elsewhere(&other, Elsewhere::SeedSetup).map(Output::Answer)),
         }
     }
@@ -1440,9 +1494,14 @@ impl Backend {
             Request::BackToCurrency => {
                 match self.seed() {
                     Ok(None) => {
-                        // Back to the PIN's offer where it was skipped, else to the currency.
-                        let set = matches!(self.gate.status(clock.mono), PinStatus::Set { .. });
-                        self.merchant(set, clock, out);
+                        if self.options.fused {
+                            self.pending_pin = None;
+                            self.merchant_screen(MerchantStep::Pin, out);
+                        } else {
+                            // Back to the PIN's offer where it was skipped, else to the currency.
+                            let set = matches!(self.gate.status(clock.mono), PinStatus::Set { .. });
+                            self.merchant(set, clock, out);
+                        }
                     }
                     Ok(Some(_)) => {
                         log::warn!("refusing to step back from the wallet: a seed is stored");
@@ -1454,13 +1513,13 @@ impl Backend {
             // Second taps on the screens before this one.
             Request::ChooseCurrency(_) | Request::ChooseMode(_) | Request::SkipPin => None,
             Request::ConfirmSeedBackup(entropy) => self
-                .store(&Store::Acknowledge(entropy), out)
+                .store(&Store::Acknowledge(entropy), clock, out)
                 .map(Answer::Acknowledge),
-            Request::CreateMerchantSeed => Some(Answer::Create(self.create_merchant())),
+            Request::CreateMerchantSeed => Some(Answer::Create(self.create_merchant(clock, out))),
             Request::FinishOnboarding => self.finish(out).map(Answer::Acknowledge),
-            Request::Import(entropy) => {
-                self.store(&Store::Import(entropy), out).map(Answer::Import)
-            }
+            Request::Import(entropy) => self
+                .store(&Store::Import(entropy), clock, out)
+                .map(Answer::Import),
             other => elsewhere(&other, Elsewhere::SeedSetup),
         };
         out.extend(answer.map(Output::Answer));
@@ -1481,21 +1540,24 @@ impl Backend {
             }
             other if locked => elsewhere(&other, Elsewhere::SeedSetup),
             Request::Acknowledge(entropy) => self
-                .store(&Store::Acknowledge(entropy), out)
+                .store(&Store::Acknowledge(entropy), clock, out)
                 .map(Answer::Acknowledge),
             // A seed, once stored, is left only by its backup screen.
             Request::BackToWelcome => {
                 match self.seed() {
-                    Ok(None) => self.welcome(out),
+                    Ok(None) => {
+                        self.pending_pin = None;
+                        self.welcome(out);
+                    }
                     Ok(Some(_)) => log::warn!("refusing to leave seed setup: a seed is stored"),
                     Err(error) => log::warn!("{}", chain(&error)),
                 }
                 None
             }
-            Request::Create(count) => Some(Answer::Create(self.create(count))),
-            Request::Import(entropy) => {
-                self.store(&Store::Import(entropy), out).map(Answer::Import)
-            }
+            Request::Create(count) => Some(Answer::Create(self.create(count, clock, out))),
+            Request::Import(entropy) => self
+                .store(&Store::Import(entropy), clock, out)
+                .map(Answer::Import),
             // Only the running node's screens ask for it.
             Request::SaveTimeZone { .. } => None,
             other => elsewhere(&other, Elsewhere::SeedSetup),
@@ -1597,7 +1659,7 @@ impl Backend {
                 .node
                 .preflight_onchain_tiers(amount, duplicate, parse_ticket, ticket),
             Request::ReadBump { id, ticket } => self.node.read_bump(id, ticket),
-            Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed())),
+            Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed(clock, out))),
             Request::ReadSweep { ticket, .. } => {
                 let pin_set = matches!(self.gate.status(clock.mono), PinStatus::Set { .. });
                 let merchant = self.preferences().mode == DeviceMode::Merchant;
@@ -1825,7 +1887,65 @@ impl Backend {
         })
     }
 
-    fn keep(&self, entropy: Entropy) -> Result<Entropy, NoCreate> {
+    fn stage_pending_pin(&mut self, epoch: PinEpoch, pin: &Pin) -> Result<(), NoPin> {
+        self.gate
+            .check_gated(GateCheck::SetPin, epoch)
+            .map_err(no_pin)?;
+        let salt = random::<16>().map_err(|error| NoPin::Entropy {
+            reason: chain(&error),
+        })?;
+        let stored = StoredPin::new(pin, Salt::from(salt), self.options.iterations);
+        self.pending_pin = Some((stored, epoch));
+        Ok(())
+    }
+
+    fn verify_seed_binding(
+        &mut self,
+        seed_entropy: &[u8],
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<(), NoPin> {
+        if let Err(refusal) = self.gate.verify_seed_binding(seed_entropy) {
+            self.gate.mark_damaged();
+            out.push(Output::PinStatus(self.gate.status(clock.mono)));
+            return Err(no_pin(refusal));
+        }
+        Ok(())
+    }
+
+    fn commit_pending_pin(
+        &mut self,
+        seed_entropy: &[u8],
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<(), NoPin> {
+        let Some((pending, epoch)) = self.pending_pin.take() else {
+            return Err(NoPin::Mandatory);
+        };
+        let bound = pending.bind(seed_entropy);
+        self.write_pin(PIN_KEY, &bound.to_bytes())?;
+        self.gate.apply_pin_written(bound, epoch);
+        self.write_pin(PIN_MARKER_KEY, &MARKER)?;
+        self.gate.apply_marker_written();
+        out.push(Output::PinStatus(self.gate.status(clock.mono)));
+        Ok(())
+    }
+
+    fn keep(
+        &mut self,
+        entropy: Entropy,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<Entropy, NoCreate> {
+        if self.options.fused {
+            self.commit_pending_pin(entropy.reveal(), clock, out)
+                .map_err(|error| match error {
+                    NoPin::Mandatory => NoCreate::PinRequired,
+                    other => NoCreate::Write {
+                        reason: other.to_string(),
+                    },
+                })?;
+        }
         // Before the seed, so that no kill leaves a new seed whose store may not be initialised.
         #[cfg(feature = "live")]
         if let Node::Live(node) = &self.node {
@@ -1852,20 +1972,33 @@ impl Backend {
         })
     }
 
-    fn create(&self, count: Count) -> Result<Entropy, NoCreate> {
-        let erase = || {
-            self.state
-                .remove(MARKER_KEY)
-                .map_err(|error| uncreated(&error))
-        };
+    fn create(
+        &mut self,
+        count: Count,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<Entropy, NoCreate> {
         match slot::create(self.held()?.as_ref()) {
             Create::Draw => {
-                erase()?;
-                self.keep(Self::fresh(count)?)
+                if self.options.fused && self.pending_pin.is_none() {
+                    return Err(NoCreate::PinRequired);
+                }
+                self.state
+                    .remove(MARKER_KEY)
+                    .map_err(|error| uncreated(&error))?;
+                let entropy = Self::fresh(count)?;
+                self.keep(entropy, clock, out)
             }
             Create::Refused => Err(NoCreate::Stored),
             Create::Show(entropy) => {
-                erase()?;
+                if let Err(error) = self.verify_seed_binding(entropy.reveal(), clock, out) {
+                    return Err(NoCreate::Read {
+                        reason: error.to_string(),
+                    });
+                }
+                self.state
+                    .remove(MARKER_KEY)
+                    .map_err(|error| uncreated(&error))?;
                 Ok(entropy)
             }
         }
@@ -1873,25 +2006,39 @@ impl Backend {
 
     /// A shop till's seed: 12 words, the marker written before it, so that no kill leaves the seed
     /// without it.
-    fn create_merchant(&self) -> Result<Entropy, NoCreate> {
+    fn create_merchant(
+        &mut self,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<Entropy, NoCreate> {
         self.zero_restarts().map_err(|error| NoCreate::Count {
             reason: chain(&error),
         })?;
         match slot::create(self.held()?.as_ref()) {
             Create::Draw => {
+                if self.options.fused && self.pending_pin.is_none() {
+                    return Err(NoCreate::PinRequired);
+                }
                 let entropy = Self::fresh(Count::Twelve)?;
                 self.state
                     .write(MARKER_KEY, &PENDING)
                     .map_err(|error| uncreated(&error))?;
-                self.keep(entropy)
+                self.keep(entropy, clock, out)
             }
             Create::Refused => Err(NoCreate::Stored),
-            Create::Show(entropy) => Ok(entropy),
+            Create::Show(entropy) => {
+                if let Err(error) = self.verify_seed_binding(entropy.reveal(), clock, out) {
+                    return Err(NoCreate::Read {
+                        reason: error.to_string(),
+                    });
+                }
+                Ok(entropy)
+            }
         }
     }
 
     /// Writes what `store` asks of the slot and restarts, or says why not.
-    fn store(&self, store: &Store, out: &mut Vec<Output>) -> Option<NoStore> {
+    fn store(&mut self, store: &Store, clock: Clock, out: &mut Vec<Output>) -> Option<NoStore> {
         let held = match self.seed() {
             Ok(held) => held,
             Err(error) => {
@@ -1911,10 +2058,29 @@ impl Backend {
                 reason: chain(&error),
             });
         }
-        if let Some(stored) = write
-            && let Err(error) = self.state.write(SEED_KEY, &Vec::from(&stored))
-        {
-            return Some(unstored(&error));
+        if let Some(stored) = write {
+            if self.options.fused {
+                if matches!(store, Store::Import(_)) && held.is_none() {
+                    if let Err(error) = self.commit_pending_pin(stored.entropy.reveal(), clock, out)
+                    {
+                        return Some(match error {
+                            NoPin::Mandatory => NoStore::PinRequired,
+                            other => NoStore::Write {
+                                reason: other.to_string(),
+                            },
+                        });
+                    }
+                } else if let Err(error) =
+                    self.verify_seed_binding(stored.entropy.reveal(), clock, out)
+                {
+                    return Some(NoStore::Write {
+                        reason: error.to_string(),
+                    });
+                }
+            }
+            if let Err(error) = self.state.write(SEED_KEY, &Vec::from(&stored)) {
+                return Some(unstored(&error));
+            }
         }
         warned(self.state.remove(MARKER_KEY));
         out.push(Output::Reboot);
@@ -1951,10 +2117,18 @@ impl Backend {
         })
     }
 
-    fn owed(&self) -> Result<Entropy, NoBackup> {
-        slot::owed(self.backup_slot()?.as_ref())
+    fn owed(&mut self, clock: Clock, out: &mut Vec<Output>) -> Result<Entropy, NoBackup> {
+        let entropy = slot::owed(self.backup_slot()?.as_ref())
             .cloned()
-            .map_err(unowed)
+            .map_err(unowed)?;
+        if self.options.fused
+            && let Err(error) = self.verify_seed_binding(entropy.reveal(), clock, out)
+        {
+            return Err(NoBackup::Read {
+                reason: error.to_string(),
+            });
+        }
+        Ok(entropy)
     }
 
     fn confirm(&self, entropy: &Entropy) -> Result<(), NoBackup> {
@@ -2012,7 +2186,7 @@ impl Backend {
         next_stored: &StoredPin,
         write_marker: bool,
     ) -> Result<PinOutcome, NoPin> {
-        self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(next_stored))?;
+        self.write_pin(PIN_KEY, &next_stored.to_bytes())?;
         // Before the marker's write, so a failure there leaves the count in RAM as NVS has it.
         self.gate.record_attempt_written(next_stored.clone());
         if write_marker {
@@ -2025,7 +2199,7 @@ impl Backend {
         match self.gate.finish_verify(matched, clock.mono) {
             None => Err(NoPin::Damaged),
             Some(FinishStep::ResetAttempts { zeroed_stored }) => {
-                self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(&zeroed_stored))?;
+                self.write_pin(PIN_KEY, &zeroed_stored.to_bytes())?;
                 self.gate.complete_unlock(epoch);
                 log::info!("pin verified ({ms} ms)");
                 Ok(PinOutcome::Verified)
@@ -2048,12 +2222,18 @@ impl Backend {
         clock: Clock,
         out: &mut Vec<Output>,
     ) -> Result<(), NoPin> {
-        let outcome = self.store_pin(epoch, pin);
+        let outcome = self.store_pin(epoch, pin, clock, out);
         out.push(Output::PinStatus(self.gate.status(clock.mono)));
         outcome
     }
 
-    fn store_pin(&mut self, epoch: PinEpoch, pin: &Pin) -> Result<(), NoPin> {
+    fn store_pin(
+        &mut self,
+        epoch: PinEpoch,
+        pin: &Pin,
+        clock: Clock,
+        out: &mut Vec<Output>,
+    ) -> Result<(), NoPin> {
         self.gate
             .check_gated(GateCheck::SetPin, epoch)
             .map_err(no_pin)?;
@@ -2072,9 +2252,25 @@ impl Backend {
             reason: chain(&error),
         })?;
         let begun = Instant::now();
-        let stored = StoredPin::new(pin, Salt::from(salt), self.options.iterations);
+        let stored = if self.options.fused {
+            let seed = self
+                .seed()
+                .map_err(|error| NoPin::Write {
+                    reason: chain(&error),
+                })?
+                .ok_or(NoPin::Damaged)?;
+            self.verify_seed_binding(seed.entropy.reveal(), clock, out)?;
+            StoredPin::new_bound(
+                pin,
+                Salt::from(salt),
+                self.options.iterations,
+                seed.entropy.reveal(),
+            )
+        } else {
+            StoredPin::new(pin, Salt::from(salt), self.options.iterations)
+        };
         let ms = begun.elapsed().as_millis();
-        self.write_pin(PIN_KEY, &<[u8; STORED_LEN]>::from(&stored))?;
+        self.write_pin(PIN_KEY, &stored.to_bytes())?;
         self.gate.apply_pin_written(stored, epoch);
         self.write_pin(PIN_MARKER_KEY, &MARKER)?;
         self.gate.apply_marker_written();
@@ -2097,7 +2293,7 @@ impl Backend {
 
     fn erase_stored_pin(&mut self, epoch: PinEpoch) -> Result<(), NoPin> {
         self.gate
-            .check_gated(GateCheck::RunningAction, epoch)
+            .check_gated(GateCheck::RemovePin, epoch)
             .map_err(no_pin)?;
         self.sim_pending_sweep = None;
         self.sim_sweep_gen = self.sim_sweep_gen.wrapping_add(1);

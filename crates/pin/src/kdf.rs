@@ -4,7 +4,9 @@ use sha2::digest::generic_array::GenericArray;
 use sha2::{Digest, Sha256, compress256};
 use zeroize::Zeroize;
 
-use crate::{Hash, Pin, Salt};
+use crate::{BindTag, Hash, Pin, Salt};
+
+const PIN_BIND_DOMAIN: &[u8] = b"tender-pin-bind-v1";
 
 pub const DEFAULT_ITERATIONS: u32 = 20_000;
 pub const MIN_ITERATIONS: u32 = 1_000;
@@ -44,6 +46,58 @@ pub fn derive(pin: &Pin, salt: &Salt, iterations: Iterations) -> Hash {
         salt.as_bytes(),
         iterations.0,
     ))
+}
+
+/// Standard HMAC-SHA256 (RFC 2104) over concatenated message parts, zeroizing key material.
+pub(crate) fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut key_block = [0_u8; BLOCK];
+    if key.len() > BLOCK {
+        let mut hashed: [u8; 32] = Sha256::digest(key).into();
+        for (to, from) in key_block.iter_mut().zip(&hashed) {
+            *to = *from;
+        }
+        hashed.zeroize();
+    } else {
+        for (to, from) in key_block.iter_mut().zip(key) {
+            *to = *from;
+        }
+    }
+    let mut ipad = key_block.map(|byte| byte ^ 0x36);
+    let mut opad = key_block.map(|byte| byte ^ 0x5c);
+    key_block.zeroize();
+
+    let mut inner = Sha256::new();
+    inner.update(ipad.as_slice());
+    ipad.zeroize();
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner_digest: [u8; 32] = inner.finalize().into();
+
+    let mut outer = Sha256::new();
+    outer.update(opad.as_slice());
+    opad.zeroize();
+    outer.update(inner_digest.as_slice());
+    inner_digest.zeroize();
+    outer.finalize().into()
+}
+
+/// Derives the 32-byte tag binding a v2 stored PIN to `seed_entropy`, excluding `failed_attempts`.
+pub(crate) fn bind_tag(
+    seed_entropy: &[u8],
+    version: u8,
+    iterations: Iterations,
+    salt: &Salt,
+    hash: &Hash,
+) -> BindTag {
+    let mut subkey = hmac_sha256(PIN_BIND_DOMAIN, &[seed_entropy]);
+    let iter_be = u32::from(iterations).to_be_bytes();
+    let tag = hmac_sha256(
+        &subkey,
+        &[&[version], &iter_be, salt.as_bytes(), hash.as_bytes()],
+    );
+    subkey.zeroize();
+    BindTag::from(tag)
 }
 
 /// SHA-256's initial hash value (FIPS 180-4 §5.3.3), which `sha2` does not export.
@@ -184,6 +238,46 @@ mod tests {
             write!(hex, "{byte:02x}").unwrap();
             hex
         })
+    }
+
+    /// RFC 4231 §4.2–4.7 official HMAC-SHA256 test vectors.
+    #[test]
+    fn rfc_4231_hmac_sha256_vectors() {
+        assert_eq!(
+            hex(hmac_sha256(&[0x0b; 20], &[b"Hi There"])),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hex(hmac_sha256(b"Jefe", &[b"what do ya want for nothing?"])),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hex(hmac_sha256(&[0xaa; 20], &[&[0xdd; 50]])),
+            "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+        );
+        let key4: [u8; 25] = core::array::from_fn(|i| u8::try_from(i + 1).unwrap());
+        assert_eq!(
+            hex(hmac_sha256(&key4, &[&[0xcd; 50]])),
+            "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b"
+        );
+        assert_eq!(
+            hex(hmac_sha256(
+                &[0xaa; 131],
+                &[b"Test Using Larger Than Block-Size Key - Hash Key First"]
+            )),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        assert_eq!(
+            hex(hmac_sha256(
+                &[0xaa; 131],
+                &[
+                    b"This is a test using a larger than block-size key and a larger than ",
+                    b"block-size data. The key needs to be hashed before being used by the ",
+                    b"HMAC algorithm."
+                ]
+            )),
+            "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"
+        );
     }
 
     /// RFC 7914 §11, the first 32 bytes of each 64-byte output.

@@ -15,6 +15,7 @@ const EPOCH: PinEpoch = PinEpoch(1);
 
 fn options() -> Options {
     Options {
+        fused: false,
         network: Network::Regtest,
         iterations: Iterations::try_from(MIN_ITERATIONS).unwrap(),
         settle_after: Duration::from_secs(3),
@@ -910,4 +911,134 @@ fn sweep_setup_requires_pin_merchant_mode_and_fresh_ticket_epoch_and_policy_gen(
             .any(|o| matches!(o, Output::SweepConfigured(false)))
     );
     assert!(state.read(SWEEP_KEY).unwrap().is_none());
+}
+
+fn onboard_fused_till(state: &Arc<StateDir>, pin: &Pin) -> Options {
+    state
+        .write(WIFI_KEY, &Vec::from(&Wifi::joined(None, credentials())))
+        .unwrap();
+    let fused_opts = Options {
+        fused: true,
+        ..options()
+    };
+    let (mut backend, out) = Backend::boot(Arc::clone(state), fused_opts, None, CLOCK);
+    assert!(out.iter().any(|o| matches!(o, Output::PinMandatory(true))));
+    assert_eq!(status(&out), PinStatus::Unset);
+    let out = backend.request(Request::ChooseMode(DeviceMode::Merchant), CLOCK);
+    assert!(matches!(
+        report(&out),
+        Report::Onboarding(OnboardingStep::Currency)
+    ));
+    let out = backend.request(Request::ChooseCurrency(Currency::Usd), CLOCK);
+    assert!(matches!(
+        report(&out),
+        Report::Onboarding(OnboardingStep::Pin)
+    ));
+    assert!(backend.request(Request::SkipPin, CLOCK).is_empty());
+    let out = backend.request(
+        Request::SetPin {
+            epoch: PinEpoch(1),
+            pin: pin.clone(),
+            ticket: Ticket(1),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&out),
+        Answer::PinSet {
+            outcome: Ok(()),
+            ticket: Ticket(1),
+        }
+    );
+    assert!(state.read(PIN_KEY).unwrap().is_none());
+    assert!(state.read(PIN_MARKER_KEY).unwrap().is_none());
+    assert!(matches!(
+        report(&out),
+        Report::Onboarding(OnboardingStep::Wallet)
+    ));
+    let out = backend.request(Request::CreateMerchantSeed, CLOCK);
+    assert!(matches!(answer(&out), Answer::Create(Ok(_))));
+    fused_opts
+}
+
+#[test]
+fn fused_sim_enforces_mandatory_seed_bound_pin_end_to_end() {
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    let pin1 = Pin::try_from(*b"123456").unwrap();
+    let fused_opts = onboard_fused_till(&state, &pin1);
+
+    let stored_pin = StoredPin::try_from(state.read(PIN_KEY).unwrap().unwrap().as_slice()).unwrap();
+    let stored_seed = Seed::try_from(state.read(SEED_KEY).unwrap().unwrap().as_slice()).unwrap();
+    assert!(stored_pin.matches_seed(stored_seed.entropy.reveal()));
+    assert_eq!(
+        state.read(PIN_MARKER_KEY).unwrap().as_deref(),
+        Some(&MARKER[..])
+    );
+
+    let (mut backend, out) = Backend::boot(Arc::clone(&state), fused_opts, None, CLOCK);
+    assert!(matches!(report(&out), Report::Running(_)));
+    assert!(matches!(status(&out), PinStatus::Set { .. }));
+    let verify_out = backend.request(
+        Request::VerifyPin {
+            epoch: PinEpoch(1),
+            pin: pin1,
+            ticket: Ticket(2),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&verify_out),
+        Answer::PinVerified {
+            outcome: PinOutcome::Verified,
+            ticket: Ticket(2),
+        }
+    );
+    let rm_out = backend.request(
+        Request::RemovePin {
+            epoch: PinEpoch(1),
+            ticket: Ticket(3),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&rm_out),
+        Answer::PinRemoved {
+            outcome: Err(NoPin::Mandatory),
+            ticket: Ticket(3),
+        }
+    );
+
+    let pin2 = Pin::try_from(*b"654321").unwrap();
+    let chg_out = backend.request(
+        Request::SetPin {
+            epoch: PinEpoch(1),
+            pin: pin2.clone(),
+            ticket: Ticket(4),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&chg_out),
+        Answer::PinSet {
+            outcome: Ok(()),
+            ticket: Ticket(4),
+        }
+    );
+    let (mut backend, _) = Backend::boot(Arc::clone(&state), fused_opts, None, CLOCK);
+    let verify2 = backend.request(
+        Request::VerifyPin {
+            epoch: PinEpoch(1),
+            pin: pin2,
+            ticket: Ticket(5),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&verify2),
+        Answer::PinVerified {
+            outcome: PinOutcome::Verified,
+            ticket: Ticket(5),
+        }
+    );
 }

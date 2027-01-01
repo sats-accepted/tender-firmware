@@ -42,7 +42,7 @@ use tender_fw_boot::sweep::{SweepPersistence, SweepTarget, SweepWalletId};
 use tender_fw_boot::sweep_loop::{SweepControl, SweepPolicy};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
-use tender_fw_pin::PinGate;
+use tender_fw_pin::{PinGate, PinPolicy};
 use tender_fw_runtime::asks::{self, Asker};
 use tender_fw_runtime::config::LoadedConfig;
 use tender_fw_runtime::node;
@@ -311,17 +311,17 @@ enum Start {
     Withheld,
 }
 
-/// Reads the seed and its backup's marker, and what they and the PIN open (spec 03).
+/// Classifies what the already-read `seed`, its backup's marker and the PIN open (spec 03).
 #[inline(never)]
 fn found(
     namespace: &EspNvs<NvsDefault>,
     config: &LoadedConfig,
     cell: NvsFreshnessCell,
     device_id: PersistentDeviceId,
+    seed: Option<tender_fw_seed::Stored>,
     pin: PinStatus,
     reporter: &Reporter,
 ) -> Result<Start, Error> {
-    let seed = seed::read(namespace).map_err(Error::Seed)?;
     reporter.backup_needed(slot::owed(seed.as_ref()).is_ok());
     if let Some(seed) = &seed {
         log::info!(
@@ -394,10 +394,12 @@ fn set_up_board(
         return Err(Error::SeedUntappable);
     }
     let mut modem = Some(modem);
+    let mut pending_pin: Option<pin::PendingPin> = None;
     let fresh = backup.is_none() && locked.is_none();
     let mut welcoming = fresh && mode::read_stored(&held.namespace).is_none();
     loop {
         if welcoming {
+            pending_pin = None;
             boot.wait()?;
             let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
             mode::welcome(
@@ -410,9 +412,26 @@ fn set_up_board(
             .map_err(Error::SeedStopped)?;
         }
         if fresh && mode::read_stored(&held.namespace) == Some(DeviceMode::Merchant) {
-            merchant_onboarding(boot, backer, held, &mut modem, link, taps)?;
+            merchant_onboarding(boot, backer, held, &mut modem, link, &mut pending_pin, taps)?;
             welcoming = true;
             continue;
+        }
+        if fresh && pin::POLICY == PinPolicy::MandatoryBound && pending_pin.is_none() {
+            boot.wait()?;
+            let offered = pin::offer(
+                backer,
+                &boot.reporter,
+                &held.namespace,
+                &mut held.gate,
+                &mut held.sweep,
+                &mut pending_pin,
+                boot,
+            )
+            .map_err(Error::SeedStopped)?;
+            if offered == mode::Step::Back {
+                welcoming = true;
+                continue;
+            }
         }
         boot.wait()?;
         boot.reporter.report(if locked.is_some() {
@@ -427,6 +446,7 @@ fn set_up_board(
             &held.namespace,
             &held.config,
             &mut held.gate,
+            &mut pending_pin,
             locked.take(),
             boot,
         ) {
@@ -448,6 +468,7 @@ fn merchant_onboarding(
     held: &mut Held,
     modem: &mut Option<Modem<'static>>,
     link: &mut Option<Link>,
+    pending_pin: &mut Option<pin::PendingPin>,
     taps: Taps,
 ) -> Result<(), Error> {
     let proven = matches!(
@@ -492,27 +513,33 @@ fn merchant_onboarding(
             let chosen = mode::choose_currency(backer, &boot.reporter, &held.namespace)
                 .map_err(Error::SeedStopped)?;
             if chosen == mode::Step::Back {
+                *pending_pin = None;
                 return Ok(());
             }
         }
-        match held.gate.status(boot.mono()) {
-            PinStatus::Damaged => return Err(Error::PinDamaged),
-            PinStatus::Set { .. } => {}
-            PinStatus::Unknown | PinStatus::Unset => {
-                boot.wait()?;
-                let offered = pin::offer(
-                    backer,
-                    &boot.reporter,
-                    &held.namespace,
-                    &mut held.gate,
-                    &mut held.sweep,
-                    boot,
-                )
-                .map_err(Error::SeedStopped)?;
-                if offered == mode::Step::Back {
-                    revisiting = true;
-                    continue;
-                }
+        let needs_pin = match pin::POLICY {
+            PinPolicy::MandatoryBound => pending_pin.is_none(),
+            PinPolicy::Optional => match held.gate.status(boot.mono()) {
+                PinStatus::Damaged => return Err(Error::PinDamaged),
+                PinStatus::Set { .. } => false,
+                PinStatus::Unknown | PinStatus::Unset => true,
+            },
+        };
+        if needs_pin {
+            boot.wait()?;
+            let offered = pin::offer(
+                backer,
+                &boot.reporter,
+                &held.namespace,
+                &mut held.gate,
+                &mut held.sweep,
+                pending_pin,
+                boot,
+            )
+            .map_err(Error::SeedStopped)?;
+            if offered == mode::Step::Back {
+                revisiting = true;
+                continue;
             }
         }
         boot.wait()?;
@@ -521,11 +548,19 @@ fn merchant_onboarding(
             &boot.reporter,
             &held.namespace,
             &held.config,
+            &mut held.gate,
+            pending_pin,
+            boot,
             || boot.zero(),
         )
         .map_err(Error::SeedStopped)?;
-        // Back from the wallet: the PIN's offer again where it was skipped, else the currency.
-        revisiting = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
+        // Back from the wallet: re-offer the PIN on fused or when skipped, else revisit currency.
+        if pin::POLICY == PinPolicy::MandatoryBound {
+            *pending_pin = None;
+            revisiting = false;
+        } else {
+            revisiting = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
+        }
     }
 }
 
@@ -1141,7 +1176,14 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
         config.lsp,
     );
     boot.reporter.time_zone(time_zone::read(&namespace));
-    let gate = pin::read(&namespace, boot.mono());
+    let seed = seed::read(&namespace).map_err(Error::Seed)?;
+    let gate = pin::read(
+        &namespace,
+        seed.as_ref().map(|stored| stored.entropy.reveal()),
+        boot.mono(),
+    );
+    boot.reporter
+        .pin_mandatory(pin::POLICY == PinPolicy::MandatoryBound);
     boot.publish_pin(&gate);
     // Its thread's stack, and this task's NVS writes, have to stay in internal RAM.
     let cell = NvsFreshnessCell::spawn(partition, nvs.clone()).map_err(Error::Freshness)?;
@@ -1151,6 +1193,7 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
         &config,
         cell,
         device_id,
+        seed,
         gate.status(boot.mono()),
         &boot.reporter,
     )?;
@@ -1746,7 +1789,11 @@ fn serve(
                 None
             }
         }
-        Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
+        Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(
+            namespace,
+            &mut held.gate,
+            boot,
+        ))),
         Request::ReadSweep { ticket, .. } => {
             let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
             let merchant = mode::read(namespace).mode == DeviceMode::Merchant;

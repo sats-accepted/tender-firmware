@@ -21,6 +21,16 @@ pub enum PinStatus {
     Unset,
 }
 
+/// Whether the owner PIN is optional (unfused DIY) or mandatory and seed-bound (fused release).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PinPolicy {
+    /// Fused release: PIN is mandatory before seed creation, non-removable, and v2-bound to `seed0`.
+    MandatoryBound,
+    /// Unfused DIY: PIN is optional and removable.
+    #[default]
+    Optional,
+}
+
 /// What a request wants to do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GateCheck {
@@ -29,6 +39,8 @@ pub enum GateCheck {
     /// An update from the halted screen, which its signature guards instead (spec 04).
     HaltedUpdate,
     HaltedWifi,
+    /// Removing the PIN, refused under [`PinPolicy::MandatoryBound`].
+    RemovePin,
     /// What only a set PIN opens, such as the seed's words: unlike the others, refused with none.
     RequirePin,
     /// Anything gated on a running node, its update included, unlike [`Self::HaltedUpdate`].
@@ -42,6 +54,8 @@ pub enum GateRefusal {
     Damaged,
     #[error("locked")]
     Locked,
+    #[error("a PIN is required on this device")]
+    Mandatory,
     #[error("no PIN is set")]
     Unset,
 }
@@ -95,32 +109,82 @@ enum State {
 pub struct PinGate {
     /// The newest epoch heard of; nothing older unlocks.
     highest_epoch: PinEpoch,
+    policy: PinPolicy,
     state: State,
 }
 
 impl PinGate {
-    /// The gate a boot starts with: `pin` is the stored value and `marker` whether its marker
-    /// is there, each an error when it could not be read. The caller keeps the error.
+    /// The gate an unfused boot starts with: `pin` is the stored value and `marker` whether its
+    /// marker is there, each an error when it could not be read. The caller keeps the error.
     pub fn from_nvs<P, M>(
         pin: &Result<Option<StoredPin>, P>,
         marker: &Result<bool, M>,
         now: Duration,
     ) -> Self {
-        let state = match (pin, marker) {
-            (Ok(Some(stored)), Ok(marker)) => State::Set(Enrolled {
-                backoff: Backoff::at_boot(Some(stored), now),
-                needs_marker: !marker,
-                stored: stored.clone(),
-                unlocked_for: None,
-            }),
-            (Ok(None), Ok(false)) => State::Unset,
-            // A marker without its PIN: NVS erases a value whose CRC fails.
-            (Ok(None), Ok(true)) | (Err(_), _) | (_, Err(_)) => State::Damaged,
+        Self::from_nvs_with_policy(PinPolicy::Optional, pin, marker, None, now)
+    }
+
+    /// The gate a boot starts with under `policy`. Under [`PinPolicy::MandatoryBound`], an absent
+    /// seed always classifies as `Unset` (so interrupted onboarding never strands a fresh board),
+    /// while a present seed requires both a stored v2 PIN whose tag matches `seed_entropy` and
+    /// `marker == Ok(true)`, classifying anything else as `Damaged` (spec 07).
+    pub fn from_nvs_with_policy<P, M>(
+        policy: PinPolicy,
+        pin: &Result<Option<StoredPin>, P>,
+        marker: &Result<bool, M>,
+        seed_entropy: Option<&[u8]>,
+        now: Duration,
+    ) -> Self {
+        let state = match policy {
+            PinPolicy::Optional => match (pin, marker) {
+                (Ok(Some(stored)), Ok(marker)) => State::Set(Enrolled {
+                    backoff: Backoff::at_boot(Some(stored), now),
+                    needs_marker: !marker,
+                    stored: stored.clone(),
+                    unlocked_for: None,
+                }),
+                (Ok(None), Ok(false)) => State::Unset,
+                // A marker without its PIN: NVS erases a value whose CRC fails.
+                (Ok(None), Ok(true)) | (Err(_), _) | (_, Err(_)) => State::Damaged,
+            },
+            PinPolicy::MandatoryBound => match seed_entropy {
+                None => State::Unset,
+                Some(entropy) => match (pin, marker) {
+                    (Ok(Some(stored)), Ok(true)) if stored.matches_seed(entropy) => {
+                        State::Set(Enrolled {
+                            backoff: Backoff::at_boot(Some(stored), now),
+                            needs_marker: false,
+                            stored: stored.clone(),
+                            unlocked_for: None,
+                        })
+                    }
+                    _ => State::Damaged,
+                },
+            },
         };
         Self {
             highest_epoch: PinEpoch::default(),
+            policy,
             state,
         }
+    }
+
+    /// Verifies that the active PIN in RAM is bound to `seed_entropy` under
+    /// [`PinPolicy::MandatoryBound`], closing live mid-session flash swaps on `ChangePin`,
+    /// `Store::Acknowledge`, and `ReadSeedForBackup`. Always `Ok(())` under [`PinPolicy::Optional`].
+    pub fn verify_seed_binding(&self, seed_entropy: &[u8]) -> Result<(), GateRefusal> {
+        match self.policy {
+            PinPolicy::Optional => Ok(()),
+            PinPolicy::MandatoryBound => match &self.state {
+                State::Set(set) if set.stored.matches_seed(seed_entropy) => Ok(()),
+                State::Damaged | State::Set(_) | State::Unset => Err(GateRefusal::Damaged),
+            },
+        }
+    }
+
+    /// Transitions the gate permanently to `Damaged` for this boot after detecting tampering.
+    pub fn mark_damaged(&mut self) {
+        self.state = State::Damaged;
     }
 
     /// The UI has started `next_epoch`: an unlock of an older one ends, and none can follow.
@@ -144,9 +208,13 @@ impl PinGate {
     }
 
     pub fn check_gated(&self, action: GateCheck, epoch: PinEpoch) -> Result<(), GateRefusal> {
+        if action == GateCheck::RemovePin && self.policy == PinPolicy::MandatoryBound {
+            return Err(GateRefusal::Mandatory);
+        }
         let unset = match action {
             GateCheck::HaltedRecovery
             | GateCheck::HaltedWifi
+            | GateCheck::RemovePin
             | GateCheck::RunningAction
             | GateCheck::SetPin => Ok(()),
             GateCheck::HaltedUpdate => return Ok(()),
@@ -219,8 +287,13 @@ impl PinGate {
         }
     }
 
-    /// A new PIN is on flash, its marker not yet known to be.
+    /// A new PIN is on flash, its marker not yet known to be. Under [`PinPolicy::MandatoryBound`],
+    /// an unbound record fails closed to `Damaged`.
     pub fn apply_pin_written(&mut self, stored: StoredPin, epoch: PinEpoch) {
+        if self.policy == PinPolicy::MandatoryBound && !stored.is_bound() {
+            self.state = State::Damaged;
+            return;
+        }
         let previous = match &self.state {
             State::Damaged => return,
             State::Set(set) => set.unlocked_for,
@@ -247,13 +320,17 @@ impl PinGate {
     }
 
     pub fn apply_marker_erased(&mut self) {
-        if let State::Set(set) = &mut self.state {
+        if self.policy == PinPolicy::Optional
+            && let State::Set(set) = &mut self.state
+        {
             set.needs_marker = true;
         }
     }
 
     pub fn apply_pin_erased(&mut self) {
-        if let State::Set(_) = self.state {
+        if self.policy == PinPolicy::Optional
+            && let State::Set(_) = self.state
+        {
             self.state = State::Unset;
         }
     }
@@ -648,5 +725,218 @@ mod tests {
             prop_assert_eq!(open(&gate, PinEpoch(asked)), asked == unlocked);
             prop_assert_eq!(locked(&gate, PinEpoch(asked)), asked != unlocked);
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct FusedFlash {
+        marker: bool,
+        pin: Option<StoredPin>,
+        seed: Option<[u8; 16]>,
+        seed_bak: bool,
+        vss_new: bool,
+    }
+
+    impl FusedFlash {
+        fn boot(&self) -> PinGate {
+            PinGate::from_nvs_with_policy::<(), ()>(
+                PinPolicy::MandatoryBound,
+                &Ok(self.pin.clone()),
+                &Ok(self.marker),
+                self.seed.as_ref().map(<[u8; 16]>::as_slice),
+                NOW,
+            )
+        }
+    }
+
+    fn bound_pin(digits: [u8; 6], salt: u8, seed: &[u8]) -> StoredPin {
+        let pin = crate::Pin::try_from(digits).unwrap();
+        let iterations = crate::Iterations::try_from(crate::MIN_ITERATIONS).unwrap();
+        StoredPin::new_bound(&pin, crate::Salt::from([salt; 16]), iterations, seed)
+    }
+
+    #[test]
+    fn fused_pin_erasure_with_seed_present_classifies_damaged() {
+        let victim_seed = [0x42_u8; 16];
+        let victim_pin = bound_pin(*b"123456", 1, &victim_seed);
+        let healthy = FusedFlash {
+            marker: true,
+            pin: Some(victim_pin.clone()),
+            seed: Some(victim_seed),
+            ..FusedFlash::default()
+        };
+        assert_eq!(
+            healthy.boot().status(NOW),
+            PinStatus::Set {
+                locked_for: Duration::ZERO
+            }
+        );
+
+        // SPI-clip attacker erases `pin`, `pin_on`, or both, or downgrades to v1.
+        for tampered in [
+            FusedFlash {
+                pin: None,
+                marker: false,
+                ..healthy.clone()
+            },
+            FusedFlash {
+                pin: None,
+                marker: true,
+                ..healthy.clone()
+            },
+            FusedFlash {
+                pin: Some(victim_pin),
+                marker: false,
+                ..healthy.clone()
+            },
+            FusedFlash {
+                pin: Some(stored(0)),
+                marker: true,
+                ..healthy
+            },
+        ] {
+            let gate = tampered.boot();
+            assert_eq!(gate.status(NOW), PinStatus::Damaged);
+            for check in [
+                GateCheck::HaltedRecovery,
+                GateCheck::HaltedWifi,
+                GateCheck::RequirePin,
+                GateCheck::RunningAction,
+                GateCheck::SetPin,
+            ] {
+                assert_eq!(gate.check_gated(check, ONE), Err(GateRefusal::Damaged));
+            }
+            assert_eq!(
+                gate.check_gated(GateCheck::RemovePin, ONE),
+                Err(GateRefusal::Mandatory)
+            );
+            assert_eq!(gate.check_gated(GateCheck::HaltedUpdate, ONE), Ok(()));
+        }
+    }
+
+    #[test]
+    fn fused_five_step_enrolment_splice_attack_classifies_damaged() {
+        let victim_seed = [0x11_u8; 16];
+        let attacker_seed = [0x99_u8; 16];
+
+        // Step 1: victim has valid bound PIN + seed.
+        let victim_flash = FusedFlash {
+            marker: true,
+            pin: Some(bound_pin(*b"246810", 1, &victim_seed)),
+            seed: Some(victim_seed),
+            ..FusedFlash::default()
+        };
+        assert!(matches!(
+            victim_flash.boot().status(NOW),
+            PinStatus::Set { .. }
+        ));
+
+        // Step 2: attacker erases seed0, pin, and pin_on -> boots into onboarding (Unset).
+        let mut spliced = FusedFlash::default();
+        assert_eq!(spliced.boot().status(NOW), PinStatus::Unset);
+
+        // Step 3: attacker completes onboarding with their own PIN (000000) and own seed,
+        // or cuts power right after pin + pin_on were written for attacker_seed.
+        spliced.pin = Some(bound_pin(*b"000000", 2, &attacker_seed));
+        spliced.marker = true;
+
+        // Step 4: attacker flips victim's seed0 bitmap bit back to written.
+        spliced.seed = Some(victim_seed);
+
+        // Step 5: reboot verifies HMAC-SHA256 tag against victim_seed -> Damaged!
+        let gate = spliced.boot();
+        assert_eq!(gate.status(NOW), PinStatus::Damaged);
+        assert_eq!(
+            gate.check_gated(GateCheck::RunningAction, ONE),
+            Err(GateRefusal::Damaged)
+        );
+        assert_eq!(
+            gate.check_gated(GateCheck::RequirePin, ONE),
+            Err(GateRefusal::Damaged)
+        );
+    }
+
+    #[test]
+    fn fused_reset_after_every_write_never_strands_or_breaks_onboarding() {
+        let seed = [0x77_u8; 16];
+        let bound = bound_pin(*b"135790", 3, &seed);
+
+        // Atomic write order for Shop Till: seed_bak -> vss_new -> pin -> pin_on -> seed0.
+        let mut flash = FusedFlash {
+            seed_bak: true,
+            ..FusedFlash::default()
+        };
+        assert_eq!(flash.boot().status(NOW), PinStatus::Unset);
+        flash.vss_new = true;
+        assert_eq!(flash.boot().status(NOW), PinStatus::Unset);
+        flash.pin = Some(bound.clone());
+        assert_eq!(flash.boot().status(NOW), PinStatus::Unset);
+        flash.marker = true;
+        assert_eq!(flash.boot().status(NOW), PinStatus::Unset);
+        // Even a corrupt/unbound leftover pin before seed0 resets cleanly to Unset.
+        let corrupt_pre_seed = PinGate::from_nvs_with_policy::<(), ()>(
+            PinPolicy::MandatoryBound,
+            &Err(()),
+            &Err(()),
+            None,
+            NOW,
+        );
+        assert_eq!(corrupt_pre_seed.status(NOW), PinStatus::Unset);
+
+        // Once seed0 lands last, the next boot opens with Set and valid binding.
+        flash.seed = Some(seed);
+        let gate = flash.boot();
+        assert_eq!(
+            gate.status(NOW),
+            PinStatus::Set {
+                locked_for: Duration::ZERO
+            }
+        );
+        assert_eq!(gate.verify_seed_binding(&seed), Ok(()));
+        assert!(flash.seed_bak && flash.vss_new);
+    }
+
+    #[test]
+    fn fused_live_swap_detected_and_remove_pin_refused() {
+        let seed = [0x55_u8; 16];
+        let swapped = [0x66_u8; 16];
+        let mut gate = PinGate::from_nvs_with_policy::<(), ()>(
+            PinPolicy::MandatoryBound,
+            &Ok(Some(bound_pin(*b"112233", 4, &seed))),
+            &Ok(true),
+            Some(&seed),
+            NOW,
+        );
+        gate.complete_unlock(ONE);
+        assert_eq!(
+            gate.check_gated(GateCheck::RemovePin, ONE),
+            Err(GateRefusal::Mandatory)
+        );
+        gate.apply_pin_erased();
+        assert!(matches!(gate.status(NOW), PinStatus::Set { .. }));
+
+        assert_eq!(gate.verify_seed_binding(&seed), Ok(()));
+        assert_eq!(
+            gate.verify_seed_binding(&swapped),
+            Err(GateRefusal::Damaged)
+        );
+        gate.mark_damaged();
+        assert_eq!(gate.status(NOW), PinStatus::Damaged);
+        assert_eq!(
+            gate.check_gated(GateCheck::RunningAction, ONE),
+            Err(GateRefusal::Damaged)
+        );
+    }
+
+    #[test]
+    fn fused_gate_refuses_unbound_pin_write() {
+        let mut gate = PinGate::from_nvs_with_policy::<(), ()>(
+            PinPolicy::MandatoryBound,
+            &Ok(None),
+            &Ok(false),
+            None,
+            NOW,
+        );
+        gate.apply_pin_written(stored(0), ONE);
+        assert_eq!(gate.status(NOW), PinStatus::Damaged);
     }
 }

@@ -37,6 +37,7 @@ mod tests {
         Config {
             state_dir: state,
             network: Network::Regtest,
+            pin_policy: tender_fw_pin::PinPolicy::Optional,
             live: false,
             fresh: std::env::var_os(FRESH).is_some(),
             no_sleep: true,

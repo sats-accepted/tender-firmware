@@ -676,6 +676,7 @@ mod tests {
         "onboarding-currency",
         "onboarding-currency-not-saved",
         "onboarding-pin-prompt",
+        "onboarding-pin-mandatory",
         "onboarding-pin-set",
         "onboarding-pin-mismatch",
         "onboarding-pin-storing",

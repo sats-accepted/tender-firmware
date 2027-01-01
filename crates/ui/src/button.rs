@@ -860,6 +860,7 @@ mod tests {
                 ("pin-enter", Bar::one(Button::Back)),
                 ("pin-locked", Bar::one(Button::Back)),
                 ("pin-manage", Bar::one(Button::Back)),
+                ("pin-manage-mandatory", Bar::one(Button::Back)),
                 ("pin-set", Bar::one(Button::Back)),
                 (
                     "pin-remove-confirm",
@@ -872,6 +873,7 @@ mod tests {
                 ("onboarding-currency", back),
                 ("onboarding-currency-not-saved", back),
                 ("onboarding-pin-prompt", back),
+                ("onboarding-pin-mandatory", back),
                 ("onboarding-pin-set", back),
                 ("onboarding-pin-mismatch", back),
                 ("onboarding-pin-storing", Bar::Empty),

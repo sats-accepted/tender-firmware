@@ -174,6 +174,7 @@ struct Published {
     answers: VecDeque<Answer>,
     backup_needed: Option<bool>,
     pin: Option<tender_fw_ui::PinStatus>,
+    pin_mandatory: Option<bool>,
     preferences: Option<Preferences>,
     rates: Option<RateTable>,
     report: Option<Report>,
@@ -271,6 +272,7 @@ impl Boot {
             match effect {
                 Effect::Answer(answer) => published.answers.push_back(answer),
                 Effect::BackupNeeded(needed) => published.backup_needed = Some(needed),
+                Effect::PinMandatory(mandatory) => published.pin_mandatory = Some(mandatory),
                 Effect::PinStatus(status) => published.pin = Some(status),
                 Effect::Preferences(preferences) => published.preferences = Some(preferences),
                 Effect::Rates(rates) => published.rates = Some(rates),
@@ -297,6 +299,9 @@ impl Boot {
     fn take_published(&mut self, clock: Clock) {
         if let Some(report) = self.published.report.take() {
             self.model = self.model.clone().reported(report, clock.wall);
+        }
+        if let Some(mandatory) = self.published.pin_mandatory.take() {
+            self.model.set_pin_mandatory(mandatory);
         }
         if let Some(status) = self.published.pin.take() {
             self.model.pin_status(status, clock.mono);
@@ -737,6 +742,7 @@ mod tests {
         let ui = UiLoop {
             state,
             options: Options {
+                fused: false,
                 network: tender_fw_ui::Network::Regtest,
                 iterations: Iterations::default(),
                 settle_after: Duration::from_secs(3),

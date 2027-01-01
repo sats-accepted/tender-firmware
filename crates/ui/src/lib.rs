@@ -232,7 +232,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Running {
             screen: Screen::Pin { pin, .. },
             ..
-        } => pin.draw(body, frame),
+        } => pin.draw(body, model.session.mandatory, frame),
         Phase::Running {
             screen: Screen::Receive { receive, amount },
             ..
@@ -246,7 +246,7 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             ..
         }
         | Phase::Setup(setup) => setup::draw(setup, body, frame),
-        Phase::Onboarding(onboarding) => onboarding.draw(body, frame),
+        Phase::Onboarding(onboarding) => onboarding.draw(body, model.session.mandatory, frame),
         Phase::Seed(seed) => seed::draw(seed, body, frame),
         Phase::SetupLocked(gate) => gate.draw(body, frame),
         Phase::Running {

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rustix::event::{PollFd, PollFlags, poll};
-use tender_fw_pin::Iterations;
+use tender_fw_pin::{Iterations, PinPolicy};
 use tender_fw_ui::chain;
 
 use crate::backend::{Node, Options};
@@ -197,6 +197,7 @@ pub(crate) fn serve(
     let ui = UiLoop {
         state,
         options: Options {
+            fused: config.pin_policy == PinPolicy::MandatoryBound,
             network: config.network,
             iterations: Iterations::default(),
             settle_after: SETTLE_AFTER,

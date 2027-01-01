@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
-use tender_fw_pin::Iterations;
+use tender_fw_pin::{Iterations, PinPolicy};
 use tender_fw_ui::Network;
 
 use crate::backend::Options;
@@ -39,6 +39,8 @@ const SETTLE_AFTER: Duration = Duration::from_secs(3);
 pub struct Config {
     pub state_dir: PathBuf,
     pub network: Network,
+    /// Optional (unfused) or mandatory seed-bound (fused) Owner PIN policy.
+    pub pin_policy: PinPolicy,
     /// The board's node is the real one, which only a supervised child runs.
     pub live: bool,
     /// Erase the simulated NVS before the first boot.
@@ -131,6 +133,7 @@ pub fn run(config: &Config) -> Result<Infallible, Error> {
     ui_loop::UiLoop {
         state,
         options: Options {
+            fused: config.pin_policy == PinPolicy::MandatoryBound,
             network: config.network,
             iterations: Iterations::default(),
             settle_after: SETTLE_AFTER,

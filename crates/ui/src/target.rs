@@ -106,7 +106,7 @@ impl Target {
                 Phase::Running {
                     screen: Screen::Pin { pin, .. },
                     ..
-                } => pin.at(point),
+                } => pin.at(point, model.session.mandatory),
                 Phase::Running {
                     screen: Screen::Setup { setup, .. },
                     ..
@@ -142,7 +142,7 @@ impl Target {
                     screen: Screen::Status(_),
                     ..
                 } => status::at(point).map(Self::Button),
-                Phase::Onboarding(onboarding) => onboarding.at(point),
+                Phase::Onboarding(onboarding) => onboarding.at(point, model.session.mandatory),
                 Phase::Seed(seed) => seed.at(point),
                 Phase::SetupLocked(gate) => gate.at(point),
                 Phase::Welcome(_) => welcome::at(point).map(Self::Button),

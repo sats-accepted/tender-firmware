@@ -141,6 +141,11 @@ impl Model {
         }
     }
 
+    /// Marks whether the board enforces a mandatory, non-removable Owner PIN (fused profile).
+    pub const fn set_pin_mandatory(&mut self, mandatory: bool) {
+        self.session.mandatory = mandatory;
+    }
+
     /// Takes the gate's status, heard at the monotonic time `at`; its lockout runs from then.
     pub fn pin_status(&mut self, status: PinStatus, at: Duration) {
         self.session.heard(status, at);
@@ -832,6 +837,7 @@ impl Model {
     pub fn same_shown(&self, other: &Self) -> bool {
         if self.backup_needed != other.backup_needed
             || self.battery != other.battery
+            || self.session.mandatory != other.session.mandatory
             || (self.shows_send() && self.session.guards() != other.session.guards())
             || (self.phase.shows_speed_up() && self.session.gated() != other.session.gated())
             || self.network != other.network
@@ -1433,7 +1439,8 @@ impl Phase {
                 (Self::Halted { error, on, restart }, request)
             }
             Self::Onboarding(onboarding) => {
-                let (onboarding, request) = onboarding.tapped(target, now, tickets);
+                let (onboarding, request) =
+                    onboarding.tapped(target, now, tickets, session.mandatory);
                 (Self::Onboarding(Box::new(onboarding)), request)
             }
             Self::Running {

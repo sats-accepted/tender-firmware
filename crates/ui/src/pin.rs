@@ -54,6 +54,8 @@ pub enum NoPin {
     Entropy { reason: String },
     #[error("locked: enter the PIN again")]
     Locked,
+    #[error("a PIN is required on this device")]
+    Mandatory,
     #[error("asking the board about the PIN")]
     Unsent(#[source] Unsent),
     /// The firmware's reason, as its text.
@@ -110,6 +112,8 @@ pub(crate) struct PinSession {
     idle: PinIdleTimer,
     /// The end of the lockout under way, converted from the gate's wait once, on receipt.
     locked_until: Option<Duration>,
+    /// Whether the board enforces a mandatory, non-removable Owner PIN (fused profile).
+    pub(crate) mandatory: bool,
     /// The monotonic time last heard.
     at: Duration,
     pub(crate) status: PinStatus,
@@ -979,10 +983,12 @@ pub(crate) fn tapped(
                 PinScreen::RemoveConfirm { entered_at, ready }
             }
         }
-        (Target::Button(Button::RemovePin), PinScreen::Manage) => PinScreen::RemoveConfirm {
-            entered_at: now,
-            ready: false,
-        },
+        (Target::Button(Button::RemovePin), PinScreen::Manage) if !session.mandatory => {
+            PinScreen::RemoveConfirm {
+                entered_at: now,
+                ready: false,
+            }
+        }
         (Target::Key(key), PinScreen::Set(setting)) => {
             let (setting, asked) = setting.pressed(key, now, session.epoch, ticket);
             request = asked;
@@ -1186,8 +1192,12 @@ impl PinScreen {
         }
     }
 
-    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+    pub(crate) fn at(&self, point: Point, pin_mandatory: bool) -> Option<Target> {
         match self {
+            Self::Manage if pin_mandatory => MANAGE[0]
+                .1
+                .contains(point)
+                .then_some(Target::Button(MANAGE[0].0)),
             Self::Manage => MANAGE
                 .into_iter()
                 .find(|(_, area)| area.contains(point))
@@ -1200,14 +1210,24 @@ impl PinScreen {
         }
     }
 
-    pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
+    pub(crate) fn draw(&self, body: Body, pin_mandatory: bool, frame: &mut Frame) {
         match self {
             Self::Done { kind } => draw_done(kind, body, frame),
             Self::Manage => {
                 title("PIN", TEXT, frame);
-                text("PIN is on", BODY_FONT, MUTED, SUBTITLE, frame);
-                for (button, area) in MANAGE {
+                let subtitle = if pin_mandatory {
+                    "PIN is on. This device requires it."
+                } else {
+                    "PIN is on"
+                };
+                text(subtitle, BODY_FONT, MUTED, SUBTITLE, frame);
+                if pin_mandatory {
+                    let (button, area) = MANAGE[0];
                     button.draw(area, ACCENT, frame);
+                } else {
+                    for (button, area) in MANAGE {
+                        button.draw(area, ACCENT, frame);
+                    }
                 }
             }
             Self::RemoveConfirm { .. } => {
@@ -1976,5 +1996,26 @@ mod tests {
             Some(Request::BumpOnchain { epoch, id: req_id, .. })
                 if epoch == expected_epoch && req_id == id
         ));
+    }
+
+    #[test]
+    fn mandatory_pin_manage_screen_hides_and_refuses_remove_pin() {
+        let mut manage = sample("pin-manage");
+        assert_eq!(
+            crate::target::Target::at(&manage, MANAGE[1].1.center()),
+            Some(Target::Button(Button::RemovePin))
+        );
+        manage.set_pin_mandatory(true);
+        assert_eq!(
+            crate::target::Target::at(&manage, MANAGE[0].1.center()),
+            Some(Target::Button(Button::ChangePin))
+        );
+        assert_eq!(
+            crate::target::Target::at(&manage, MANAGE[1].1.center()),
+            None
+        );
+        let (after, request) = manage.clone().tapped(Button::RemovePin, NOW);
+        assert_eq!(request, None);
+        assert_eq!(after, manage);
     }
 }

@@ -825,6 +825,8 @@ pub enum NoCreate {
     /// The firmware's reading of the RNG's source, as text (spec 03, Boundaries & constraints).
     #[error("refusing to draw a seed: {reason}")]
     Off { reason: String },
+    #[error("set an Owner PIN before creating a wallet")]
+    PinRequired,
     /// The firmware's reason, as its text.
     #[error("reading the seed's slot: {reason}")]
     Read { reason: String },
@@ -900,6 +902,10 @@ pub enum NoStore {
     Elsewhere(#[source] Elsewhere),
     #[error("the seed's backup is not recorded as put off")]
     NotDeferred,
+    #[error("PIN storage unreadable")]
+    PinDamaged,
+    #[error("set an Owner PIN before restoring a wallet")]
+    PinRequired,
     /// The firmware's reason, as its text.
     #[error("reading the seed's slot: {reason}")]
     Read { reason: String },

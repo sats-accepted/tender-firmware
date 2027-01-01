@@ -62,6 +62,7 @@ impl<T> Slot<T> {
 #[derive(Default)]
 struct Slots {
     pin: Slot<PinStatus>,
+    pin_mandatory: Slot<bool>,
     backup_needed: Slot<bool>,
     preferences: Slot<Preferences>,
     rates: Slot<RateTable>,
@@ -139,6 +140,11 @@ impl Reporter {
     /// Replaces the PIN status the UI has not read yet, if any.
     pub fn pin_status(&self, status: PinStatus) {
         self.0.pin.put(status);
+    }
+
+    /// Replaces whether the board enforces a mandatory, non-removable Owner PIN.
+    pub fn pin_mandatory(&self, mandatory: bool) {
+        self.0.pin_mandatory.put(mandatory);
     }
 }
 
@@ -637,6 +643,9 @@ fn take_report(
     if let Some(model) = &mut model {
         if let Some(status) = ui.slots.pin.take() {
             model.pin_status(status, at);
+        }
+        if let Some(mandatory) = ui.slots.pin_mandatory.take() {
+            model.set_pin_mandatory(mandatory);
         }
         if let Some(backup_needed) = ui.slots.backup_needed.take() {
             model.set_backup_needed(backup_needed);

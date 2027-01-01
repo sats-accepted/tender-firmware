@@ -9,8 +9,8 @@ use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
 use tender_fw_pin::{
-    FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
-    Unreadable, VerifyStep,
+    FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, PinPolicy, STORED_MAX_LEN,
+    Salt, StoredPin, Unreadable, VerifyStep,
 };
 use tender_fw_ui::{
     Answer, FeeEstimate, NoBackup, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend,
@@ -23,6 +23,20 @@ use tender_fw_boot::sweep::SweepPersistence;
 
 use crate::mode::Step;
 use crate::{Boot, entropy, seed, sweep};
+
+/// Which PIN policy this firmware build enforces (spec 07).
+pub const POLICY: PinPolicy = if cfg!(feature = "fused") {
+    PinPolicy::MandatoryBound
+} else {
+    PinPolicy::Optional
+};
+
+/// A freshly chosen onboarding PIN kept strictly in RAM until seed creation or import binds it to
+/// `seed0` in NVS (spec 07, Fused profile).
+pub struct PendingPin {
+    epoch: PinEpoch,
+    stored: StoredPin,
+}
 
 const KEY: &CStr = c"pin";
 const MARKER_KEY: &CStr = c"pin_on";
@@ -50,7 +64,7 @@ const MARKER_NAME: &str = match MARKER_KEY.to_str() {
 };
 
 fn stored(namespace: &EspNvs<NvsDefault>) -> Result<Option<StoredPin>, Unread> {
-    let mut buffer = [0; STORED_LEN];
+    let mut buffer = [0; STORED_MAX_LEN];
     nvs::blob(namespace, KEY_NAME, &mut buffer)
         .map_err(Unread::Pin)?
         .map(|bytes| {
@@ -71,16 +85,17 @@ fn marker(namespace: &EspNvs<NvsDefault>) -> Result<bool, Unread> {
     }
 }
 
-/// The gate as NVS has it at `now`, the console saying which of the three states it is in.
+/// The gate as NVS has it at `now`, classified against `seed_entropy` on fused builds, the
+/// console saying which of the three states it is in.
 #[inline(never)]
-pub fn read(namespace: &EspNvs<NvsDefault>, now: Duration) -> PinGate {
+pub fn read(namespace: &EspNvs<NvsDefault>, seed_entropy: Option<&[u8]>, now: Duration) -> PinGate {
     let pin = stored(namespace);
     let marker = marker(namespace);
     [pin.as_ref().err(), marker.as_ref().err()]
         .into_iter()
         .flatten()
         .for_each(|error| log::warn!("{}", chain(error)));
-    let gate = PinGate::from_nvs(&pin, &marker, now);
+    let gate = PinGate::from_nvs_with_policy(POLICY, &pin, &marker, seed_entropy, now);
     let state = match gate.status(now) {
         PinStatus::Damaged => "damaged",
         PinStatus::Set { .. } => "set",
@@ -153,7 +168,7 @@ pub fn heard(gate: &mut PinGate, request: &Request) {
 const fn no_join(refusal: GateRefusal) -> NoJoin {
     match refusal {
         GateRefusal::Damaged => NoJoin::PinDamaged,
-        GateRefusal::Locked | GateRefusal::Unset => NoJoin::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoJoin::Locked,
     }
 }
 
@@ -161,27 +176,28 @@ const fn no_pin(refusal: GateRefusal) -> NoPin {
     match refusal {
         GateRefusal::Damaged => NoPin::Damaged,
         GateRefusal::Locked | GateRefusal::Unset => NoPin::Locked,
+        GateRefusal::Mandatory => NoPin::Mandatory,
     }
 }
 
 const fn no_recovery(refusal: GateRefusal) -> NoRecovery {
     match refusal {
         GateRefusal::Damaged => NoRecovery::PinDamaged,
-        GateRefusal::Locked | GateRefusal::Unset => NoRecovery::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoRecovery::Locked,
     }
 }
 
 const fn no_update(refusal: GateRefusal) -> NoUpdate {
     match refusal {
         GateRefusal::Damaged => NoUpdate::PinDamaged,
-        GateRefusal::Locked | GateRefusal::Unset => NoUpdate::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoUpdate::Locked,
     }
 }
 
 const fn no_backup(refusal: GateRefusal) -> NoBackup {
     match refusal {
         GateRefusal::Damaged => NoBackup::PinDamaged,
-        GateRefusal::Locked => NoBackup::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory => NoBackup::Locked,
         GateRefusal::Unset => NoBackup::PinUnset,
     }
 }
@@ -189,7 +205,7 @@ const fn no_backup(refusal: GateRefusal) -> NoBackup {
 const fn no_sweep(refusal: GateRefusal) -> NoSweep {
     match refusal {
         GateRefusal::Damaged => NoSweep::PinDamaged,
-        GateRefusal::Locked => NoSweep::Locked,
+        GateRefusal::Locked | GateRefusal::Mandatory => NoSweep::Locked,
         GateRefusal::Unset => NoSweep::PinUnset,
     }
 }
@@ -235,7 +251,9 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         Request::BumpOnchain { ticket, .. } => Some(Answer::Bumped {
             outcome: tender_fw_ui::BumpAnswer::Failed(match refused {
                 GateRefusal::Damaged => tender_fw_ui::NoBump::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => tender_fw_ui::NoBump::Locked,
+                GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => {
+                    tender_fw_ui::NoBump::Locked
+                }
             }),
             ticket: *ticket,
         }),
@@ -250,7 +268,9 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         Request::ParseInvoice { ticket, .. } => Some(Answer::Parsed {
             parsed: Err(match refused {
                 GateRefusal::Damaged => NoParse::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => NoParse::Locked,
+                GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => {
+                    NoParse::Locked
+                }
             }),
             ticket: *ticket,
         }),
@@ -283,12 +303,12 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         }),
         Request::Scan { .. } => Some(Answer::Scan(Err(match refused {
             GateRefusal::Damaged => NoScan::PinDamaged,
-            GateRefusal::Locked | GateRefusal::Unset => NoScan::Locked,
+            GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoScan::Locked,
         }))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Some(Answer::Sent {
             outcome: Err(match refused {
                 GateRefusal::Damaged => NoSend::PinDamaged,
-                GateRefusal::Locked | GateRefusal::Unset => NoSend::Locked,
+                GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoSend::Locked,
             }),
             ticket: *ticket,
         }),
@@ -297,7 +317,7 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::SetMode { .. }
         | Request::SetQrOrientation { .. } => Some(Answer::Saved(Err(match refused {
             GateRefusal::Damaged => NoSave::PinDamaged,
-            GateRefusal::Locked | GateRefusal::Unset => NoSave::Locked,
+            GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => NoSave::Locked,
         }))),
         Request::Setup { .. } => Some(Answer::Setup(no_join(refused))),
         Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
@@ -374,7 +394,7 @@ fn compare(
     next_stored: &StoredPin,
     write_marker: bool,
 ) -> Result<PinOutcome, NoPin> {
-    write(namespace, KEY, &<[u8; STORED_LEN]>::from(next_stored))?;
+    write(namespace, KEY, &next_stored.to_bytes())?;
     // Before the marker's write, so a failure there leaves the count in RAM as flash has it.
     gate.record_attempt_written(next_stored.clone());
     if write_marker {
@@ -387,7 +407,7 @@ fn compare(
     match gate.finish_verify(matched, now) {
         None => Err(NoPin::Damaged),
         Some(FinishStep::ResetAttempts { zeroed_stored }) => {
-            write(namespace, KEY, &<[u8; STORED_LEN]>::from(&zeroed_stored))?;
+            write(namespace, KEY, &zeroed_stored.to_bytes())?;
             gate.complete_unlock(epoch);
             log::info!("pin verified ({ms} ms)");
             Ok(PinOutcome::Verified)
@@ -403,8 +423,38 @@ fn compare(
     }
 }
 
+/// Binds `pending` to `seed_entropy` and writes `(a) pin -> (b) pin_on` before the caller writes
+/// `seed0`, keeping RAM in lockstep with flash (spec 07, Fused profile).
+pub fn write_bound_for_new_seed(
+    namespace: &EspNvs<NvsDefault>,
+    gate: &mut PinGate,
+    pending: &PendingPin,
+    seed_entropy: &[u8],
+) -> Result<(), String> {
+    let bound = pending.stored.bind(seed_entropy);
+    nvs::put(namespace, KEY, &bound.to_bytes())
+        .map_err(|error| format!("writing NVS key {NAMESPACE:?}/{KEY:?}: {error}"))?;
+    gate.apply_pin_written(bound, pending.epoch);
+    nvs::put(namespace, MARKER_KEY, &MARKER)
+        .map_err(|error| format!("writing NVS key {NAMESPACE:?}/{MARKER_KEY:?}: {error}"))?;
+    gate.apply_marker_written();
+    Ok(())
+}
+
+/// Verifies `seed_entropy` against the active bound PIN in RAM under [`PinPolicy::MandatoryBound`],
+/// marking `gate` damaged on any mismatch to defeat live mid-session flash swaps.
+pub fn verify_seed_binding(gate: &mut PinGate, seed_entropy: &[u8]) -> Result<(), NoPin> {
+    if gate.verify_seed_binding(seed_entropy).is_err() {
+        log::warn!("owner PIN: stored seed does not match active PIN binding tag");
+        gate.mark_damaged();
+        return Err(NoPin::Damaged);
+    }
+    Ok(())
+}
+
 /// Stores `pin` under a new salt, if the gate lets `epoch` set one and any pending auto-sweep
-/// boot repair has persisted.
+/// boot repair has persisted. Under [`PinPolicy::MandatoryBound`], verifies `seed0` against the
+/// active RAM binding first and writes the new v2 bound PIN in one NVS commit.
 #[inline(never)]
 pub fn set(
     namespace: &EspNvs<NvsDefault>,
@@ -427,18 +477,50 @@ pub fn set(
     })?;
     let salt = Salt::from(seed::draw::<16>());
     let begun = Instant::now();
-    let stored = StoredPin::new(pin, salt, Iterations::default());
-    let ms = begun.elapsed().as_millis();
-    write(namespace, KEY, &<[u8; STORED_LEN]>::from(&stored))?;
-    gate.apply_pin_written(stored, epoch);
-    write(namespace, MARKER_KEY, &MARKER)?;
-    gate.apply_marker_written();
-    log::info!("pin stored ({ms} ms)");
+    match POLICY {
+        PinPolicy::MandatoryBound => {
+            let stored_seed = match seed::read(namespace) {
+                Ok(Some(found)) => found,
+                Ok(None) => {
+                    log::warn!("owner PIN: refusing ChangePin with no seed in NVS");
+                    gate.mark_damaged();
+                    return Err(NoPin::Damaged);
+                }
+                Err(error) => {
+                    log::warn!("owner PIN: reading seed for ChangePin: {}", chain(&error));
+                    gate.mark_damaged();
+                    return Err(NoPin::Damaged);
+                }
+            };
+            verify_seed_binding(gate, stored_seed.entropy.reveal())?;
+            let stored = StoredPin::new_bound(
+                pin,
+                salt,
+                Iterations::default(),
+                stored_seed.entropy.reveal(),
+            );
+            let ms = begun.elapsed().as_millis();
+            write(namespace, KEY, &stored.to_bytes())?;
+            gate.apply_pin_written(stored, epoch);
+            gate.apply_marker_written();
+            log::info!("bound pin stored ({ms} ms)");
+        }
+        PinPolicy::Optional => {
+            let stored = StoredPin::new(pin, salt, Iterations::default());
+            let ms = begun.elapsed().as_millis();
+            write(namespace, KEY, &stored.to_bytes())?;
+            gate.apply_pin_written(stored, epoch);
+            write(namespace, MARKER_KEY, &MARKER)?;
+            gate.apply_marker_written();
+            log::info!("pin stored ({ms} ms)");
+        }
+    }
     Ok(())
 }
 
 /// Disables any active auto-sweep record first, then erases the PIN, marker first, so a reset in
-/// between leaves the PIN set and never leaves auto-sweep enabled without a PIN.
+/// between leaves the PIN set and never leaves auto-sweep enabled without a PIN. Refused under
+/// [`PinPolicy::MandatoryBound`].
 #[inline(never)]
 pub fn remove(
     namespace: &EspNvs<NvsDefault>,
@@ -447,7 +529,7 @@ pub fn remove(
     epoch: PinEpoch,
     on_revoke: impl FnOnce(),
 ) -> Result<(), NoPin> {
-    gate.check_gated(GateCheck::RunningAction, epoch)
+    gate.check_gated(GateCheck::RemovePin, epoch)
         .map_err(no_pin)?;
     on_revoke();
     let decode_err = sweep_state
@@ -464,7 +546,8 @@ pub fn remove(
     Ok(())
 }
 
-/// Shows onboarding's PIN screen until a PIN is stored or skipped, or Back is tapped.
+/// Shows onboarding's PIN screen until a PIN is stored (or staged in RAM on fused builds) or
+/// skipped (unfused only), or Back is tapped.
 #[inline(never)]
 pub(crate) fn offer(
     backer: &Backer,
@@ -472,6 +555,7 @@ pub(crate) fn offer(
     namespace: &EspNvs<NvsDefault>,
     gate: &mut PinGate,
     sweep_state: &mut SweepPersistence,
+    pending: &mut Option<PendingPin>,
     boot: &Boot,
 ) -> Result<Step, Stopped> {
     reporter.report(Report::Onboarding(OnboardingStep::Pin));
@@ -485,12 +569,30 @@ pub(crate) fn offer(
             // Second taps on the screens before this one.
             Request::ChooseCurrency(_) | Request::ChooseMode(_) => continue,
             Request::SetPin { epoch, pin, ticket } => {
-                let outcome = set(namespace, gate, sweep_state, true, epoch, &pin);
-                boot.publish_pin(gate);
+                let outcome = match POLICY {
+                    PinPolicy::MandatoryBound => entropy::check()
+                        .map_err(|off| NoPin::Entropy {
+                            reason: off.to_string(),
+                        })
+                        .map(|()| {
+                            let salt = Salt::from(seed::draw::<16>());
+                            let begun = Instant::now();
+                            let stored = StoredPin::new(&pin, salt, Iterations::default());
+                            let ms = begun.elapsed().as_millis();
+                            *pending = Some(PendingPin { epoch, stored });
+                            log::info!("onboarding pin staged in RAM ({ms} ms)");
+                        }),
+                    PinPolicy::Optional => {
+                        let outcome = set(namespace, gate, sweep_state, true, epoch, &pin);
+                        boot.publish_pin(gate);
+                        outcome
+                    }
+                };
                 let ended = outcome.is_ok();
                 (Answer::PinSet { outcome, ticket }, ended)
             }
-            Request::SkipPin => return Ok(Step::Done),
+            Request::SkipPin if POLICY == PinPolicy::Optional => return Ok(Step::Done),
+            Request::SkipPin => (Answer::Saved(Err(NoSave::Locked)), false),
             other => (seed::elsewhere(&other), false),
         };
         if let Err(error) = backer.answer(answer) {

@@ -1415,6 +1415,9 @@ pub fn samples() -> Vec<Sample> {
         pin_set(Duration::from_secs(90), &[Button::Send]),
     );
     push("pin-manage", managing());
+    let mut managing_mandatory = managing();
+    managing_mandatory.set_pin_mandatory(true);
+    push("pin-manage-mandatory", managing_mandatory);
     push(
         "pin-set",
         digits(
@@ -1454,6 +1457,9 @@ pub fn samples() -> Vec<Sample> {
             .0,
     );
     push("onboarding-pin-prompt", onboarding(OnboardingStep::Pin));
+    let mut onboarding_pin_mandatory = onboarding(OnboardingStep::Pin);
+    onboarding_pin_mandatory.set_pin_mandatory(true);
+    push("onboarding-pin-mandatory", onboarding_pin_mandatory);
     push("onboarding-pin-set", digits(setting_pin(), "12"));
     push(
         "onboarding-pin-mismatch",

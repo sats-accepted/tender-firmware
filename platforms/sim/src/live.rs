@@ -436,7 +436,7 @@ mod tests {
     use std::num::NonZeroU64;
     use std::time::Duration;
 
-    use tender_fw_pin::{Iterations, MARKER, STORED_LEN, Salt, StoredPin};
+    use tender_fw_pin::{Iterations, MARKER, Salt, StoredPin};
     use tender_fw_seed::words::Count;
     use tender_fw_seed::{Backup, Stored};
     use tender_fw_ui::{DeviceMode, NoAddress, NoJoin, NoRecovery, Pin, PinEpoch, Request, Time};
@@ -519,6 +519,7 @@ mod tests {
 
     fn boot(state: &Arc<StateDir>, node: LiveNode) -> (Backend, Vec<Output>) {
         let options = Options {
+            fused: false,
             network: Network::Regtest,
             iterations: Iterations::default(),
             settle_after: Duration::ZERO,
@@ -569,7 +570,7 @@ mod tests {
         );
         for (stored, refused) in [
             (None, NoRecovery::PinDamaged),
-            (Some(<[u8; STORED_LEN]>::from(&locked)), NoRecovery::Locked),
+            (Some(locked.to_bytes()), NoRecovery::Locked),
         ] {
             let scratch = Scratch::new();
             let state = Arc::new(scratch.open());

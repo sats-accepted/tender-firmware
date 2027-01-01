@@ -127,6 +127,7 @@ impl Onboarding {
         target: Target,
         now: Time,
         ticket: Ticket,
+        pin_mandatory: bool,
     ) -> (Self, Option<Request>) {
         match (target, self) {
             (Target::Button(Button::Back), Self::Currency(error)) => {
@@ -174,7 +175,7 @@ impl Onboarding {
             (Target::Button(Button::SetPin), Self::PinPrompt) => {
                 (Self::PinSet(PinSetting::new()), None)
             }
-            (Target::Button(Button::SkipPin), Self::PinPrompt) => {
+            (Target::Button(Button::SkipPin), Self::PinPrompt) if !pin_mandatory => {
                 (Self::PinPrompt, Some(Request::SkipPin))
             }
             (Target::Key(key), Self::PinSet(setting)) => {
@@ -290,7 +291,7 @@ impl Onboarding {
     }
 
     /// What a tap at `point` lands on besides the bar's button.
-    pub(crate) fn at(&self, point: Point) -> Option<Target> {
+    pub(crate) fn at(&self, point: Point, pin_mandatory: bool) -> Option<Target> {
         let hit = |(button, area): (Button, Rectangle)| {
             area.contains(point).then_some(Target::Button(button))
         };
@@ -301,6 +302,7 @@ impl Onboarding {
             | Self::Starting { .. }
             | Self::WalletReady(_) => None,
             Self::Currency(_) => currencies().find_map(hit),
+            Self::PinPrompt if pin_mandatory => hit(PIN_BUTTONS[0]),
             Self::PinPrompt => PIN_BUTTONS.into_iter().find_map(hit),
             Self::PinSet(setting) => setting.at(point),
             Self::Seed(seed) => seed.at(point),
@@ -309,7 +311,7 @@ impl Onboarding {
     }
 
     #[inline(never)]
-    pub(crate) fn draw(&self, body: Body, frame: &mut Frame) {
+    pub(crate) fn draw(&self, body: Body, pin_mandatory: bool, frame: &mut Frame) {
         match self {
             Self::Creating { spinner, .. } => {
                 title("Creating wallet", WAIT, frame);
@@ -331,14 +333,25 @@ impl Onboarding {
             Self::PinFailed(error) => body.failure("Not done", &chain(error), frame),
             Self::PinPrompt => {
                 title("Owner PIN", TEXT, frame);
-                body.paragraph(
-                    "Set a 6-digit PIN to protect Send and Settings. Staff can still accept \
-                     payments.",
-                    TEXT,
-                    SUBTITLE,
-                    frame,
-                );
-                draw_choices(PIN_BUTTONS, frame);
+                if pin_mandatory {
+                    body.paragraph(
+                        "Set a 6-digit PIN to protect Send and Settings. Receiving stays open. This device requires it, and a forgotten PIN can't be reset.",
+                        TEXT,
+                        SUBTITLE,
+                        frame,
+                    );
+                    let (first, above) = PIN_BUTTONS[0];
+                    first.draw(above, ACCENT, frame);
+                } else {
+                    body.paragraph(
+                        "Set a 6-digit PIN to protect Send and Settings. Staff can still accept \
+                         payments.",
+                        TEXT,
+                        SUBTITLE,
+                        frame,
+                    );
+                    draw_choices(PIN_BUTTONS, frame);
+                }
             }
             Self::PinSet(setting) => setting.draw(frame),
             Self::PinUnanswered => body.failure(
@@ -451,12 +464,12 @@ mod tests {
     const TICKET: Ticket = Ticket(7);
 
     fn tap(screen: Onboarding, button: Button) -> (Onboarding, Option<Request>) {
-        screen.tapped(Target::Button(button), NOW, TICKET)
+        screen.tapped(Target::Button(button), NOW, TICKET, false)
     }
 
     fn typed(screen: Onboarding, digits: &str) -> (Onboarding, Option<Request>) {
         digits.chars().fold((screen, None), |(screen, _), digit| {
-            screen.tapped(Target::Key(Key::Char(digit)), NOW, TICKET)
+            screen.tapped(Target::Key(Key::Char(digit)), NOW, TICKET, false)
         })
     }
 
@@ -493,10 +506,22 @@ mod tests {
     }
 
     #[test]
-    fn skip_asks_main_to_go_on() {
+    fn skip_asks_main_to_go_on_unless_pin_is_mandatory() {
         assert_eq!(
             tap(Onboarding::PinPrompt, Button::SkipPin),
             (Onboarding::PinPrompt, Some(Request::SkipPin))
+        );
+        assert_eq!(
+            Onboarding::PinPrompt.tapped(Target::Button(Button::SkipPin), NOW, TICKET, true),
+            (Onboarding::PinPrompt, None)
+        );
+        assert_eq!(
+            Onboarding::PinPrompt.at(PIN_BUTTONS[1].1.center(), true),
+            None
+        );
+        assert_eq!(
+            Onboarding::PinPrompt.at(PIN_BUTTONS[0].1.center(), true),
+            Some(Target::Button(Button::SetPin))
         );
     }
 
@@ -644,7 +669,10 @@ mod tests {
             for (button, area) in buttons {
                 assert!(area.top_left.y >= SUBTITLE + 2 * LINE_HEIGHT);
                 assert!(area.top_left.y + area.size.height.cast_signed() < AREA.top_left.y);
-                assert_eq!(screen.at(area.center()), Some(Target::Button(button)));
+                assert_eq!(
+                    screen.at(area.center(), false),
+                    Some(Target::Button(button))
+                );
             }
         }
     }

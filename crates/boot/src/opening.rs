@@ -154,4 +154,82 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn fused_boot_withholds_unbacked_seed_on_pin_tampering_and_preserves_acknowledge() {
+        use tender_fw_pin::{Iterations, MIN_ITERATIONS, Pin, PinGate, PinPolicy, Salt, StoredPin};
+        use tender_fw_seed::slot::{Store, Storing, store};
+
+        let pin = Pin::try_from(*b"123456").unwrap();
+        let iters = Iterations::try_from(MIN_ITERATIONS).unwrap();
+        let salt = Salt::from([9; 16]);
+        let bound = StoredPin::new_bound(&pin, salt, iters, ZEROS.reveal());
+        let now = Duration::from_secs(10);
+
+        // Unacknowledged seed with valid bound PIN opens Locked (requires PIN before words).
+        let healthy = PinGate::from_nvs_with_policy::<(), ()>(
+            PinPolicy::MandatoryBound,
+            &Ok(Some(bound.clone())),
+            &Ok(true),
+            Some(ZEROS.reveal()),
+            now,
+        );
+        assert_eq!(
+            opening(
+                Some(stored(Backup::Shown)),
+                Marker::Absent,
+                healthy.status(now)
+            ),
+            Opening::Setup(Setup::Locked(ZEROS))
+        );
+
+        // Erased PIN or spliced attacker PIN with unacknowledged seed withholds the words.
+        let erased = PinGate::from_nvs_with_policy::<(), ()>(
+            PinPolicy::MandatoryBound,
+            &Ok(None),
+            &Ok(false),
+            Some(ZEROS.reveal()),
+            now,
+        );
+        assert_eq!(
+            opening(
+                Some(stored(Backup::Shown)),
+                Marker::Absent,
+                erased.status(now)
+            ),
+            Opening::Withheld
+        );
+
+        let attacker_seed = Entropy::Twelve([0x99; 16]);
+        let spliced_pin = StoredPin::new_bound(
+            &Pin::try_from(*b"000000").unwrap(),
+            Salt::from([2; 16]),
+            iters,
+            attacker_seed.reveal(),
+        );
+        let spliced = PinGate::from_nvs_with_policy::<(), ()>(
+            PinPolicy::MandatoryBound,
+            &Ok(Some(spliced_pin)),
+            &Ok(true),
+            Some(ZEROS.reveal()),
+            now,
+        );
+        assert_eq!(
+            opening(
+                Some(stored(Backup::Shown)),
+                Marker::Absent,
+                spliced.status(now)
+            ),
+            Opening::Withheld
+        );
+
+        // Store::Acknowledge keeps the existing seed and preserves the bound PIN without re-binding.
+        let held = stored(Backup::Shown);
+        let Storing::Write(acked) = store(Some(&held), &Store::Acknowledge(ZEROS)) else {
+            panic!("expected Storing::Write on acknowledge");
+        };
+        assert_eq!(acked.backup, Backup::Acknowledged);
+        assert_eq!(healthy.verify_seed_binding(acked.entropy.reveal()), Ok(()));
+        assert!(bound.matches_seed(acked.entropy.reveal()));
+    }
 }

@@ -120,7 +120,7 @@ impl fmt::Debug for PinEntry {
     }
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, Zeroize, ZeroizeOnDrop)]
 pub struct Salt([u8; 16]);
 
 impl Salt {
@@ -141,7 +141,7 @@ impl fmt::Debug for Salt {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Hash([u8; 32]);
 
 impl Hash {
@@ -167,6 +167,36 @@ impl Eq for Hash {}
 impl fmt::Debug for Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Hash([redacted])")
+    }
+}
+
+/// 32-byte HMAC-SHA256 tag binding a v2 stored PIN to the wallet's seed entropy (spec 07).
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct BindTag([u8; 32]);
+
+impl BindTag {
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for BindTag {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl PartialEq for BindTag {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+impl Eq for BindTag {}
+
+impl fmt::Debug for BindTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BindTag([redacted])")
     }
 }
 
@@ -207,6 +237,7 @@ mod tests {
         assert_eq!(format!("{:?}", entry(b"123")), "PinEntry(3)");
         assert_eq!(format!("{:?}", Salt([7; 16])), "Salt([redacted])");
         assert_eq!(format!("{:?}", Hash([7; 32])), "Hash([redacted])");
+        assert_eq!(format!("{:?}", BindTag([7; 32])), "BindTag([redacted])");
         assert_eq!(PushError.to_string(), "a PIN digit must be 0 to 9");
     }
 

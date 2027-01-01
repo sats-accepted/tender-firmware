@@ -6,6 +6,7 @@ use std::num::ParseIntError;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
+use tender_fw_pin::PinPolicy;
 use tender_fw_sim::child::{self, ChildError};
 #[cfg(feature = "live")]
 use tender_fw_sim::live::{self, LiveError};
@@ -13,7 +14,7 @@ use tender_fw_sim::{Config, Error, supervisor, web};
 use tender_fw_ui::{Network, chain};
 
 const USAGE: &str = "usage: tender-fw-sim [--state-dir <dir>] [--network <mutinynet|regtest>] \
-                     [--port <port>] [--headless] [--fresh] [--no-sleep] [--supervise] [--live]";
+                     [--port <port>] [--headless] [--fresh] [--fused] [--no-sleep] [--supervise] [--live]";
 
 /// Not for a person: what the supervisor starts its board child with.
 const CHILD_FLAG: &str = "--supervised-child";
@@ -59,6 +60,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Usage> {
     let mut config = Config {
         state_dir: PathBuf::from("target/sim-state"),
         network: Network::Mutinynet,
+        pin_policy: PinPolicy::Optional,
         live: false,
         fresh: false,
         no_sleep: false,
@@ -71,6 +73,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Usage> {
         match arg.as_str() {
             CHILD_FLAG => mode = Mode::Child,
             "--fresh" => config.fresh = true,
+            "--fused" => config.pin_policy = PinPolicy::MandatoryBound,
             "--headless" => headless = true,
             "--live" => config.live = true,
             "--network" => {
@@ -117,6 +120,7 @@ fn child_args(config: &Config) -> Vec<OsString> {
         .map(OsString::from)
         .into_iter()
         .chain([config.state_dir.clone().into_os_string()])
+        .chain((config.pin_policy == PinPolicy::MandatoryBound).then(|| OsString::from("--fused")))
         .chain(config.no_sleep.then(|| OsString::from("--no-sleep")))
         .chain(config.live.then(|| OsString::from("--live")))
         .collect()
@@ -222,6 +226,7 @@ mod tests {
             Ok(Config {
                 state_dir: "target/sim-state".into(),
                 network: Network::Mutinynet,
+                pin_policy: PinPolicy::Optional,
                 live: false,
                 fresh: false,
                 no_sleep: false,
@@ -251,12 +256,14 @@ mod tests {
                 "--network",
                 "regtest",
                 "--fresh",
+                "--fused",
                 "--no-sleep",
                 "--headless"
             ]),
             Ok(Config {
                 state_dir: "s".into(),
                 network: Network::Regtest,
+                pin_policy: PinPolicy::MandatoryBound,
                 live: false,
                 fresh: true,
                 no_sleep: true,
@@ -271,6 +278,11 @@ mod tests {
             let config = Config {
                 state_dir: "s".into(),
                 network: Network::Regtest,
+                pin_policy: if live {
+                    PinPolicy::MandatoryBound
+                } else {
+                    PinPolicy::Optional
+                },
                 live,
                 fresh: true,
                 no_sleep: true,
