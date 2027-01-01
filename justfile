@@ -94,6 +94,18 @@ guard:
 audit:
     cargo deny check
 
+# Pin devShell, crane dependency closures, and ESP-IDF components in gitignored .gcroots/ so Nix GC keeps warm builds
+warm:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    system=$(nix config show system)
+    mkdir -p .gcroots
+    nix build --out-link .gcroots/devShell ".#devShells.${system}.default"
+    nix build --out-link .gcroots/host-deps ".#checks.${system}.test.cargoArtifacts"
+    nix build --out-link .gcroots/host-vendor ".#checks.${system}.test.cargoVendorDir"
+    nix build --out-link .gcroots/esp-idf-components ".#packages.${system}.esp-idf-components"
+    nix build --out-link .gcroots/firmware-vendor ".#packages.${system}.tender-fw-frames.cargoVendorDir"
+
 # Move one dependency in Cargo.lock, passing cargo update's flags (e.g. --precise <version>)
 [positional-arguments]
 update crate *flags:
