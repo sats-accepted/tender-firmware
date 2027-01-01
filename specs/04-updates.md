@@ -545,15 +545,13 @@ Constraints:
   bootloader's factory-reset pin (whose default list erases `nvs`), or
   skipping image validation at boot (External evidence).
 - The updater builds from the node's sdkconfig defaults, so the bootloader
-  built with either has the same rollback and chip-revision (v1.x) settings.
-  The updater turns off PSRAM execution (spec 00): it runs on one thread
-  waiting mostly on card and flash I/O, so PSRAM execution would gain little
-  for the copy at each boot (inferred, not measured). It also raises
-  `CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS` to 500 ms (leaving the node at
-  ESP-IDF's 20 ms default), keeping worst-case consecutive erase wait below the
-  5 s task watchdog (`500 ms + 200 ms` idle + `4,100 ms` generic block erase =
-  4.8 s) while cutting yield sleeps during a 9+ MiB slot erase and RAM-backed
-  write.
+  built with either has the same rollback, chip-revision (v1.x), and
+  flash-execution (`CONFIG_SPIRAM_XIP_FROM_PSRAM=n`, spec 00) settings. It
+  raises `CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS` to 500 ms (leaving the node
+  at ESP-IDF's 20 ms default), keeping worst-case consecutive erase wait below
+  the 5 s task watchdog (`500 ms + 200 ms` idle + `4,100 ms` generic block
+  erase = 4.8 s) while cutting yield sleeps during a 9+ MiB slot erase and
+  RAM-backed write.
 - An update's image is at most the size of the node's slot, checked before
   anything is erased.
 - The card is on SDMMC slot 0 and ESP-Hosted on slot 1 of the same host. A

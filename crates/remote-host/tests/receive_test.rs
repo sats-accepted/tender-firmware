@@ -47,8 +47,8 @@ for name, value in (word.split('=') for word in sys.argv[2].split(',') if word):
 const START_MSAT: u64 = 100_000_000;
 /// Above this the fake's LSP takes a fee of a hundredth.
 const ROOM_SATS: u64 = 20_000;
-const BOLT11_TARGET: &str = "ldk_node::payment::bolt11";
-const LSPS2_TARGET: &str = "ldk_node::liquidity::client::lsps2";
+const BOLT11_TARGET: &str = "tender_ldk_engine::payment::bolt11";
+const LSPS2_TARGET: &str = "tender_ldk_engine::liquidity::client::lsps2";
 const NODE_TARGET: &str = "tender_fw_runtime::node";
 const ROM_LINE: &str = "rst:0x1 (POWERON),boot:0x10f (SPI_FAST_FLASH_BOOT)\r\n";
 const NO_ROUTE: &str = "Payment failed: FailureReasonNoRoute";

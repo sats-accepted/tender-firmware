@@ -17,10 +17,10 @@ ignore = [
 [bans]
 multiple-versions = "allow"
 deny = [
-    { crate = "ldk-node", deny-multiple-versions = true },
+    { crate = "tender-ldk-engine", deny-multiple-versions = true },
     { crate = "lightning", deny-multiple-versions = true },
     { crate = "lightning-invoice", deny-multiple-versions = true },
-    # A second one would leave the one ldk-node links without the firmware's `lowmemory`
+    # A second one would leave the one tender-ldk-engine links without the firmware's `lowmemory`
     { crate = "secp256k1", deny-multiple-versions = true },
     { crate = "secp256k1-sys", deny-multiple-versions = true },
 ]
@@ -41,7 +41,7 @@ allow = [
 ]
 # Scoped to the crates that need them, not allowed everywhere.
 exceptions = [
-  # rust-bitcoin's crates and secp256k1, under LDK, BDK and ldk-node.
+  # rust-bitcoin's crates and secp256k1, under LDK, BDK and tender-ldk-engine.
   { allow = ["CC0-1.0"], crate = "base58ck" },
   { allow = ["CC0-1.0"], crate = "bip39" },
   { allow = ["CC0-1.0"], crate = "bitcoin" },
@@ -53,7 +53,7 @@ exceptions = [
   { allow = ["CC0-1.0"], crate = "miniscript" },
   { allow = ["CC0-1.0"], crate = "secp256k1" },
   { allow = ["CC0-1.0"], crate = "secp256k1-sys" },
-  # Mozilla's root certificates as data, under ldk-node's rustls.
+  # Mozilla's root certificates as data, under tender-ldk-engine's rustls.
   { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
   # Under bitcoin. MITNFA is MIT plus: "Distributions of all or part of the
   # Software intended to be used by the recipients as they would use the
@@ -74,14 +74,13 @@ unknown-git = "deny"
 allow-git = [
     # Its aws-lc-sys/aws-lc submodule comes from amackillop/aws-lc, which cargo deny does not see.
     "https://github.com/amackillop/aws-lc-rs",
-    # bdk_chain, bdk_core and bdk_esplora, patched as ldk-node's Cargo.toml says.
+    # bdk_chain, bdk_core and bdk_esplora, patched as tender-ldk-engine's Cargo.toml says.
     "https://github.com/amackillop/bdk",
     # Transitive through tender-core.
     "https://github.com/amackillop/bitcoin-payment-instructions",
     # bitreq, patched as tender-node's lock does; in corepc.
     "https://github.com/amackillop/corepc",
-    "https://github.com/amackillop/ldk-node",
-    # Both esplora-clients, patched as ldk-node's Cargo.toml says.
+    # Both esplora-clients, patched as tender-ldk-engine's Cargo.toml says.
     "https://github.com/amackillop/rust-esplora-client",
     "https://github.com/amackillop/rust-lightning",
     "https://github.com/amackillop/vss-client",

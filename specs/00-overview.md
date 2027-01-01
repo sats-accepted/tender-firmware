@@ -35,8 +35,9 @@ allocating 151 MB. Tender firmware builds LDK from a fork (branch `wallet-0.3` o
 https://github.com/amackillop/rust-lightning, on v0.3-rc5 with LSPS2 and
 splicing patches; External evidence) that lets the caller size the graph, boxes
 gossip announcements and updates, drops x86-64 cache-line alignment under
-`compact-graph` (enabled via `tender-node`'s feature of that name, bringing an
-empty graph to ~8 MB on the board), and counts `lightning-net-tokio`
+`compact-graph` (enabled via `tender-node`'s feature of that name, shrinking
+`ChannelInfo` from 384 B to 208 B so the pre-reserved 65,536-bucket mainnet
+channel table fits in ~14.2 MB of PSRAM), and counts `lightning-net-tokio`
 connections with a mutex on targets without 64-bit atomics.
 
 **Rejected: plain LDK as the node's base.** Plain LDK leaves persistence
@@ -45,10 +46,11 @@ the caller, where integration mistakes lose funds. `ldk-node` provides that
 integration with BDK and LSPS2; copying its patterns into plain LDK would
 freeze them and require porting fixes by hand. Plain LDK would omit tokio and
 produce a smaller image by an unmeasured amount, though LDK's `lightning` crate
-is already the dominant share of the binary (inferred). Tender firmware builds `ldk-node`
-from a fork (branch `wallet-0.3` of https://github.com/amackillop/ldk-node)
-that sizes the graph, configures the RGS timeout, bounds Esplora responses, and
-avoids 64-bit atomics in `VssStore` and RGS counters. `ldk-node`'s TLS uses
+is already the dominant share of the binary (inferred). Tender firmware builds
+`tender-ldk-engine` (vendored inside `sats-accepted/tender`)
+that sizes the graph, configures the RGS timeout and bounds, skips graph
+persistence, bounds Esplora responses, and avoids 64-bit atomics in `VssStore`
+and RGS counters. Its TLS uses
 `rustls` over `aws-lc-rs`, built from `espidf` forks
 (https://github.com/amackillop/aws-lc-rs on 0.48.0,
 https://github.com/amackillop/aws-lc on v5.16.0) because upstream passes
@@ -110,11 +112,22 @@ would save nothing and make desktop and device measurements incomparable.
   payments (Failure modes).
 - State that an outgoing message depends on must be durable before the message
   leaves the device.
-- The node stores all state—graph and scorer included—in VSS, keeping only its
-  seed on the device. A channel monitor update goes to VSS only after the
-  `ChannelManager` state written before it, and is durable once the server
-  acknowledges it; until then LDK keeps the channel frozen and sends nothing
-  that depends on the update.
+- The node stores wallet state and scorer in VSS, keeping only its seed on the
+  device. The network graph stays in memory only (`persist_network_graph =
+  false`): startup skips reading any persisted `network_graph` key and
+  constructs a fresh graph pre-reserved for 8,000 nodes (16,384 buckets) and
+  28,673 channels (65,536 buckets), while background processing skips
+  serialising and writing the graph on hourly pruning and shutdown (keeping
+  stale-channel pruning and failed-payment updates active). Runtime RGS limits
+  cap the graph at 28,671 channels, 7,167 nodes, 4 MiB snapshot bodies, 512 B
+  feature vectors (live mainnet and mutinynet RGS v2 `default_node_features`
+  reach 253 B for LND feature bit 2023), and 4 node addresses per node (per-entry containment skips
+  oversized untrusted gossip features/addresses while server-controlled caps
+  reject atomically, with in-place full-snapshot replacement on over-cap
+  deltas). A channel monitor update goes to VSS only after the `ChannelManager`
+  state written before it, and is durable once the server acknowledges it; until
+  then LDK keeps the channel frozen and sends nothing that depends on the
+  update.
 - The node sets every channel peer a `to_self_delay` of 1,440 blocks (about ten
   days; LDK's default is 144). After a revoked commitment confirms, the node
   has 1,440 blocks to come online and claim the peer's output (Boundaries &
@@ -176,8 +189,9 @@ would save nothing and make desktop and device measurements incomparable.
   `freshness` NVS partition (Freshness partition), the `config` partition,
   `otadata`, and an updater app that rewrites the node slot from microSD
   (spec 04).
-- Node images execute code from PSRAM (copied with constants from flash at
-  boot); the updater executes from flash (spec 04).
+- Node images execute code from flash (`CONFIG_SPIRAM_XIP_FROM_PSRAM=n`),
+  leaving ~27 MB of PSRAM free (inferred pending on-device measurement) for the
+  bounded mainnet network graph; the updater also executes from flash (spec 04).
 - Every Rust allocation comes from PSRAM; ESP-IDF's C components keep their own
   placement, preferring internal RAM for small allocations.
 - Every 2 minutes while the node runs, each status line logs heap counters and,
@@ -232,7 +246,9 @@ Version 1 is the whole 8 KiB partition, with little-endian integers:
   - The LSP address is 1 to 256 bytes of `host:port`, the port 1 to 65535. The
     host is a bracketed IPv6 address, or ASCII letters, digits, `.`, `_` and
     `-`; a `.onion` host is 56 base32 characters before the suffix.
-- There is no mainnet code, and any code but 1 or 2 is refused.
+- There is no mainnet code, and any code but 1 or 2 is refused. Enabling
+  mainnet requires `https://` endpoints (TLS) for VSS, Esplora, and RGS in
+  `crates/config` and `tender-node`.
 - A regtest image (spec 05) refuses a configuration for any other network.
 - A node image reads every earlier version of the format, so that a card update
   which brings a newer one does not stop a board until it is flashed over USB.
@@ -325,10 +341,11 @@ server's because every request signs the time. When a VSS write still fails
 after `VssStore`'s retries (up to about 5 minutes):
 
 - A monitor write is not retried; its channel stays frozen until restart.
-- A `ChannelManager` write, or a graph or scorer write at shutdown, panics
-  `ldk-node`'s background processor, aborting the firmware and rebooting the
-  board.
-- Any other graph or scorer write is logged only.
+- A `ChannelManager` write, or a scorer write at shutdown, panics
+  `tender-ldk-engine`'s background processor, aborting the firmware and
+  rebooting the board.
+- Any other scorer write is logged only (the network graph is RAM-only and is
+  never written to VSS).
 
 At startup, `VssStore` reads the freshness record, takes the store's lease and
 checks the store against the record, then Tender reads its `tender` schema key
@@ -387,8 +404,8 @@ device.
 longer than the 100 s an update restart waits for the node (spec 04). The board
 then restarts with the lease held, and takes it back under the same device ID.
 
-A response over 8 MiB is refused. A stored network graph larger than that
-fails every start with `ReadFailed`.
+A response over 8 MiB is refused. Because the network graph is RAM-only
+(`persist_network_graph = false`), stored-graph reads cannot hit this cap.
 
 ### Fail-stop on unknown-outcome store writes
 
@@ -906,12 +923,12 @@ bounded only by the socket timeouts.
   MHz). `CONFIG_CACHE_L2_CACHE_256KB=y` (128 KB above default) reserves 256 KiB
   of HP L2 SRAM for cache, leaving 512 KiB of HP SRAM before static
   `.iram0`/`.dram0` allocations.
-- **XIP from PSRAM:** `CONFIG_SPIRAM_XIP_FROM_PSRAM=y` copies the ~9 MB node
-  image to PSRAM at boot (+~0.8 s boot, ~1.2 s vs ~1.5 s CPU time per received
-  payment, routing unchanged), leaving 24.4 MB PSRAM heap (16.2 MB lowest free
-  observed on mutinynet). **The node must not run from PSRAM on mainnet until
-  the graph's memory bound (Open questions) is shown to fit the remaining
-  heap.**
+- **XIP from PSRAM:** off (`CONFIG_SPIRAM_XIP_FROM_PSRAM=n`). Executing code
+  from flash frees the ~9–10.4 MB PSRAM that XIP from PSRAM copied at boot,
+  leaving ~27 MB PSRAM headroom (inferred pending on-device measurement) for
+  the bounded mainnet graph, at the cost of ~1.5 s vs ~1.2 s CPU time per
+  received payment and ~25 ms stalls on the other core during flash erases
+  (External evidence).
 - **Flash & build optimisation:** 16 MiB SPI NOR flash (too small for two ~9 MB
   node slots). `secp256k1` builds with `lowmemory`, saving ~1 MB flash and 1 MB
   PSRAM (costing ~64 ms per received payment in PSRAM, measured under `-Os`).
@@ -934,11 +951,15 @@ bounded only by the socket timeouts.
   `firmware`) speeds up local builds; `build`, `build-remote`, `build-regtest`,
   `build-updater`, and `sign-update` stay on fat LTO, and `frames` and `size`
   default to the fat-LTO ELF.
-- **Graph & routing budgets:** syncing a 5,000-node / 25,000-channel mainnet
-  graph peaks at ~10.2 MB PSRAM (including ~1.5 MB snapshot) and settles under
-  9.5 MB. Mainnet routing takes ~0.7 s median from random payers (~0.05 s from
-  the best-connected node) and up to 2.8 s for a failed search; back-to-back
-  routing starves the 5 s task watchdog on idle tasks.
+- **Graph & routing budgets:** the node pre-reserves capacities of 28,673
+  channels (65,536 `hashbrown` buckets, ~14.2 MB alone under `compact-graph`)
+  and 8,000 nodes (16,384 buckets), and caps RGS snapshots at 28,671 channels,
+  7,167 nodes, 4 MiB snapshot bytes, 512 B feature vectors, and 4 node
+  addresses so `hashbrown` 0.13.2 stays below half capacity and rehashes in
+  place under arbitrary churn without doubling. Mainnet routing takes ~0.7 s
+  median from random payers (~0.05 s from the best-connected node) and up to
+  2.8 s for a failed search; back-to-back routing starves the 5 s task watchdog
+  on idle tasks.
 - **FreeRTOS priorities:** once started, the node caller thread, tokio workers
   (from next unpark), and subsequent blocking threads lower themselves to
   FreeRTOS idle priority 0 so they share the core with idle tasks and yield to
@@ -964,9 +985,8 @@ bounded only by the socket timeouts.
   stack in internal RAM (spec 01), and the freshness thread, with 8 KiB at
   priority 5 (Freshness partition). **A thread whose stack lives in PSRAM must
   never call ESP-IDF's SPI flash read, write, erase, or mmap APIs**: ESP-IDF
-  asserts an internal DRAM stack whenever it disables the cache, and under XIP
-  from PSRAM writes/erases only disable the cache while a flash page is mapped,
-  so violations can pass tests and panic later (External evidence).
+  disables the caches on flash access and asserts an internal DRAM stack
+  (External evidence).
 - **Stack monitoring limits:** the freshness (after each request), main, node,
   tokio (one combined figure, sampled on worker unpark at most once per minute
   and on thread exit), and UI threads measure their own high-water marks
@@ -1213,14 +1233,17 @@ bounded only by the socket timeouts.
 ### LDK & RGS
 
 - **Pinned fork (`amackillop/rust-lightning`, branch `wallet-0.3`, rev
-  `1e8a300c`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender
+  `6e32e1fa`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender
   firmware's graph sizing, boxed gossip announcements/updates, `compact-graph`
-  feature, 32-bit atomic mutex fallbacks (`lightning-net-tokio`,
-  `FilesystemStore`), splice broadcast on monitor update, output-sweeper
-  updates, open bump claims on `ChannelMonitor`, static `to_remote` sweep
-  support, and the scorer's success probability in `f32`. `std` changes hash
-  seeding, lock types, and clock access, not graph layout. Checked 2026-11-14,
-  2026-12-15, 2026-12-23, and 2026-12-31: fork git history and source.
+  feature, in-place `IndexedMap::clear` / `NetworkGraph::clear`,
+  `GraphSyncBounds` / `GraphSyncBoundError` with read-only pre-validation and
+  per-entry containment, `BackgroundProcessorOptions::persist_network_graph`,
+  32-bit atomic mutex fallbacks (`lightning-net-tokio`, `FilesystemStore`),
+  splice broadcast on monitor update, output-sweeper updates, open bump claims
+  on `ChannelMonitor`, static `to_remote` sweep support, and the scorer's
+  success probability in `f32`. `std` changes hash seeding, lock types, and
+  clock access, not graph layout. Checked 2026-11-14, 2026-12-15, 2026-12-23,
+  2026-12-31, and 2027-01-01: fork git history and source.
 - **Graph layout, sizing, and mainnet measurements:** upstream mainnet reserves
   63,000 channels / 20,000 nodes (60,000 in 0.2.8; 162 MB empty on desktop, 151
   MB OOM abort on board). With `compact-graph` on `riscv32imafc-esp-espidf`,
@@ -1283,11 +1306,13 @@ bounded only by the socket timeouts.
   `channelmanager.rs`, `channelmonitor.rs`, `onchaintx.rs`, `package.rs`,
   `bump_transaction/mod.rs`, `util/sweep.rs`, `util/config.rs`.
 
-### ldk-node
+### `tender-ldk-engine` (extracted from `ldk-node`)
 
-- **Pinned fork (`amackillop/ldk-node`, branch `wallet-0.3`, rev `6d3123f`, on
-  `amackillop/rust-lightning` `1e8a300c`):**
-  carries Tender firmware's graph sizing, the VSS lease fence, conditional
+- **Pinned engine (`sats-accepted/tender`, rev `37e6d3b4`, on
+  `amackillop/rust-lightning` `6e32e1fa`):**
+  carries Tender firmware's graph sizing, `persist_network_graph = false`
+  RAM-only mode, `RgsLimits` / `RgsSyncStatus` with in-place full-snapshot
+  fallback on over-cap deltas, the VSS lease fence, conditional
   per-key versions and freshness check, 32-bit `VssStore` and RGS counters,
   close-fee bumping, `Config::our_to_self_delay`, configurable RGS timeout
   (upstream `RGS_SYNC_TIMEOUT_SECS = 5` s; mainnet snapshot takes 9–68 s over
@@ -1338,8 +1363,8 @@ bounded only by the socket timeouts.
 
 ### Tender
 
-- **Pinned rev (`sats-accepted/tender`, rev `1a0dc7d`, on `ldk-node`
-  `6d3123f`):** configures `trusted_peers_0conf`,
+- **Pinned rev (`sats-accepted/tender`, rev `37e6d3b4`, with vendored
+  `tender-ldk-engine`):** configures `trusted_peers_0conf`,
   `inbound_splice_min_depth = 0`, `outbound_splice_min_depth = 1`,
   `contribute_only_to_own_splices = true`, `per_channel_reserve_sats = 0`,
   `trusted_peers_no_reserve` empty (`ldk-node` skips `ChannelClose` CPFP bumps
@@ -1372,7 +1397,8 @@ bounded only by the socket timeouts.
   finishes the current event, stops `ldk-node`, and reports loop errors via
   `StopError`; startup repair silently deletes orphaned open-invoice records.
   `receive` waits up to 10 s for a splice-in to start before spawning its buy.
-  Checked 2026-12-21, 2026-12-23, 2026-12-25, 2026-12-27, and 2026-12-31:
+  Checked 2026-12-21, 2026-12-23, 2026-12-25, 2026-12-27, 2026-12-31, and
+  2027-01-01:
   `crates/node`, `crates/core`, `specs/00-overview.md`, `specs/03-balance.md`,
   `specs/04-store.md`, `specs/05-vss-lease.md`, `specs/06-freshness.md`.
 
@@ -1393,11 +1419,12 @@ bounded only by the socket timeouts.
   lease-epoch-mismatch, and response-too-large errors are not retried. Its schema setup runs on an unsized `std::thread::scope` thread
   (`src/io/vss_store.rs:201`), which overflowed ESP-IDF's 3,072 B default stack
   ("Stack protection fault") without `RUST_MIN_STACK`.
-- `vss-client-ng` 0.6.0 (`amackillop/vss-client`, rev `acfc061`) sends requests
-  through `bitreq`, accepting 16 MiB response bodies unless told otherwise
-  (`src/client.rs`). Checked 2026-11-20, 2026-11-30, 2026-12-18, and 2026-12-31
-  (all four bullets above): `vss-client-ng`, `vss-server` `4063706` (token
-  age), `ldk-node` `src/io/vss_store.rs`, `src/io/vss_lease.rs`.
+- `vss-client-ng` 0.6.0 (`amackillop/vss-client`, rev `e724f4f`) sends requests
+  through `bitreq`, retrying headerless proxy 429 and 500/502/503/504 responses
+  and accepting 16 MiB response bodies unless told otherwise (`src/client.rs`).
+  Checked 2026-11-20, 2026-11-30, 2026-12-18, 2026-12-31, and 2027-01-01 (all
+  four bullets above): `vss-client-ng`, `vss-server` `4063706` (token age),
+  `tender-ldk-engine` `src/io/vss_store.rs`, `src/io/vss_lease.rs`.
 
 ### Esplora, BDK & HTTP clients
 
@@ -1595,18 +1622,18 @@ bounded only by the socket timeouts.
 
 ## Open questions
 
-- **Graph growth:** mutinynet's graph is sized for 1,000 nodes / 5,000
-  channels. On mainnet, a 5,000-node / 25,000-channel graph sits ~1,100
-  channels above today's network; past ~7,200 nodes or ~28,700 channels,
-  `hashbrown` copies its table (next channel table = 14.2 MB contiguous), which
-  OOM-aborts under XIP from PSRAM (only 16.2 MB free on mutinynet's small
-  graph, minus 8.5 MB for mainnet's). Worse, `NetworkGraph::read` sizes to
-  115%, requesting that 14.2 MB table on restart from ~24,900 channels (~4%
-  above today's). Running code from flash frees ~9 MB (fitting up to ~49,900
-  channels). All graph-growth thresholds and the 14.2 MB table size are
-  computed from the tables' layout, not measured. RGS's own caps (15 MiB /
-  630,000 channels) do not protect PSRAM. Settled by bounding the graph with a
-  measured peak at 2–3× today's network.
+- **Graph growth & mainnet hardware verification:** device-side bounds are
+  settled at `CONFIG_SPIRAM_XIP_FROM_PSRAM=n`, RAM-only graph
+  (`persist_network_graph = false`), pre-reserved capacities of 28,673 channels
+  (65,536 buckets) / 8,000 nodes (16,384 buckets), and `RgsLimits` of 28,671
+  channels / 7,167 nodes / 4 MiB snapshot / 512 B feature vectors / 4 node
+  addresses (keeping `hashbrown` 0.13.2 below half capacity so arbitrary churn
+  rehashes in place). Mainnet shipping still requires (a) server-side RGS
+  pruning (`<= 26,000` channels in `rapid-gossip-sync-server`), (b) raising
+  `rgs_timeout` from its 5 s default for mainnet snapshots (measured 9–68 s
+  over the internet; with a RAM-only graph every reboot downloads fresh), and
+  (c) on-device ESP32-P4 PSRAM measurement of cold RGS sync, concurrent camera
+  + routing peak, and largest contiguous free block under `XIP=n`.
 - **Routing latency & priority 0:** mainnet routes take 0.05–0.7 s median (up
   to 2.8 s failed) at full CPU; latency at FreeRTOS priority 0 (sharing a core
   with the idle task) and from the LSP's graph position is unmeasured, as is
@@ -1643,8 +1670,6 @@ bounded only by the socket timeouts.
   polling bandwidth. Settled once public services are chosen.
 - **VSS on mainnet:** TLS in place of plain HTTP (removing network-level
   24-hour token replay). Settled once public services are chosen.
-- **Response cap:** the serialised size of a stored graph, and the PSRAM a read
-  of one takes, are unmeasured against the 8 MiB cap. Settled by a board run.
 - **Wallet state on mainnet:** `bdk_wallet` keeps every history transaction and
   prevout in full (~40 large transactions paying the node fill PSRAM). Settled
   by a wallet that retains only txid, fee, and its own outputs.

@@ -59,10 +59,11 @@ steps for the maintainer: the recipe to run and the output to expect.
 `just` lists all recipes. `just pre-commit` is the fast offline commit gate
 (run by `.githooks/pre-commit`), and `just check` is the full validation gate
 before review or merging (adds devShell evaluation and the network `just audit`).
-LDK and ldk-node come from forks pinned by Tender (`tender-node`) by rev,
-never by branch, as the forks' branches move for their other users. To change
-a fork, push to it and move the rev. Root `[patch.crates-io]` `lightning` and
-`lightning-invoice` entries follow Tender's `ldk-node` rev.
+LDK comes from a fork pinned by Tender (`tender-node` and its vendored
+`tender-ldk-engine`) by rev, never by branch, as the fork's branches move for
+its other users. To change a fork, push to it and move the rev. Root
+`[patch.crates-io]` `lightning` and `lightning-invoice` entries follow Tender's
+`rust-lightning` rev.
 Use `nix develop -c "command"` if not already in the dev shell.
 Use the recipes for everything that is or should be one: building, checking,
 testing, linting, flashing, monitoring. They are the single source of truth for

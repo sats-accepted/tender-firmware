@@ -1082,7 +1082,7 @@ fn bring_up(
         };
     }
     let provision = match start {
-        Start::Node(provision, cell) => (*provision, cell),
+        Start::Node(provision, cell) => (provision, cell),
         Start::Setup(opens) => {
             let mut link = None;
             let Err(error) = set_up_board(modem, boot, backer, &mut held, &mut link, taps, opens);
@@ -1192,17 +1192,19 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
 
 /// Reads how the node takes its store's lease, using up a takeover request, so it comes once the
 /// node is about to start. The caller's stack must be in internal RAM, as this writes NVS.
+// Kept out of `bring_up`, which is near its 3072 B frame limit (`just frames`).
+#[inline(never)]
 fn ready(
     namespace: &EspNvs<NvsDefault>,
-    provision: node::Provision,
+    provision: Box<node::Provision>,
     cell: &NvsFreshnessCell,
-) -> Result<node::Ready, Error> {
+) -> Result<Box<node::Ready>, Error> {
     let start_mode =
         freshness::start_mode(namespace, cell, &provision.identity()).map_err(Error::StartMode)?;
-    Ok(node::Ready {
-        provision,
+    Ok(Box::new(node::Ready {
+        provision: *provision,
         start_mode,
-    })
+    }))
 }
 
 #[expect(clippy::too_many_lines, reason = "linear boot sequence to node spawn")]
@@ -1211,7 +1213,7 @@ fn run(
     backer: &Backer,
     held: &mut Held,
     link: &mut Link,
-    (provision, cell): (node::Provision, NvsFreshnessCell),
+    (provision, cell): (Box<node::Provision>, NvsFreshnessCell),
     taps: Taps,
     outboxes: &mut Outboxes,
 ) -> Result<Infallible, Error> {
@@ -1298,7 +1300,7 @@ fn run(
             // Not `let _ =`, which drops it now: its drop as the thread ends tells main.
             let _done = done;
             node::run(
-                ready,
+                *ready,
                 &EspHost,
                 &ui,
                 &asks,

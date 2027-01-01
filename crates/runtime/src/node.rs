@@ -63,8 +63,8 @@ use tender_node::{
     OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
     OnchainSendReason, OnchainSendState, OnchainTierPreflight, OnchainTierQuote, ParseInvoiceError,
     PayError, Payable, PaymentHash, PendingPart, PersistentDeviceId, RateRefused, Receivable,
-    ReceiveError, RoutingFeeError, RoutingFeeEstimate, SatPerKvb, SatPerVb, ScanError, SendEnd,
-    SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
+    ReceiveError, RgsLimits, RoutingFeeError, RoutingFeeEstimate, SatPerKvb, SatPerVb, ScanError,
+    SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
     SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity, StuckSendAfter,
     Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UserSpliceId, VssConfig,
     VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet,
@@ -86,8 +86,15 @@ use tender_fw_boot::sweep_loop::{
     SweepSendOutcome, SweepStatus, SweepStatusReason, balance_blocks_sweep,
 };
 
-const GRAPH_NODES: usize = 1_000;
-const GRAPH_CHANNELS: usize = 5_000;
+/// Pre-reserved past hashbrown 0.13.2's half-capacity threshold so bounded churn rehashes in place (spec 00).
+const GRAPH_NODES: usize = 8_000;
+const GRAPH_CHANNELS: usize = 28_673;
+const RGS_MAX_CHANNELS: u32 = 28_671;
+const RGS_MAX_NODES: u32 = 7_167;
+const RGS_MAX_SNAPSHOT_BYTES: u32 = 4 * 1024 * 1024;
+// Live mainnet/mutinynet RGS v2 `default_node_features` reach 253 B (LND bit 2023); 512 B leaves >2x headroom.
+const RGS_MAX_FEATURE_BYTES: u16 = 512;
+const RGS_MAX_NODE_ADDRESSES: u8 = 4;
 
 /// Requests the on-chain wallet's sync keeps in flight; each walk holds its own page's prevouts
 /// and the transactions it fetched (spec 00, Boundaries & constraints).
@@ -386,6 +393,14 @@ impl Provision {
             lsp: config.lsp.clone(),
             rgs_url: config.rgs_url.clone(),
             rgs_timeout: None,
+            rgs_limits: RgsLimits {
+                max_channels: Some(RGS_MAX_CHANNELS),
+                max_nodes: Some(RGS_MAX_NODES),
+                max_snapshot_bytes: Some(RGS_MAX_SNAPSHOT_BYTES),
+                max_feature_bytes: Some(RGS_MAX_FEATURE_BYTES),
+                max_node_addresses: Some(RGS_MAX_NODE_ADDRESSES),
+            },
+            persist_network_graph: false,
             network_graph_capacity: Some(NetworkGraphCapacity {
                 nodes: GRAPH_NODES,
                 channels: GRAPH_CHANNELS,
@@ -6753,5 +6768,72 @@ mod tests {
         send_loop.estimates.supersede(ticket);
         offer_send(&mut send_loop.estimates, ticket, answer.clone());
         assert_eq!(send_loop.estimates.head(), Some(&answer));
+    }
+
+    #[test]
+    fn provision_configures_ram_only_tombstone_proof_graph_bounds() {
+        struct NullCell;
+        impl FreshnessCell for NullCell {
+            fn read(
+                &self,
+                _store: &StoreIdentity,
+            ) -> Result<Option<tender_node::FreshnessCellState>, tender_node::FreshnessCellError>
+            {
+                Ok(None)
+            }
+            fn write(
+                &self,
+                _store: &StoreIdentity,
+                _state: &tender_node::FreshnessCellState,
+            ) -> Result<(), tender_node::FreshnessCellError> {
+                Ok(())
+            }
+        }
+
+        let entropy = Entropy::Twelve([0x22; 16]);
+        let config = LoadedConfig {
+            network: tender_fw_config::Network::Regtest,
+            vss_url: "http://127.0.0.1:8080/vss".parse().unwrap(),
+            esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
+            rgs_url: "http://127.0.0.1:8011/snapshot".parse().unwrap(),
+            lsp: tender_node::Lsp {
+                node_id: "020000000000000000000000000000000000000000000000000000000000000001"
+                    .parse()
+                    .unwrap(),
+                address: "127.0.0.1:9735".parse().unwrap(),
+            },
+        };
+        let lease = Lease {
+            cell: Arc::new(NullCell),
+            device_id: PersistentDeviceId([0x33; 32]),
+        };
+        let provision = Provision::new(&entropy, &config, lease).unwrap();
+        assert!(!provision.settings.persist_network_graph);
+        assert_eq!(
+            provision.settings.network_graph_capacity,
+            Some(NetworkGraphCapacity {
+                nodes: 8_000,
+                channels: 28_673,
+            })
+        );
+        assert_eq!(
+            provision.settings.rgs_limits,
+            RgsLimits {
+                max_channels: Some(28_671),
+                max_nodes: Some(7_167),
+                max_snapshot_bytes: Some(4 * 1024 * 1024),
+                max_feature_bytes: Some(512),
+                max_node_addresses: Some(4),
+            }
+        );
+
+        // hashbrown 0.13.2 allocates 65,536 / 16,384 buckets (>28,672 / >7,168 items) and rehashes
+        // in place forever while items + 1 <= capacity / 2.
+        const {
+            assert!(GRAPH_CHANNELS > 32_768 * 7 / 8);
+            assert!((RGS_MAX_CHANNELS as usize + 1) * 2 <= 65_536 * 7 / 8);
+            assert!(GRAPH_NODES > 8_192 * 7 / 8);
+            assert!((RGS_MAX_NODES as usize + 1) * 2 <= 16_384 * 7 / 8);
+        }
     }
 }

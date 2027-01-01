@@ -40,7 +40,7 @@ enum RecordError {
     State {
         path: PathBuf,
         #[source]
-        source: FreshnessCellError,
+        source: Box<FreshnessCellError>,
     },
 }
 
@@ -52,7 +52,7 @@ impl From<RecordError> for FreshnessCellError {
             | RecordError::Marker(_)) => Self::Storage {
                 message: chain(&error),
             },
-            RecordError::State { source, .. } => source,
+            RecordError::State { source, .. } => *source,
         }
     }
 }
@@ -144,7 +144,7 @@ impl FileFreshnessCell {
             .map(|state| {
                 FreshnessCellState::decode(&state).map_err(|source| RecordError::State {
                     path: path.clone(),
-                    source,
+                    source: Box::new(source),
                 })
             })
             .transpose()
