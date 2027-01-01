@@ -5,6 +5,7 @@ on:
     branches:
       - master
     paths: &inputs
+      - .github/workflows/audit.yml
       - Cargo.lock
       - "**/Cargo.toml"
       - deny.toml
