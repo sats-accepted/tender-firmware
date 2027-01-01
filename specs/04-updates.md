@@ -130,6 +130,31 @@ leave only USB. The updater changes only by `just flash-updater`.
   when the node's image fails a check, or when the node never marked itself
   valid (Rollback). If the updater's slot holds no image, the bootloader tries
   the node's slot next (External evidence).
+- The fused Release profile (`--features fused`) uses a separate partition table
+  (`platforms/esp32p4/partitions-secure.csv`) because Secure Boot v2 plus Flash
+  Encryption enlarges the bootloader and appends a 4 KiB signature sector past
+  the unfused `0x6000` (24 KiB) ceiling:
+
+  | Name        | Type | Subtype   | Offset     | Size       | Flags       |
+  |-------------|------|-----------|------------|------------|-------------|
+  | bootloader  |      |           | `0x2000`   | `0xE000`   |             |
+  | table       |      |           | `0x10000`  | `0x1000`   | MD5         |
+  | `nvs_keys`  | data | nvs_keys  | `0x11000`  | `0x1000`   | `encrypted` |
+  | `nvs`       | data | nvs       | `0x12000`  | `0x6000`   |             |
+  | `node`      | app  | ota_0     | `0x20000`  | `0xDE0000` |             |
+  | spare       |      |           | `0xE00000` | `0xDC000`  |             |
+  | `freshness` | data | nvs       | `0xEDC000` | `0x20000`  |             |
+  | `config`    | data | undefined | `0xEFC000` | `0x2000`   | `encrypted` |
+  | `otadata`   | data | ota       | `0xEFE000` | `0x2000`   |             |
+  | `updater`   | app  | factory   | `0xF00000` | `0x100000` |             |
+
+  The bootloader gets 56 KiB (`0xE000`) including its 4 KiB signature sector,
+  the partition table shifts to `0x10000` with mandatory MD5, `node` is
+  13.875 MiB (`0xDE0000`, 64 KiB MMU-aligned), and `config` carries the
+  `encrypted` flag. `nvs` and `freshness` intentionally omit `encrypted` because
+  NVS uses its own XTS-AES layer backed by `nvs_keys` rather than hardware SPI
+  flash encryption. Unfused NVS recovery offsets (`0x9000`) sit inside the fused
+  bootloader region (`0x2000..0x10000`) and must never be used on fused units.
 - `just flash` writes the node into the slot named `node`. `just flash-updater`
   writes the updater into `updater`. Without that, `espflash` would write the
   updater over the node, the first app in the table. Remote and regtest flash
@@ -231,6 +256,29 @@ leave only USB. The updater changes only by `just flash-updater`.
   bytes.
 - The node's build also fails if its ELF or image holds the remote-control
   mark (spec 05).
+- Opt-in fused Release derivations are exposed only under
+  `lib.<system>.mkFusedNode` (taking 1 to 3 Ed25519 SPKI DER config public keys)
+  and `lib.<system>.mkFusedUpdater` (taking 2 to 3 distinct SLH-DSA-SHA2-128s
+  DER update public keys); default `packages` remain strictly unfused. Both load
+  `platforms/esp32p4/sdkconfig.fused` through `ESP_IDF_SDKCONFIG_DEFAULTS`
+  (setting `CONFIG_PARTITION_TABLE_OFFSET=0x10000`, `CONFIG_PARTITION_TABLE_MD5=y`,
+  `CONFIG_SECURE_BOOT=y`, `CONFIG_SECURE_BOOT_V2_ENABLED=y`,
+  `CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y`,
+  `CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n`,
+  `CONFIG_SECURE_BOOT_ENABLE_AGGRESSIVE_KEY_REVOKE=n`,
+  `CONFIG_SECURE_FLASH_ENC_ENABLED=y`,
+  `CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE=y`,
+  `CONFIG_SECURE_FLASH_ENCRYPTION_AES256=y`,
+  `CONFIG_SECURE_FLASH_CHECK_ENC_EN_IN_APP=y`,
+  `CONFIG_SECURE_FLASH_ENCRYPT_ONLY_IMAGE_LEN_IN_APP_PART=y`,
+  `CONFIG_SECURE_DISABLE_ROM_DL_MODE=y`, `CONFIG_NVS_ENCRYPTION=y`,
+  `CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC=y`, and
+  `CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK=n`), reject any insecure or development
+  security flags, convert app ELFs with IDF-equivalent `esptool.py elf2image
+  --secure-pad-v2` (64 KiB MMU-page padding), generate the secure partition
+  table at `0x10000` via `gen_esp32part.py --secure v2`, and verify alignment,
+  4 KiB signature-sector headroom, zero remote-control mark on the node, and
+  zero `/nix/store` or `$NIX_BUILD_TOP` leaks. Signing stays offline outside Nix.
 
 ### Where an image comes from
 
@@ -449,6 +497,85 @@ leave only USB. The updater changes only by `just flash-updater`.
   `UPDATE.BIN` carries that node, and, with a key, its signature. The manifest
   is not signed: matching it shows only that the files are intact. The
   signature in `UPDATE.BIN` covers the node alone.
+- `scripts/release-bundle.py assemble --fused` and `verify --fused` operate on
+  offline-signed fused Release artifacts: `manifest.json` records
+  `"profile": "fused"`, `"partition_table_offset": "0x10000"`, and
+  `config_partition.format_version` 2, omits `otadata-node.bin` (and fails if a
+  stale one is present), enforces 4 KiB alignment and partition bounds, verifies
+  each of the 3 distinct RSA-3072 public keys separately via `espsecure.py
+  verify_signature --version 2` on `bootloader.bin` and
+  `tender-fw-updater-fused.bin` (and the active RSA key on
+  `tender-fw-node-fused.bin`), and accepts 1 to 3 distinct SLH-DSA public keys
+  when verifying `UPDATE.BIN`.
+- `scripts/release-bundle.py strip-verify` checks a fused `UPDATE.BIN` against
+  an unsigned reproducible Nix `tender-fw-node-fused.bin`: it verifies both the
+  SLH-DSA signature (against 1 to 3 distinct update public keys) and the
+  RSA-3072 Secure Boot v2 signature, strips the 7,872-byte `TENDERUP` header
+  and trailing 4,096-byte Secure Boot v2 signature sector, and fails unless the
+  stripped body matches the unsigned Nix binary bit-for-bit.
+
+### Fused factory provisioning and USB refusal gates
+
+- Maintainer-only factory provisioning lives in the opt-in local CLI
+  `scripts/provision-fused.py` (never wired into `just` flash recipes and
+  containing zero `espefuse` write commands):
+  - `init-keys` creates offline RSA-3072 (3 keys matching `DIGEST0..2`),
+    SLH-DSA-SHA2-128s (primary plus 1 or 2 backups), and Ed25519 config keys
+    with `0600` permissions in a `0700` directory, refusing to overwrite
+    existing files.
+  - `build-batch` refuses `regtest` (allowing only `mutinynet` or `bitcoin`),
+    builds or ingests unsigned fused Nix outputs (requiring identical
+    bootloaders from node and updater builds), signs `bootloader.bin` and
+    `tender-fw-updater-fused.bin` with all 3 RSA-3072 keys and
+    `tender-fw-node-fused.bin` with the primary key, verifies each RSA key
+    separately, encodes signed v2 `config.bin`, runs `release-bundle.py
+    assemble --fused` and `strip-verify`, and writes `batch.json`.
+  - `flash-unit` requires `--i-understand-efuses-are-permanent`, verifies
+    `batch.json` SHA-256 parity, runs a read-only pre-burn chip gate
+    (`espefuse.py summary --format json` + `esptool.py --no-stub
+    get_security_info`: exact wafer revision v1.3, `SECURE_BOOT_EN=0`,
+    `DIS_DOWNLOAD_MODE=0`, `ENABLE_SECURITY_DOWNLOAD=0`,
+    `SPI_BOOT_CRYPT_CNT=0`, `Flags=0x0`, and all six key blocks `BLOCK_KEY0..5`
+    unused/zero/readable/writeable), flashes plaintext signed regions with
+    `--flash_mode keep --flash_freq keep --flash_size keep --after no_reset`,
+    erases `nvs_keys`, `nvs`, `freshness`, and `otadata` under `--before
+    no_reset --after no_reset`, and reads back every written and erased region
+    with `read_flash` (verifying exact SHA-256 parity and `0xFF` erasure)
+    BEFORE issuing `hard_reset`.
+  - After `hard_reset`, `flash-unit` monitors UART through Boots 1 to 3:
+    1. Boot 1 (factory `updater`, selected because `otadata` is erased):
+       confirms `Secure boot permanently enabled` and `Flash encryption
+       completed`.
+    2. Boot 2 (`updater` in Release mode): confirms `Flash encryption mode is
+       RELEASE`, `tender-fw updater`, and `not installed: reading the card`,
+       proving the encrypted updater verifies and selects `ota_0`.
+    3. Boot 3 (`node` in Release mode): confirms `Flash encryption mode is
+       RELEASE` and `marked this image valid`, proving `pass_trial` committed
+       `otadata`.
+    4. Boot 4 (manual maintainer step): power-cycle the unit once and confirm
+       the Welcome screen appears directly without falling back to `updater`.
+- To prevent accidental USB writes or NVS erasures against a factory-locked
+  till (especially if any board exposes Security Download Mode), every unfused
+  USB flash path refuses fused boards before writing a single byte:
+  - The WebSerial flasher (`web/lib/security.mjs`, invoked by `web/app.mjs`
+    after the chip-name check and before `writeFlash`) calls
+    `loader.getSecurityInfo()`, fails closed on errors or null/malformed
+    payloads, and refuses any board with `SECURE_BOOT_EN`,
+    `SECURE_DOWNLOAD_ENABLE`, `(flags & 1) !== 0`, `(flags & 4) !== 0`, or
+    `flashCryptCnt !== 0` with plain-English guidance to use a microSD update
+    instead. `web/index.html` states the flasher is for DIY boards only.
+  - `scripts/check-unfused-board.py` (invoked by `just` recipes `flash-config`,
+    `flash-prebuilt`, `_flash-regtest`, `flash-updater`, `erase-partition`, and
+    `flash-ui`, covering `flash`, `flash-fast`, `flash-remote`, `flash-regtest`,
+    `flash-regtest-fast`, `run`, `run-updater`, `run-ui`, and `dump`) probes
+    `esptool.py --chip esp32p4 --port <port> --no-stub --after no_reset
+    get_security_info` and fails closed on missing/malformed fields, Secure
+    Boot, Flash Encryption, non-zero `SPI_BOOT_CRYPT_CNT`, or non-zero `Flags`.
+- `scripts/guard.sh` bans eFuse write commands and API calls everywhere,
+  restricts declarative eFuse Kconfig options to
+  `platforms/esp32p4/sdkconfig.fused`, rejects insecure/development flags in
+  that overlay, and verifies default/dev configs and `justfile` never reference
+  the fused profile.
 
 ### Recovery
 
@@ -700,6 +827,25 @@ Constraints:
   `SPI_DOWNLOAD_MSPI_DIS` are burned (`components/bootloader_support/src/flash_encrypt.c:114-168`,
   `components/soc/esp32p4/include/soc/soc_caps.h:693`). Checked 2027-01-01:
   ESP-IDF v5.5.6.
+- **Secure Boot v2 unsigned padding and `write_flash` header preservation:**
+  under `CONFIG_SECURE_BOOT_V2_ENABLED` with
+  `CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n`, ESP-IDF passes
+  `--pad-to-size 4KB` for `bootloader.bin` and `--secure-pad-v2` (64 KiB MMU
+  page padding) for app images, and sets `ESPFLASHSIZE=keep` so flashing does
+  not rewrite signed headers (`components/esptool_py/project_include.cmake:42-90`).
+  `espsecure.py` v4.9.0 `sign_data --version 2` accepts multiple keys on one
+  `--keyfile` flag and appends a 4,096-byte signature sector (up to 3 signature
+  blocks); `verify_signature --version 2` succeeds if a key matches any single
+  block, so each of the 3 expected keys must be verified separately.
+  `esptool.py` v4.9.0 `write_flash` calls `_update_image_flash_params` whenever
+  the target chip is unfused unless `--flash_mode keep --flash_freq keep
+  --flash_size keep` are passed. Checked 2027-01-01: ESP-IDF v5.5.6 and
+  `esptool` 4.9.0.
+- **WebSerial `esptool-js` security info payload:** `loader.getSecurityInfo()`
+  returns `{ flags, flashCryptCnt, keyPurposes, chipId, apiVersion, parsedFlags }`
+  with `SECURITY_INFO_FLAG_MAP` defining `SECURE_BOOT_EN = 1` and
+  `SECURE_DOWNLOAD_ENABLE = 4`. Checked 2027-01-01:
+  `web/vendor/esptool-js/bundle.js`.
 - **NVS, FAT, and SDMMC:** NVS page load erases entries left half-written by a
   reset, so a reader of NVS may still write it
   (`components/nvs_flash/src/nvs_page.cpp:566`, `:660-740`). FAT long names

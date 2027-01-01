@@ -3,6 +3,9 @@ import { FIELD_NAMES, encodeConfig, fieldError, fingerprint16x4, parseEnvEndpoin
 import {
   IMAGES, NODE_ID, buildFlashPlan, checkImage, sha256Hex, validateManifest, verifyImageBytes,
 } from "./lib/manifest.mjs";
+import {
+  SecurityInfoError, UNREADABLE_SECURITY_INFO_MESSAGE, assertUnfusedSecurityInfo,
+} from "./lib/security.mjs";
 import { ESPLoader, Transport } from "./vendor/esptool-js/bundle.js";
 
 const CHIP_NAME = "ESP32-P4";
@@ -162,6 +165,18 @@ async function flash() {
     if (loader.chip.CHIP_NAME !== CHIP_NAME) {
       throw new Error(`the connected chip is ${loader.chip.CHIP_NAME}, not ${CHIP_NAME}: nothing was written`);
     }
+    let securityInfo;
+    try {
+      securityInfo = await loader.getSecurityInfo();
+    } catch (cause) {
+      throw new SecurityInfoError(
+        "UnreadableSecurityInfo",
+        UNREADABLE_SECURITY_INFO_MESSAGE,
+        {},
+        { cause },
+      );
+    }
+    assertUnfusedSecurityInfo(securityInfo);
     await loader.writeFlash({
       fileArray: plan,
       flashMode: "keep",

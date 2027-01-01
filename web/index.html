@@ -11,10 +11,16 @@
   <main>
     <h1>Tender firmware flasher</h1>
 
-    <div class="notice danger" role="note">
+    <div class="notice danger" role="note" aria-label="Pre-mainnet warning">
       <p><strong>Pre-mainnet software.</strong> Signet (mutinynet) and regtest only. Never use it with mainnet funds.</p>
       <p><strong>Your seed, Owner PIN and Wi-Fi password are never entered in this browser.</strong>
         You enter them on the board. Any page that asks for them is not this flasher.</p>
+    </div>
+
+    <div class="notice warn" role="note" aria-label="DIY boards only">
+      <p><strong>For DIY boards only.</strong> Pre-flashed shop tills are factory-locked and cannot be reflashed over
+        USB. Update them with a microSD card (<code>TENDER/UPDATE.BIN</code>) instead; connecting a factory-locked
+        till here will be refused before anything is written.</p>
     </div>
 
     <div id="no-serial" class="notice warn" role="alert" hidden>

@@ -55,6 +55,8 @@ write_config := "espflash write-bin --baud " + flash_baud
 # The lock on the port's device node (spec 05). espflash takes it itself when it opens the port,
 # so its recipes only check it is free, to say who holds it.
 port_lock := "scripts/port-lock.sh"
+# Refuses factory-locked boards over USB before any write or erase (spec 04).
+check_unfused := "python3 -B scripts/check-unfused-board.py --port"
 
 default:
     @just --list
@@ -359,6 +361,7 @@ test:
     python3 -B scripts/test-regtest-board.py
     python3 -B scripts/test-release-bundle.py
     python3 -B scripts/test-provision-fused.py
+    python3 -B scripts/test-check-unfused-board.py
     @if command -v node >/dev/null; then just test-web; else echo "node not found: web flasher tests skipped" >&2; fi
 
 # Run the web flasher's tests, the cross-check against the Rust encoder needing cargo (Node 24)
@@ -433,6 +436,7 @@ flash-config port="/dev/ttyACM0" *flags:
     trap 'rm -rf "$tmp"' EXIT
     {{encode_config}} --network mutinynet --out "$tmp/config.bin"
     {{port_lock}} {{quote(port)}}
+    {{check_unfused}} {{quote(port)}}
     {{write_config}} {{flags}} --port {{quote(port)}} "{{config_offset}}" "$tmp/config.bin"
 
 # Flash the config partition, then the node's image with the bootloader ESP-IDF built for it and the firmware partition table
@@ -458,6 +462,7 @@ flash-prebuilt dir port="/dev/ttyACM0":
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     {{port_lock}} {{quote(port)}}
+    {{check_unfused}} {{quote(port)}}
     {{encode_config}} --network mutinynet --out "$tmp/config.bin"
     scripts/remote-mark.sh absent "$dir/tender-fw-node.bin"
     offset() {
@@ -523,6 +528,7 @@ _flash-regtest out port *flags:
     trap 'rm -rf "$tmp"' EXIT
     {{encode_config}} --network regtest --out "$tmp/config.bin"
     {{port_lock}} {{quote(port)}}
+    {{check_unfused}} {{quote(port)}}
     {{espflash_flash}} --bootloader "$out/build/bootloader.bin" --target-app-partition node --after no-reset --port {{quote(port)}} "$out/tender-fw-esp32p4"
     {{write_config}} {{flags}} --port {{quote(port)}} "{{config_offset}}" "$tmp/config.bin"
 
@@ -542,6 +548,7 @@ build-updater:
 # Flash the updater's image into its slot, with the bootloader and partition table as flash does
 flash-updater port="/dev/ttyACM0" *flags: build-updater
     {{port_lock}} {{quote(port)}}
+    {{check_unfused}} {{quote(port)}}
     {{flash_updater}} {{flags}} --port {{quote(port)}} {{updater_out}}/tender-fw-updater
 
 # Flash the updater, then print the console from the first boot until interrupted
@@ -579,6 +586,7 @@ erase-partition name port="/dev/ttyACM0":
         *) echo "only config, otadata or updater, not $name" >&2; exit 1;;
     esac
     {{port_lock}} {{quote(port)}}
+    {{check_unfused}} {{quote(port)}}
     espflash erase-parts --baud {{flash_baud}} --port {{quote(port)}} --partition-table {{partitions}} "$name"
 
 # Build only the UI-only image, without relinking the node's, behind a fake node following
@@ -589,6 +597,7 @@ build-ui scenario="boot":
 # Flash the UI-only image for scenario: no node, no Wi-Fi, nothing secret
 flash-ui scenario="boot" port="/dev/ttyACM0" *flags: (build-ui scenario)
     {{port_lock}} {{quote(port)}}
+    {{check_unfused}} {{quote(port)}}
     {{flash_node}} {{flags}} --port {{quote(port)}} {{out}}/tender-fw-esp32p4-ui
 
 # Flash the UI-only image for scenario, then print the console from the first boot until
