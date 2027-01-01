@@ -34,6 +34,7 @@ use crate::seed::{Backup, Seed};
 use crate::settings::{Choosing, Pick, Updating};
 use crate::setup::{Joining, Setup};
 use crate::spinner::Spinner;
+use crate::sweep::{SweepAction, SweepConfig, SweepScreen};
 use crate::target::Target;
 use crate::time_zone::{TzOffset, preview};
 use crate::{receive, status, welcome};
@@ -60,6 +61,8 @@ pub struct Model {
     /// The local currencies' rates as last heard, shared so that the model stays small and a
     /// clone allocates nothing for them.
     pub(crate) rates: Arc<RateTable>,
+    /// Whether an auto-sweep record exists in NVS (ungated boolean for `More` visibility only).
+    pub sweep_configured: bool,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
     pub tickets: Ticket,
     /// The offset dates show in.
@@ -80,6 +83,7 @@ impl Model {
             phase: Phase::after(report, now, None, &session),
             preferences: Preferences::default(),
             rates: Arc::default(),
+            sweep_configured: false,
             tickets: Ticket::default(),
             time_zone: TzOffset::default(),
             session,
@@ -103,8 +107,38 @@ impl Model {
         self.rates = Arc::new(rates);
     }
 
+    pub const fn set_sweep_configured(&mut self, sweep_configured: bool) {
+        self.sweep_configured = sweep_configured;
+    }
+
     pub fn set_time_zone(&mut self, time_zone: TzOffset) {
         self.time_zone = time_zone;
+    }
+
+    /// True while an interactive payment, fee bump, or auto-sweep setup/change/removal screen is
+    /// open and background auto-sweeps must hold off.
+    #[must_use]
+    pub fn holds_sweeps(&self) -> bool {
+        match &self.phase {
+            Phase::Running {
+                screen: Screen::Bump { .. } | Screen::Pay { .. },
+                ..
+            } => true,
+            Phase::Running {
+                screen: Screen::Sweep { sweep, .. },
+                ..
+            } => matches!(
+                **sweep,
+                SweepScreen::Camera { .. }
+                    | SweepScreen::CameraFailed { .. }
+                    | SweepScreen::Confirm { .. }
+                    | SweepScreen::Removing { .. }
+                    | SweepScreen::Resolving { .. }
+                    | SweepScreen::Saving { .. }
+                    | SweepScreen::Type { .. }
+            ),
+            _ => false,
+        }
     }
 
     /// Takes the gate's status, heard at the monotonic time `at`; its lockout runs from then.
@@ -234,6 +268,7 @@ impl Model {
             phase,
             preferences,
             rates,
+            sweep_configured,
             tickets,
             time_zone,
             mut session,
@@ -249,6 +284,7 @@ impl Model {
             &mut session,
             local,
             preferences.mode,
+            sweep_configured,
         );
         if !showed_status && phase.shows_status() {
             session.relock();
@@ -267,6 +303,7 @@ impl Model {
             phase,
             preferences,
             rates,
+            sweep_configured,
             tickets,
             time_zone,
             session,
@@ -289,6 +326,7 @@ impl Model {
             phase,
             preferences,
             rates,
+            sweep_configured,
             tickets,
             time_zone,
             session,
@@ -329,6 +367,7 @@ impl Model {
                         phase,
                         preferences,
                         rates,
+                        sweep_configured,
                         tickets: tickets.next(),
                         time_zone,
                         session,
@@ -355,11 +394,49 @@ impl Model {
                         phase,
                         preferences,
                         rates,
+                        sweep_configured,
                         tickets,
                         time_zone,
                         session,
                     },
                     None,
+                )
+            }
+            Phase::Running {
+                age,
+                readings,
+                screen: Screen::Sweep { sweep, kept },
+            } => {
+                let (sweep, mut request) = (*sweep).scanned(&raw, now, tickets);
+                if let Some(request) = &mut request {
+                    request.stamp(session.epoch);
+                }
+                let tickets = match &request {
+                    Some(request) if request.ticketed() => tickets.next(),
+                    _ => tickets,
+                };
+                let phase = Phase::Running {
+                    age,
+                    readings,
+                    screen: Screen::Sweep {
+                        kept,
+                        sweep: Box::new(sweep),
+                    },
+                };
+                (
+                    Self {
+                        backup_needed,
+                        battery,
+                        network,
+                        phase,
+                        preferences,
+                        rates,
+                        sweep_configured,
+                        tickets,
+                        time_zone,
+                        session,
+                    },
+                    request,
                 )
             }
             Phase::Setup(mut setup) => {
@@ -372,6 +449,7 @@ impl Model {
                         phase: Phase::Setup(setup),
                         preferences,
                         rates,
+                        sweep_configured,
                         tickets,
                         time_zone,
                         session,
@@ -387,6 +465,7 @@ impl Model {
                     phase,
                     preferences,
                     rates,
+                    sweep_configured,
                     tickets,
                     time_zone,
                     session,
@@ -406,6 +485,7 @@ impl Model {
             phase,
             preferences,
             rates,
+            sweep_configured,
             tickets,
             time_zone,
             session,
@@ -441,6 +521,18 @@ impl Model {
                     screen: Screen::Setup { setup, kept },
                 }
             }
+            Phase::Running {
+                age,
+                readings,
+                screen: Screen::Sweep { sweep, kept },
+            } => Phase::Running {
+                age,
+                readings,
+                screen: Screen::Sweep {
+                    kept,
+                    sweep: Box::new((*sweep).camera_failed(error)),
+                },
+            },
             Phase::Setup(mut setup) => {
                 setup.camera_failed(error);
                 Phase::Setup(setup)
@@ -454,6 +546,7 @@ impl Model {
             phase,
             preferences,
             rates,
+            sweep_configured,
             tickets,
             time_zone,
             session,
@@ -476,6 +569,7 @@ impl Model {
             phase,
             preferences,
             rates,
+            sweep_configured,
             tickets,
             time_zone,
             mut session,
@@ -491,6 +585,17 @@ impl Model {
         let preferences = match &answer {
             Answer::Saved(Ok(saved)) => preferences.with(*saved),
             _ => preferences,
+        };
+        let sweep_configured = match &answer {
+            Answer::SweepChanged {
+                outcome: Ok(changed),
+                ..
+            } => !matches!(changed.config, SweepConfig::Off),
+            Answer::SweepState {
+                outcome: Ok(config),
+                ..
+            } => !matches!(config, SweepConfig::Off),
+            _ => sweep_configured,
         };
         let phase = match (answer, phase) {
             (
@@ -607,6 +712,7 @@ impl Model {
             phase,
             preferences,
             rates,
+            sweep_configured,
             tickets,
             time_zone,
             session,
@@ -730,6 +836,7 @@ impl Model {
             || (self.phase.shows_speed_up() && self.session.gated() != other.session.gated())
             || self.network != other.network
             || self.preferences != other.preferences
+            || self.sweep_configured != other.sweep_configured
             || self.time_zone != other.time_zone
         {
             return false;
@@ -795,6 +902,10 @@ impl Model {
                 ..
             }
             | Phase::Setup(setup) => setup.is_camera_open(),
+            Phase::Running {
+                screen: Screen::Sweep { sweep, .. },
+                ..
+            } => sweep.is_camera(),
             Phase::Halted { .. }
             | Phase::Onboarding(_)
             | Phase::Running { .. }
@@ -839,6 +950,7 @@ impl Model {
                 | Screen::TimeZone { .. }
                 | Screen::Why { .. } => None,
                 Screen::Bump { bump, .. } => bump.spinner_mut(),
+                Screen::Sweep { sweep, .. } => sweep.spinner_mut(),
                 Screen::Choosing { choosing, .. } => choosing.spinner_mut(),
                 Screen::Invoice { invoicing, .. } => match invoicing {
                     Invoicing::Asking { spinner, .. } => Some((receive::SPINNER, spinner)),
@@ -1201,6 +1313,7 @@ impl Phase {
                 | Screen::Pay { .. }
                 | Screen::Pin { .. }
                 | Screen::Setup { .. }
+                | Screen::Sweep { .. }
                 | Screen::Update { .. } => Opened::Gated,
                 Screen::SeedBackup { .. } => Opened::Words,
             },
@@ -1309,6 +1422,7 @@ impl Phase {
         session: &mut PinSession,
         local: LocalRate,
         mode: DeviceMode,
+        sweep_configured: bool,
     ) -> (Self, Option<Request>) {
         match self {
             Self::Halted { error, on, restart } => {
@@ -1328,7 +1442,9 @@ impl Phase {
                     Target::Button(button @ (Button::Save | Button::TimeZone)) => {
                         screen.zone_tapped(button, now, time_zone)
                     }
-                    target => screen.tapped(target, now, tickets, session, local, mode),
+                    target => {
+                        screen.tapped(target, now, tickets, session, local, mode, sweep_configured)
+                    }
                 };
                 let phase = Self::Running {
                     age,
@@ -1445,6 +1561,8 @@ pub enum Screen {
     Setup { setup: Setup, kept: Kept },
     /// The status screen, and what it keeps of the receive screen for the next visit.
     Status(Kept),
+    /// The PIN-gated Auto-sweep flow, boxed to keep the model small, and what status kept.
+    Sweep { kept: Kept, sweep: Box<SweepScreen> },
     /// The time zone screen, the offset it shows before Save, the clock at the last tick, and what
     /// the status screen kept.
     TimeZone {
@@ -1521,6 +1639,7 @@ impl Screen {
             }
             (Self::More(_), Self::More(_)) | (Self::Settings(_), Self::Settings(_)) => true,
             (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
+            (Self::Sweep { sweep: left, .. }, Self::Sweep { sweep: right, .. }) => left == right,
             (
                 Self::TimeZone {
                     offset: left,
@@ -1635,6 +1754,26 @@ impl Screen {
                 answer @ (Answer::BackupConfirmed(_) | Answer::SeedForBackup(_)),
                 Self::SeedBackup { reveal, kept },
             ) => reveal::answered(reveal, kept, answer, now),
+            (Answer::SweepState { outcome, ticket }, Self::Sweep { kept, sweep }) => Self::Sweep {
+                kept,
+                sweep: Box::new((*sweep).answered_state(outcome, ticket, now)),
+            },
+            (Answer::SweepResolved { outcome, ticket }, Self::Sweep { kept, sweep }) => {
+                Self::Sweep {
+                    kept,
+                    sweep: Box::new((*sweep).answered_resolved(outcome, ticket, now)),
+                }
+            }
+            (Answer::SweepChanged { outcome, ticket }, Self::Sweep { kept, sweep }) => {
+                Self::Sweep {
+                    kept,
+                    sweep: Box::new((*sweep).answered_changed(outcome, ticket, now)),
+                }
+            }
+            (Answer::SweepTriggered { outcome, .. }, Self::Sweep { kept, sweep }) => Self::Sweep {
+                kept,
+                sweep: Box::new((*sweep).answered_triggered(outcome)),
+            },
             (Answer::Update(error), Self::Update { update, kept }) => Self::Update {
                 update: update.answered(error, now),
                 kept,
@@ -1735,6 +1874,13 @@ impl Screen {
             Self::Status(Kept::Asking { since }) if waiting(since, now) => {
                 Self::Status(address.map_or(Kept::Nothing, Kept::Address))
             }
+            Self::Sweep {
+                sweep,
+                kept: Kept::Asking { since },
+            } if waiting(since, now) => Self::Sweep {
+                sweep,
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+            },
             Self::TimeZone {
                 offset,
                 now: shown,
@@ -1831,6 +1977,11 @@ impl Screen {
 
     /// The screen after a tap on `target` at `now`, and the request it makes, an invoice request
     /// taking `ticket`.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "screen tap dispatch reads mode, session, ticket, local rate, and sweep visibility"
+    )]
     #[expect(clippy::too_many_lines, reason = "one arm per tap a screen takes")]
     fn tapped(
         self,
@@ -1840,12 +1991,18 @@ impl Screen {
         session: &mut PinSession,
         local: LocalRate,
         mode: DeviceMode,
+        sweep_configured: bool,
     ) -> (Self, Option<Request>) {
         match (target, self) {
             (target, Self::Pin { pin, kept }) => {
                 pin::tapped(pin, kept, mode, target, now, ticket, session)
             }
-            (target, Self::More(kept)) => Self::more_tapped(kept, target, now, mode, session),
+            (target, Self::More(kept)) => {
+                Self::more_tapped(kept, target, now, ticket, mode, sweep_configured, session)
+            }
+            (target, Self::Sweep { kept, sweep }) => {
+                Self::sweep_tapped(sweep, kept, target, mode, session, now, ticket)
+            }
             (target, Self::SeedBackup { reveal, kept }) => {
                 reveal::tapped(reveal, kept, target, now, session)
             }
@@ -2042,6 +2199,30 @@ impl Screen {
         (Self::Invoice { invoicing, kept }, Some(request))
     }
 
+    /// A tap inside the PIN-gated Auto-sweep flow.
+    // Out of line so `SweepScreen` stays off `Screen::tapped`'s frame (`just frames`).
+    #[inline(never)]
+    fn sweep_tapped(
+        mut sweep: Box<SweepScreen>,
+        kept: Kept,
+        target: Target,
+        mode: DeviceMode,
+        session: &PinSession,
+        now: Time,
+        ticket: Ticket,
+    ) -> (Self, Option<Request>) {
+        let pin_unset = session.status == PinStatus::Unset;
+        let current = core::mem::replace(&mut *sweep, SweepScreen::Off { notice: None });
+        match current.tapped(target, mode, pin_unset, now, ticket) {
+            SweepAction::Leave(request) => (Self::More(kept), request),
+            SweepAction::RequirePin => (pin::set_for_sweep(kept), None),
+            SweepAction::Stay(next, request) => {
+                *sweep = next;
+                (Self::Sweep { kept, sweep }, request)
+            }
+        }
+    }
+
     /// A tap on the menu's second page, whose settings a set PIN guards.
     // Out of line as `activity` is.
     #[inline(never)]
@@ -2049,10 +2230,31 @@ impl Screen {
         kept: Kept,
         target: Target,
         now: Time,
+        ticket: Ticket,
         mode: DeviceMode,
+        sweep_configured: bool,
         session: &mut PinSession,
     ) -> (Self, Option<Request>) {
         let (action, pick) = match target {
+            Target::Button(Button::AutoSweep) => {
+                if session.gated() {
+                    return (pin::prompt(GatedAction::AutoSweep, kept, session), None);
+                }
+                if session.status == PinStatus::Unset
+                    && !sweep_configured
+                    && mode == DeviceMode::Merchant
+                {
+                    return (pin::set_for_sweep(kept), None);
+                }
+                let (sweep, request) = SweepScreen::loading(now, ticket);
+                return (
+                    Self::Sweep {
+                        kept,
+                        sweep: Box::new(sweep),
+                    },
+                    Some(request),
+                );
+            }
             Target::Button(Button::Back) => return (Self::Settings(kept), None),
             Target::Button(Button::BackUpSeed) => return (pin::back_up(kept, session), None),
             Target::Button(Button::Currency(_)) => (GatedAction::Currency, Pick::Currency),
@@ -2193,6 +2395,7 @@ impl Screen {
             Self::Receive { receive, .. } => matches!(receive, Receive::Asking { .. }),
             Self::SeedBackup { reveal, .. } => reveal.waiting(),
             Self::Setup { setup, .. } => setup.in_flight(),
+            Self::Sweep { sweep, .. } => sweep.in_flight(),
             Self::Update { update, .. } => update.asking(),
             Self::Amount { .. }
             | Self::More(_)
@@ -2219,6 +2422,7 @@ impl Screen {
             | Self::Settings(kept)
             | Self::Setup { kept, .. }
             | Self::Status(kept)
+            | Self::Sweep { kept, .. }
             | Self::TimeZone { kept, .. }
             | Self::Update { kept, .. }
             | Self::Why { kept, .. } => kept,
@@ -2280,6 +2484,10 @@ impl Screen {
                 kept: kept.ticked(now),
             },
             Self::Status(kept) => Self::Status(kept.ticked(now)),
+            Self::Sweep { kept, sweep } => Self::Sweep {
+                kept: kept.ticked(now),
+                sweep: Box::new((*sweep).ticked(now)),
+            },
             Self::TimeZone { offset, kept, .. } => Self::TimeZone {
                 offset,
                 now,
@@ -3352,6 +3560,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one arm per screen variant")]
     fn only_a_waiting_screen_changes_with_time() {
         let later = Time(NOW.0 + STEP);
         let setup_waits = |setup: &Setup| {
@@ -3425,6 +3634,10 @@ mod tests {
                 screen: Screen::Pin { pin, .. },
                 ..
             } => pin.waiting(),
+            Phase::Running {
+                screen: Screen::Sweep { sweep, .. },
+                ..
+            } => sweep.clone().spinner_mut().is_some(),
             Phase::SeedLocked(unlock) => unlock.checking(),
             Phase::SetupLocked(gate) => gate.waiting(),
             Phase::Seed(seed) => matches!(
@@ -4759,5 +4972,131 @@ mod tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn holds_sweeps_blocks_during_pay_bump_and_sweep_confirm_and_clears_on_sleep_lock() {
+        let mut model = status();
+        assert!(!model.holds_sweeps());
+
+        let (pay, _) = model.clone().tapped(Button::Send, NOW);
+        assert!(pay.holds_sweeps());
+
+        let mut locked_pay = pay;
+        locked_pay.pin_status(
+            PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+            Duration::ZERO,
+        );
+        locked_pay.lock_now();
+        assert!(!locked_pay.holds_sweeps());
+
+        model.pin_status(PinStatus::Unset, Duration::ZERO);
+        model.set_preferences(Preferences {
+            mode: DeviceMode::Merchant,
+            ..Preferences::default()
+        });
+        let (settings, _) = model.clone().tapped(Button::Settings, NOW);
+        let (more, _) = settings.tapped(Button::More, NOW);
+
+        // Unconfigured with PIN unset -> SetForSweep immediately -> SetPin -> ReadSweep -> Off.
+        let (set_pin, req) = more.tapped(Button::AutoSweep, NOW);
+        assert_eq!(req, None);
+        assert!(matches!(
+            set_pin.phase,
+            Phase::Running {
+                screen: Screen::Pin { ref pin, .. },
+                ..
+            } if matches!(**pin, PinScreen::SetForSweep(_))
+        ));
+        let mut typed = set_pin;
+        let mut after_pin = None;
+        for d in "123456123456".chars() {
+            let (next, r) = typed.tapped(Target::Key(Key::Char(d)), NOW);
+            typed = next;
+            if let Some(Request::SetPin { ticket, .. }) = r {
+                let (loading, next_req) = typed.answered(
+                    Answer::PinSet {
+                        outcome: Ok(()),
+                        ticket,
+                    },
+                    NOW,
+                );
+                let Some(Request::ReadSweep {
+                    ticket: read_ticket,
+                    ..
+                }) = next_req
+                else {
+                    panic!("expected ReadSweep after SetForSweep");
+                };
+                let (off, _) = loading.answered(
+                    Answer::SweepState {
+                        outcome: Ok(crate::SweepConfig::Off),
+                        ticket: read_ticket,
+                    },
+                    NOW,
+                );
+                assert!(!off.holds_sweeps());
+                let (type_screen, _) = off.tapped(Button::TypeAddress, NOW);
+                assert!(type_screen.holds_sweeps());
+                let mut entered = type_screen;
+                for ch in "till@example.com".chars() {
+                    entered = entered.tapped(Target::Key(Key::Char(ch)), NOW).0;
+                }
+                let (resolving, req) = entered.tapped(Button::Next, NOW);
+                assert!(matches!(req, Some(Request::ResolveSweep { .. })));
+                assert!(resolving.holds_sweeps());
+                after_pin = Some(resolving);
+                break;
+            }
+        }
+        assert!(after_pin.is_some());
+
+        // Configured with PIN unset -> ReadSweep directly so the owner can inspect or remove.
+        model.set_sweep_configured(true);
+        let (settings, _) = model.tapped(Button::Settings, NOW);
+        let (more, _) = settings.tapped(Button::More, NOW);
+        let (loading, req) = more.tapped(Button::AutoSweep, NOW);
+        let Some(Request::ReadSweep { ticket, .. }) = req else {
+            panic!("expected ReadSweep for configured sweep with PIN unset");
+        };
+        let (paused, _) = loading.answered(
+            Answer::SweepState {
+                outcome: Ok(crate::SweepConfig::Paused {
+                    target: crate::SweepTargetText::new("till@example.com").unwrap(),
+                }),
+                ticket,
+            },
+            NOW,
+        );
+        let (needs_pin, req) = paused.tapped(Button::Resume, NOW);
+        assert_eq!(req, None);
+        assert!(matches!(
+            needs_pin.phase,
+            Phase::Running {
+                screen: Screen::Pin { ref pin, .. },
+                ..
+            } if matches!(**pin, PinScreen::SetForSweep(_))
+        ));
+    }
+
+    #[test]
+    fn personal_more_shows_auto_sweep_only_when_configured() {
+        let mut model = status();
+        let (settings, _) = model.clone().tapped(Button::Settings, NOW);
+        let (more_unconfigured, _) = settings.tapped(Button::More, NOW);
+        assert_ne!(
+            crate::target::Target::at(&more_unconfigured, Point::new(235, 224)),
+            Some(Target::Button(Button::AutoSweep))
+        );
+
+        model.set_sweep_configured(true);
+        let (settings, _) = model.tapped(Button::Settings, NOW);
+        let (more_configured, _) = settings.tapped(Button::More, NOW);
+        assert_eq!(
+            crate::target::Target::at(&more_configured, Point::new(235, 224)),
+            Some(Target::Button(Button::AutoSweep))
+        );
     }
 }

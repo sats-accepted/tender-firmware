@@ -242,6 +242,7 @@ fn allows_sleep(model: &Model) -> bool {
                 | PayScreen::Sent { .. } => true,
             },
             Screen::Pin { pin, .. } => !pin.waiting(),
+            Screen::Sweep { sweep, .. } => !sweep.in_flight() && !sweep.is_camera(),
             Screen::Receive { receive, .. } => match receive {
                 Receive::Address(_) | Receive::Asking { .. } => false,
                 Receive::Failed { .. } | Receive::Unanswered => true,
@@ -587,6 +588,7 @@ mod tests {
             },
             tickets: Ticket::default(),
             session: Box::default(),
+            sweep_configured: false,
         };
         assert!(allows_sleep(&halted(Restart::Idle)));
         assert!(allows_sleep(&halted(Restart::Setup(Joining::Unanswered))));

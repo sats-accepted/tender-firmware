@@ -434,6 +434,7 @@ impl Fake {
             // and halts on no store.
             Request::BackToCurrency
             | Request::BumpOnchain { .. }
+            | Request::CancelSweepResolve
             | Request::ConfirmRunningBackup { .. }
             | Request::CreateMerchantSeed
             | Request::ForceTakeover { .. }
@@ -442,9 +443,15 @@ impl Fake {
             | Request::PreflightOnchainTiers { .. }
             | Request::ReadBump { .. }
             | Request::ReadSeedForBackup { .. }
+            | Request::ReadSweep { .. }
+            | Request::RemoveSweep { .. }
+            | Request::ResolveSweep { .. }
+            | Request::SaveSweep { .. }
             | Request::SaveTimeZone { .. }
+            | Request::SetSweepEnabled { .. }
             | Request::SkipPin
-            | Request::StartFreshStore { .. } => self,
+            | Request::StartFreshStore { .. }
+            | Request::SweepNow { .. } => self,
             Request::Join { .. } => self.restarting(setup, elapsed, Scenario::Boot),
             Request::ParseInvoice { raw, ticket, .. } => match self.parsing {
                 None => Self {

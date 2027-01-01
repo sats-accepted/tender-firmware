@@ -78,9 +78,10 @@ use crate::asks::Asks;
 use crate::config::{LoadedConfig, node_network, screen_network};
 use crate::host::{RuntimeHost, UiBridge};
 use crate::sweep::{
-    LnurlTask, ReconcileHandle, SweepInput, SweepLoopSnapshot, SweepRuntime, SweepSignals,
-    classify_sweep_pay_error,
+    LnurlPoll, LnurlTask, ReconcileHandle, SweepInput, SweepLoopSnapshot, SweepRuntime,
+    SweepSignals, classify_sweep_pay_error,
 };
+use tender_fw_boot::sweep::SweepTarget;
 use tender_fw_boot::sweep_loop::{
     SweepSendOutcome, SweepStatus, SweepStatusReason, balance_blocks_sweep,
 };
@@ -105,9 +106,10 @@ const MAX_SEND_FEE_RATE: MaxOnchainSendFeeRate = MaxOnchainSendFeeRate(match Sat
 });
 
 const WORKERS: usize = 1;
-/// Fewer lets stopped followers' lookups, send work, a page read, a fee estimate, and the
-/// single-flight LNURL lane (1 live + 1 DNS cooldown margin) fill the pool.
-const BLOCKING_THREADS: usize = 9 + ABANDONED_MAX + 2;
+/// Fewer lets stopped followers' lookups, send work, a page read, a fee estimate, the
+/// single-flight LNURL lane (1 live + 1 DNS cooldown margin), and unresolved-sweep reconcile
+/// fill the pool.
+const BLOCKING_THREADS: usize = 9 + ABANDONED_MAX + 3;
 /// ESP-IDF eventfd VFS descriptors, needed by tokio's I/O driver (spec 00, External evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
@@ -192,6 +194,12 @@ pub enum NodeAsk {
         id: UiOnchainSendId,
         ticket: Ticket,
     },
+    ResolveSweep {
+        epoch: tender_fw_ui::PinEpoch,
+        policy_gen: u64,
+        target: SweepTarget,
+        ticket: Ticket,
+    },
     Send {
         amount: Option<Typed>,
         max_fee: Msat,
@@ -217,6 +225,7 @@ impl NodeAsk {
             Self::PreflightOnchainCustom { .. } => "preflight-onchain-custom",
             Self::PreflightOnchainTiers { .. } => "preflight-onchain-tiers",
             Self::ReadBump { .. } => "read-bump",
+            Self::ResolveSweep { .. } => "resolve-sweep",
             Self::Send { .. } => "send",
             Self::SendOnchain { .. } => "send-onchain",
         }
@@ -1499,9 +1508,15 @@ fn stop_wallet(
     wallet: Arc<Wallet>,
     fail_stop: &FailStopCell,
 ) -> Drained {
-    unfollow(runtime, lnurl, |task| match task {
-        LnurlTask::SweepPrepare { handle, .. } => handle,
-    });
+    match lnurl {
+        Some(LnurlTask::Resolve { handle, .. }) => {
+            unfollow(runtime, Some(handle), |handle| handle);
+        }
+        Some(LnurlTask::SweepPrepare { handle, .. }) => {
+            unfollow(runtime, Some(handle), |handle| handle);
+        }
+        None => {}
+    }
     unfollow(runtime, sweep_reconcile, |handle| handle);
     let deadline = Instant::now() + HALT_DRAIN;
     let receive_drained = drain_receive(
@@ -2363,11 +2378,17 @@ fn poll_send_tasks<R: RuntimeHost, U: UiBridge>(
     fail_stop: &FailStopCell,
 ) -> Result<(), FollowHalt> {
     let can_send = tasks.parse.is_none() && tasks.send.is_none();
-    if let Some((generation, prepared)) = sweep_rt
-        .poll_prepare(runtime, now, &mut tasks.lnurl, waker, can_send, fail_stop)
+    match sweep_rt
+        .poll_lnurl(runtime, now, &mut tasks.lnurl, waker, can_send, fail_stop)
         .map_err(FollowHalt::FailStopped)?
     {
-        tasks.send = Some(spawn_sweep_send(runtime, wallet, generation, *prepared));
+        LnurlPoll::Admit((generation, prepared)) => {
+            tasks.send = Some(spawn_sweep_send(runtime, wallet, generation, *prepared));
+        }
+        LnurlPoll::None => {}
+        LnurlPoll::Resolved { answer, ticket } => {
+            offer_send(&mut send_loop.estimates, ticket, answer);
+        }
     }
     finish_parse(host, tasks, send_loop, ui, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
     finish_estimate(runtime, wallet, tasks, send_loop, waker, fail_stop)
@@ -2529,6 +2550,27 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
                 ticket,
             };
             ask_estimate(runtime, wallet, tasks, send_loop, fail_stop, request)?;
+        }
+        NodeAsk::ResolveSweep {
+            epoch,
+            policy_gen,
+            target,
+            ticket,
+        } => {
+            send_loop.estimates.supersede(ticket);
+            if let Some(answer) = sweep_rt.start_resolve(
+                runtime,
+                wallet,
+                now,
+                &mut tasks.lnurl,
+                fail_stop,
+                epoch,
+                policy_gen,
+                target,
+                ticket,
+            )? {
+                offer_send(&mut send_loop.estimates, ticket, answer);
+            }
         }
         NodeAsk::Send {
             amount,
@@ -6697,5 +6739,18 @@ mod tests {
             start_error(timeout(), &cell),
             Error::FailStoppedUnrecorded
         ));
+    }
+
+    #[test]
+    fn sweep_resolved_requires_supersede_before_offering_to_estimates_outbox() {
+        let mut send_loop = SendLoop::default();
+        let ticket = Ticket(42);
+        let answer = Answer::SweepResolved {
+            outcome: Err(tender_fw_ui::NoSweep::Busy),
+            ticket,
+        };
+        send_loop.estimates.supersede(ticket);
+        offer_send(&mut send_loop.estimates, ticket, answer.clone());
+        assert_eq!(send_loop.estimates.head(), Some(&answer));
     }
 }

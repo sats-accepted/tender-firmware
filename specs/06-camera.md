@@ -40,10 +40,12 @@ evidence).
 ## Behaviour
 
 - **Transient RAII lifecycle:** camera hardware is initialised only when the UI
-  enters a camera screen: `PayScreen::Camera` (spec 01) or setup's camera
-  (spec 02). It is torn down immediately on QR decode, on leaving the screen
-  (`Back`, `Networks`, a lock), on the send screen's 60 s scan timeout or a
-  remote `scan` command (spec 05), or on a node halt. Steady-state camera RAM is zero when not scanning.
+  enters a camera screen: `PayScreen::Camera` (spec 01), `SweepScreen::Camera`
+  (spec 01), or setup's camera (spec 02). It is torn down immediately on QR
+  decode, on leaving the screen (`Back`, `Networks`, `Type address`, a lock), on
+  the send or auto-sweep screen's 60 s scan timeout or a remote `scan` command
+  (spec 05), or on a node halt. Steady-state camera RAM is zero when not
+  scanning.
 - **Capture pipeline:** OV5647 (`0x36` on shared `I2C0` SCCB at 100 kHz)
   streams 800x640 RAW8 at 50 fps over MIPI-CSI into the ESP32-P4 ISP (80 MHz,
   full-range BT.601). The ISP outputs YUV422 into a 64-byte-aligned PSRAM DMA
@@ -126,8 +128,8 @@ evidence).
   in flight and never requeues `frame_buf` until `FRAME_COUNT` advances,
   preventing DMA from overwriting memory the CPU is reading. A stalled sensor
   retries until the screen is left.
-- **Scan timeout (60 s, send screen only):** the UI stops the camera thread without blocking and
-  moves to `CameraFailed` (`"No QR code found"`).
+- **Scan timeout (60 s, send and auto-sweep screens):** the UI stops the camera
+  thread without blocking and moves to `CameraFailed` (`"No QR code found"`).
 - **Oversized or non-UTF-8 QR:** tears down the session and moves to
   `CameraFailed`, without truncating or passing invalid bytes to the parser.
 - **Early UI exit:** `CameraHandle::Drop` signals `stop`, winding down the

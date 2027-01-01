@@ -10,25 +10,124 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tender_fw_boot::asks::take_ended;
+use tender_fw_boot::sweep::SweepTarget;
 use tender_fw_boot::sweep_loop::{
-    PreparedAdmission, RECONCILE_INTERVAL, SweepControl, SweepPrepareOutcome, SweepScheduler,
-    SweepSendOutcome, SweepStatus, SweepStatusReason, SweepTick, SweepTriggerSnapshot,
-    decide_prepared_admission,
+    MIN_SWEEP_FLOOR_MSAT, PreparedAdmission, RECONCILE_INTERVAL, SweepControl, SweepPrepareOutcome,
+    SweepScheduler, SweepSendOutcome, SweepStatus, SweepStatusReason, SweepTick,
+    SweepTriggerSnapshot, decide_prepared_admission,
 };
-use tender_fw_ui::Msat;
+use tender_fw_ui::{Answer, Msat, NoSweep, PinEpoch, Sats, SweepPreview, SweepTargetText, Ticket};
 use tender_node::{
-    LnurlError, LnurlSendError, LnurlTarget, PayError, Payment, PaymentHash, PreparedLightningSend,
-    SendAllError, SendState, Wallet, WalletEvent,
+    LnurlError, LnurlSendError, LnurlTarget, LnurlVerifyError, NameHint, PayError, Payment,
+    PaymentHash, PreparedLightningSend, ScanError, SendAllError, SendState, Wallet, WalletEvent,
 };
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
 use crate::node::{FailStopCell, FailStopReason, unfollow_or_fail_stop};
 
+#[derive(Clone, Eq, PartialEq)]
+struct ValidatedSweep {
+    epoch: PinEpoch,
+    policy_gen: u64,
+    resolve_ticket: Ticket,
+    target: SweepTarget,
+}
+
+#[derive(Default)]
+struct PendingSweepState {
+    cancel_requested: bool,
+    validated: Option<ValidatedSweep>,
+}
+
+/// Shared validated auto-sweep target bound to `(resolve_ticket, epoch, policy_gen)`, plus
+/// lock-free-queue-independent cancellation for an in-flight `ResolveSweep`.
+#[derive(Default)]
+pub struct PendingSweep(Mutex<PendingSweepState>);
+
+impl fmt::Debug for PendingSweep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PendingSweep(<redacted>)")
+    }
+}
+
+impl PendingSweep {
+    pub fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .validated = None;
+    }
+
+    pub fn clear_and_cancel(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.validated = None;
+        state.cancel_requested = true;
+    }
+
+    pub fn clear_for_new_resolve(&self) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        state.validated = None;
+        state.cancel_requested = false;
+    }
+
+    fn take_cancel_requested(&self) -> bool {
+        core::mem::take(
+            &mut self
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .cancel_requested,
+        )
+    }
+
+    /// Stores a validated target only if no cancellation raced while it resolved.
+    #[must_use]
+    pub fn store(
+        &self,
+        resolve_ticket: Ticket,
+        epoch: PinEpoch,
+        policy_gen: u64,
+        target: SweepTarget,
+    ) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancel_requested {
+            return false;
+        }
+        state.validated = Some(ValidatedSweep {
+            epoch,
+            policy_gen,
+            resolve_ticket,
+            target,
+        });
+        true
+    }
+
+    /// Consumes the validated target iff ticket, PIN epoch, and policy generation all match.
+    #[must_use]
+    pub fn take_matching(
+        &self,
+        resolve_ticket: Ticket,
+        epoch: PinEpoch,
+        policy_gen: u64,
+    ) -> Option<SweepTarget> {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let matches = state.validated.as_ref().is_some_and(|v| {
+            v.resolve_ticket == resolve_ticket && v.epoch == epoch && v.policy_gen == policy_gen
+        });
+        if matches {
+            state.validated.take().map(|v| v.target)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SweepInput {
     pub control: Arc<SweepControl>,
     pub holds_sweeps: Arc<AtomicBool>,
+    pub pending: Arc<PendingSweep>,
 }
 
 /// Redacts BOLT 11 invoice and untrusted service text from `Debug` output.
@@ -40,12 +139,32 @@ impl fmt::Debug for RedactedPreparedSend {
     }
 }
 
+pub(crate) enum ResolveFail {
+    Lnurl(LnurlError),
+    NoSweep(NoSweep),
+}
+
 pub(crate) enum LnurlTask {
+    Resolve {
+        cancelled: bool,
+        epoch: PinEpoch,
+        handle: JoinHandle<Result<SweepPreview, ResolveFail>>,
+        policy_gen: u64,
+        target: SweepTarget,
+        ticket: Ticket,
+    },
     SweepPrepare {
         generation: u64,
         handle: JoinHandle<Result<RedactedPreparedSend, LnurlSendError>>,
         snap: SweepTriggerSnapshot,
     },
+}
+
+/// Outcome of polling the single-flight `tasks.lnurl` slot.
+pub(crate) enum LnurlPoll {
+    Admit(AdmittedSweep),
+    None,
+    Resolved { answer: Answer, ticket: Ticket },
 }
 
 /// Event signals from `BalanceReader::spawn` to the sweep loop, protected by a short mutex
@@ -115,6 +234,7 @@ pub(crate) struct SweepRuntime {
     pub(crate) control: Arc<SweepControl>,
     pub(crate) holds_sweeps: Arc<AtomicBool>,
     pub(crate) lagged_pending: bool,
+    pub(crate) pending: Arc<PendingSweep>,
     pub(crate) scheduler: SweepScheduler,
     pub(crate) signals: Arc<Mutex<SweepSignals>>,
     pub(crate) unresolved: Option<UnresolvedSweep>,
@@ -136,6 +256,7 @@ impl SweepRuntime {
             control: input.control,
             holds_sweeps: input.holds_sweeps,
             lagged_pending: false,
+            pending: input.pending,
             scheduler: SweepScheduler::default(),
             signals,
             unresolved: None,
@@ -162,6 +283,7 @@ impl SweepRuntime {
             runtime,
             lnurl,
             |task| match task {
+                LnurlTask::Resolve { .. } => unreachable!("checked SweepPrepare"),
                 LnurlTask::SweepPrepare { handle, .. } => handle,
             },
             fail_stop,
@@ -170,6 +292,81 @@ impl SweepRuntime {
             .on_prepare_finished(now, snap, SweepPrepareOutcome::Aborted, true);
         log::info!("auto-sweep: aborted prepare");
         Ok(())
+    }
+
+    /// Starts interactive target validation in `tasks.lnurl`, preempting a background `SweepPrepare`
+    /// if one is running. Returns an immediate error answer when busy, cooling down, or unparseable.
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolve dispatch needs runtime, wallet, task slot, fail-stop, and request fields"
+    )]
+    pub(crate) fn start_resolve(
+        &mut self,
+        runtime: &Runtime,
+        wallet: &Arc<Wallet>,
+        now: Duration,
+        lnurl: &mut Option<LnurlTask>,
+        fail_stop: &FailStopCell,
+        epoch: PinEpoch,
+        policy_gen: u64,
+        target: SweepTarget,
+        ticket: Ticket,
+    ) -> Result<Option<Answer>, FailStopReason> {
+        let preempted = matches!(lnurl.as_ref(), Some(LnurlTask::SweepPrepare { .. }));
+        if preempted {
+            self.abort_prepare(runtime, now, lnurl, fail_stop)?;
+        }
+        if lnurl.is_some() || (!preempted && self.scheduler.in_cooldown(now)) {
+            return Ok(Some(Answer::SweepResolved {
+                outcome: Err(NoSweep::Busy),
+                ticket,
+            }));
+        }
+        let Ok(parsed) = target.as_str().parse::<LnurlTarget>() else {
+            return Ok(Some(Answer::SweepResolved {
+                outcome: Err(NoSweep::InvalidAddress),
+                ticket,
+            }));
+        };
+        let Ok(target_text) = SweepTargetText::new(target.as_str()) else {
+            return Ok(Some(Answer::SweepResolved {
+                outcome: Err(NoSweep::InvalidAddress),
+                ticket,
+            }));
+        };
+        let wallet = Arc::clone(wallet);
+        let handle = runtime.spawn(async move {
+            let resolve_work: Pin<
+                Box<
+                    dyn Future<Output = Result<tender_node::LnurlPayParams, LnurlError>>
+                        + Send
+                        + '_,
+                >,
+            > = Box::pin(wallet.resolve_lnurl(&parsed));
+            let params = resolve_work.await.map_err(ResolveFail::Lnurl)?;
+            let min_msat = params.min_sendable().0;
+            let max_msat = params.max_sendable().0;
+            let probe = compute_probe_msat(min_msat, max_msat).map_err(ResolveFail::NoSweep)?;
+            let probe_work: Pin<
+                Box<dyn Future<Output = Result<PreparedLightningSend, LnurlError>> + Send + '_>,
+            > = Box::pin(wallet.prepare_lnurl_send(&params, tender_node::Msat(probe), None));
+            let _ = probe_work.await.map_err(ResolveFail::Lnurl)?;
+            Ok(SweepPreview {
+                max_sendable: Sats(max_msat / 1_000),
+                min_sendable: Sats(min_msat.div_ceil(1_000)),
+                target: target_text,
+            })
+        });
+        *lnurl = Some(LnurlTask::Resolve {
+            cancelled: false,
+            epoch,
+            handle,
+            policy_gen,
+            target,
+            ticket,
+        });
+        Ok(None)
     }
 
     pub(crate) fn on_unfollowed(&self, generation: u64) {
@@ -217,10 +414,10 @@ impl SweepRuntime {
         }
     }
 
-    /// Polls `tasks.lnurl` if holding a `SweepPrepare`, returning `Ok(Some(...))` only when policy,
-    /// hold, 1,000 sat floor, and atomic admission all succeed.
+    /// Polls the single-flight `tasks.lnurl` slot for either interactive `Resolve` or background
+    /// `SweepPrepare`.
     #[inline(never)]
-    pub(crate) fn poll_prepare(
+    pub(crate) fn poll_lnurl(
         &mut self,
         runtime: &Runtime,
         now: Duration,
@@ -228,30 +425,128 @@ impl SweepRuntime {
         waker: &Waker,
         can_send: bool,
         fail_stop: &FailStopCell,
-    ) -> Result<Option<AdmittedSweep>, FailStopReason> {
-        if let Some(LnurlTask::SweepPrepare { generation, .. }) = lnurl.as_ref() {
-            let active_matches = self
-                .control
-                .active_policy()
-                .is_some_and(|(active_gen, _)| active_gen == *generation);
-            if !active_matches || self.holds_sweeps() {
-                self.abort_prepare(runtime, now, lnurl, fail_stop)?;
-                return Ok(None);
+    ) -> Result<LnurlPoll, FailStopReason> {
+        match lnurl.as_mut() {
+            None => return Ok(LnurlPoll::None),
+            Some(LnurlTask::Resolve { cancelled, .. }) => {
+                if self.pending.take_cancel_requested() {
+                    *cancelled = true;
+                }
+                let Some((task, joined)) = take_ended(
+                    lnurl,
+                    |task| match task {
+                        LnurlTask::Resolve { handle, .. } => handle,
+                        LnurlTask::SweepPrepare { .. } => unreachable!("checked Resolve"),
+                    },
+                    waker,
+                ) else {
+                    return Ok(LnurlPoll::None);
+                };
+                let LnurlTask::Resolve {
+                    cancelled,
+                    epoch,
+                    policy_gen,
+                    target,
+                    ticket,
+                    ..
+                } = task
+                else {
+                    unreachable!("checked Resolve")
+                };
+                return Ok(self.finish_resolve(
+                    now,
+                    cancelled || self.pending.take_cancel_requested(),
+                    epoch,
+                    policy_gen,
+                    target,
+                    ticket,
+                    joined,
+                ));
+            }
+            Some(LnurlTask::SweepPrepare { generation, .. }) => {
+                let active_matches = self
+                    .control
+                    .active_policy()
+                    .is_some_and(|(active_gen, _)| active_gen == *generation);
+                if !active_matches || self.holds_sweeps() {
+                    self.abort_prepare(runtime, now, lnurl, fail_stop)?;
+                    return Ok(LnurlPoll::None);
+                }
             }
         }
         let Some((task, joined)) = take_ended(
             lnurl,
             |task| match task {
+                LnurlTask::Resolve { .. } => unreachable!("checked SweepPrepare"),
                 LnurlTask::SweepPrepare { handle, .. } => handle,
             },
             waker,
         ) else {
-            return Ok(None);
+            return Ok(LnurlPoll::None);
         };
         let LnurlTask::SweepPrepare {
             generation, snap, ..
-        } = task;
-        Ok(self.finish_prepare(now, generation, snap, joined, can_send))
+        } = task
+        else {
+            unreachable!("checked SweepPrepare")
+        };
+        Ok(self
+            .finish_prepare(now, generation, snap, joined, can_send)
+            .map_or(LnurlPoll::None, LnurlPoll::Admit))
+    }
+
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "completes interactive resolve with cancellation, binding, and cooldown checks"
+    )]
+    fn finish_resolve(
+        &mut self,
+        now: Duration,
+        cancelled: bool,
+        epoch: PinEpoch,
+        policy_gen: u64,
+        target: SweepTarget,
+        ticket: Ticket,
+        joined: Result<Result<SweepPreview, ResolveFail>, tokio::task::JoinError>,
+    ) -> LnurlPoll {
+        let outcome = match joined {
+            Err(_) => {
+                self.scheduler.note_lnurl_cooldown(now);
+                log::warn!("auto-sweep: resolve task ended without result");
+                Err(NoSweep::ServerUnreachable)
+            }
+            Ok(Err(ResolveFail::NoSweep(error))) => Err(error),
+            Ok(Err(ResolveFail::Lnurl(error))) => {
+                let (mapped, tag, cooldown) = classify_resolve_error(&error);
+                if cooldown {
+                    self.scheduler.note_lnurl_cooldown(now);
+                }
+                log::info!("auto-sweep: resolve refused ({tag})");
+                Err(mapped)
+            }
+            Ok(Ok(preview)) => {
+                if cancelled {
+                    log::info!("auto-sweep: discarded cancelled resolve");
+                    return LnurlPoll::None;
+                }
+                if self.control.generation() == policy_gen
+                    && self.pending.store(ticket, epoch, policy_gen, target)
+                {
+                    Ok(preview)
+                } else {
+                    Err(NoSweep::Stale)
+                }
+            }
+        };
+        if cancelled {
+            log::info!("auto-sweep: discarded cancelled resolve error");
+            return LnurlPoll::None;
+        }
+        LnurlPoll::Resolved {
+            answer: Answer::SweepResolved { outcome, ticket },
+            ticket,
+        }
     }
 
     #[inline(never)]
@@ -382,6 +677,7 @@ impl SweepRuntime {
             funding_seq,
             lagged: self.lagged_pending,
             lsp_connected: loop_state.lsp_connected,
+            manual_gen: self.control.manual_gen(),
             spendable_msat: loop_state.spendable_msat,
         };
         if let Some(snap) = self.scheduler.should_prepare(now, tick)
@@ -508,6 +804,53 @@ fn spawn_prepare(
         generation,
         handle,
         snap,
+    }
+}
+
+/// Computes the probe amount (whole sat, rounded up from `min_sendable`, at least 1 sat) for
+/// `prepare_lnurl_send` validation, refusing `max_sendable < 1,000 sat` or arithmetic overflow.
+pub(crate) fn compute_probe_msat(min_msat: u64, max_msat: u64) -> Result<u64, NoSweep> {
+    if max_msat < MIN_SWEEP_FLOOR_MSAT {
+        return Err(NoSweep::MaxTooLow);
+    }
+    let probe = min_msat
+        .max(1_000)
+        .checked_next_multiple_of(1_000)
+        .ok_or(NoSweep::InvalidRange)?;
+    if probe > max_msat {
+        return Err(NoSweep::InvalidRange);
+    }
+    Ok(probe)
+}
+
+/// Maps `LnurlError` during interactive setup validation to a redacted `NoSweep`, log tag, and
+/// whether to start the 45 s DNS cooldown.
+pub(crate) fn classify_resolve_error(error: &LnurlError) -> (NoSweep, &'static str, bool) {
+    match error {
+        LnurlError::Amount(_) => (NoSweep::InvalidRange, "Amount", false),
+        LnurlError::BodyTooLarge { .. } => (NoSweep::AddressRejected, "BodyTooLarge", false),
+        LnurlError::Clock { .. } => (NoSweep::AddressRejected, "Clock", false),
+        LnurlError::Http { .. } => (NoSweep::ServerUnreachable, "Http", false),
+        LnurlError::HttpStatus {
+            status: 404,
+            hint: NameHint::Bip353,
+            ..
+        } => (NoSweep::Unsupported, "HttpStatus404Bip353", false),
+        LnurlError::HttpStatus { .. } => (NoSweep::ServiceRefused, "HttpStatus", false),
+        LnurlError::InvalidResponse { .. } => (NoSweep::AddressRejected, "InvalidResponse", false),
+        LnurlError::Invoice { source, .. } => match &**source {
+            LnurlVerifyError::Network { .. }
+            | LnurlVerifyError::Unpayable(ScanError::WrongNetwork { .. }) => {
+                (NoSweep::WrongNetwork, "InvoiceWrongNetwork", false)
+            }
+            _ => (NoSweep::AddressRejected, "Invoice", false),
+        },
+        LnurlError::Params { .. } => (NoSweep::AddressRejected, "Params", false),
+        LnurlError::RedirectRefused { .. } => (NoSweep::AddressRejected, "RedirectRefused", false),
+        LnurlError::ServiceRefused { .. } => (NoSweep::ServiceRefused, "ServiceRefused", false),
+        LnurlError::Shutdown(_) => (NoSweep::Busy, "Shutdown", false),
+        LnurlError::TimedOut { .. } => (NoSweep::ServerUnreachable, "TimedOut", true),
+        LnurlError::Url { .. } => (NoSweep::InvalidAddress, "Url", false),
     }
 }
 
@@ -778,6 +1121,7 @@ mod tests {
             SweepInput {
                 control: Arc::clone(&control),
                 holds_sweeps: Arc::new(AtomicBool::new(false)),
+                pending: Arc::default(),
             },
             signals,
         );
@@ -820,6 +1164,7 @@ mod tests {
             SweepInput {
                 control: Arc::clone(&control),
                 holds_sweeps: Arc::new(AtomicBool::new(false)),
+                pending: Arc::default(),
             },
             Arc::new(Mutex::new(SweepSignals::default())),
         );
@@ -901,6 +1246,73 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(asks.next(Duration::from_secs(5)).is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn compute_probe_handles_overflow_max_too_low_and_rounding() {
+        assert_eq!(
+            compute_probe_msat(1_000, MIN_SWEEP_FLOOR_MSAT - 1),
+            Err(NoSweep::MaxTooLow)
+        );
+        assert_eq!(
+            compute_probe_msat(u64::MAX, u64::MAX),
+            Err(NoSweep::InvalidRange)
+        );
+        assert_eq!(compute_probe_msat(1_500_000, 1_500_000), Ok(1_500_000));
+        assert_eq!(
+            compute_probe_msat(1_000_001, 1_000_500),
+            Err(NoSweep::InvalidRange)
+        );
+        assert_eq!(compute_probe_msat(0, 5_000_000), Ok(1_000));
+        assert_eq!(compute_probe_msat(1, 5_000_000), Ok(1_000));
+    }
+
+    #[test]
+    fn resolve_error_maps_bip353_only_on_404_and_sets_cooldown_on_timeout() {
+        let (err, tag, cd) = classify_resolve_error(&LnurlError::HttpStatus {
+            hint: NameHint::Bip353,
+            host: "example.com".to_owned(),
+            status: 404,
+        });
+        assert_eq!(err, NoSweep::Unsupported);
+        assert_eq!(tag, "HttpStatus404Bip353");
+        assert!(!cd);
+
+        let (err, _, cd) = classify_resolve_error(&LnurlError::HttpStatus {
+            hint: NameHint::Bip353,
+            host: "example.com".to_owned(),
+            status: 500,
+        });
+        assert_eq!(err, NoSweep::ServiceRefused);
+        assert!(!cd);
+
+        let (err, _, cd) = classify_resolve_error(&LnurlError::TimedOut {
+            waited: Duration::from_secs(15),
+        });
+        assert_eq!(err, NoSweep::ServerUnreachable);
+        assert!(cd);
+    }
+
+    #[test]
+    fn pending_sweep_binds_ticket_epoch_policy_gen_and_honors_cancel() {
+        let pending = PendingSweep::default();
+        let target = SweepTarget::new("till@example.com".to_owned()).unwrap();
+        assert!(!format!("{pending:?}").contains("till@example.com"));
+
+        assert!(pending.store(Ticket(3), PinEpoch(1), 2, target.clone()));
+        assert!(pending.take_matching(Ticket(4), PinEpoch(1), 2).is_none());
+        assert!(pending.take_matching(Ticket(3), PinEpoch(2), 2).is_none());
+        assert!(pending.take_matching(Ticket(3), PinEpoch(1), 3).is_none());
+        assert_eq!(
+            pending.take_matching(Ticket(3), PinEpoch(1), 2),
+            Some(target.clone())
+        );
+        assert!(pending.take_matching(Ticket(3), PinEpoch(1), 2).is_none());
+
+        pending.clear_and_cancel();
+        assert!(!pending.store(Ticket(5), PinEpoch(1), 2, target.clone()));
+        pending.clear_for_new_resolve();
+        assert!(pending.store(Ticket(5), PinEpoch(1), 2, target));
     }
 
     #[test]

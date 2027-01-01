@@ -177,6 +177,7 @@ struct Published {
     preferences: Option<Preferences>,
     rates: Option<RateTable>,
     report: Option<Report>,
+    sweep_configured: Option<bool>,
     time_zone: Option<TzOffset>,
 }
 
@@ -277,6 +278,9 @@ impl Boot {
                     self.end.get_or_insert(End::Reboot);
                 }
                 Effect::Report(report) => published.report = Some(report),
+                Effect::SweepConfigured(configured) => {
+                    published.sweep_configured = Some(configured);
+                }
                 Effect::TimeZone(offset) => published.time_zone = Some(offset),
             }
         }
@@ -308,6 +312,9 @@ impl Boot {
         }
         if let Some(offset) = self.published.time_zone.take() {
             self.model.set_time_zone(offset);
+        }
+        if let Some(configured) = self.published.sweep_configured.take() {
+            self.model.set_sweep_configured(configured);
         }
         for answer in std::mem::take(&mut self.published.answers) {
             let (model, request) = self.model.clone().answered(answer, clock.wall);
@@ -463,6 +470,7 @@ impl Boot {
                 self.shown = None;
             }
         }
+        self.backend.set_holds_sweeps(self.model.holds_sweeps());
         let mut redrawn = transition != PowerTransition::Unchanged;
         if self.power.is_asleep() {
             if self.script.shot_pending() {
@@ -542,6 +550,7 @@ impl Boot {
                 ui.output.banner(None);
             }
         }
+        self.backend.set_holds_sweeps(false);
         let mut node = self.backend.into_node();
         node.clear_in_flight();
         (node, self.battery)

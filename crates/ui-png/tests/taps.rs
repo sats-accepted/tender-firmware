@@ -37,6 +37,7 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::BackToCurrency
                     | Request::BackToWelcome
                     | Request::BumpOnchain { .. }
+                    | Request::CancelSweepResolve
                     | Request::ChooseCurrency(_)
                     | Request::ChooseMode(_)
                     | Request::ConfirmRunningBackup { .. }
@@ -54,7 +55,11 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::PreflightOnchainTiers { .. }
                     | Request::ReadBump { .. }
                     | Request::ReadSeedForBackup { .. }
+                    | Request::ReadSweep { .. }
                     | Request::RemovePin { .. }
+                    | Request::RemoveSweep { .. }
+                    | Request::ResolveSweep { .. }
+                    | Request::SaveSweep { .. }
                     | Request::SaveTimeZone { .. }
                     | Request::Scan { .. }
                     | Request::Send { .. }
@@ -64,9 +69,11 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::SetMode { .. }
                     | Request::SetPin { .. }
                     | Request::SetQrOrientation { .. }
+                    | Request::SetSweepEnabled { .. }
                     | Request::Setup { .. }
                     | Request::SkipPin
                     | Request::StartFreshStore { .. }
+                    | Request::SweepNow { .. }
                     | Request::UnlockSetup { .. }
                     | Request::Update { .. }
                     | Request::VerifyPin { .. },
@@ -97,6 +104,68 @@ fn a_script_of_taps_goes_to_the_receive_and_settings_screens_and_back() -> Resul
 #[test]
 fn a_script_of_taps_asks_why_there_is_a_fee_and_returns() -> Result<(), Box<dyn Error>> {
     followed("invoice-jit", &WHY, "why-tap")
+}
+
+#[test]
+fn merchant_more_five_rows_and_back_do_not_overlap() {
+    let model = samples()
+        .into_iter()
+        .find(|s| s.name == "more-merchant-backup-needed")
+        .expect("sample more-merchant-backup-needed")
+        .model;
+    let at = |x, y| {
+        let point = Point::new(x, y);
+        let (touch, _) = Touch::Up.sampled(&model, Some(point));
+        touch.sampled(&model, None).1
+    };
+    assert_eq!(
+        at(160, 104),
+        Some(tender_fw_ui::Target::Button(tender_fw_ui::Button::Mode(
+            tender_fw_ui::DeviceMode::Merchant
+        )))
+    );
+    assert_eq!(
+        at(83, 164),
+        Some(tender_fw_ui::Target::Button(
+            tender_fw_ui::Button::Currency(tender_fw_ui::Currency::Sats)
+        ))
+    );
+    assert_eq!(
+        at(235, 164),
+        Some(tender_fw_ui::Target::Button(
+            tender_fw_ui::Button::AutoSweep
+        ))
+    );
+    assert_eq!(
+        at(83, 224),
+        Some(tender_fw_ui::Target::Button(tender_fw_ui::Button::TimeZone))
+    );
+    assert_eq!(
+        at(235, 224),
+        Some(tender_fw_ui::Target::Button(tender_fw_ui::Button::FlipQr(
+            tender_fw_ui::QrOrientation::Normal
+        )))
+    );
+    assert_eq!(
+        at(83, 284),
+        Some(tender_fw_ui::Target::Button(tender_fw_ui::Button::Deposit))
+    );
+    assert_eq!(
+        at(235, 284),
+        Some(tender_fw_ui::Target::Button(
+            tender_fw_ui::Button::HideBalance(tender_fw_ui::BalanceDisplay::Shown)
+        ))
+    );
+    assert_eq!(
+        at(160, 344),
+        Some(tender_fw_ui::Target::Button(
+            tender_fw_ui::Button::BackUpSeed
+        ))
+    );
+    assert_eq!(
+        at(160, 444),
+        Some(tender_fw_ui::Target::Button(tender_fw_ui::Button::Back))
+    );
 }
 
 /// Taps through `script` from the sample `from`, comparing the frame after each with its golden.

@@ -480,6 +480,10 @@ impl Setup {
             | Answer::Sent { .. }
             | Answer::Setup(_)
             | Answer::SetupUnlocked { .. }
+            | Answer::SweepChanged { .. }
+            | Answer::SweepResolved { .. }
+            | Answer::SweepState { .. }
+            | Answer::SweepTriggered { .. }
             | Answer::Update(_) => self,
         }
     }

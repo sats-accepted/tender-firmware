@@ -17,10 +17,10 @@ use tender_fw_ui::Touch;
 use tender_fw_ui::draw;
 use tender_fw_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoBackup, NoCreate,
-    NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoUpdate,
-    PinOutcome, PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM, RateTable,
-    Region, Rendered, Report, Request, ScreenPower, Time, TzOffset, Unsent, battery_asleep, chain,
-    render,
+    NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoSweep,
+    NoUpdate, PinOutcome, PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM,
+    RateTable, Region, Rendered, Report, Request, ScreenPower, Time, TzOffset, Unsent,
+    battery_asleep, chain, render,
 };
 
 use crate::camera::{self, CameraHandle};
@@ -66,6 +66,7 @@ struct Slots {
     preferences: Slot<Preferences>,
     rates: Slot<RateTable>,
     report: Slot<Report>,
+    sweep_configured: Slot<bool>,
     time_zone: Slot<TzOffset>,
 }
 
@@ -123,6 +124,11 @@ impl Reporter {
     /// Replaces the rates the UI has not read yet, if any.
     pub fn rates(&self, rates: RateTable) {
         self.0.rates.put(rates);
+    }
+
+    /// Replaces whether an auto-sweep record exists in NVS, for `More` visibility.
+    pub fn sweep_configured(&self, configured: bool) {
+        self.0.sweep_configured.put(configured);
     }
 
     /// Replaces the stored time zone offset the UI has not read yet, if any.
@@ -215,6 +221,7 @@ pub fn now() -> Time {
 }
 
 /// None for a request that takes no answer.
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
     Some(match request {
         Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
@@ -238,6 +245,7 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::Unsent(error)),
             ticket: *ticket,
         },
+        Request::CancelSweepResolve | Request::SaveTimeZone { .. } => return None,
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Unsent(error)))
         }
@@ -274,11 +282,24 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             ticket: *ticket,
         },
         Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Unsent(error))),
+        Request::ReadSweep { ticket, .. } => Answer::SweepState {
+            outcome: Err(NoSweep::Unsent(error)),
+            ticket: *ticket,
+        },
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Unsent(error)),
             ticket: *ticket,
         },
-        Request::SaveTimeZone { .. } => return None,
+        Request::RemoveSweep { ticket, .. }
+        | Request::SaveSweep { ticket, .. }
+        | Request::SetSweepEnabled { ticket, .. } => Answer::SweepChanged {
+            outcome: Err(NoSweep::Unsent(error)),
+            ticket: *ticket,
+        },
+        Request::ResolveSweep { ticket, .. } => Answer::SweepResolved {
+            outcome: Err(NoSweep::Unsent(error)),
+            ticket: *ticket,
+        },
         Request::Scan { .. } => Answer::Scan(Err(NoScan::Unsent(error))),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::Unsent(error)),
@@ -289,6 +310,10 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             ticket: *ticket,
         },
         Request::Setup { .. } => Answer::Setup(NoJoin::Unsent(error)),
+        Request::SweepNow { ticket, .. } => Answer::SweepTriggered {
+            outcome: Err(NoSweep::Unsent(error)),
+            ticket: *ticket,
+        },
         Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
             outcome: Err(NoPin::Unsent(error)),
             ticket: *ticket,
@@ -622,6 +647,9 @@ fn take_report(
         if let Some(rates) = ui.slots.rates.take() {
             model.set_rates(rates);
         }
+        if let Some(configured) = ui.slots.sweep_configured.take() {
+            model.set_sweep_configured(configured);
+        }
     }
     if let Some(model) = &mut model
         && let Some(offset) = ui.slots.time_zone.take()
@@ -636,9 +664,11 @@ fn take_report(
 pub struct ScreenFlags {
     pub asleep_on_battery: Arc<AtomicBool>,
     pub awake: Arc<AtomicBool>,
+    pub holds_sweeps: Arc<AtomicBool>,
 }
 
-/// Cleared on drop, so a stopped UI never leaves main in modem sleep, or the rates being fetched.
+/// Cleared on drop, so a stopped UI never leaves main in modem sleep, fetching rates, or holding
+/// background auto-sweeps.
 struct Published(ScreenFlags);
 
 impl Published {
@@ -649,12 +679,17 @@ impl Published {
     fn awake(&self, awake: bool) {
         self.0.awake.store(awake, Ordering::Release);
     }
+
+    fn holds_sweeps(&self, held: bool) {
+        self.0.holds_sweeps.store(held, Ordering::Release);
+    }
 }
 
 impl Drop for Published {
     fn drop(&mut self) {
         self.battery_asleep(false);
         self.awake(false);
+        self.holds_sweeps(false);
     }
 }
 
@@ -826,6 +861,7 @@ pub fn run_observed(
         let vbus_good = pmic.as_ref().and_then(|(_, poll)| poll.vbus_good());
         published.battery_asleep(battery_asleep(vbus_good, power.is_asleep()));
         published.awake(!power.is_asleep());
+        published.holds_sweeps(model.as_ref().is_some_and(Model::holds_sweeps));
         let Some(current) = &model else {
             continue;
         };

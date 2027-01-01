@@ -70,6 +70,13 @@ only with a PIN set and unlocked, so with none set it is refused, unlike every
 other gated action. With none set, the screen asks for a new PIN first and then
 shows the words. The PIN is asked for again on every visit, unlocked or not.
 
+Auto-sweep (spec 01) splits its requests by risk: reading, pausing, and removing
+follow the running-action gate (allowed when unlocked or when no PIN is set,
+refused when locked or damaged), while resolving, saving, resuming, and manual
+`Sweep now` require a PIN to be set and unlocked (`RequirePin`). With no PIN
+set, attempting to configure, resume, or trigger `Sweep now` opens `New PIN`
+(`SetForSweep`) first and returns to `Auto-sweep` once stored.
+
 The boot also asks for it before it shows the words of a seed whose backup is
 owed and not put off, and halts without showing them where PIN storage is
 damaged (spec 03).

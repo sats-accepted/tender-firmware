@@ -42,20 +42,38 @@ const OWED: &str = "Backup needed";
 fn more_buttons(
     preferences: Preferences,
     backup_needed: bool,
+    sweep_configured: bool,
 ) -> impl Iterator<Item = (Button, Rectangle)> {
-    let (time_zone, flip_qr, deposit, hide, last) = match preferences.mode {
+    let (currency, auto_sweep, time_zone, flip_qr, deposit, hide, last) = match preferences.mode {
         DeviceMode::Merchant => (
+            half(1, 0),
+            Some((Button::AutoSweep, half(1, 1))),
             half(2, 0),
             Some((Button::FlipQr(preferences.qr), half(2, 1))),
             Some((Button::Deposit, half(3, 0))),
             Some((Button::HideBalance(preferences.balance), half(3, 1))),
             row(4),
         ),
-        DeviceMode::Personal => (row(2), None, None, None, row(3)),
+        DeviceMode::Personal => {
+            if sweep_configured {
+                (
+                    row(1),
+                    Some((Button::AutoSweep, half(2, 1))),
+                    half(2, 0),
+                    None,
+                    None,
+                    None,
+                    row(3),
+                )
+            } else {
+                (row(1), None, row(2), None, None, None, row(3))
+            }
+        }
     };
     [
         Some((Button::Mode(preferences.mode), row(0))),
-        Some((Button::Currency(preferences.currency), row(1))),
+        Some((Button::Currency(preferences.currency), currency)),
+        auto_sweep,
         Some((Button::TimeZone, time_zone)),
         flip_qr,
         deposit,
@@ -132,9 +150,13 @@ pub(crate) fn at(mode: DeviceMode, point: Point) -> Option<Button> {
 pub(crate) fn more_at(
     preferences: Preferences,
     backup_needed: bool,
+    sweep_configured: bool,
     point: Point,
 ) -> Option<Button> {
-    hit(more_buttons(preferences, backup_needed), point)
+    hit(
+        more_buttons(preferences, backup_needed, sweep_configured),
+        point,
+    )
 }
 
 pub(crate) fn draw(mode: DeviceMode, guarded: bool, backup_needed: bool, frame: &mut Frame) {
@@ -151,9 +173,14 @@ pub(crate) fn draw(mode: DeviceMode, guarded: bool, backup_needed: bool, frame: 
 }
 
 #[inline(never)]
-pub(crate) fn draw_more(preferences: Preferences, backup_needed: bool, frame: &mut Frame) {
+pub(crate) fn draw_more(
+    preferences: Preferences,
+    backup_needed: bool,
+    sweep_configured: bool,
+    frame: &mut Frame,
+) {
     title("More", TEXT, frame);
-    for (button, area) in more_buttons(preferences, backup_needed) {
+    for (button, area) in more_buttons(preferences, backup_needed, sweep_configured) {
         if button == Button::BackUpSeed {
             button.draw_noted(area, ACCENT, OWED, frame);
         } else {

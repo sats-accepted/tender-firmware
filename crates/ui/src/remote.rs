@@ -10,6 +10,7 @@ use crate::pay::PayScreen;
 use crate::pin::{GatedAction, PinDone, PinScreen};
 use crate::reveal::SeedReveal;
 use crate::setup::{Networks, Setup, View};
+use crate::sweep::SweepScreen;
 use crate::target::Target;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +65,10 @@ impl Model {
                     },
                 ..
             } => on_network(self.network),
+            Phase::Running {
+                screen: Screen::Sweep { sweep, kept: _ },
+                ..
+            } if sweep.is_camera() => on_network(self.network),
             Phase::Running {
                 screen:
                     Screen::Setup {
@@ -249,6 +254,53 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
             | View::Name(_)
             | View::Password(_) => setup_view(network, view),
         },
+        Screen::Sweep { sweep, kept: _ } => match &**sweep {
+            SweepScreen::Camera { started: _ } => Permission::Withheld,
+            SweepScreen::Active {
+                notice: _,
+                status: _,
+                target: _,
+            }
+            | SweepScreen::CameraFailed { reason: _ }
+            | SweepScreen::Confirm {
+                entered_at: _,
+                preview: _,
+                ready: _,
+                resolve_ticket: _,
+            }
+            | SweepScreen::Damaged { notice: _ }
+            | SweepScreen::Failed { error: _ }
+            | SweepScreen::Loading {
+                since: _,
+                spinner: _,
+                ticket: _,
+            }
+            | SweepScreen::Off { notice: _ }
+            | SweepScreen::Paused {
+                notice: _,
+                target: _,
+            }
+            | SweepScreen::Removing {
+                entered_at: _,
+                ready: _,
+            }
+            | SweepScreen::Resolving {
+                since: _,
+                spinner: _,
+                target: _,
+                ticket: _,
+            }
+            | SweepScreen::Saving {
+                kind: _,
+                since: _,
+                spinner: _,
+                ticket: _,
+            }
+            | SweepScreen::Type {
+                notice: _,
+                typing: _,
+            } => on_network(network),
+        },
     }
 }
 
@@ -365,6 +417,53 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             | View::Name(_)
             | View::Password(_) => on_regtest(network),
         },
+        Screen::Sweep { sweep, kept: _ } => match &**sweep {
+            SweepScreen::Active {
+                notice: _,
+                status: _,
+                target: _,
+            }
+            | SweepScreen::Camera { started: _ }
+            | SweepScreen::CameraFailed { reason: _ }
+            | SweepScreen::Confirm {
+                entered_at: _,
+                preview: _,
+                ready: _,
+                resolve_ticket: _,
+            }
+            | SweepScreen::Damaged { notice: _ }
+            | SweepScreen::Failed { error: _ }
+            | SweepScreen::Loading {
+                since: _,
+                spinner: _,
+                ticket: _,
+            }
+            | SweepScreen::Off { notice: _ }
+            | SweepScreen::Paused {
+                notice: _,
+                target: _,
+            }
+            | SweepScreen::Removing {
+                entered_at: _,
+                ready: _,
+            }
+            | SweepScreen::Resolving {
+                since: _,
+                spinner: _,
+                target: _,
+                ticket: _,
+            }
+            | SweepScreen::Saving {
+                kind: _,
+                since: _,
+                spinner: _,
+                ticket: _,
+            }
+            | SweepScreen::Type {
+                notice: _,
+                typing: _,
+            } => on_network(network),
+        },
         Screen::Update { update: _, kept: _ } => Permission::Withheld,
     }
 }
@@ -387,13 +486,15 @@ const fn pin_screen(network: Option<Network>, pin: &PinScreen) -> Permission {
             ticket: _,
         }
         | PinScreen::Set(_)
+        | PinScreen::SetForSweep(_)
         | PinScreen::UnlockBump {
             origin: _,
             unlock: _,
         } => on_network(network),
         PinScreen::SetForBackup(_) => on_regtest(network),
         PinScreen::Unlock { action, unlock: _ } => match action {
-            GatedAction::BalanceDisplay(_)
+            GatedAction::AutoSweep
+            | GatedAction::BalanceDisplay(_)
             | GatedAction::Currency
             | GatedAction::ManagePin
             | GatedAction::Mode
@@ -446,12 +547,14 @@ const fn pin_keys(pin: &PinScreen) -> Permission {
         }
         | PinScreen::Set(_)
         | PinScreen::SetForBackup(_)
+        | PinScreen::SetForSweep(_)
         | PinScreen::UnlockBump {
             origin: _,
             unlock: _,
         } => Permission::Open,
         PinScreen::Unlock { action, unlock: _ } => match action {
-            GatedAction::BalanceDisplay(_)
+            GatedAction::AutoSweep
+            | GatedAction::BalanceDisplay(_)
             | GatedAction::Currency
             | GatedAction::ManagePin
             | GatedAction::Mode
@@ -557,12 +660,19 @@ const fn onboarding(target: Target) -> Permission {
             | Button::SendAnyway
             | Button::Settings
             | Button::SpeedUp
+            | Button::AutoSweep
+            | Button::Change
+            | Button::Enable
+            | Button::Pause
+            | Button::Resume
             | Button::Speeds
             | Button::StartFresh
             | Button::StartFreshStore
+            | Button::SweepNow
             | Button::TakeOver
             | Button::TimeZone
             | Button::TryAgain
+            | Button::TypeAddress
             | Button::Update
             | Button::Wifi,
         )
@@ -608,13 +718,31 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
         | (
             Screen::More(_),
             Target::Button(
-                Button::Currency(_)
+                Button::AutoSweep
+                | Button::Currency(_)
                 | Button::Deposit
                 | Button::FlipQr(_)
                 | Button::HideBalance(_)
                 | Button::Mode(_)
                 | Button::TimeZone,
             ),
+        )
+        | (
+            Screen::Sweep { .. },
+            Target::Button(
+                Button::Back
+                | Button::Cancel
+                | Button::Change
+                | Button::Enable
+                | Button::Next
+                | Button::Pause
+                | Button::Remove
+                | Button::Resume
+                | Button::ScanQr
+                | Button::SweepNow
+                | Button::TypeAddress,
+            )
+            | Target::Key(_),
         )
         | (
             Screen::Pay { .. },
@@ -672,10 +800,12 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             Target::ActivityRow(_)
             | Target::Button(
                 Button::Activity
+                | Button::AutoSweep
                 | Button::BackUpLater
                 | Button::BackUpNow
                 | Button::BackUpSeed
                 | Button::Cancel
+                | Button::Change
                 | Button::ChangePin
                 | Button::Create
                 | Button::CreateWallet
@@ -683,6 +813,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::CustomFee
                 | Button::Deposit
                 | Button::Earlier
+                | Button::Enable
                 | Button::FlipQr(_)
                 | Button::ForceTakeover
                 | Button::HideBalance(_)
@@ -693,6 +824,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Mode(_)
                 | Button::Networks
                 | Button::Next
+                | Button::Pause
                 | Button::Pay
                 | Button::PickCurrency(_)
                 | Button::PickMode(_)
@@ -703,6 +835,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::RemovePin
                 | Button::Restore
                 | Button::RestoreWallet
+                | Button::Resume
                 | Button::Save
                 | Button::ScanAgain
                 | Button::ScanQr
@@ -716,11 +849,13 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Speeds
                 | Button::StartFresh
                 | Button::StartFreshStore
+                | Button::SweepNow
                 | Button::TakeOver
                 | Button::TimeZone
                 | Button::TryAgain
                 | Button::TwelveWords
                 | Button::TwentyFourWords
+                | Button::TypeAddress
                 | Button::Update
                 | Button::Wifi
                 | Button::Written,
@@ -834,11 +969,21 @@ mod tests {
             ("more", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
             ("settings-merchant", Open, "Activity Back More Pin Send Wifi blank"),
             ("settings-merchant-locked", Open, "Activity Back More Pin Send Wifi blank"),
-            ("more-merchant", Open, "Back Currency(Sats) Deposit FlipQr(Normal) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
-            ("more-merchant-flipped", Open, "Back Currency(Sats) Deposit FlipQr(Flipped) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
+            ("more-merchant", Open, "AutoSweep Back Currency(Sats) Deposit FlipQr(Normal) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
+            ("more-merchant-flipped", Open, "AutoSweep Back Currency(Sats) Deposit FlipQr(Flipped) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
             ("settings-backup-needed", Open, "Activity Back More Pin Wifi blank"),
             ("more-backup-needed", Open, "Back Currency(Sats) Mode(Personal) TimeZone blank"),
-            ("more-merchant-backup-needed", Open, "Back Currency(Sats) Deposit FlipQr(Normal) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
+            ("more-merchant-backup-needed", Open, "AutoSweep Back Currency(Sats) Deposit FlipQr(Normal) HideBalance(Shown) Mode(Merchant) TimeZone blank"),
+            ("more-personal-sweep", Open, "AutoSweep Back Currency(Sats) Mode(Personal) TimeZone blank"),
+            ("sweep-off", Open, "Back ScanQr TypeAddress blank"),
+            ("sweep-type", Open, "Back Next blank key"),
+            ("sweep-confirm", Open, "Cancel Enable blank"),
+            ("sweep-active", Open, "Back Change Pause Remove SweepNow blank"),
+            ("sweep-paused", Open, "Back Change Remove Resume blank"),
+            ("sweep-paused-personal", Open, "Back Remove blank"),
+            ("sweep-removing", Open, "Cancel Remove blank"),
+            ("sweep-damaged", Open, "Back Remove blank"),
+            ("sweep-set-pin", Open, "Back blank key"),
             ("mode", Open, "Back PickMode(Merchant) PickMode(Personal) blank"),
             ("currency", Open, "Back PickCurrency(Aud) PickCurrency(Cad) PickCurrency(Eur) PickCurrency(Gbp) PickCurrency(Jpy) PickCurrency(Krw) PickCurrency(Sats) PickCurrency(Usd) blank"),
             ("currency-not-saved", Open, "Back blank"),
@@ -1065,6 +1210,7 @@ mod tests {
             Request::BackToCurrency => "back-to-currency",
             Request::BackToWelcome => "back-to-welcome",
             Request::BumpOnchain { .. } => "bump-onchain",
+            Request::CancelSweepResolve => "cancel-sweep-resolve",
             Request::ChooseCurrency(_) => "choose-currency",
             Request::ChooseMode(_) => "choose-mode",
             Request::ConfirmRunningBackup { .. } => "confirm-running-backup",
@@ -1082,7 +1228,11 @@ mod tests {
             Request::PreflightOnchainTiers { .. } => "preflight-onchain-tiers",
             Request::ReadBump { .. } => "read-bump",
             Request::ReadSeedForBackup { .. } => "read-seed-for-backup",
+            Request::ReadSweep { .. } => "read-sweep",
             Request::RemovePin { .. } => "remove-pin",
+            Request::RemoveSweep { .. } => "remove-sweep",
+            Request::ResolveSweep { .. } => "resolve-sweep",
+            Request::SaveSweep { .. } => "save-sweep",
             Request::SaveTimeZone { .. } => "save-time-zone",
             Request::Scan { .. } => "scan",
             Request::Send { .. } => "send",
@@ -1092,9 +1242,11 @@ mod tests {
             Request::SetMode { .. } => "set-mode",
             Request::SetPin { .. } => "set-pin",
             Request::SetQrOrientation { .. } => "set-qr-orientation",
+            Request::SetSweepEnabled { .. } => "set-sweep-enabled",
             Request::Setup { .. } => "setup",
             Request::SkipPin => "skip-pin",
             Request::StartFreshStore { .. } => "start-fresh-store",
+            Request::SweepNow { .. } => "sweep-now",
             Request::UnlockSetup { .. } => "unlock-setup",
             Request::Update { .. } => "update",
             Request::VerifyPin { .. } => "verify-pin",
@@ -1124,11 +1276,16 @@ mod tests {
                 "activity",
                 "address",
                 "bump-onchain",
+                "cancel-sweep-resolve",
                 "estimate",
                 "invoice",
                 "preflight-onchain-custom",
                 "preflight-onchain-tiers",
                 "read-bump",
+                "read-sweep",
+                "remove-sweep",
+                "resolve-sweep",
+                "save-sweep",
                 "save-time-zone",
                 "scan",
                 "send",
@@ -1136,7 +1293,9 @@ mod tests {
                 "set-balance-display",
                 "set-currency",
                 "set-mode",
-                "set-qr-orientation"
+                "set-qr-orientation",
+                "set-sweep-enabled",
+                "sweep-now"
             ])
         );
     }
@@ -1560,5 +1719,56 @@ mod tests {
         );
         let (prompt, _) = model.tapped(Button::Wifi, crate::sample::NOW);
         assert_eq!(prompt.capture(), Withheld);
+    }
+
+    #[test]
+    fn sweep_screen_permissions_cover_all_states_and_networks() {
+        let now = crate::sample::NOW;
+        let target = crate::sweep::SweepTargetText::new("till@example.com").unwrap();
+        let make = |network, sweep: crate::sweep::SweepScreen| {
+            let mut model = sample("sweep-off");
+            model.network = network;
+            if let Phase::Running { screen, .. } = &mut model.phase {
+                *screen = Screen::Sweep {
+                    kept: crate::model::Kept::Nothing,
+                    sweep: Box::new(sweep),
+                };
+            }
+            model
+        };
+
+        for network in [Some(Network::Regtest), Some(Network::Mutinynet)] {
+            let cam = make(network, crate::sweep::SweepScreen::Camera { started: now });
+            assert_eq!(cam.capture(), Withheld);
+            assert_eq!(cam.scan_permission(), Open);
+            assert!(points().any(|p| cam.act(p) == Open));
+
+            let active = make(
+                network,
+                crate::sweep::SweepScreen::Active {
+                    notice: None,
+                    status: crate::sweep::SweepUiStatus::Idle,
+                    target: target.clone(),
+                },
+            );
+            assert_eq!(active.capture(), Open);
+            assert_eq!(active.scan_permission(), Withheld);
+            assert!(points().any(|p| active.act(p) == Open));
+        }
+
+        for sweep in [
+            crate::sweep::SweepScreen::Camera { started: now },
+            crate::sweep::SweepScreen::Off { notice: None },
+            crate::sweep::SweepScreen::Active {
+                notice: None,
+                status: crate::sweep::SweepUiStatus::Idle,
+                target,
+            },
+        ] {
+            let model = make(None, sweep);
+            assert_eq!(model.capture(), Withheld);
+            assert_eq!(model.scan_permission(), Withheld);
+            assert!(points().all(|p| model.act(p) == Withheld));
+        }
     }
 }

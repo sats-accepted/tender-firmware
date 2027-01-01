@@ -39,6 +39,7 @@ mod sleep;
 mod spinner;
 mod status;
 mod style;
+mod sweep;
 mod target;
 mod text;
 mod time_zone;
@@ -107,6 +108,10 @@ pub use reveal::SeedReveal;
 pub use sample::{Sample, address as sample_address, samples};
 pub use sleep::{PowerTransition, ScreenPower, TouchStep};
 pub use spinner::Spinner;
+pub use sweep::{
+    NoSweep, SWEEP_RESOLVE_WITHIN, SWEEP_TARGET_MAX, SweepChanged, SweepConfig, SweepNotice,
+    SweepPreview, SweepSaveKind, SweepScreen, SweepTargetText, SweepUiReason, SweepUiStatus,
+};
 pub use target::Target;
 pub use time_zone::{TzOffset, TzRefused};
 pub use touch::Touch;
@@ -260,7 +265,16 @@ pub fn draw(model: &Model, frame: &mut Frame) {
         Phase::Running {
             screen: Screen::More(_),
             ..
-        } => settings::draw_more(model.preferences, model.backup_needed, frame),
+        } => settings::draw_more(
+            model.preferences,
+            model.backup_needed,
+            model.sweep_configured,
+            frame,
+        ),
+        Phase::Running {
+            screen: Screen::Sweep { sweep, .. },
+            ..
+        } => sweep.draw(model.preferences.mode, body, frame),
         Phase::Running {
             screen: Screen::Choosing { choosing, .. },
             ..

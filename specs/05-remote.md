@@ -62,12 +62,13 @@ node to lock.
     staging buffer replies `TENDER-FW-REMOTE - error syntax <length>`.
   - Any command other than `scan+` or `scan`, any bad line (`error`), or any
     resync (`?`) clears the staging buffer.
-  - The UI accepts `scan` only on the send flow's camera screen, on mutinynet
-    or regtest, and on setup's camera screen, on regtest alone. It answers
-    `withheld` elsewhere (`no-frame` before the first frame, `stopped` if the UI
-    stopped). On acceptance, it signals camera stop without blocking, hands the
-    text to the parse flow (spec 01) or reads it as a Wi-Fi code (spec 02), and
-    answers `ok`.
+  - The UI accepts `scan` only on the send flow's camera screen and the
+    auto-sweep camera screen, on mutinynet or regtest, and on setup's camera
+    screen, on regtest alone. It answers `withheld` elsewhere (`no-frame` before
+    the first frame, `stopped` if the UI stopped). On acceptance, it signals
+    camera stop without blocking, hands the text to the parse flow (spec 01),
+    validates it as an auto-sweep target (spec 01), or reads it as a Wi-Fi code
+    (spec 02), and answers `ok`.
   - Scan chunks and assembled text are wrapped in redacting types, so `Debug`
     output never prints raw QR contents.
 - The board answers each command with one line, `TENDER-FW-REMOTE <id>` and one of:
@@ -118,7 +119,10 @@ node to lock.
   - the network list opened from the menu screen
   - the time zone screen
   - the activity screen, the activity-detail fee-bump screens (`Reading`,
-    `Rate`, `Confirm`, `Bumping`, `Bumped`, `Confirmed`, and `Failed`), and the
+    `Rate`, `Confirm`, `Bumping`, `Bumped`, `Confirmed`, and `Failed`), the
+    auto-sweep screens (`Off`, `Type`, `Resolving`, `Confirm`, `Active`,
+    `Paused`, `Removing`, `Saving`, `Damaged`, `Failed`, `Loading`, and
+    `CameraFailed`), and the
     send screens (`Parsing`, `SendAmount`, `Confirm`, `CustomFee`,
     `PreflightFailed`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
     mutinynet and regtest
@@ -128,8 +132,9 @@ node to lock.
     setup, the PIN prompts the boot shows before setup and before a backup's
     words, and every setup screen but the camera
 
-  Both camera screens, the send flow's `Camera` and setup's, are withheld from
-  capture, so a shot never dumps a live viewfinder over UART.
+  All three camera screens (`PayScreen::Camera`, `SweepScreen::Camera`, and
+  setup's camera) are withheld from capture, so a shot never dumps a live
+  viewfinder over UART.
 - **Act** is scoped by the current screen and what the point lands on. These
   are allowed:
   - on the running status screen: `Receive`, `Settings` (the menu icon), and
@@ -137,10 +142,14 @@ node to lock.
   - on the menu screen: `Back`, `Activity`, `Wi-Fi`, `More`, and on mutinynet
     and regtest `PIN` and (in Shop Till mode) `Send`
   - on the menu's second page and the mode, currency, and time zone screens:
-    `Back`, and, on mutinynet and regtest, `Mode`, `Currency`, every choice
-    they offer, a shop till's `Deposit`, `Flip QR` or `Normal QR`, and `Hide
-    balance` or `Show balance`, `Time zone`, `-30 min`, `+30 min`, and `Save`,
-    none of which is secret
+    `Back`, and, on mutinynet and regtest, `Mode`, `Currency`, `Auto-sweep`,
+    every choice they offer, a shop till's `Deposit`, `Flip QR` or `Normal QR`,
+    and `Hide balance` or `Show balance`, `Time zone`, `-30 min`, `+30 min`, and
+    `Save`, none of which is secret
+  - on the auto-sweep screens, on mutinynet and regtest: `Back`, `Cancel`,
+    `Change`, `Enable`, `Next`, `Pause`, `Remove`, `Resume`, `ScanQr`,
+    `SweepNow`, `TypeAddress`, keyboard keys, and remote `scan` injection while
+    on `SweepScreen::Camera`
   - on regtest alone, `Back up seed` on the menu's second page, the PIN screens
     that lead to it, and every button of its screen
   - on the running node's PIN screens, on mutinynet and regtest: `Back`,

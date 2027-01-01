@@ -66,6 +66,7 @@ struct SweepControlState {
     admitted_gen: Option<u64>,
     generation: u64,
     last_status: SweepStatus,
+    manual_gen: u64,
     policy: SweepPolicy,
 }
 
@@ -86,6 +87,7 @@ impl SweepControl {
             admitted_gen: None,
             generation,
             last_status: SweepStatus::Idle,
+            manual_gen: 0,
             policy,
         }))
     }
@@ -99,6 +101,33 @@ impl SweepControl {
         match &self.lock().policy {
             SweepPolicy::Active { generation, target } => Some((*generation, target.clone())),
             SweepPolicy::Damaged | SweepPolicy::Off | SweepPolicy::Paused => None,
+        }
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    #[must_use]
+    pub fn manual_gen(&self) -> u64 {
+        self.lock().manual_gen
+    }
+
+    #[must_use]
+    pub fn has_admitted(&self) -> bool {
+        self.lock().admitted_gen.is_some()
+    }
+
+    /// Requests an immediate sweep attempt when the current policy is active.
+    #[must_use]
+    pub fn request_manual_sweep(&self) -> bool {
+        let mut state = self.lock();
+        if matches!(state.policy, SweepPolicy::Active { .. }) {
+            state.manual_gen = state.manual_gen.saturating_add(1);
+            true
+        } else {
+            false
         }
     }
 
@@ -154,6 +183,13 @@ impl SweepControl {
     pub fn status(&self) -> SweepStatus {
         self.lock().last_status
     }
+
+    /// Returns the latest status only while a policy is actively armed in memory.
+    #[must_use]
+    pub fn live_status(&self) -> Option<SweepStatus> {
+        let state = self.lock();
+        matches!(state.policy, SweepPolicy::Active { .. }).then_some(state.last_status)
+    }
 }
 
 /// True when Tender reports an outgoing payment in flight or any `uncounted` balance condition.
@@ -192,10 +228,12 @@ pub fn decide_prepared_admission(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SweepTriggerSnapshot {
     pub fresh_funding: bool,
-    pub fresh_policy: bool,
     pub funding_seq: u64,
     pub lagged: bool,
+    pub manual_gen: u64,
     pub policy_gen: u64,
+    /// True when a fresh funding, manual `Sweep now`, or policy generation resets retries.
+    pub resets_retries: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -207,6 +245,7 @@ pub struct SweepTick {
     pub funding_seq: u64,
     pub lagged: bool,
     pub lsp_connected: bool,
+    pub manual_gen: u64,
     pub spendable_msat: u64,
 }
 
@@ -230,6 +269,7 @@ pub enum SweepSendOutcome {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SweepScheduler {
     consumed_funding_seq: u64,
+    consumed_manual_gen: u64,
     consumed_policy_gen: u64,
     holding_recheck_at: Option<Duration>,
     holding_recheck_used: bool,
@@ -270,17 +310,20 @@ impl SweepScheduler {
         }
 
         let fresh_funding = tick.funding_seq > self.consumed_funding_seq;
+        let fresh_manual = tick.manual_gen > self.consumed_manual_gen;
         let fresh_policy = policy_gen > self.consumed_policy_gen;
         let recheck_due = self.holding_recheck_at.is_some_and(|at| now >= at);
         let retry_due = self.retry_at.is_some_and(|at| now >= at);
 
-        if fresh_funding || fresh_policy || tick.lagged || recheck_due || retry_due {
+        if fresh_funding || fresh_manual || fresh_policy || tick.lagged || recheck_due || retry_due
+        {
             Some(SweepTriggerSnapshot {
                 fresh_funding,
-                fresh_policy,
                 funding_seq: tick.funding_seq,
                 lagged: tick.lagged,
+                manual_gen: tick.manual_gen,
                 policy_gen,
+                resets_retries: fresh_funding || fresh_manual || fresh_policy,
             })
         } else {
             None
@@ -303,8 +346,9 @@ impl SweepScheduler {
         }
 
         self.consumed_funding_seq = self.consumed_funding_seq.max(snap.funding_seq);
+        self.consumed_manual_gen = self.consumed_manual_gen.max(snap.manual_gen);
         self.consumed_policy_gen = self.consumed_policy_gen.max(snap.policy_gen);
-        if snap.fresh_funding || snap.fresh_policy {
+        if snap.resets_retries {
             self.retry_index = 0;
             self.holding_recheck_used = false;
         }
@@ -365,6 +409,7 @@ mod tests {
             funding_seq,
             lagged: false,
             lsp_connected: true,
+            manual_gen: 0,
             spendable_msat: 5_000_000,
         }
     }
@@ -695,5 +740,48 @@ mod tests {
             .unwrap();
         assert!(follow_up.fresh_funding);
         assert_eq!(follow_up.funding_seq, 2);
+    }
+
+    #[test]
+    fn manual_sweep_triggers_immediately_and_resets_exhausted_retries() {
+        let control = SweepControl::new(Some(target("till@example.com")));
+        assert!(control.request_manual_sweep());
+        assert_eq!(control.manual_gen(), 1);
+
+        let mut sched = SweepScheduler::default();
+        let mut now = Duration::from_secs(10);
+        for delay in [0, 30, 120, 600] {
+            now += Duration::from_secs(delay);
+            let snap = sched.should_prepare(now, ready_tick(1)).unwrap();
+            sched.on_prepare_finished(
+                now,
+                snap,
+                SweepPrepareOutcome::FailedTransient(SweepStatusReason::CouldNotRoute),
+                false,
+            );
+        }
+        assert!(
+            sched
+                .should_prepare(now + Duration::from_secs(3_600), ready_tick(1))
+                .is_none()
+        );
+
+        let mut manual = ready_tick(1);
+        manual.manual_gen = control.manual_gen();
+        let snap = sched
+            .should_prepare(now + Duration::from_secs(1), manual)
+            .unwrap();
+        assert!(snap.resets_retries);
+        assert_eq!(snap.manual_gen, 1);
+        sched.on_prepare_finished(
+            now + Duration::from_secs(1),
+            snap,
+            SweepPrepareOutcome::FailedTransient(SweepStatusReason::CouldNotRoute),
+            false,
+        );
+        assert_eq!(sched.retry_index, 1);
+
+        let _ = control.publish_policy(SweepPolicy::Paused);
+        assert!(!control.request_manual_sweep());
     }
 }

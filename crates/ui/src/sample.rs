@@ -38,12 +38,13 @@ use crate::pay::{
     CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
     SendFailReason, SendFee, default_routing_fee,
 };
-use crate::pin::{NoPin, PinOutcome, PinSession, PinStatus};
+use crate::pin::{NoPin, PinOutcome, PinScreen, PinSession, PinSetting, PinStatus};
 use crate::rate::FiatQuote;
 use crate::seed::Seed;
 use crate::settings::{Choosing, Pick, Updating};
 use crate::setup::{Found, Networks, Setup, View};
 use crate::spinner::Spinner;
+use crate::sweep::{SweepPreview, SweepScreen, SweepTargetText, SweepUiStatus};
 use crate::target::Target;
 use crate::time_zone::TzOffset;
 
@@ -72,6 +73,7 @@ pub fn samples() -> Vec<Sample> {
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
+        sweep_configured: false,
     };
     let running_on = |readings: Readings, screen| {
         model(Phase::Running {
@@ -324,6 +326,124 @@ pub fn samples() -> Vec<Sample> {
     push(
         "more-merchant-backup-needed",
         shop(owed(Screen::More(Kept::Nothing))),
+    );
+    let personal_sweep = {
+        let mut model = running_on(running(), Screen::More(Kept::Nothing));
+        model.set_sweep_configured(true);
+        model
+    };
+    push("more-personal-sweep", personal_sweep);
+    let sweep_target = || SweepTargetText::sample("shop@wallet.example");
+    let sweep_screen = |mode: DeviceMode, sweep: SweepScreen| {
+        let mut model = running_on(
+            running(),
+            Screen::Sweep {
+                kept: Kept::Nothing,
+                sweep: Box::new(sweep),
+            },
+        );
+        if mode == DeviceMode::Merchant {
+            model = shop(model);
+        }
+        model
+    };
+    push(
+        "sweep-off",
+        sweep_screen(DeviceMode::Merchant, SweepScreen::Off { notice: None }),
+    );
+    let typed_sweep = {
+        let mut model = sweep_screen(
+            DeviceMode::Merchant,
+            SweepScreen::Type {
+                notice: None,
+                typing: crate::keyboard::Typing::new(crate::sweep::SWEEP_TARGET_MAX),
+            },
+        );
+        for ch in "shop@wallet.example".chars() {
+            model = model.tapped(Target::Key(Key::Char(ch)), NOW).0;
+        }
+        model
+    };
+    push("sweep-type", typed_sweep);
+    push(
+        "sweep-confirm",
+        sweep_screen(
+            DeviceMode::Merchant,
+            SweepScreen::Confirm {
+                entered_at: NOW,
+                preview: Box::new(SweepPreview {
+                    max_sendable: Sats(10_000_000),
+                    min_sendable: Sats(1_000),
+                    target: sweep_target(),
+                }),
+                ready: true,
+                resolve_ticket: Ticket(1),
+            },
+        ),
+    );
+    let sweep_active = {
+        let mut model = sweep_screen(
+            DeviceMode::Merchant,
+            SweepScreen::Active {
+                notice: None,
+                status: SweepUiStatus::Sent {
+                    amount: Sats(42_500),
+                },
+                target: sweep_target(),
+            },
+        );
+        model.pin_status(
+            PinStatus::Set {
+                locked_for: Duration::ZERO,
+            },
+            Duration::ZERO,
+        );
+        model
+    };
+    push("sweep-active", sweep_active);
+    push(
+        "sweep-paused",
+        sweep_screen(
+            DeviceMode::Merchant,
+            SweepScreen::Paused {
+                notice: None,
+                target: sweep_target(),
+            },
+        ),
+    );
+    push(
+        "sweep-paused-personal",
+        sweep_screen(
+            DeviceMode::Personal,
+            SweepScreen::Paused {
+                notice: None,
+                target: sweep_target(),
+            },
+        ),
+    );
+    push(
+        "sweep-removing",
+        sweep_screen(
+            DeviceMode::Merchant,
+            SweepScreen::Removing {
+                entered_at: NOW,
+                ready: true,
+            },
+        ),
+    );
+    push(
+        "sweep-damaged",
+        sweep_screen(DeviceMode::Merchant, SweepScreen::Damaged { notice: None }),
+    );
+    push(
+        "sweep-set-pin",
+        shop(running_on(
+            running(),
+            Screen::Pin {
+                kept: Kept::Nothing,
+                pin: Box::new(PinScreen::SetForSweep(PinSetting::new())),
+            },
+        )),
     );
     let choose = |choosing| {
         running_on(
@@ -1524,6 +1644,7 @@ fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::default(),
+        sweep_configured: false,
         network: Some(NETWORK),
         phase: Phase::Running {
             age: Synced::at(running().synced, NOW),
@@ -1621,6 +1742,7 @@ fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
+        sweep_configured: false,
         network: Some(NETWORK),
         phase: Phase::Seed(Seed::Start(None)),
     };
@@ -1677,6 +1799,7 @@ fn halted_on(on: Halt, cause: &str) -> Model {
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
+        sweep_configured: false,
         network: Some(NETWORK),
         phase: Phase::Halted {
             error: format!(
@@ -1705,6 +1828,7 @@ fn by_hand() -> Model {
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
+        sweep_configured: false,
         network: Some(NETWORK),
         phase: Phase::Running {
             age: Synced::at(running().synced, NOW),

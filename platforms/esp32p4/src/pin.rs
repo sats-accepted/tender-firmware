@@ -14,7 +14,8 @@ use tender_fw_pin::{
 };
 use tender_fw_ui::{
     Answer, FeeEstimate, NoBackup, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend,
-    NoUpdate, OnboardingStep, Pin, PinEpoch, PinOutcome, PinStatus, Report, Request, chain,
+    NoSweep, NoUpdate, OnboardingStep, Pin, PinEpoch, PinOutcome, PinStatus, Report, Request,
+    chain,
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
@@ -98,6 +99,7 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::Address
         | Request::BackToCurrency
         | Request::BackToWelcome
+        | Request::CancelSweepResolve
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::ConfirmSeedBackup(_)
@@ -118,7 +120,11 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::PreflightOnchainCustom { epoch, .. }
         | Request::PreflightOnchainTiers { epoch, .. }
         | Request::ReadSeedForBackup { epoch }
+        | Request::ReadSweep { epoch, .. }
         | Request::RemovePin { epoch, .. }
+        | Request::RemoveSweep { epoch, .. }
+        | Request::ResolveSweep { epoch, .. }
+        | Request::SaveSweep { epoch, .. }
         | Request::Scan { epoch }
         | Request::Send { epoch, .. }
         | Request::SendOnchain { epoch, .. }
@@ -127,8 +133,10 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::SetMode { epoch, .. }
         | Request::SetPin { epoch, .. }
         | Request::SetQrOrientation { epoch, .. }
+        | Request::SetSweepEnabled { epoch, .. }
         | Request::Setup { epoch }
         | Request::StartFreshStore { epoch }
+        | Request::SweepNow { epoch, .. }
         | Request::UnlockSetup { epoch, .. }
         | Request::Update { epoch }
         | Request::VerifyPin { epoch, .. } => Some(*epoch),
@@ -178,14 +186,26 @@ const fn no_backup(refusal: GateRefusal) -> NoBackup {
     }
 }
 
+const fn no_sweep(refusal: GateRefusal) -> NoSweep {
+    match refusal {
+        GateRefusal::Damaged => NoSweep::PinDamaged,
+        GateRefusal::Locked => NoSweep::Locked,
+        GateRefusal::Unset => NoSweep::PinUnset,
+    }
+}
+
 /// The answer to `request` if the gate keeps it from a node or from boot setup; `None` if it
 /// goes through. [`set`] and [`remove`] check their own.
 #[inline(never)]
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
     let check = match request {
-        Request::ConfirmRunningBackup { .. } | Request::ReadSeedForBackup { .. } => {
-            GateCheck::RequirePin
-        }
+        Request::ConfirmRunningBackup { .. }
+        | Request::ReadSeedForBackup { .. }
+        | Request::ResolveSweep { .. }
+        | Request::SaveSweep { .. }
+        | Request::SetSweepEnabled { enabled: true, .. }
+        | Request::SweepNow { .. } => GateCheck::RequirePin,
         _ => GateCheck::RunningAction,
     };
     let refused = gate.check_gated(check, epoch(request)?).err()?;
@@ -195,6 +215,7 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
         | Request::Address
         | Request::BackToCurrency
         | Request::BackToWelcome
+        | Request::CancelSweepResolve
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::ConfirmSeedBackup(_)
@@ -242,6 +263,24 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
             ticket: *ticket,
         }),
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(no_backup(refused)))),
+        Request::ReadSweep { ticket, .. } => Some(Answer::SweepState {
+            outcome: Err(no_sweep(refused)),
+            ticket: *ticket,
+        }),
+        Request::RemoveSweep { ticket, .. }
+        | Request::SaveSweep { ticket, .. }
+        | Request::SetSweepEnabled { ticket, .. } => Some(Answer::SweepChanged {
+            outcome: Err(no_sweep(refused)),
+            ticket: *ticket,
+        }),
+        Request::ResolveSweep { ticket, .. } => Some(Answer::SweepResolved {
+            outcome: Err(no_sweep(refused)),
+            ticket: *ticket,
+        }),
+        Request::SweepNow { ticket, .. } => Some(Answer::SweepTriggered {
+            outcome: Err(no_sweep(refused)),
+            ticket: *ticket,
+        }),
         Request::Scan { .. } => Some(Answer::Scan(Err(match refused {
             GateRefusal::Damaged => NoScan::PinDamaged,
             GateRefusal::Locked | GateRefusal::Unset => NoScan::Locked,

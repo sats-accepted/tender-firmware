@@ -281,6 +281,7 @@ fn finish(namespace: &EspNvs<NvsDefault>, zero: impl Fn() -> Result<(), EspError
 
 /// The refusal of a request while the boot waits on seed setup, the welcome screen or
 /// onboarding.
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 pub fn elsewhere(request: &Request) -> Answer {
     let here = Elsewhere::SeedSetup;
     match request {
@@ -294,6 +295,7 @@ pub fn elsewhere(request: &Request) -> Answer {
         Request::Address => Answer::Address(Err(NoAddress::Elsewhere(here))),
         Request::BackToCurrency
         | Request::BackToWelcome
+        | Request::CancelSweepResolve
         | Request::ChooseCurrency(_)
         | Request::ChooseMode(_)
         | Request::SaveTimeZone { .. }
@@ -342,8 +344,22 @@ pub fn elsewhere(request: &Request) -> Answer {
             ticket: *ticket,
         },
         Request::ReadSeedForBackup { .. } => Answer::SeedForBackup(Err(NoBackup::Elsewhere(here))),
+        Request::ReadSweep { ticket, .. } => Answer::SweepState {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(here)),
+            ticket: *ticket,
+        },
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::RemoveSweep { ticket, .. }
+        | Request::SaveSweep { ticket, .. }
+        | Request::SetSweepEnabled { ticket, .. } => Answer::SweepChanged {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(here)),
+            ticket: *ticket,
+        },
+        Request::ResolveSweep { ticket, .. } => Answer::SweepResolved {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(here)),
             ticket: *ticket,
         },
         Request::Scan { .. } => Answer::Scan(Err(NoScan::Elsewhere(here))),
@@ -356,6 +372,10 @@ pub fn elsewhere(request: &Request) -> Answer {
             ticket: *ticket,
         },
         Request::Setup { .. } => Answer::Setup(NoJoin::Elsewhere(here)),
+        Request::SweepNow { ticket, .. } => Answer::SweepTriggered {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(here)),
+            ticket: *ticket,
+        },
         Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(here)),
             ticket: *ticket,

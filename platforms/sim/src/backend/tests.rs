@@ -714,3 +714,200 @@ fn failed_boot_repair_blocks_set_pin_and_merchant_mode_until_nvs_recovers() {
     );
     assert_eq!(unrepaired.preferences().mode, DeviceMode::Merchant);
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "walks the full sweep setup, mode switch, and remove lifecycle"
+)]
+fn sweep_setup_requires_pin_merchant_mode_and_fresh_ticket_epoch_and_policy_gen() {
+    use tender_fw_boot::sweep::SweepRecord;
+
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    let code = pin(*b"123456");
+    let _ = onboard_pinned_till(&state, &code);
+    state.remove(PIN_MARKER_KEY).unwrap();
+    state.remove(PIN_KEY).unwrap();
+
+    let (mut backend, out) = boot(&state);
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::SweepConfigured(false)))
+    );
+
+    let target = tender_fw_ui::SweepTargetText::new("till@example.com").unwrap();
+
+    // Without PIN set, ResolveSweep is refused with PinUnset.
+    let no_pin = backend.request(
+        Request::ResolveSweep {
+            epoch: EPOCH,
+            target: target.clone(),
+            ticket: Ticket(1),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&no_pin),
+        Answer::SweepResolved {
+            outcome: Err(NoSweep::PinUnset),
+            ticket: Ticket(1),
+        }
+    );
+
+    // Set PIN -> unlocks at EPOCH.
+    let set_out = backend.request(
+        Request::SetPin {
+            epoch: EPOCH,
+            pin: code,
+            ticket: Ticket(2),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&set_out),
+        Answer::PinSet {
+            outcome: Ok(()),
+            ticket: Ticket(2),
+        }
+    );
+
+    // Resolve succeeds and binds (ticket=3, epoch=EPOCH, gen=0).
+    let res_out = backend.request(
+        Request::ResolveSweep {
+            epoch: EPOCH,
+            target: target.clone(),
+            ticket: Ticket(3),
+        },
+        CLOCK,
+    );
+    assert!(matches!(
+        answer(&res_out),
+        Answer::SweepResolved {
+            outcome: Ok(_),
+            ticket: Ticket(3),
+        }
+    ));
+
+    // Wrong resolve_ticket is rejected as Stale without persisting.
+    let stale_ticket = backend.request(
+        Request::SaveSweep {
+            epoch: EPOCH,
+            resolve_ticket: Ticket(99),
+            ticket: Ticket(4),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&stale_ticket),
+        Answer::SweepChanged {
+            outcome: Err(NoSweep::Stale),
+            ticket: Ticket(4),
+        }
+    );
+    assert!(state.read(SWEEP_KEY).unwrap().is_none());
+
+    // Re-resolve and save cleanly -> persists & emits SweepConfigured(true).
+    let res_out = backend.request(
+        Request::ResolveSweep {
+            epoch: EPOCH,
+            target: target.clone(),
+            ticket: Ticket(5),
+        },
+        CLOCK,
+    );
+    assert!(matches!(
+        answer(&res_out),
+        Answer::SweepResolved {
+            outcome: Ok(_),
+            ticket: Ticket(5),
+        }
+    ));
+    let save_out = backend.request(
+        Request::SaveSweep {
+            epoch: EPOCH,
+            resolve_ticket: Ticket(5),
+            ticket: Ticket(6),
+        },
+        CLOCK,
+    );
+    assert!(
+        save_out
+            .iter()
+            .any(|o| matches!(o, Output::SweepConfigured(true)))
+    );
+    assert!(matches!(
+        answer(&save_out),
+        Answer::SweepChanged {
+            outcome: Ok(tender_fw_ui::SweepChanged {
+                config: tender_fw_ui::SweepConfig::Active { .. },
+                ..
+            }),
+            ticket: Ticket(6),
+        }
+    ));
+
+    // SweepNow succeeds while Active.
+    let now_out = backend.request(
+        Request::SweepNow {
+            epoch: EPOCH,
+            ticket: Ticket(7),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&now_out),
+        Answer::SweepTriggered {
+            outcome: Ok(()),
+            ticket: Ticket(7),
+        }
+    );
+
+    // Switching to Personal mode pauses auto-sweep and refuses ResolveSweep.
+    let mode_out = backend.request(
+        Request::SetMode {
+            epoch: EPOCH,
+            mode: DeviceMode::Personal,
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&mode_out),
+        Answer::Saved(Ok(Preference::Mode(DeviceMode::Personal)))
+    );
+    assert!(
+        !SweepRecord::decode(&state.read(SWEEP_KEY).unwrap().unwrap())
+            .unwrap()
+            .enabled
+    );
+    let personal_res = backend.request(
+        Request::ResolveSweep {
+            epoch: EPOCH,
+            target,
+            ticket: Ticket(8),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&personal_res),
+        Answer::SweepResolved {
+            outcome: Err(NoSweep::NotMerchant),
+            ticket: Ticket(8),
+        }
+    );
+
+    // RemoveSweep works from Personal mode and emits SweepConfigured(false).
+    let rm_out = backend.request(
+        Request::RemoveSweep {
+            epoch: EPOCH,
+            ticket: Ticket(9),
+        },
+        CLOCK,
+    );
+    assert!(
+        rm_out
+            .iter()
+            .any(|o| matches!(o, Output::SweepConfigured(false)))
+    );
+    assert!(state.read(SWEEP_KEY).unwrap().is_none());
+}

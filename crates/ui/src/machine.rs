@@ -766,6 +766,13 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
+        Request::CancelSweepResolve => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Sweep { .. },
+                ..
+            }
+        ),
         Request::ChooseCurrency(_) => matches!(
             phase,
             Phase::Onboarding(screen) if matches!(**screen, Onboarding::Currency(_))
@@ -845,12 +852,30 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                 ..
             }
         ),
+        Request::ReadSweep { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::More(_) | Screen::Pin { .. } | Screen::Sweep { .. },
+                ..
+            }
+        ),
         Request::RemovePin { .. } => matches!(
             phase,
             Phase::Running {
                 screen: Screen::Pin { pin, .. },
                 ..
             } if matches!(**pin, PinScreen::RemoveConfirm { .. })
+        ),
+        Request::RemoveSweep { .. }
+        | Request::ResolveSweep { .. }
+        | Request::SaveSweep { .. }
+        | Request::SetSweepEnabled { .. }
+        | Request::SweepNow { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Sweep { .. },
+                ..
+            }
         ),
         Request::SaveTimeZone { .. } => matches!(
             phase,
@@ -942,7 +967,9 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
                     ..
                 } => matches!(
                     &**pin,
-                    PinScreen::Set(setting) | PinScreen::SetForBackup(setting)
+                    PinScreen::Set(setting)
+                    | PinScreen::SetForBackup(setting)
+                    | PinScreen::SetForSweep(setting)
                         if confirming(setting)
                 ),
                 _ => false,
@@ -1270,6 +1297,10 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Sent { .. }
         | Answer::Setup(_)
         | Answer::SetupUnlocked { .. }
+        | Answer::SweepChanged { .. }
+        | Answer::SweepResolved { .. }
+        | Answer::SweepState { .. }
+        | Answer::SweepTriggered { .. }
         | Answer::Update(_) => false,
     }
 }
@@ -1336,6 +1367,10 @@ fn waits_for_an_address(model: &Model) -> bool {
                     ..
                 }
                 | Screen::Status(Kept::Asking { .. })
+                | Screen::Sweep {
+                    kept: Kept::Asking { .. },
+                    ..
+                }
                 | Screen::TimeZone {
                     kept: Kept::Asking { .. },
                     ..
@@ -1518,6 +1553,7 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::BackToCurrency
                 | Request::BackToWelcome
                 | Request::BumpOnchain { .. }
+                | Request::CancelSweepResolve
                 | Request::ChooseCurrency(_)
                 | Request::ChooseMode(_)
                 | Request::ConfirmRunningBackup { .. }
@@ -1534,7 +1570,11 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::PreflightOnchainTiers { .. }
                 | Request::ReadBump { .. }
                 | Request::ReadSeedForBackup { .. }
+                | Request::ReadSweep { .. }
                 | Request::RemovePin { .. }
+                | Request::RemoveSweep { .. }
+                | Request::ResolveSweep { .. }
+                | Request::SaveSweep { .. }
                 | Request::SaveTimeZone { .. }
                 | Request::Scan { .. }
                 | Request::Send { .. }
@@ -1544,8 +1584,10 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::SetMode { .. }
                 | Request::SetPin { .. }
                 | Request::SetQrOrientation { .. }
+                | Request::SetSweepEnabled { .. }
                 | Request::SkipPin
                 | Request::StartFreshStore { .. }
+                | Request::SweepNow { .. }
                 | Request::UnlockSetup { .. }
                 | Request::VerifyPin { .. } => (ui.asked, ui.setup, ui.update, ui.invoice),
             }
@@ -1561,10 +1603,16 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
             | Request::PreflightOnchainCustom { .. }
             | Request::PreflightOnchainTiers { .. }
             | Request::ReadBump { .. }
+            | Request::ReadSweep { .. }
             | Request::RemovePin { .. }
+            | Request::RemoveSweep { .. }
+            | Request::ResolveSweep { .. }
+            | Request::SaveSweep { .. }
             | Request::Send { .. }
             | Request::SendOnchain { .. }
             | Request::SetPin { .. }
+            | Request::SetSweepEnabled { .. }
+            | Request::SweepNow { .. }
             | Request::UnlockSetup { .. }
             | Request::VerifyPin { .. },
         ) => previous.tickets.next(),
@@ -1673,7 +1721,7 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
                 "{request:?} from an answer"
             );
             match request {
-                Request::ReadBump { ticket, .. } => {
+                Request::ReadBump { ticket, .. } | Request::ReadSweep { ticket, .. } => {
                     prop_assert_eq!(ticket, before.tickets);
                     (before.tickets.next(), setup, update)
                 }

@@ -38,7 +38,7 @@ use tender_fw_boot::node::{LinkAction, LinkWatch};
 use tender_fw_boot::opening::{self, Opening, Setup};
 use tender_fw_boot::outbox::{Outbox, Sent};
 use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
-use tender_fw_boot::sweep::{SweepPersistence, SweepWalletId};
+use tender_fw_boot::sweep::{SweepPersistence, SweepTarget, SweepWalletId};
 use tender_fw_boot::sweep_loop::{SweepControl, SweepPolicy};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
@@ -46,13 +46,13 @@ use tender_fw_pin::PinGate;
 use tender_fw_runtime::asks::{self, Asker};
 use tender_fw_runtime::config::LoadedConfig;
 use tender_fw_runtime::node;
-use tender_fw_runtime::sweep::SweepInput;
+use tender_fw_runtime::sweep::{PendingSweep, SweepInput};
 use tender_fw_seed::slot;
 use tender_fw_ui::{
     Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoBackup,
     NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore,
-    NoUpdate, OnchainOrder, PinOutcome, PinStatus, Preference, Preferences, Recovery, Report,
-    Request, Step, Ticket, chain,
+    NoSweep, NoUpdate, OnchainOrder, PinOutcome, PinStatus, Preference, Preferences, Recovery,
+    Report, Request, Step, SweepChanged, SweepConfig, Ticket, chain,
 };
 use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
 use tender_node::PersistentDeviceId;
@@ -1274,12 +1274,15 @@ fn run(
     let noted = Arc::clone(&offline);
     let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
     let merchant_mode = mode::read(&held.namespace).mode == DeviceMode::Merchant;
+    boot.reporter.sweep_configured(held.sweep.is_configured());
     let sweep_control = Arc::new(SweepControl::new(
         held.sweep.active_target(pin_set, merchant_mode).cloned(),
     ));
+    let pending_sweep = Arc::new(PendingSweep::default());
     let sweep_input = SweepInput {
         control: Arc::clone(&sweep_control),
-        holds_sweeps: Arc::new(AtomicBool::new(false)),
+        holds_sweeps: Arc::clone(&boot.screen.holds_sweeps),
+        pending: Arc::clone(&pending_sweep),
     };
     let fail_stop = boot.fail_stop.clone();
     let ran = Arc::clone(boot);
@@ -1331,11 +1334,15 @@ fn run(
             flag: &stop_flag,
             state: &mut update_stop,
         };
+        let sweep_handles = SweepHandles {
+            control: &sweep_control,
+            pending: &pending_sweep,
+        };
         serve(
             wifi,
             backer,
             &forward,
-            &sweep_control,
+            sweep_handles,
             outboxes,
             held,
             boot,
@@ -1458,11 +1465,12 @@ fn finish_node(
     }
 }
 
-/// Latest send and PIN answers retained while the UI answer slot is full.
+/// Latest send, PIN, and auto-sweep answers retained while the UI answer slot is full.
 #[derive(Default)]
 struct Outboxes {
     pin: Outbox<Answer>,
     send: Outbox<Answer>,
+    sweep: Outbox<Answer>,
 }
 
 impl Outboxes {
@@ -1470,7 +1478,11 @@ impl Outboxes {
     /// the halt takes precedence, while the halted screen still needs its PIN answers.
     #[inline(never)]
     fn flush(&mut self, backer: &Backer, fail_stopped: bool) {
-        for (outbox, dropped) in [(&mut self.pin, false), (&mut self.send, fail_stopped)] {
+        for (outbox, dropped) in [
+            (&mut self.pin, false),
+            (&mut self.send, fail_stopped),
+            (&mut self.sweep, fail_stopped),
+        ] {
             // `Err` only says the answers were dropped.
             let _ = outbox.flush_unless_halted(
                 || dropped.then_some(()),
@@ -1479,7 +1491,7 @@ impl Outboxes {
         }
     }
 
-    /// Sends `answer`, holding one to a send or a PIN request until it crosses.
+    /// Sends `answer`, holding one to a send, PIN, or auto-sweep request until it crosses.
     #[inline(never)]
     fn answer(&mut self, backer: &Backer, fail_stopped: bool, answer: Answer) {
         let held = match &answer {
@@ -1509,6 +1521,10 @@ impl Outboxes {
             Answer::BumpRead { ticket, .. }
             | Answer::Bumped { ticket, .. }
             | Answer::Sent { ticket, .. } => Some((&mut self.send, *ticket)),
+            Answer::SweepChanged { ticket, .. }
+            | Answer::SweepResolved { ticket, .. }
+            | Answer::SweepState { ticket, .. }
+            | Answer::SweepTriggered { ticket, .. } => Some((&mut self.sweep, *ticket)),
         };
         let Some((outbox, ticket)) = held else {
             if let Err(error) = backer.answer(answer) {
@@ -1522,6 +1538,12 @@ impl Outboxes {
         }
         self.flush(backer, fail_stopped);
     }
+}
+
+#[derive(Clone, Copy)]
+struct SweepHandles<'a> {
+    control: &'a SweepControl,
+    pending: &'a PendingSweep,
 }
 
 /// Answers one of the UI's requests, if any comes within [`POLL`], while the node runs: an
@@ -1539,7 +1561,7 @@ fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
     forward: &Asker<node::NodeAsk>,
-    sweep_control: &SweepControl,
+    sweep_handles: SweepHandles<'_>,
     outboxes: &mut Outboxes,
     held: &mut Held,
     boot: &Boot,
@@ -1614,6 +1636,11 @@ fn serve(
             } else {
                 None
             }
+        }
+        Request::CancelSweepResolve => {
+            sweep_handles.pending.clear_and_cancel();
+            forward.wake();
+            None
         }
         Request::ConfirmRunningBackup { entropy, .. } => {
             Some(Answer::BackupConfirmed(seed::confirm(namespace, &entropy)))
@@ -1718,14 +1745,61 @@ fn serve(
             }
         }
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
+        Request::ReadSweep { ticket, .. } => {
+            let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
+            let merchant = mode::read(namespace).mode == DeviceMode::Merchant;
+            let config =
+                held.sweep
+                    .ui_config(pin_set, merchant, sweep_handles.control.live_status());
+            Some(Answer::SweepState {
+                outcome: Ok(config),
+                ticket,
+            })
+        }
         Request::RemovePin { epoch, ticket } => {
             let outcome = pin::remove(namespace, &mut held.gate, &mut held.sweep, epoch, || {
-                let _ = sweep_control.publish_policy(SweepPolicy::Paused);
+                sweep_handles.pending.clear_and_cancel();
+                let _ = sweep_handles.control.publish_policy(SweepPolicy::Paused);
                 forward.wake();
             });
             boot.publish_pin(&held.gate);
             Some(Answer::PinRemoved { outcome, ticket })
         }
+        Request::RemoveSweep { ticket, .. } => Some(remove_sweep(
+            boot,
+            namespace,
+            &mut held.sweep,
+            sweep_handles,
+            forward,
+            ticket,
+        )),
+        Request::ResolveSweep {
+            epoch,
+            target,
+            ticket,
+        } => resolve_sweep(
+            namespace,
+            &held.sweep,
+            sweep_handles,
+            forward,
+            epoch,
+            target.as_str(),
+            ticket,
+        ),
+        Request::SaveSweep {
+            epoch,
+            resolve_ticket,
+            ticket,
+        } => Some(save_sweep(
+            boot,
+            namespace,
+            &mut held.sweep,
+            sweep_handles,
+            forward,
+            epoch,
+            resolve_ticket,
+            ticket,
+        )),
         Request::SaveTimeZone { offset } => {
             time_zone::save(namespace, offset);
             None
@@ -1794,7 +1868,8 @@ fn serve(
                 pin_set,
                 mode,
                 || {
-                    let _ = sweep_control.publish_policy(SweepPolicy::Paused);
+                    sweep_handles.pending.clear_and_cancel();
+                    let _ = sweep_handles.control.publish_policy(SweepPolicy::Paused);
                     forward.wake();
                 },
             ))
@@ -1817,7 +1892,26 @@ fn serve(
             namespace,
             Preference::QrOrientation(orientation),
         )),
+        Request::SetSweepEnabled {
+            enabled, ticket, ..
+        } => Some(set_sweep_enabled(
+            boot,
+            namespace,
+            &held.gate,
+            &mut held.sweep,
+            sweep_handles,
+            forward,
+            enabled,
+            ticket,
+        )),
         Request::Setup { .. } => Some(setup::ask(namespace, stored, || boot.zero())),
+        Request::SweepNow { ticket, .. } => Some(trigger_sweep_now(
+            namespace,
+            &held.sweep,
+            sweep_handles,
+            forward,
+            ticket,
+        )),
         Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Running)),
             ticket,
@@ -1850,6 +1944,272 @@ fn save_mode(
         boot.note_preferences(mode::read(namespace));
     }
     Answer::Saved(saved)
+}
+
+#[inline(never)]
+fn resolve_sweep(
+    namespace: &EspNvs<NvsDefault>,
+    sweep_state: &SweepPersistence,
+    handles: SweepHandles<'_>,
+    forward: &Asker<node::NodeAsk>,
+    epoch: tender_fw_ui::PinEpoch,
+    raw_target: &str,
+    ticket: Ticket,
+) -> Option<Answer> {
+    if mode::read(namespace).mode != DeviceMode::Merchant {
+        return Some(Answer::SweepResolved {
+            outcome: Err(NoSweep::NotMerchant),
+            ticket,
+        });
+    }
+    if sweep_state.has_repair_failure() {
+        return Some(Answer::SweepResolved {
+            outcome: Err(NoSweep::Storage),
+            ticket,
+        });
+    }
+    let target = match SweepTarget::new(raw_target.to_owned()) {
+        Ok(target) => target,
+        Err(tender_fw_boot::sweep::TargetError::TooLong { .. }) => {
+            return Some(Answer::SweepResolved {
+                outcome: Err(NoSweep::TooLong),
+                ticket,
+            });
+        }
+        Err(_) => {
+            return Some(Answer::SweepResolved {
+                outcome: Err(NoSweep::InvalidAddress),
+                ticket,
+            });
+        }
+    };
+    handles.pending.clear_for_new_resolve();
+    let policy_gen = handles.control.generation();
+    match forward.ask(node::NodeAsk::ResolveSweep {
+        epoch,
+        policy_gen,
+        target,
+        ticket,
+    }) {
+        Ok(()) => None,
+        Err(error) => Some(Answer::SweepResolved {
+            outcome: Err(NoSweep::Unsent(error)),
+            ticket,
+        }),
+    }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "persists validated sweep target and activates live policy"
+)]
+fn save_sweep(
+    boot: &Boot,
+    namespace: &EspNvs<NvsDefault>,
+    sweep_state: &mut SweepPersistence,
+    handles: SweepHandles<'_>,
+    forward: &Asker<node::NodeAsk>,
+    epoch: tender_fw_ui::PinEpoch,
+    resolve_ticket: Ticket,
+    ticket: Ticket,
+) -> Answer {
+    if mode::read(namespace).mode != DeviceMode::Merchant {
+        return Answer::SweepChanged {
+            outcome: Err(NoSweep::NotMerchant),
+            ticket,
+        };
+    }
+    if sweep_state.has_repair_failure() {
+        return Answer::SweepChanged {
+            outcome: Err(NoSweep::Storage),
+            ticket,
+        };
+    }
+    let policy_gen = handles.control.generation();
+    let Some(target) = handles
+        .pending
+        .take_matching(resolve_ticket, epoch, policy_gen)
+    else {
+        return Answer::SweepChanged {
+            outcome: Err(NoSweep::Stale),
+            ticket,
+        };
+    };
+    let nvs = sweep::SweepNvs(namespace);
+    let saved = match sweep_state.save_target(&nvs, target.clone(), true) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(error) => {
+            let _ = sweep::io_reason(&error);
+            return Answer::SweepChanged {
+                outcome: Err(NoSweep::Storage),
+                ticket,
+            };
+        }
+    };
+    if !saved {
+        return Answer::SweepChanged {
+            outcome: Err(NoSweep::Storage),
+            ticket,
+        };
+    }
+    let (_, in_flight) = handles.control.publish_policy(SweepPolicy::Active {
+        generation: 0,
+        target,
+    });
+    forward.wake();
+    boot.reporter.sweep_configured(sweep_state.is_configured());
+    let config = sweep_state.ui_config(true, true, handles.control.live_status());
+    Answer::SweepChanged {
+        outcome: Ok(SweepChanged { config, in_flight }),
+        ticket,
+    }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pauses or resumes auto-sweep across NVS and live policy control"
+)]
+fn set_sweep_enabled(
+    boot: &Boot,
+    namespace: &EspNvs<NvsDefault>,
+    gate: &PinGate,
+    sweep_state: &mut SweepPersistence,
+    handles: SweepHandles<'_>,
+    forward: &Asker<node::NodeAsk>,
+    enabled: bool,
+    ticket: Ticket,
+) -> Answer {
+    let merchant = mode::read(namespace).mode == DeviceMode::Merchant;
+    let pin_set = matches!(gate.status(boot.mono()), PinStatus::Set { .. });
+    if enabled {
+        if !merchant {
+            return Answer::SweepChanged {
+                outcome: Err(NoSweep::NotMerchant),
+                ticket,
+            };
+        }
+        if sweep_state.has_repair_failure() {
+            return Answer::SweepChanged {
+                outcome: Err(NoSweep::Storage),
+                ticket,
+            };
+        }
+        let nvs = sweep::SweepNvs(namespace);
+        let record = match sweep_state.set_enabled(&nvs, true) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return Answer::SweepChanged {
+                    outcome: Err(NoSweep::NotSet),
+                    ticket,
+                };
+            }
+            Err(error) => {
+                let _ = sweep::io_reason(&error);
+                return Answer::SweepChanged {
+                    outcome: Err(NoSweep::Storage),
+                    ticket,
+                };
+            }
+        };
+        let (_, in_flight) = handles.control.publish_policy(SweepPolicy::Active {
+            generation: 0,
+            target: record.target,
+        });
+        forward.wake();
+        let config = sweep_state.ui_config(pin_set, merchant, handles.control.live_status());
+        Answer::SweepChanged {
+            outcome: Ok(SweepChanged { config, in_flight }),
+            ticket,
+        }
+    } else {
+        handles.pending.clear_and_cancel();
+        let (_, in_flight) = handles.control.publish_policy(SweepPolicy::Paused);
+        forward.wake();
+        let nvs = sweep::SweepNvs(namespace);
+        match sweep_state.set_enabled(&nvs, false) {
+            Ok(Some(_)) => {
+                let config =
+                    sweep_state.ui_config(pin_set, merchant, handles.control.live_status());
+                Answer::SweepChanged {
+                    outcome: Ok(SweepChanged { config, in_flight }),
+                    ticket,
+                }
+            }
+            Ok(None) => Answer::SweepChanged {
+                outcome: Err(NoSweep::NotSet),
+                ticket,
+            },
+            Err(error) => {
+                let _ = sweep::io_reason(&error);
+                Answer::SweepChanged {
+                    outcome: Err(NoSweep::Storage),
+                    ticket,
+                }
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn remove_sweep(
+    boot: &Boot,
+    namespace: &EspNvs<NvsDefault>,
+    sweep_state: &mut SweepPersistence,
+    handles: SweepHandles<'_>,
+    forward: &Asker<node::NodeAsk>,
+    ticket: Ticket,
+) -> Answer {
+    handles.pending.clear_and_cancel();
+    let (_, in_flight) = handles.control.publish_policy(SweepPolicy::Off);
+    forward.wake();
+    let nvs = sweep::SweepNvs(namespace);
+    if let Err(error) = sweep_state.remove(&nvs) {
+        let _ = sweep::io_reason(&error);
+        return Answer::SweepChanged {
+            outcome: Err(NoSweep::Storage),
+            ticket,
+        };
+    }
+    boot.reporter.sweep_configured(sweep_state.is_configured());
+    Answer::SweepChanged {
+        outcome: Ok(SweepChanged {
+            config: SweepConfig::Off,
+            in_flight,
+        }),
+        ticket,
+    }
+}
+
+#[inline(never)]
+fn trigger_sweep_now(
+    namespace: &EspNvs<NvsDefault>,
+    sweep_state: &SweepPersistence,
+    handles: SweepHandles<'_>,
+    forward: &Asker<node::NodeAsk>,
+    ticket: Ticket,
+) -> Answer {
+    if mode::read(namespace).mode != DeviceMode::Merchant {
+        return Answer::SweepTriggered {
+            outcome: Err(NoSweep::NotMerchant),
+            ticket,
+        };
+    }
+    if sweep_state.has_repair_failure() {
+        return Answer::SweepTriggered {
+            outcome: Err(NoSweep::Storage),
+            ticket,
+        };
+    }
+    let outcome = if handles.control.request_manual_sweep() {
+        forward.wake();
+        Ok(())
+    } else {
+        Err(NoSweep::NotSet)
+    };
+    Answer::SweepTriggered { outcome, ticket }
 }
 
 /// Stores a setting changed while the node runs, and tells the rate fetcher of it.
@@ -1949,6 +2309,7 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
             ticket: *ticket,
         },
+        Request::CancelSweepResolve => return None,
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::Halted)))
         }
@@ -1990,8 +2351,22 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
         Request::ReadSeedForBackup { .. } => {
             Answer::SeedForBackup(Err(NoBackup::Elsewhere(Elsewhere::Halted)))
         }
+        Request::ReadSweep { ticket, .. } => Answer::SweepState {
+            outcome: Err(NoSweep::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
+        Request::RemoveSweep { ticket, .. }
+        | Request::SaveSweep { ticket, .. }
+        | Request::SetSweepEnabled { ticket, .. } => Answer::SweepChanged {
+            outcome: Err(NoSweep::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
+        Request::ResolveSweep { ticket, .. } => Answer::SweepResolved {
+            outcome: Err(NoSweep::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
         },
         Request::SaveTimeZone { offset } => {
@@ -2018,6 +2393,10 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             |held| setup::ask(&held.namespace, held.stored.as_ref(), || boot.zero()),
         ),
         Request::StartFreshStore { .. } => recover(Recovery::StartFresh, held.as_deref(), boot),
+        Request::SweepNow { ticket, .. } => Answer::SweepTriggered {
+            outcome: Err(NoSweep::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        },
         Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,

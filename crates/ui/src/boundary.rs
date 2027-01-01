@@ -22,6 +22,7 @@ use crate::onchain::{
 };
 use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
 use crate::pin::{NoPin, Pin, PinEpoch, PinOutcome, Unlocked};
+use crate::sweep::{NoSweep, SweepChanged, SweepConfig, SweepPreview, SweepTargetText};
 use crate::text;
 use crate::time_zone::TzOffset;
 
@@ -172,6 +173,8 @@ pub enum Request {
         id: OnchainSendId,
         ticket: Ticket,
     },
+    /// Cancel an in-flight auto-sweep address check and invalidate any pending validated target.
+    CancelSweepResolve,
     /// Store the currency picked in onboarding; answered only if it cannot.
     ChooseCurrency(Currency),
     /// Store the mode picked on the welcome screen (spec 03); answered only if it cannot.
@@ -244,8 +247,24 @@ pub enum Request {
     ReadBump { id: OnchainSendId, ticket: Ticket },
     /// The seed whose backup is owed, answered with [`Answer::SeedForBackup`] (spec 07).
     ReadSeedForBackup { epoch: PinEpoch },
+    /// Read the current auto-sweep config and status, answered with `ticket`.
+    ReadSweep { epoch: PinEpoch, ticket: Ticket },
     /// Remove the owner PIN, answered with `ticket` (spec 07).
     RemovePin { epoch: PinEpoch, ticket: Ticket },
+    /// Remove the saved auto-sweep target and stop sweeping, answered with `ticket`.
+    RemoveSweep { epoch: PinEpoch, ticket: Ticket },
+    /// Resolve and network-check a candidate auto-sweep target, answered with `ticket`.
+    ResolveSweep {
+        epoch: PinEpoch,
+        target: SweepTargetText,
+        ticket: Ticket,
+    },
+    /// Persist and activate the validated auto-sweep target bound to `resolve_ticket`.
+    SaveSweep {
+        epoch: PinEpoch,
+        resolve_ticket: Ticket,
+        ticket: Ticket,
+    },
     /// Keep `offset` across restarts; no answer comes.
     SaveTimeZone { offset: TzOffset },
     /// The access points in range (spec 02).
@@ -287,6 +306,12 @@ pub enum Request {
         orientation: QrOrientation,
         epoch: PinEpoch,
     },
+    /// Pause or resume the saved auto-sweep target, answered with `ticket`.
+    SetSweepEnabled {
+        enabled: bool,
+        epoch: PinEpoch,
+        ticket: Ticket,
+    },
     /// Mark the stored credentials as asking for setup and restart (spec 02); answered only if
     /// it cannot.
     Setup { epoch: PinEpoch },
@@ -295,6 +320,8 @@ pub enum Request {
     /// Have the next boot initialise an empty store, and restart the board (spec 00); answered
     /// only if it cannot.
     StartFreshStore { epoch: PinEpoch },
+    /// Trigger an immediate auto-sweep of available funds, answered with `ticket`.
+    SweepNow { epoch: PinEpoch, ticket: Ticket },
     /// The scan and stored credentials boot setup opens on, once the PIN is entered, answered
     /// with `ticket` (spec 07).
     UnlockSetup { epoch: PinEpoch, ticket: Ticket },
@@ -318,6 +345,7 @@ impl Request {
             | Self::Address
             | Self::BackToCurrency
             | Self::BackToWelcome
+            | Self::CancelSweepResolve
             | Self::ChooseCurrency(_)
             | Self::ChooseMode(_)
             | Self::ConfirmSeedBackup(_)
@@ -338,7 +366,11 @@ impl Request {
             | Self::PreflightOnchainCustom { epoch, .. }
             | Self::PreflightOnchainTiers { epoch, .. }
             | Self::ReadSeedForBackup { epoch }
+            | Self::ReadSweep { epoch, .. }
             | Self::RemovePin { epoch, .. }
+            | Self::RemoveSweep { epoch, .. }
+            | Self::ResolveSweep { epoch, .. }
+            | Self::SaveSweep { epoch, .. }
             | Self::Scan { epoch }
             | Self::Send { epoch, .. }
             | Self::SendOnchain { epoch, .. }
@@ -347,8 +379,10 @@ impl Request {
             | Self::SetMode { epoch, .. }
             | Self::SetPin { epoch, .. }
             | Self::SetQrOrientation { epoch, .. }
+            | Self::SetSweepEnabled { epoch, .. }
             | Self::Setup { epoch }
             | Self::StartFreshStore { epoch }
+            | Self::SweepNow { epoch, .. }
             | Self::UnlockSetup { epoch, .. }
             | Self::Update { epoch }
             | Self::VerifyPin { epoch, .. } => *epoch = now,
@@ -362,6 +396,7 @@ impl Request {
             | Self::Address
             | Self::BackToCurrency
             | Self::BackToWelcome
+            | Self::CancelSweepResolve
             | Self::ChooseCurrency(_)
             | Self::ChooseMode(_)
             | Self::ConfirmRunningBackup { .. }
@@ -391,10 +426,16 @@ impl Request {
             | Self::PreflightOnchainCustom { .. }
             | Self::PreflightOnchainTiers { .. }
             | Self::ReadBump { .. }
+            | Self::ReadSweep { .. }
             | Self::RemovePin { .. }
+            | Self::RemoveSweep { .. }
+            | Self::ResolveSweep { .. }
+            | Self::SaveSweep { .. }
             | Self::Send { .. }
             | Self::SendOnchain { .. }
             | Self::SetPin { .. }
+            | Self::SetSweepEnabled { .. }
+            | Self::SweepNow { .. }
             | Self::UnlockSetup { .. }
             | Self::VerifyPin { .. } => true,
         }
@@ -489,6 +530,26 @@ pub enum Answer {
         outcome: Result<Box<Unlocked>, NoPin>,
         ticket: Ticket,
     },
+    /// The answer to an auto-sweep save, toggle, or remove request that carried `ticket`.
+    SweepChanged {
+        outcome: Result<SweepChanged, NoSweep>,
+        ticket: Ticket,
+    },
+    /// The answer to an auto-sweep address validation that carried `ticket`.
+    SweepResolved {
+        outcome: Result<SweepPreview, NoSweep>,
+        ticket: Ticket,
+    },
+    /// The answer to reading auto-sweep state that carried `ticket`.
+    SweepState {
+        outcome: Result<SweepConfig, NoSweep>,
+        ticket: Ticket,
+    },
+    /// The answer to a manual `SweepNow` request that carried `ticket`.
+    SweepTriggered {
+        outcome: Result<(), NoSweep>,
+        ticket: Ticket,
+    },
     Update(NoUpdate),
 }
 
@@ -511,6 +572,9 @@ impl Answer {
             | Self::SeedForBackup(_)
             | Self::Setup(_)
             | Self::SetupUnlocked { .. }
+            | Self::SweepChanged { .. }
+            | Self::SweepState { .. }
+            | Self::SweepTriggered { .. }
             | Self::Update(_) => false,
             Self::Activity { .. }
             | Self::Address(_)
@@ -522,7 +586,8 @@ impl Answer {
             | Self::OnchainCustomPreflight { .. }
             | Self::OnchainTiersPreflight { .. }
             | Self::Parsed { .. }
-            | Self::Sent { .. } => true,
+            | Self::Sent { .. }
+            | Self::SweepResolved { .. } => true,
         }
     }
 }
@@ -949,6 +1014,10 @@ mod tests {
                 outcome: Err(NoSend::Unsent(closed)),
                 ticket,
             },
+            Answer::SweepResolved {
+                outcome: Err(crate::NoSweep::Unsent(closed)),
+                ticket,
+            },
         ];
         let main = [
             Answer::Acknowledge(NoStore::Unsent(closed)),
@@ -975,6 +1044,18 @@ mod tests {
             Answer::Setup(NoJoin::Unsent(closed)),
             Answer::SetupUnlocked {
                 outcome: Err(NoPin::Unsent(closed)),
+                ticket,
+            },
+            Answer::SweepChanged {
+                outcome: Err(crate::NoSweep::Unsent(closed)),
+                ticket,
+            },
+            Answer::SweepState {
+                outcome: Err(crate::NoSweep::Unsent(closed)),
+                ticket,
+            },
+            Answer::SweepTriggered {
+                outcome: Err(crate::NoSweep::Unsent(closed)),
                 ticket,
             },
             Answer::Update(NoUpdate::Unsent(closed)),
@@ -1040,5 +1121,45 @@ mod tests {
                 withheld: Withheld::from(Msat(200_000)),
             }
         );
+    }
+
+    #[test]
+    fn sweep_requests_and_answers_redact_target_in_debug() {
+        let secret = "secret-till-address@merchant.example";
+        let target = crate::SweepTargetText::new(secret).unwrap();
+        let req = Request::ResolveSweep {
+            epoch: PinEpoch::default(),
+            target: target.clone(),
+            ticket: Ticket(1),
+        };
+        assert!(!format!("{req:?}").contains(secret));
+
+        let resolved = Answer::SweepResolved {
+            outcome: Ok(crate::SweepPreview {
+                max_sendable: Sats(500_000),
+                min_sendable: Sats(1_000),
+                target: target.clone(),
+            }),
+            ticket: Ticket(1),
+        };
+        assert!(!format!("{resolved:?}").contains(secret));
+
+        let state = Answer::SweepState {
+            outcome: Ok(crate::SweepConfig::Active {
+                status: crate::SweepUiStatus::Idle,
+                target: target.clone(),
+            }),
+            ticket: Ticket(2),
+        };
+        assert!(!format!("{state:?}").contains(secret));
+
+        let changed = Answer::SweepChanged {
+            outcome: Ok(crate::SweepChanged {
+                config: crate::SweepConfig::Paused { target },
+                in_flight: false,
+            }),
+            ticket: Ticket(3),
+        };
+        assert!(!format!("{changed:?}").contains(secret));
     }
 }

@@ -1447,6 +1447,7 @@ mod tests {
             },
             tickets: Ticket::default(),
             session: Box::default(),
+            sweep_configured: false,
         }
     }
 

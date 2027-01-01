@@ -119,8 +119,17 @@ impl Target {
                 Phase::Running {
                     screen: Screen::More(_),
                     ..
-                } => settings::more_at(model.preferences, model.backup_needed, point)
-                    .map(Self::Button),
+                } => settings::more_at(
+                    model.preferences,
+                    model.backup_needed,
+                    model.sweep_configured,
+                    point,
+                )
+                .map(Self::Button),
+                Phase::Running {
+                    screen: Screen::Sweep { sweep, .. },
+                    ..
+                } => sweep.at(model.preferences.mode, point),
                 Phase::Running {
                     screen: Screen::Choosing { choosing, .. },
                     ..

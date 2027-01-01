@@ -29,6 +29,7 @@ use crate::setup::{Setup, live_if};
 use crate::spinner::Spinner;
 use crate::status::SPINNER;
 use crate::style::{ACCENT, BAD, BODY_FONT, MUTED, TEXT, WAIT};
+use crate::sweep::SweepScreen;
 use crate::target::Target;
 use crate::text::{columns, wrap};
 
@@ -539,6 +540,7 @@ impl SetupGate {
 /// What the PIN was asked for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatedAction {
+    AutoSweep,
     BalanceDisplay(BalanceDisplay),
     Currency,
     ManagePin,
@@ -552,8 +554,18 @@ pub enum GatedAction {
 
 impl GatedAction {
     /// The screen the unlock was asked for.
-    fn opened(self, kept: Kept, now: Time) -> (Screen, Option<Request>) {
+    fn opened(self, kept: Kept, now: Time, next_ticket: Ticket) -> (Screen, Option<Request>) {
         match self {
+            Self::AutoSweep => {
+                let (sweep, request) = SweepScreen::loading(now, next_ticket);
+                (
+                    Screen::Sweep {
+                        kept,
+                        sweep: Box::new(sweep),
+                    },
+                    Some(request),
+                )
+            }
             Self::BalanceDisplay(balance) => store_balance(balance, kept, now),
             Self::Currency => (choosing(Pick::Currency, kept), None),
             Self::ManagePin => (screen(PinScreen::Manage, kept), None),
@@ -588,7 +600,8 @@ impl GatedAction {
     /// The screen it was asked from.
     fn left(self, mode: DeviceMode, kept: Kept) -> Screen {
         match self {
-            Self::BalanceDisplay(_)
+            Self::AutoSweep
+            | Self::BalanceDisplay(_)
             | Self::Currency
             | Self::Mode
             | Self::QrOrientation(_)
@@ -666,6 +679,8 @@ pub enum PinScreen {
     Set(PinSetting),
     /// The first PIN, asked for before the seed's words, which are shown once it is stored.
     SetForBackup(PinSetting),
+    /// The first PIN, asked for before enabling auto-sweep.
+    SetForSweep(PinSetting),
     Unlock {
         action: GatedAction,
         unlock: PinUnlock,
@@ -820,6 +835,11 @@ impl PinSetting {
         self.draw_noted(Some(why), frame);
     }
 
+    fn draw_for_sweep(&self, frame: &mut Frame) {
+        let why = "Set an Owner PIN to enable auto-sweep";
+        self.draw_noted(Some(why), frame);
+    }
+
     /// `why` shows until the two typed differ, which takes its place.
     fn draw_noted(&self, why: Option<&str>, frame: &mut Frame) {
         match &self.step {
@@ -891,6 +911,12 @@ pub(crate) fn back_up(kept: Kept, session: &mut PinSession) -> Screen {
     }
 }
 
+/// Opens `SetForSweep` to create a PIN before auto-sweep can be enabled or resumed.
+#[inline(never)]
+pub(crate) fn set_for_sweep(kept: Kept) -> Screen {
+    screen(PinScreen::SetForSweep(PinSetting::new()), kept)
+}
+
 /// The running screen after a tap on a PIN screen.
 // Out of line so it stays off the UI loop's frame (`just frames`).
 #[inline(never)]
@@ -912,7 +938,10 @@ pub(crate) fn tapped(
             session.relock();
             return (Screen::Settings(kept), None);
         }
-        (Target::Button(Button::Back), PinScreen::SetForBackup(setting)) if !setting.saving() => {
+        (
+            Target::Button(Button::Back),
+            PinScreen::SetForBackup(setting) | PinScreen::SetForSweep(setting),
+        ) if !setting.saving() => {
             session.relock();
             return (Screen::More(kept), None);
         }
@@ -963,6 +992,11 @@ pub(crate) fn tapped(
             let (setting, asked) = setting.pressed(key, now, session.epoch, ticket);
             request = asked;
             PinScreen::SetForBackup(setting)
+        }
+        (Target::Key(key), PinScreen::SetForSweep(setting)) => {
+            let (setting, asked) = setting.pressed(key, now, session.epoch, ticket);
+            request = asked;
+            PinScreen::SetForSweep(setting)
         }
         (Target::Key(key), PinScreen::Unlock { action, mut unlock }) => {
             request = unlock.pressed(key, session, now, ticket);
@@ -1036,9 +1070,32 @@ pub(crate) fn answered(
                 return reveal::asked(kept, now);
             }
         }
+        (
+            Answer::PinSet {
+                outcome,
+                ticket: answered,
+            },
+            PinScreen::SetForSweep(setting),
+        ) if setting.awaits(answered, now) => {
+            if let Err(error) = outcome {
+                done(PinDone::Failed(error))
+            } else {
+                let locked_for = Duration::ZERO;
+                session.heard(PinStatus::Set { locked_for }, session.at);
+                session.unlocked = true;
+                let (sweep, request) = SweepScreen::loading(now, next_ticket);
+                return (
+                    Screen::Sweep {
+                        kept,
+                        sweep: Box::new(sweep),
+                    },
+                    Some(request),
+                );
+            }
+        }
         (Answer::PinVerified { outcome, ticket }, PinScreen::Unlock { action, mut unlock }) => {
             if unlock.answered(outcome, ticket, now, session) {
-                return action.opened(kept, now);
+                return action.opened(kept, now, next_ticket);
             }
             PinScreen::Unlock { action, unlock }
         }
@@ -1060,7 +1117,9 @@ impl PinScreen {
         match self {
             Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => false,
             Self::Removing { .. } => true,
-            Self::Set(setting) | Self::SetForBackup(setting) => setting.saving(),
+            Self::Set(setting) | Self::SetForBackup(setting) | Self::SetForSweep(setting) => {
+                setting.saving()
+            }
             Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => unlock.checking(),
         }
     }
@@ -1084,7 +1143,7 @@ impl PinScreen {
                     };
                 }
             }
-            Self::Set(setting) | Self::SetForBackup(setting) => {
+            Self::Set(setting) | Self::SetForBackup(setting) | Self::SetForSweep(setting) => {
                 if !setting.ticked(now) {
                     *self = Self::Done {
                         kind: PinDone::OutcomeUnknown,
@@ -1101,7 +1160,9 @@ impl PinScreen {
         match self {
             Self::Done { .. } | Self::Manage | Self::RemoveConfirm { .. } => None,
             Self::Removing { spinner, .. } => Some((SPINNER, spinner)),
-            Self::Set(setting) | Self::SetForBackup(setting) => setting.spinner_mut(),
+            Self::Set(setting) | Self::SetForBackup(setting) | Self::SetForSweep(setting) => {
+                setting.spinner_mut()
+            }
             Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => unlock.spinner_mut(),
         }
     }
@@ -1115,7 +1176,7 @@ impl PinScreen {
                 Bar::Two(Shown::Live(Button::Cancel), live_if(*ready, Button::Remove))
             }
             Self::Removing { .. } => Bar::Empty,
-            Self::Set(setting) | Self::SetForBackup(setting) => {
+            Self::Set(setting) | Self::SetForBackup(setting) | Self::SetForSweep(setting) => {
                 if setting.saving() {
                     Bar::Empty
                 } else {
@@ -1131,7 +1192,9 @@ impl PinScreen {
                 .into_iter()
                 .find(|(_, area)| area.contains(point))
                 .map(|(button, _)| Target::Button(button)),
-            Self::Set(setting) | Self::SetForBackup(setting) => setting.at(point),
+            Self::Set(setting) | Self::SetForBackup(setting) | Self::SetForSweep(setting) => {
+                setting.at(point)
+            }
             Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => unlock.at(point),
             Self::Done { .. } | Self::RemoveConfirm { .. } | Self::Removing { .. } => None,
         }
@@ -1162,6 +1225,7 @@ impl PinScreen {
             }
             Self::Set(setting) => setting.draw(frame),
             Self::SetForBackup(setting) => setting.draw_for_backup(frame),
+            Self::SetForSweep(setting) => setting.draw_for_sweep(frame),
             Self::Unlock { unlock, .. } | Self::UnlockBump { unlock, .. } => {
                 unlock.draw(body, frame);
             }

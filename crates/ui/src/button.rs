@@ -25,6 +25,8 @@ pub enum Button {
     Activity,
     /// Shows the receive screen, with the amount typed.
     Address,
+    /// Opens the Auto-sweep screen from the menu's second page.
+    AutoSweep,
     Back,
     /// Starts the till with the new seed's backup put off (spec 03).
     BackUpLater,
@@ -34,6 +36,8 @@ pub enum Button {
     BackUpSeed,
     /// Goes back to the node without installing (spec 04).
     Cancel,
+    /// Replaces the saved auto-sweep address.
+    Change,
     /// Starts changing the owner PIN (spec 07).
     ChangePin,
     /// Back from a fee's explanation to its invoice's code.
@@ -50,6 +54,8 @@ pub enum Button {
     Deposit,
     /// Moves the time zone offset half an hour west.
     Earlier,
+    /// Confirms enabling auto-sweep to the verified address.
+    Enable,
     /// Flips or restores the shop till's customer-facing receive QR, holding the current
     /// orientation (labelled `Flip QR` or `Normal QR`).
     FlipQr(QrOrientation),
@@ -73,6 +79,8 @@ pub enum Button {
     Networks,
     /// On to the password screen or send confirmation, or the activity list's next screen.
     Next,
+    /// Pauses automatic sweeping without removing the saved address.
+    Pause,
     /// Confirms and initiates a send.
     Pay,
     /// Chooses this currency.
@@ -94,6 +102,8 @@ pub enum Button {
     Restore,
     /// Restores a shop till's seed from its words (spec 03).
     RestoreWallet,
+    /// Resumes a paused auto-sweep configuration.
+    Resume,
     /// Keeps the time zone offset shown.
     Save,
     Scan,
@@ -121,6 +131,8 @@ pub enum Button {
     StartFresh,
     /// Opens the warning before starting a fresh store, on the halted screen (spec 01).
     StartFreshStore,
+    /// Triggers an immediate sweep of available funds.
+    SweepNow,
     /// Confirms taking a held lease over (spec 00).
     TakeOver,
     /// Opens the time zone screen from the menu's second page.
@@ -129,6 +141,8 @@ pub enum Button {
     TryAgain,
     TwelveWords,
     TwentyFourWords,
+    /// Opens the keyboard to type a Lightning address for auto-sweep.
+    TypeAddress,
     /// Restarts into the updater (spec 04).
     Update,
     /// Opens setup.
@@ -233,6 +247,10 @@ impl Bar {
                 screen: Screen::Bump { bump, .. },
                 ..
             } => bump.bar(),
+            Phase::Running {
+                screen: Screen::Sweep { sweep, .. },
+                ..
+            } => sweep.bar(model.preferences.mode),
             Phase::Running {
                 screen: Screen::Why { .. },
                 ..
@@ -497,11 +515,13 @@ impl Button {
         Cow::Borrowed(match self {
             Self::Activity => "Activity",
             Self::Address => "Address",
+            Self::AutoSweep => "Auto-sweep",
             Self::Back => "Back",
             Self::BackUpLater => "Back up later",
             Self::BackUpNow => "Back up now",
             Self::BackUpSeed => "Back up seed",
             Self::Cancel => "Cancel",
+            Self::Change => "Change",
             Self::ChangePin => "Change PIN",
             Self::Code => "Back to code",
             Self::Create => "Create",
@@ -510,6 +530,7 @@ impl Button {
             Self::CustomFee => "Custom",
             Self::Deposit => "Deposit",
             Self::Earlier => "-30 min",
+            Self::Enable => "Enable",
             Self::FlipQr(QrOrientation::Flipped) => "Normal QR",
             Self::FlipQr(QrOrientation::Normal) => "Flip QR",
             Self::ForceTakeover => "Force takeover",
@@ -524,6 +545,7 @@ impl Button {
             Self::More => "More",
             Self::Networks => "Networks",
             Self::Next => "Next",
+            Self::Pause => "Pause",
             Self::Pay => "Pay",
             Self::PickCurrency(Currency::Sats) => "Sats only",
             Self::PickCurrency(currency) => return Cow::Owned(currency.to_string()),
@@ -537,6 +559,7 @@ impl Button {
             Self::RemovePin => "Remove PIN",
             Self::Restore => "Restore",
             Self::RestoreWallet => "Restore from words",
+            Self::Resume => "Resume",
             Self::Save => "Save",
             Self::Scan => "Scan",
             Self::ScanAgain => "Scan again",
@@ -551,11 +574,13 @@ impl Button {
             Self::Speeds => "Speeds",
             Self::StartFresh => "Start fresh",
             Self::StartFreshStore => "Start fresh store",
+            Self::SweepNow => "Sweep now",
             Self::TakeOver => "Take over",
             Self::TimeZone => "Time zone",
             Self::TryAgain => "Try again",
             Self::TwelveWords => "12 words",
             Self::TwentyFourWords => "24 words",
+            Self::TypeAddress => "Type address",
             Self::Update => "Update",
             Self::Wifi => "Wi-Fi",
             Self::Written => "I saved it",
@@ -658,6 +683,42 @@ mod tests {
                 ("settings-backup-needed", back),
                 ("more-backup-needed", back),
                 ("more-merchant-backup-needed", back),
+                ("more-personal-sweep", back),
+                (
+                    "sweep-off",
+                    Bar::Stacked(
+                        Shown::Live(Button::ScanQr),
+                        Shown::Live(Button::TypeAddress),
+                        Shown::Live(Button::Back),
+                    )
+                ),
+                ("sweep-type", Bar::two(Button::Back, Button::Next)),
+                (
+                    "sweep-confirm",
+                    Bar::Two(Shown::Live(Button::Cancel), Shown::Live(Button::Enable))
+                ),
+                (
+                    "sweep-active",
+                    Bar::Stacked(
+                        Shown::Live(Button::SweepNow),
+                        Shown::Live(Button::Pause),
+                        Shown::Live(Button::Back),
+                    )
+                ),
+                ("sweep-paused", Bar::two(Button::Back, Button::Resume)),
+                (
+                    "sweep-paused-personal",
+                    Bar::Two(Shown::Live(Button::Back), Shown::Danger(Button::Remove))
+                ),
+                (
+                    "sweep-removing",
+                    Bar::Two(Shown::Live(Button::Cancel), Shown::Danger(Button::Remove))
+                ),
+                (
+                    "sweep-damaged",
+                    Bar::Two(Shown::Live(Button::Back), Shown::Danger(Button::Remove))
+                ),
+                ("sweep-set-pin", back),
                 ("mode", back),
                 ("currency", back),
                 ("currency-not-saved", back),

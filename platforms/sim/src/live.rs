@@ -18,7 +18,7 @@ use tender_fw_runtime::node::{self, NodeAsk, ProvisionError};
 use tender_fw_runtime::start_mode::{
     self, DeviceIdError, StartModeError, request_new_store, request_takeover, settle_new_store,
 };
-use tender_fw_runtime::sweep::SweepInput;
+use tender_fw_runtime::sweep::{PendingSweep, SweepInput};
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{Answer, Halt, Network, ROOM, Recovery, Report, Unsent, chain};
 use tender_node::VssLeaseLost;
@@ -184,6 +184,8 @@ pub struct LiveNode {
     cell: FileFreshnessCell,
     config: LoadedConfig,
     forward: Option<Asker<NodeAsk>>,
+    holds_sweeps: Arc<AtomicBool>,
+    pending_sweep: Arc<PendingSweep>,
     sweep_control: Arc<SweepControl>,
     ui: SimUi,
     answered: Receiver<Answer>,
@@ -210,6 +212,8 @@ impl LiveNode {
             cell: FileFreshnessCell::new(state),
             config,
             forward: None,
+            holds_sweeps: Arc::new(AtomicBool::new(false)),
+            pending_sweep: Arc::new(PendingSweep::default()),
             sweep_control: Arc::new(SweepControl::new(None)),
             ui,
             answered,
@@ -231,10 +235,34 @@ impl LiveNode {
     /// Publishes `policy` to the live node and wakes its serve loop without using a `NodeAsk` slot.
     pub(crate) fn publish_sweep_policy(&self, policy: SweepPolicy) -> (u64, bool) {
         let result = self.sweep_control.publish_policy(policy);
+        self.wake();
+        result
+    }
+
+    pub(crate) fn set_holds_sweeps(&self, held: bool) {
+        self.holds_sweeps.store(held, Ordering::Release);
+    }
+
+    pub(crate) fn sweep_control(&self) -> &SweepControl {
+        &self.sweep_control
+    }
+
+    pub(crate) fn pending_sweep(&self) -> &PendingSweep {
+        &self.pending_sweep
+    }
+
+    pub(crate) fn wake(&self) {
         if let Some(forward) = &self.forward {
             forward.wake();
         }
-        result
+    }
+
+    pub(crate) fn request_manual_sweep(&self) -> bool {
+        let triggered = self.sweep_control.request_manual_sweep();
+        if triggered {
+            self.wake();
+        }
+        triggered
     }
 
     /// Runs the node of the seed of `entropy` on a thread of its own, using up a takeover request.
@@ -266,10 +294,13 @@ impl LiveNode {
             start_mode,
         };
         let (forward, asks) = asks::line();
+        self.pending_sweep.clear();
+        self.holds_sweeps.store(false, Ordering::Release);
         self.sweep_control = Arc::new(SweepControl::new(initial_sweep));
         let sweep_input = SweepInput {
             control: Arc::clone(&self.sweep_control),
-            holds_sweeps: Arc::new(AtomicBool::new(false)),
+            holds_sweeps: Arc::clone(&self.holds_sweeps),
+            pending: Arc::clone(&self.pending_sweep),
         };
         let ui = self.ui.clone();
         let fail_stop =

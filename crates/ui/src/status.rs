@@ -294,6 +294,7 @@ mod tests {
                 time_zone: crate::time_zone::TzOffset::default(),
                 tickets: crate::Ticket::default(),
                 session: Box::default(),
+                sweep_configured: false,
                 phase: Phase::Starting {
                     spinner: Spinner::at(Time(STEP * step)),
                     step: Step::Wifi,

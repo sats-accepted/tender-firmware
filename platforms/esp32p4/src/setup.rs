@@ -156,6 +156,7 @@ enum Step {
     Ignore,
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn handle_request(
     wifi: &mut EspWifi<'static>,
     setup: &Waiting<'_>,
@@ -194,6 +195,7 @@ fn handle_request(
             outcome: tender_fw_ui::BumpAnswer::Failed(tender_fw_ui::NoBump::NotServing),
             ticket,
         },
+        Request::CancelSweepResolve | Request::SaveTimeZone { .. } => return Step::Ignore,
         Request::ConfirmRunningBackup { .. } => {
             Answer::BackupConfirmed(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
         }
@@ -232,12 +234,24 @@ fn handle_request(
         Request::ReadSeedForBackup { .. } => {
             Answer::SeedForBackup(Err(NoBackup::Elsewhere(Elsewhere::WifiSetup)))
         }
+        Request::ReadSweep { ticket, .. } => Answer::SweepState {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::WifiSetup)),
+            ticket,
+        },
         Request::RemovePin { ticket, .. } => Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(Elsewhere::WifiSetup)),
             ticket,
         },
-        // Only the running node's screens ask for it.
-        Request::SaveTimeZone { .. } => return Step::Ignore,
+        Request::RemoveSweep { ticket, .. }
+        | Request::SaveSweep { ticket, .. }
+        | Request::SetSweepEnabled { ticket, .. } => Answer::SweepChanged {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::WifiSetup)),
+            ticket,
+        },
+        Request::ResolveSweep { ticket, .. } => Answer::SweepResolved {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::WifiSetup)),
+            ticket,
+        },
         Request::Scan { .. } => Answer::Scan(scan(wifi)),
         Request::Send { ticket, .. } | Request::SendOnchain { ticket, .. } => Answer::Sent {
             outcome: Err(NoSend::NotServing),
@@ -248,6 +262,10 @@ fn handle_request(
             ticket,
         },
         Request::Setup { .. } => Answer::Setup(NoJoin::Showing),
+        Request::SweepNow { ticket, .. } => Answer::SweepTriggered {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::WifiSetup)),
+            ticket,
+        },
         Request::UnlockSetup { ticket, .. } => Answer::SetupUnlocked {
             outcome: Ok(Box::new(Unlocked {
                 filled: filled.cloned(),

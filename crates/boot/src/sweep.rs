@@ -445,6 +445,125 @@ impl SweepPersistence {
             | StoredSweep::Unreadable => None,
         }
     }
+
+    /// True whenever NVS holds any record, damaged blob, or unreadable state for `More` visibility.
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        !matches!(self.stored, StoredSweep::Absent)
+    }
+
+    #[must_use]
+    pub const fn has_repair_failure(&self) -> bool {
+        self.repair_failed.is_some()
+    }
+
+    /// Durably writes `target` with `enabled` bound to the current wallet identity, returning
+    /// `Ok(None)` if no wallet identity has been bound yet.
+    pub fn save_target<K: SweepKv>(
+        &mut self,
+        kv: &K,
+        target: SweepTarget,
+        enabled: bool,
+    ) -> Result<Option<SweepRecord>, SweepIoError<K::Error>> {
+        let Some(wallet_id) = self.wallet_id else {
+            return Ok(None);
+        };
+        let record = SweepRecord {
+            enabled,
+            target,
+            wallet_id,
+        };
+        let mut buf = [0u8; RECORD_MAX_BYTES];
+        let encoded = record.encode_into(&mut buf);
+        kv.write_sweep(encoded).map_err(SweepIoError::Write)?;
+        self.stored = StoredSweep::Record(record.clone());
+        self.repair_failed = None;
+        Ok(Some(record))
+    }
+
+    /// Durably updates `enabled` on an existing matching record, returning `Ok(None)` if no
+    /// matching record exists.
+    pub fn set_enabled<K: SweepKv>(
+        &mut self,
+        kv: &K,
+        enabled: bool,
+    ) -> Result<Option<SweepRecord>, SweepIoError<K::Error>> {
+        let StoredSweep::Record(record) = &self.stored else {
+            return Ok(None);
+        };
+        if self.wallet_id != Some(record.wallet_id) {
+            return Ok(None);
+        }
+        let mut updated = record.clone();
+        updated.enabled = enabled;
+        let mut buf = [0u8; RECORD_MAX_BYTES];
+        let encoded = updated.encode_into(&mut buf);
+        kv.write_sweep(encoded).map_err(SweepIoError::Write)?;
+        self.stored = StoredSweep::Record(updated.clone());
+        self.repair_failed = None;
+        Ok(Some(updated))
+    }
+
+    /// Durably erases `"sweep"` from NVS and clears any damaged or unreadable state.
+    pub fn remove<K: SweepKv>(&mut self, kv: &K) -> Result<(), SweepIoError<K::Error>> {
+        kv.erase_sweep().map_err(SweepIoError::Erase)?;
+        self.stored = StoredSweep::Absent;
+        self.repair_failed = None;
+        Ok(())
+    }
+
+    /// Projects persisted state plus live runtime status into the UI's `SweepConfig`.
+    #[must_use]
+    pub fn ui_config(
+        &self,
+        pin_set: bool,
+        merchant_mode: bool,
+        live_status: Option<crate::sweep_loop::SweepStatus>,
+    ) -> tender_fw_ui::SweepConfig {
+        use crate::sweep_loop::{SweepStatus, SweepStatusReason};
+        use tender_fw_ui::{SweepConfig, SweepTargetText, SweepUiReason, SweepUiStatus};
+
+        let map_reason = |reason| match reason {
+            SweepStatusReason::AddressRejected => SweepUiReason::AddressRejected,
+            SweepStatusReason::CouldNotRoute => SweepUiReason::CouldNotRoute,
+            SweepStatusReason::Failed => SweepUiReason::Failed,
+            SweepStatusReason::RangeUnsupported => SweepUiReason::RangeUnsupported,
+            SweepStatusReason::ServerUnreachable => SweepUiReason::ServerUnreachable,
+            SweepStatusReason::ServiceRefused => SweepUiReason::ServiceRefused,
+            SweepStatusReason::WaitingForChannel => SweepUiReason::WaitingForChannel,
+        };
+        let ui_status = live_status.map(|status| match status {
+            SweepStatus::Idle => SweepUiStatus::Idle,
+            SweepStatus::Refused(reason) => SweepUiStatus::Refused(map_reason(reason)),
+            SweepStatus::Sending => SweepUiStatus::Sending,
+            SweepStatus::Sent { amount } => SweepUiStatus::Sent {
+                amount: amount.floored(),
+            },
+            SweepStatus::Unfollowed => SweepUiStatus::Unfollowed,
+        });
+        match &self.stored {
+            StoredSweep::Absent => SweepConfig::Off,
+            StoredSweep::Damaged | StoredSweep::Unreadable => SweepConfig::Damaged,
+            StoredSweep::Record(record) => {
+                if self.wallet_id != Some(record.wallet_id) {
+                    return SweepConfig::Damaged;
+                }
+                let Ok(target) = SweepTargetText::new(record.target.as_str()) else {
+                    return SweepConfig::Damaged;
+                };
+                if let Some(status) = ui_status
+                    && record.enabled
+                    && self.repair_failed.is_none()
+                    && pin_set
+                    && merchant_mode
+                {
+                    SweepConfig::Active { status, target }
+                } else {
+                    SweepConfig::Paused { target }
+                }
+            }
+        }
+    }
 }
 
 fn read_decoded<K: SweepKv>(
@@ -814,5 +933,32 @@ mod tests {
         assert!(!rendered.contains("private.example"));
         assert!(!rendered.contains("171"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn ui_config_shows_paused_when_live_policy_is_disarmed() {
+        let rec = record(true, 0x55, "till@example.com");
+        let kv = MockKv::with(Some(encode(&rec)));
+        let (state, _) = SweepPersistence::load_and_repair(&kv, Some(id(0x55)), true, true);
+        assert!(matches!(
+            state.ui_config(true, true, Some(crate::sweep_loop::SweepStatus::Idle)),
+            tender_fw_ui::SweepConfig::Active { .. }
+        ));
+        assert!(matches!(
+            state.ui_config(true, true, None),
+            tender_fw_ui::SweepConfig::Paused { .. }
+        ));
+    }
+
+    #[test]
+    fn ui_config_hides_previous_wallet_target_as_damaged_when_erase_fails() {
+        let old = record(false, 0xaa, "previous-owner@example.com");
+        let kv = MockKv::with(Some(encode(&old)));
+        *kv.fail_erase.borrow_mut() = true;
+        let (state, _) = SweepPersistence::load_and_repair(&kv, Some(id(0xbb)), false, false);
+        assert_eq!(
+            state.ui_config(false, false, None),
+            tender_fw_ui::SweepConfig::Damaged
+        );
     }
 }

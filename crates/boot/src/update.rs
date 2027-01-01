@@ -111,6 +111,7 @@ impl UpdateStop {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn refuse(request: &Request) -> Option<Answer> {
     match request {
         Request::Acknowledge(_) | Request::ConfirmSeedBackup(_) | Request::FinishOnboarding => {
@@ -136,6 +137,7 @@ fn refuse(request: &Request) -> Option<Answer> {
             outcome: BumpAnswer::Failed(NoBump::NotServing),
             ticket: *ticket,
         }),
+        Request::CancelSweepResolve | Request::SaveTimeZone { .. } | Request::Update { .. } => None,
         Request::ConfirmRunningBackup { .. } => Some(Answer::BackupConfirmed(Err(
             NoBackup::Elsewhere(Elsewhere::Halted),
         ))),
@@ -174,8 +176,22 @@ fn refuse(request: &Request) -> Option<Answer> {
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(NoBackup::Elsewhere(
             Elsewhere::Halted,
         )))),
+        Request::ReadSweep { ticket, .. } => Some(Answer::SweepState {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
         Request::RemovePin { ticket, .. } => Some(Answer::PinRemoved {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
+        Request::RemoveSweep { ticket, .. }
+        | Request::SaveSweep { ticket, .. }
+        | Request::SetSweepEnabled { ticket, .. } => Some(Answer::SweepChanged {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
+        Request::ResolveSweep { ticket, .. } => Some(Answer::SweepResolved {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
         }),
         Request::Scan { .. } => Some(Answer::Scan(Err(NoScan::Elsewhere(Elsewhere::Halted)))),
@@ -188,11 +204,14 @@ fn refuse(request: &Request) -> Option<Answer> {
             ticket: *ticket,
         }),
         Request::Setup { .. } => Some(Answer::Setup(NoJoin::Elsewhere(Elsewhere::Halted))),
+        Request::SweepNow { ticket, .. } => Some(Answer::SweepTriggered {
+            outcome: Err(tender_fw_ui::NoSweep::Elsewhere(Elsewhere::Halted)),
+            ticket: *ticket,
+        }),
         Request::UnlockSetup { ticket, .. } => Some(Answer::SetupUnlocked {
             outcome: Err(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
         }),
-        Request::SaveTimeZone { .. } | Request::Update { .. } => None,
         Request::VerifyPin { ticket, .. } => Some(Answer::PinVerified {
             outcome: PinOutcome::Refused(NoPin::Elsewhere(Elsewhere::Halted)),
             ticket: *ticket,
@@ -230,6 +249,7 @@ mod tests {
         vec![
             Request::Acknowledge(entropy.clone()),
             Request::Address,
+            Request::CancelSweepResolve,
             Request::ConfirmSeedBackup(entropy.clone()),
             Request::Create(Count::Twelve),
             Request::CreateMerchantSeed,
@@ -259,8 +279,36 @@ mod tests {
                 raw,
                 ticket: Ticket(5),
             },
+            Request::ReadSweep {
+                epoch: PinEpoch::default(),
+                ticket: Ticket(10),
+            },
+            Request::RemoveSweep {
+                epoch: PinEpoch::default(),
+                ticket: Ticket(11),
+            },
+            Request::ResolveSweep {
+                epoch: PinEpoch::default(),
+                target: tender_fw_ui::SweepTargetText::new("shop@example.com")
+                    .expect("valid target"),
+                ticket: Ticket(12),
+            },
+            Request::SaveSweep {
+                epoch: PinEpoch::default(),
+                resolve_ticket: Ticket(12),
+                ticket: Ticket(13),
+            },
             Request::SaveTimeZone {
                 offset: TzOffset::UTC,
+            },
+            Request::SetSweepEnabled {
+                enabled: false,
+                epoch: PinEpoch::default(),
+                ticket: Ticket(14),
+            },
+            Request::SweepNow {
+                epoch: PinEpoch::default(),
+                ticket: Ticket(15),
             },
             Request::Scan {
                 epoch: PinEpoch::default(),
