@@ -323,7 +323,7 @@ impl SweepRuntime {
                 ticket,
             }));
         }
-        let Ok(parsed) = target.as_str().parse::<LnurlTarget>() else {
+        let Ok(parsed) = wallet.parse_lnurl_target(target.as_str()) else {
             return Ok(Some(Answer::SweepResolved {
                 outcome: Err(NoSweep::InvalidAddress),
                 ticket,
@@ -345,16 +345,14 @@ impl SweepRuntime {
                 >,
             > = Box::pin(wallet.resolve_lnurl(&parsed));
             let params = resolve_work.await.map_err(ResolveFail::Lnurl)?;
-            let min_msat = params.min_sendable().0;
-            let max_msat = params.max_sendable().0;
-            let probe = compute_probe_msat(min_msat, max_msat).map_err(ResolveFail::NoSweep)?;
+            let probe = sweep_probe_amount(&params).map_err(ResolveFail::NoSweep)?;
             let probe_work: Pin<
                 Box<dyn Future<Output = Result<PreparedLightningSend, LnurlError>> + Send + '_>,
-            > = Box::pin(wallet.prepare_lnurl_send(&params, tender_node::Msat(probe), None));
+            > = Box::pin(wallet.prepare_lnurl_send(&params, probe, None));
             let _ = probe_work.await.map_err(ResolveFail::Lnurl)?;
             Ok(SweepPreview {
-                max_sendable: Sats(max_msat / 1_000),
-                min_sendable: Sats(min_msat.div_ceil(1_000)),
+                max_sendable: Sats(params.max_sendable().0 / 1_000),
+                min_sendable: Sats(params.min_sendable().0.div_ceil(1_000)),
                 target: target_text,
             })
         });
@@ -684,7 +682,7 @@ impl SweepRuntime {
         if let Some(snap) = self.scheduler.should_prepare(now, tick)
             && let Some((generation, target)) = active
         {
-            if let Ok(parsed) = target.as_str().parse::<LnurlTarget>() {
+            if let Ok(parsed) = wallet.parse_lnurl_target(target.as_str()) {
                 *lnurl = Some(spawn_prepare(runtime, wallet, generation, parsed, snap));
             } else {
                 log::warn!("auto-sweep: stored target failed LNURL parse");
@@ -808,20 +806,15 @@ fn spawn_prepare(
     }
 }
 
-/// Computes the probe amount (whole sat, rounded up from `min_sendable`, at least 1 sat) for
-/// `prepare_lnurl_send` validation, refusing `max_sendable < 1,000 sat` or arithmetic overflow.
-pub(crate) fn compute_probe_msat(min_msat: u64, max_msat: u64) -> Result<u64, NoSweep> {
-    if max_msat < MIN_SWEEP_FLOOR_MSAT {
+/// Enforces the 1,000 sat sweep floor on `max_sendable` and delegates the probe amount to
+/// Tender's [`tender_node::LnurlPayParams::probe_amount`].
+pub(crate) fn sweep_probe_amount(
+    params: &tender_node::LnurlPayParams,
+) -> Result<tender_node::Msat, NoSweep> {
+    if params.max_sendable().0 < MIN_SWEEP_FLOOR_MSAT {
         return Err(NoSweep::MaxTooLow);
     }
-    let probe = min_msat
-        .max(1_000)
-        .checked_next_multiple_of(1_000)
-        .ok_or(NoSweep::InvalidRange)?;
-    if probe > max_msat {
-        return Err(NoSweep::InvalidRange);
-    }
-    Ok(probe)
+    params.probe_amount().ok_or(NoSweep::InvalidRange)
 }
 
 /// Maps `LnurlError` during interactive setup validation to a redacted `NoSweep`, log tag, and
@@ -1250,22 +1243,42 @@ mod tests {
     }
 
     #[test]
-    fn compute_probe_handles_overflow_max_too_low_and_rounding() {
+    fn sweep_probe_enforces_floor_and_delegates_to_tender_probe_amount() {
+        let params = |min, max| {
+            tender_node::LnurlPayParams::new(
+                tender_node::core::lnurl::PayRequest {
+                    callback: "https://example.com/cb",
+                    description: Some("till".to_owned()),
+                    mandatory_payer_data: false,
+                    max_sendable: tender_node::Msat(max),
+                    metadata: "[[\"text/plain\",\"till\"]]",
+                    min_sendable: tender_node::Msat(min),
+                    tag: "payRequest",
+                },
+                tender_node::Network::Signet,
+            )
+            .unwrap()
+        };
         assert_eq!(
-            compute_probe_msat(1_000, MIN_SWEEP_FLOOR_MSAT - 1),
+            sweep_probe_amount(&params(1_000, MIN_SWEEP_FLOOR_MSAT - 1)),
             Err(NoSweep::MaxTooLow)
         );
         assert_eq!(
-            compute_probe_msat(u64::MAX, u64::MAX),
+            sweep_probe_amount(&params(u64::MAX, u64::MAX)),
             Err(NoSweep::InvalidRange)
         );
-        assert_eq!(compute_probe_msat(1_500_000, 1_500_000), Ok(1_500_000));
         assert_eq!(
-            compute_probe_msat(1_000_001, 1_000_500),
+            sweep_probe_amount(&params(1_500_000, 1_500_000)),
+            Ok(tender_node::Msat(1_500_000))
+        );
+        assert_eq!(
+            sweep_probe_amount(&params(1_000_001, 1_000_500)),
             Err(NoSweep::InvalidRange)
         );
-        assert_eq!(compute_probe_msat(0, 5_000_000), Ok(1_000));
-        assert_eq!(compute_probe_msat(1, 5_000_000), Ok(1_000));
+        assert_eq!(
+            sweep_probe_amount(&params(1, 5_000_000)),
+            Ok(tender_node::Msat(1_000))
+        );
     }
 
     #[test]

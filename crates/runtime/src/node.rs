@@ -21,12 +21,11 @@ use tender_fw_boot::node::{
 use tender_fw_boot::outbox::{ABANDONED_MAX, Abandoned, Follower, Offered, Outbox, Sent};
 use tender_fw_boot::pending::PendingParts;
 use tender_fw_boot::send::{
-    BumpPollOutcome, BumpReadOutcome, EstimateOutcome, FollowOutcome, IntentId, OnchainPollOutcome,
-    ParseOutcome, PayOutcome, PreflightOutcome, RawFeeError, RawFeeEstimate, RawFollowError,
-    RawFollowOutcome, RawOnchainFailReason, RawOnchainNodeError, RawOnchainPayment,
-    RawOnchainReadError, RawOnchainSendReason, RawParseError, RawPayError, RawSendEnd,
-    RawSendNodeError, RawSendState, SendHalt, SendSlot, classify_bump_payment, classify_bump_read,
-    classify_estimate, classify_follow, classify_onchain_payment, classify_onchain_preflight,
+    BumpReadOutcome, EstimateOutcome, FollowOutcome, IntentId, ParseOutcome, PayOutcome,
+    PreflightOutcome, RawFeeError, RawFeeEstimate, RawFollowError, RawFollowOutcome,
+    RawOnchainNodeError, RawOnchainPayment, RawOnchainReadError, RawOnchainSendReason,
+    RawParseError, RawPayError, RawSendEnd, RawSendNodeError, RawSendState, SendHalt, SendSlot,
+    classify_bump_read, classify_estimate, classify_follow, classify_onchain_preflight,
     classify_onchain_send, classify_parse, classify_pay, fail_reason_tag, fee_error_tag,
     parse_refusal_tag, preflight_refusal, reject_zero_amount, send_fail_reason, send_refusal_tag,
     ui_sat_per_kvb,
@@ -48,21 +47,22 @@ use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::bitcoin::hashes::Hash;
 use tender_node::{
     ActivityCursor, ActivityPage, ActivityPageEntry, ActivityPageError, Attempt, BalanceError,
-    BumpOnchainError, BumpOnchainReason, DEFAULT_EXPIRY_SECS, Destination, DuplicateSend,
+    BumpEnd, BumpOnchainError, BumpOnchainReason, DEFAULT_EXPIRY_SECS, Destination, DuplicateSend,
     EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop,
-    FailStopCause, FailedBack, FeeSelection, FollowError, FreshnessCell, FreshnessStartMode,
-    InvoiceEnd, InvoiceError, LeasePolicy, LnurlTarget, LockReportError, LogSink,
-    MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee,
-    MaxSpliceInFeeRate, MaxSpliceInFeeShare, Mnemonic, NamedRate, Network, NetworkGraphCapacity,
-    Next, NodeError, OnchainAmount as SendAmount, OnchainPayment, OnchainPreflight,
-    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
-    OnchainTierPreflight, OnchainTierQuote, ParseInvoiceError, PayError, Payable, PaymentHash,
-    PersistentDeviceId, Receivable, ReceiveError, RgsLimits, RgsSyncStatus, RoutingFeeError,
-    RoutingFeeEstimate, SatPerKvb, SatPerVb, ScanError, SendEnd, SendState, Settings,
-    SettingsError, SettleError, SignedSend, SignedState, StartError, StatusError, StopError,
-    StoreIdentity, StuckSendAfter, Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget,
-    UserSpliceId, VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId,
-    VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus, destination, receive_qr,
+    FailStopCause, FailedBack, FeeSelection, FollowBumpError, FollowError, FollowOnchainError,
+    FreshnessCell, FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy, LnurlTarget,
+    LockReportError, LogSink, MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee,
+    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Mnemonic,
+    NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainAmount as SendAmount,
+    OnchainPayment, OnchainPreflight, OnchainSendEnd, OnchainSendError, OnchainSendFailure,
+    OnchainSendId, OnchainSendReason, OnchainSendState, OnchainTierPreflight, OnchainTierQuote,
+    ParseInvoiceError, PayError, Payable, PaymentHash, PersistentDeviceId, Receivable,
+    ReceiveError, RgsLimits, RgsSyncStatus, RoutingFeeError, RoutingFeeEstimate, SatPerKvb,
+    SatPerVb, SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
+    StartError, StatusError, StopError, StoreIdentity, StuckSendAfter, Subscription,
+    TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode,
+    VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus,
+    receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -822,20 +822,34 @@ enum FollowOutput {
         amount: Msat,
         ended: Result<SendEnd, FollowError>,
     },
-    Bump(BumpEnd),
-    OnChain(OnchainEnd),
+    Bump(BumpFollowEnd),
+    OnChain(OnchainFollowEnd),
 }
 
-/// Where a fee bump stands, with the fail-stop an error carried.
-struct BumpEnd {
-    outcome: BumpPollOutcome,
-    stop: Option<BoundedFailStop>,
+/// Where following a fee bump ended, with fail-stop precedence already applied.
+enum BumpFollowEnd {
+    Answer {
+        outcome: BumpAnswer,
+        raw: Option<&'static str>,
+    },
+    EventsEnded(EventsEnded),
+    FailStopped(Option<BoundedFailStop>),
 }
 
-/// Where an on-chain send stands, with the fail-stop an error carried.
-struct OnchainEnd {
-    outcome: OnchainPollOutcome,
-    stop: Option<BoundedFailStop>,
+/// Where following an on-chain send ended, with fail-stop precedence already applied.
+enum OnchainFollowEnd {
+    EventsEnded(EventsEnded),
+    FailStopped(Option<BoundedFailStop>),
+    Refused(NoSend),
+    Sent(SentPayment),
+}
+
+/// Where an on-chain send hand-over (`Wallet::send_onchain`) leaves the send.
+enum OnchainHandOver {
+    FailStopped(Option<BoundedFailStop>),
+    Negotiating,
+    Refused(NoSend),
+    Sent(SentPayment),
 }
 
 /// The single-slot QR parse under way, for the request that took `ticket`.
@@ -863,7 +877,6 @@ type BumpCall = Result<OnchainPayment, BumpOnchainError>;
 struct BumpSendOutput {
     events: Subscription,
     hand_over: BumpHandOver,
-    id: OnchainSendId,
 }
 
 enum BumpHandOver {
@@ -889,7 +902,6 @@ enum SendOutput {
     },
     Bump(Box<BumpSendOutput>),
     OnChain {
-        events: Subscription,
         id: OnchainSendId,
         result: Box<Result<HandOver, Stopped<FailStopReason, HandOver>>>,
     },
@@ -915,10 +927,8 @@ struct OnchainAttempt {
 
 /// Why a scanned QR yields no payable: the parse, or the send preflight after it.
 enum ParseFailure {
-    Clock,
-    Invoice(ParseInvoiceError),
+    Destination(ParseInvoiceError),
     Preflight(Box<PayError>),
-    Scan(Box<ScanError>),
     Unsupported(UnsupportedMethod),
     ZeroAmount,
 }
@@ -926,12 +936,10 @@ enum ParseFailure {
 impl ParseFailure {
     fn raw(&self) -> RawParseError<'_> {
         match self {
-            Self::Clock => RawParseError::Clock,
-            Self::Invoice(error) => raw_parse_error(error),
+            Self::Destination(error) => raw_parse_error(error),
             Self::Preflight(error) => RawParseError::Preflight {
                 source: raw_pay_error(error),
             },
-            Self::Scan(error) => RawParseError::Scan(error),
             Self::Unsupported(method) => RawParseError::UnsupportedMethod(*method),
             Self::ZeroAmount => RawParseError::ZeroAmount,
         }
@@ -939,12 +947,8 @@ impl ParseFailure {
 
     fn pay_source(&self) -> Option<&PayError> {
         match self {
-            Self::Invoice(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
-            Self::Clock
-            | Self::Invoice(_)
-            | Self::Scan(_)
-            | Self::Unsupported(_)
-            | Self::ZeroAmount => None,
+            Self::Destination(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
+            Self::Destination(_) | Self::Unsupported(_) | Self::ZeroAmount => None,
             Self::Preflight(source) => Some(source),
         }
     }
@@ -1218,29 +1222,33 @@ fn drain_send(
         Ok(SendOutput::Bolt11 { result: Ok(_), .. }) => {
             log::info!("{label} handed over while stopping");
         }
-        Ok(SendOutput::Bump(output)) => match classify_bump_hand_over(&output.hand_over, fail_stop)
-        {
-            BumpHandOverAction::Answer { outcome, raw } => log_bump_end(&outcome, raw),
-            BumpHandOverAction::Follow { .. } => {
-                log::info!("{label} negotiating while stopping");
-            }
-            BumpHandOverAction::Halt(_) => {
-                log::warn!("{label} hit fail-stop while stopping");
-            }
-        },
-        Ok(SendOutput::OnChain { result, .. }) => {
-            let end = hand_over_end(&result, fail_stop.is_set());
-            match end.outcome {
-                OnchainPollOutcome::Halt(SendHalt::EventsEnded) => {
-                    log::warn!("{label} saw events end while stopping");
+        Ok(SendOutput::Bump(output)) => {
+            match classify_bump_hand_over(output.hand_over, fail_stop) {
+                BumpHandOverAction::Answer { outcome, raw } => log_bump_end(&outcome, raw),
+                BumpHandOverAction::Follow {
+                    payment,
+                    prior_txid,
+                } => {
+                    if payment.bump_id.is_some() {
+                        log::info!("{label} negotiating while stopping");
+                    } else {
+                        log_direct_bump_on_drain(&payment, prior_txid);
+                    }
                 }
-                OnchainPollOutcome::Halt(SendHalt::FailStopped) => {
-                    let _ = onchain_stop_cause(fail_stop, end.stop);
+                BumpHandOverAction::Halt(_) => {
                     log::warn!("{label} hit fail-stop while stopping");
                 }
-                OnchainPollOutcome::KeepWaiting => log::info!("onchain send negotiating"),
-                OnchainPollOutcome::Refused(refusal) => log_onchain_end(&Err(refusal)),
-                OnchainPollOutcome::Sent(payment) => log_onchain_end(&Ok(payment)),
+            }
+        }
+        Ok(SendOutput::OnChain { result, .. }) => {
+            match hand_over_end(&result, fail_stop.is_set()) {
+                OnchainHandOver::FailStopped(stop) => {
+                    let _ = onchain_stop_cause(fail_stop, stop);
+                    log::warn!("{label} hit fail-stop while stopping");
+                }
+                OnchainHandOver::Negotiating => log::info!("onchain send negotiating"),
+                OnchainHandOver::Refused(refusal) => log_onchain_end(&Err(refusal)),
+                OnchainHandOver::Sent(payment) => log_onchain_end(&Ok(payment)),
             }
         }
     }
@@ -2514,7 +2522,7 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
         NodeAsk::ParseInvoice { raw, ticket } => {
             sweep_rt.abort_prepare(runtime, now, &mut tasks.lnurl, fail_stop)?;
             ask_parse(
-                runtime, wallet, tasks, sweep_rt, ui, fail_stop, ticket, &raw, network,
+                runtime, wallet, tasks, sweep_rt, ui, fail_stop, ticket, &raw,
             )?;
         }
         NodeAsk::PreflightOnchainCustom {
@@ -2738,7 +2746,6 @@ fn ask_parse<U: UiBridge>(
     fail_stop: &FailStopCell,
     ticket: Ticket,
     raw: &ScanText,
-    network: tender_fw_config::Network,
 ) -> Result<(), FailStopReason> {
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
@@ -2754,7 +2761,7 @@ fn ask_parse<U: UiBridge>(
             log::warn!("answering the UI: {error}");
         }
     } else {
-        tasks.parse = Some(spawn_parse(runtime, wallet, ticket, raw, network));
+        tasks.parse = Some(spawn_parse(runtime, wallet, ticket, raw));
     }
     Ok(())
 }
@@ -3727,14 +3734,13 @@ fn finish_send(
             };
             outcome
         }
-        Ok(SendOutput::OnChain { events, id, result }) => {
+        Ok(SendOutput::OnChain { id, result }) => {
             let Some(outcome) = finish_onchain_hand_over(
                 runtime,
                 wallet,
                 tasks,
                 sweep_rt,
                 fail_stop,
-                events,
                 id,
                 &result,
                 parse_ticket,
@@ -3810,23 +3816,20 @@ fn finish_onchain_hand_over(
     tasks: &mut WalletTasks,
     sweep_rt: &mut SweepRuntime,
     fail_stop: &FailStopCell,
-    events: Subscription,
     id: OnchainSendId,
     result: &Result<HandOver, Stopped<FailStopReason, HandOver>>,
     parse_ticket: Ticket,
     ui_ticket: Option<Ticket>,
 ) -> Result<Option<Result<SentPayment, NoSend>>, FailStopReason> {
-    let end = hand_over_end(result, fail_stop.is_set());
-    match end.outcome {
-        OnchainPollOutcome::Halt(_) => Err(onchain_stop_cause(fail_stop, end.stop)),
-        OnchainPollOutcome::KeepWaiting => {
+    match hand_over_end(result, fail_stop.is_set()) {
+        OnchainHandOver::FailStopped(stop) => Err(onchain_stop_cause(fail_stop, stop)),
+        OnchainHandOver::Negotiating => {
             log::info!("onchain send negotiating");
             if make_way(runtime, tasks, sweep_rt, fail_stop, ui_ticket)? {
                 tasks.follow_send = Some(spawn_follow_onchain(
                     runtime,
                     wallet,
                     fail_stop,
-                    events,
                     id,
                     parse_ticket,
                     ui_ticket,
@@ -3834,11 +3837,11 @@ fn finish_onchain_hand_over(
             }
             Ok(None)
         }
-        OnchainPollOutcome::Refused(refusal) => {
+        OnchainHandOver::Refused(refusal) => {
             log_onchain_end(&Err(refusal));
             Ok(Some(Err(refusal)))
         }
-        OnchainPollOutcome::Sent(sent) => {
+        OnchainHandOver::Sent(sent) => {
             log_onchain_end(&Ok(sent));
             Ok(Some(Ok(sent)))
         }
@@ -3867,31 +3870,22 @@ fn finish_bump(
             outcome
         }
         Ok(SendOutput::Bump(output)) => {
-            let BumpSendOutput {
-                events,
-                hand_over,
-                id,
-            } = *output;
-            match classify_bump_hand_over(&hand_over, fail_stop) {
+            let BumpSendOutput { events, hand_over } = *output;
+            match classify_bump_hand_over(hand_over, fail_stop) {
                 BumpHandOverAction::Answer { outcome, raw } => {
                     log_bump_end(&outcome, raw);
                     outcome
                 }
                 BumpHandOverAction::Follow {
-                    baseline_txid,
-                    bump_id,
+                    payment,
+                    prior_txid,
                 } => {
-                    log::info!("onchain bump negotiating");
+                    if payment.bump_id.is_some() {
+                        log::info!("onchain bump negotiating");
+                    }
                     if make_way(runtime, tasks, sweep_rt, fail_stop, ui_ticket)? {
                         tasks.follow_send = Some(spawn_follow_bump(
-                            runtime,
-                            wallet,
-                            fail_stop,
-                            events,
-                            id,
-                            bump_id,
-                            baseline_txid,
-                            ui_ticket,
+                            runtime, wallet, fail_stop, events, payment, prior_txid, ui_ticket,
                         ));
                     }
                     return Ok(());
@@ -4005,7 +3999,7 @@ fn finish_follow_send(
                 Ok(FollowOutput::Bolt11 { .. } | FollowOutput::OnChain(_)) => {
                     BumpAnswer::Failed(NoBump::Unknown)
                 }
-                Ok(FollowOutput::Bump(end)) => followed_bump(wallet, end, fail_stop)?,
+                Ok(FollowOutput::Bump(end)) => followed_bump(end, fail_stop)?,
             };
             if let Some(ticket) = following.ui_ticket {
                 offer_send(
@@ -4068,7 +4062,7 @@ fn finish_follow_send(
             followed_bolt11(wallet, amount, raw, ended.err(), fail_stop)?
         }
         Ok(FollowOutput::Bump(_)) => Err(NoSend::Unknown),
-        Ok(FollowOutput::OnChain(end)) => followed_onchain(wallet, end, fail_stop)?,
+        Ok(FollowOutput::OnChain(end)) => followed_onchain(end, fail_stop)?,
     };
     send_loop.slot.finish(parse_ticket, &outcome);
     if let Some(ticket) = following.ui_ticket {
@@ -4119,26 +4113,25 @@ fn followed_bolt11(
 
 /// The follower has logged its own end, as an abort can drop the result before the node reads it.
 fn followed_onchain(
-    wallet: &Wallet,
-    OnchainEnd { outcome, stop }: OnchainEnd,
+    end: OnchainFollowEnd,
     fail_stop: &FailStopCell,
 ) -> Result<Result<SentPayment, NoSend>, FollowHalt> {
     if fail_stop.is_set() {
-        return Err(FollowHalt::FailStopped(onchain_stop_cause(fail_stop, stop)));
+        let carried = match end {
+            OnchainFollowEnd::FailStopped(stop) => stop,
+            _ => None,
+        };
+        return Err(FollowHalt::FailStopped(onchain_stop_cause(
+            fail_stop, carried,
+        )));
     }
-    match outcome {
-        OnchainPollOutcome::Halt(SendHalt::EventsEnded) => wallet
-            .events_ended()
-            .map_or(Ok(Err(NoSend::Unknown)), |ended| {
-                Err(FollowHalt::EventsEnded(ended))
-            }),
-        OnchainPollOutcome::Halt(SendHalt::FailStopped) => {
+    match end {
+        OnchainFollowEnd::EventsEnded(ended) => Err(FollowHalt::EventsEnded(ended)),
+        OnchainFollowEnd::FailStopped(stop) => {
             Err(FollowHalt::FailStopped(onchain_stop_cause(fail_stop, stop)))
         }
-        // The follower never ends on a wait.
-        OnchainPollOutcome::KeepWaiting => Ok(Err(NoSend::Unknown)),
-        OnchainPollOutcome::Refused(refusal) => Ok(Err(refusal)),
-        OnchainPollOutcome::Sent(sent) => Ok(Ok(sent)),
+        OnchainFollowEnd::Refused(refusal) => Ok(Err(refusal)),
+        OnchainFollowEnd::Sent(sent) => Ok(Ok(sent)),
     }
 }
 
@@ -4149,28 +4142,107 @@ fn onchain_stop_cause(
     fail_stop.observe(carried)
 }
 
+fn signed_send_outcome(
+    payment: &OnchainPayment,
+    signed: SignedSend<tender_node::bitcoin::Txid>,
+) -> Result<SentPayment, NoSend> {
+    match signed.state {
+        SignedState::Confirmed { .. } | SignedState::Confirming => Ok(SentPayment::OnChain {
+            amount: payment.effective_amount().map(|sat| Sats(sat.0)),
+            fee: SendFee::from(
+                signed
+                    .version
+                    .cost
+                    .map(|cost| Msat(cost.fee.0.saturating_mul(1_000))),
+            ),
+            txid: UiTxid(signed.version.txid.to_byte_array()),
+        }),
+        SignedState::Conflicted => Err(NoSend::OnchainConflicted),
+    }
+}
+
+fn bumped_payment(payment: &OnchainPayment) -> Option<BumpedPayment> {
+    let OnchainSendState::Signed(SignedSend { version, .. }) = payment.state else {
+        return None;
+    };
+    Some(BumpedPayment {
+        amount: payment.effective_amount().map(|sat| Sats(sat.0)),
+        fee: version.cost.map(|cost| Sats(cost.fee.0)),
+        txid: UiTxid(version.txid.to_byte_array()),
+    })
+}
+
+fn log_direct_bump_on_drain(payment: &OnchainPayment, prior_txid: tender_node::bitcoin::Txid) {
+    match payment.state {
+        OnchainSendState::Signed(SignedSend {
+            state: SignedState::Confirmed { .. },
+            ..
+        }) => {
+            if let Some(confirmed) = bumped_payment(payment) {
+                log_bump_end(&BumpAnswer::Confirmed(confirmed), None);
+            }
+        }
+        OnchainSendState::Signed(SignedSend {
+            state: SignedState::Confirming,
+            version,
+        }) => {
+            if version.txid != prior_txid
+                && let Some(bumped) = bumped_payment(payment)
+            {
+                log_bump_end(&BumpAnswer::Bumped(bumped), None);
+            } else {
+                log_bump_end(
+                    &BumpAnswer::Failed(NoBump::Unknown),
+                    Some("UnchangedDirectTxid"),
+                );
+            }
+        }
+        OnchainSendState::Signed(SignedSend {
+            state: SignedState::Conflicted,
+            ..
+        })
+        | OnchainSendState::Failed(_)
+        | OnchainSendState::Negotiating => {
+            log_bump_end(&BumpAnswer::Failed(NoBump::NotConfirming), None);
+        }
+    }
+}
+
+fn classify_onchain_read_fail_stop(reason: &OnchainSendReason) -> Option<FailStopReason> {
+    (raw_onchain_read_error(reason) == RawOnchainReadError::FailStopped)
+        .then(|| carried_stop(reason).map_or(FailStopReason::Unrecorded, FailStopReason::Recorded))
+}
+
 /// Where a finished hand-over leaves its send.
 fn hand_over_end(
     result: &Result<HandOver, Stopped<FailStopReason, HandOver>>,
     fail_stopped: bool,
-) -> OnchainEnd {
+) -> OnchainHandOver {
     match result {
-        Err(Stopped { cause, .. }) => OnchainEnd {
-            outcome: OnchainPollOutcome::Halt(SendHalt::FailStopped),
-            stop: cause.clone().into_recorded(),
-        },
-        Ok(Err(error)) => OnchainEnd {
-            outcome: match classify_onchain_send(&raw_onchain_reason(error.reason()), fail_stopped)
-            {
-                PayOutcome::Halt => OnchainPollOutcome::Halt(SendHalt::FailStopped),
-                PayOutcome::Refused(refusal) => OnchainPollOutcome::Refused(refusal),
-            },
-            stop: carried_stop(error.reason()),
-        },
-        Ok(Ok((_, payment))) => OnchainEnd {
-            outcome: classify_onchain_payment(Ok(Some(raw_onchain_payment(payment))), fail_stopped),
-            stop: None,
-        },
+        Err(Stopped { cause, .. }) => OnchainHandOver::FailStopped(cause.clone().into_recorded()),
+        Ok(Err(error)) => {
+            match classify_onchain_send(&raw_onchain_reason(error.reason()), fail_stopped) {
+                PayOutcome::Halt => OnchainHandOver::FailStopped(carried_stop(error.reason())),
+                PayOutcome::Refused(refusal) => OnchainHandOver::Refused(refusal),
+            }
+        }
+        Ok(Ok((_, payment))) => {
+            if fail_stopped {
+                return OnchainHandOver::FailStopped(None);
+            }
+            match payment.state {
+                OnchainSendState::Failed(reason) => {
+                    OnchainHandOver::Refused(NoSend::OnchainFailed {
+                        reason: onchain_fail_reason(reason),
+                    })
+                }
+                OnchainSendState::Negotiating => OnchainHandOver::Negotiating,
+                OnchainSendState::Signed(signed) => match signed_send_outcome(payment, signed) {
+                    Ok(sent) => OnchainHandOver::Sent(sent),
+                    Err(refusal) => OnchainHandOver::Refused(refusal),
+                },
+            }
+        }
     }
 }
 
@@ -4333,34 +4405,20 @@ fn spawn_activity(
     Listing { handle, ticket }
 }
 
-fn spawn_parse(
-    runtime: &Runtime,
-    wallet: &Arc<Wallet>,
-    ticket: Ticket,
-    raw: &ScanText,
-    network: tender_fw_config::Network,
-) -> Parsing {
+fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &ScanText) -> Parsing {
     let wallet = Arc::clone(wallet);
     let raw = raw.as_str().to_owned();
     let handle = runtime.spawn(async move {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| {
-                log::warn!("reading the clock to parse a QR: {}", chain(&error));
-                ParseFailure::Clock
-            })?;
-        let payable = match destination(&raw, node_network(network), now) {
-            Ok(Destination::Bolt11(payable)) => payable,
-            Ok(Destination::Lnurl(target)) => {
+        let found = wallet
+            .parse_destination(raw)
+            .await
+            .map_err(ParseFailure::Destination)?;
+        let payable = match found {
+            Destination::Bolt11(payable) => payable,
+            Destination::Lnurl(target) => {
                 return Err(ParseFailure::Unsupported(lnurl_method(&target)));
             }
-            Ok(found @ Destination::OnChain(_)) => return Ok(found),
-            // Tender's own parse also says whether an expired invoice was paid or is in flight.
-            Err(ScanError::Expired { .. }) => wallet
-                .parse_invoice(raw)
-                .await
-                .map_err(ParseFailure::Invoice)?,
-            Err(error) => return Err(ParseFailure::Scan(Box::new(error))),
+            found @ Destination::OnChain(_) => return Ok(found),
         };
         // Before preflight, which refuses a channelless node first.
         if reject_zero_amount(payable.invoice().amount_milli_satoshis().map(Msat)).is_err() {
@@ -4535,8 +4593,6 @@ fn spawn_send_onchain(
     parse_ticket: Ticket,
     ticket: Ticket,
 ) -> Sending {
-    // Before the send, so no event of it is missed.
-    let events = wallet.subscribe();
     let wallet = Arc::clone(wallet);
     let fail_stop = fail_stop.clone();
     let handle = runtime.spawn(async move {
@@ -4545,7 +4601,7 @@ fn spawn_send_onchain(
         let work: Pin<Box<dyn Future<Output = HandOver> + Send + '_>> =
             Box::pin(wallet.send_onchain(id, address, amount, fee_rate, duplicate));
         let result = Box::new(until_fail_stop(work, wake, || fail_stop.check()).await);
-        Box::new(SendOutput::OnChain { events, id, result })
+        Box::new(SendOutput::OnChain { id, result })
     });
     Sending {
         handle,
@@ -4561,7 +4617,6 @@ fn spawn_follow_onchain(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     fail_stop: &FailStopCell,
-    events: Subscription,
     id: OnchainSendId,
     parse_ticket: Ticket,
     ui_ticket: Option<Ticket>,
@@ -4570,18 +4625,15 @@ fn spawn_follow_onchain(
     let fail_stop = fail_stop.clone();
     let handle = runtime.spawn(async move {
         let wake = fail_stop.notified();
-        let work: Pin<Box<dyn Future<Output = OnchainEnd> + Send + '_>> =
-            Box::pin(follow_onchain(&wallet, &fail_stop, events, id));
-        let end = until_fail_stop(work, wake, || fail_stop.check())
-            .await
-            .unwrap_or_else(|Stopped { cause, .. }| OnchainEnd {
-                outcome: OnchainPollOutcome::Halt(SendHalt::FailStopped),
-                stop: cause.into_recorded(),
-            });
-        match end.outcome {
-            OnchainPollOutcome::Halt(_) | OnchainPollOutcome::KeepWaiting => {}
-            OnchainPollOutcome::Refused(refusal) => log_onchain_end(&Err(refusal)),
-            OnchainPollOutcome::Sent(sent) => log_onchain_end(&Ok(sent)),
+        let work = wallet.follow_onchain(id, Some(ONCHAIN_REPOLL));
+        let end = classify_follow_onchain(
+            until_fail_stop(work, wake, || fail_stop.check()).await,
+            fail_stop.is_set(),
+        );
+        match &end {
+            OnchainFollowEnd::EventsEnded(_) | OnchainFollowEnd::FailStopped(_) => {}
+            OnchainFollowEnd::Refused(refusal) => log_onchain_end(&Err(*refusal)),
+            OnchainFollowEnd::Sent(sent) => log_onchain_end(&Ok(*sent)),
         }
         FollowOutput::OnChain(end)
     });
@@ -4592,26 +4644,43 @@ fn spawn_follow_onchain(
     }
 }
 
-/// Reads the send's record until it is signed or failed; an event only says when to read.
-async fn follow_onchain(
-    wallet: &Wallet,
-    fail_stop: &FailStopCell,
-    mut events: Subscription,
-    id: OnchainSendId,
-) -> OnchainEnd {
-    loop {
-        let (read, stop) = read_onchain(wallet, id).await;
-        let outcome = classify_onchain_payment(read, fail_stop.is_set());
-        if outcome != OnchainPollOutcome::KeepWaiting {
-            return OnchainEnd { outcome, stop };
+type FollowOnchainResult = Result<OnchainSendEnd, FollowOnchainError>;
+
+fn classify_follow_onchain(
+    result: Result<FollowOnchainResult, Stopped<FailStopReason, FollowOnchainResult>>,
+    fail_stopped: bool,
+) -> OnchainFollowEnd {
+    let outcome = match result {
+        Err(Stopped { cause, .. }) => return OnchainFollowEnd::FailStopped(cause.into_recorded()),
+        Ok(outcome) => outcome,
+    };
+    if fail_stopped {
+        let carried = match outcome {
+            Err(FollowOnchainError::Send(error)) => carried_stop(error.reason()),
+            _ => None,
+        };
+        return OnchainFollowEnd::FailStopped(carried);
+    }
+    match outcome {
+        Ok(OnchainSendEnd::Failed { reason, .. }) => {
+            OnchainFollowEnd::Refused(NoSend::OnchainFailed {
+                reason: onchain_fail_reason(reason),
+            })
         }
-        if let Ok(true) =
-            tokio::time::timeout(ONCHAIN_REPOLL, ended_or_woken(&mut events, id)).await
-        {
-            return OnchainEnd {
-                outcome: OnchainPollOutcome::Halt(SendHalt::EventsEnded),
-                stop: None,
-            };
+        Ok(OnchainSendEnd::Signed { payment, signed }) => {
+            match signed_send_outcome(&payment, signed) {
+                Ok(sent) => OnchainFollowEnd::Sent(sent),
+                Err(refusal) => OnchainFollowEnd::Refused(refusal),
+            }
+        }
+        Err(FollowOnchainError::Ended { source, .. }) => OnchainFollowEnd::EventsEnded(source),
+        Err(FollowOnchainError::NoSend { .. }) => OnchainFollowEnd::Refused(NoSend::Unknown),
+        Err(FollowOnchainError::Send(error)) => {
+            if let Some(stop) = classify_onchain_read_fail_stop(error.reason()) {
+                OnchainFollowEnd::FailStopped(stop.into_recorded())
+            } else {
+                OnchainFollowEnd::Refused(NoSend::Unknown)
+            }
         }
     }
 }
@@ -4621,7 +4690,7 @@ type OnchainRead = (
     Option<BoundedFailStop>,
 );
 
-// Out of line and boxed, so Tender's read and record stay off the follower's frame.
+// Out of line and boxed, so Tender's read and record stay off the caller's frame.
 #[inline(never)]
 fn read_onchain(
     wallet: &Wallet,
@@ -4640,24 +4709,6 @@ fn read_onchain(
             ),
         }
     })
-}
-
-/// Waits for an event of send `id`, or a lag that may have dropped one; true if no more come.
-async fn ended_or_woken(events: &mut Subscription, id: OnchainSendId) -> bool {
-    loop {
-        match events.next().await {
-            Next::Ended => return true,
-            Next::Event(
-                WalletEvent::OnchainPaymentBumpFailed { id: of, .. }
-                | WalletEvent::OnchainPaymentConfirmed { id: of, .. }
-                | WalletEvent::OnchainPaymentConfirming { id: of, .. }
-                | WalletEvent::OnchainPaymentConflicted { id: of, .. }
-                | WalletEvent::OnchainPaymentFailed { id: of, .. },
-            ) if of == id => return false,
-            Next::Event(_) => {}
-            Next::Lagged(_) => return false,
-        }
-    }
 }
 
 #[inline(never)]
@@ -4700,7 +4751,6 @@ fn spawn_bump_onchain(
         Box::new(SendOutput::Bump(Box::new(BumpSendOutput {
             events,
             hand_over,
-            id,
         })))
     });
     Sending {
@@ -4720,7 +4770,7 @@ fn baseline_decision(baseline: OnchainRead) -> Result<UiTxid, BumpHandOver> {
             error: NoBump::NotConfirming,
             raw: "BaselineMissing",
         }),
-        (Ok(Some(RawOnchainPayment::Failed(_))), _) => Err(BumpHandOver::BaselineRefused {
+        (Ok(Some(RawOnchainPayment::Failed)), _) => Err(BumpHandOver::BaselineRefused {
             error: NoBump::NotConfirming,
             raw: "BaselineFailed",
         }),
@@ -4795,14 +4845,14 @@ enum BumpHandOverAction {
         raw: Option<&'static str>,
     },
     Follow {
-        baseline_txid: UiTxid,
-        bump_id: UserSpliceId,
+        payment: Box<OnchainPayment>,
+        prior_txid: tender_node::bitcoin::Txid,
     },
     Halt(FailStopReason),
 }
 
 fn classify_bump_hand_over(
-    hand_over: &BumpHandOver,
+    hand_over: BumpHandOver,
     fail_stop: &FailStopCell,
 ) -> BumpHandOverAction {
     if let Some(cause) = fail_stop.check() {
@@ -4810,90 +4860,28 @@ fn classify_bump_hand_over(
     }
     match hand_over {
         BumpHandOver::AlreadyConfirmed(payment) => BumpHandOverAction::Answer {
-            outcome: BumpAnswer::Confirmed(*payment),
+            outcome: BumpAnswer::Confirmed(payment),
             raw: None,
         },
         BumpHandOver::BaselineFailStop(stop) => {
-            BumpHandOverAction::Halt(onchain_stop_cause(fail_stop, stop.clone()))
+            BumpHandOverAction::Halt(onchain_stop_cause(fail_stop, stop))
         }
         BumpHandOver::BaselineRefused { error, raw } => BumpHandOverAction::Answer {
-            outcome: BumpAnswer::Failed(error.clone()),
+            outcome: BumpAnswer::Failed(error),
             raw: Some(raw),
         },
         BumpHandOver::Called {
             baseline_txid,
             result,
-        } => match result.as_ref() {
-            Err(Stopped { cause, .. }) => BumpHandOverAction::Halt(cause.clone()),
-            Ok(Err(error)) => classify_bump_reason(error.reason(), *baseline_txid, fail_stop),
-            Ok(Ok(payment)) => classify_bump_payment_result(
-                *baseline_txid,
-                payment.bump_id,
-                raw_onchain_payment(payment),
-                fail_stop,
-            ),
+        } => match *result {
+            Err(Stopped { cause, .. }) => BumpHandOverAction::Halt(cause),
+            Ok(Err(error)) => classify_bump_reason(error.reason(), fail_stop),
+            Ok(Ok(payment)) => BumpHandOverAction::Follow {
+                payment: Box::new(payment),
+                prior_txid: tender_node::bitcoin::Txid::from_byte_array(baseline_txid.0),
+            },
         },
-        BumpHandOver::Stopped(cause) => BumpHandOverAction::Halt(cause.clone()),
-    }
-}
-
-fn classify_bump_payment_result(
-    baseline_txid: UiTxid,
-    bump_id: Option<UserSpliceId>,
-    raw: RawOnchainPayment,
-    fail_stop: &FailStopCell,
-) -> BumpHandOverAction {
-    if let Some(bump_id) = bump_id {
-        let splice_baseline = match raw {
-            RawOnchainPayment::Signed { txid, .. } => txid,
-            RawOnchainPayment::Failed(_) | RawOnchainPayment::Negotiating => baseline_txid,
-        };
-        match classify_bump_payment(splice_baseline, true, Ok(Some(raw)), fail_stop.is_set()) {
-            BumpPollOutcome::Bumped(bumped) => BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Bumped(bumped),
-                raw: None,
-            },
-            BumpPollOutcome::Confirmed(confirmed) => BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Confirmed(confirmed),
-                raw: None,
-            },
-            BumpPollOutcome::Halt(_) => {
-                BumpHandOverAction::Halt(onchain_stop_cause(fail_stop, None))
-            }
-            BumpPollOutcome::Refused(error) => BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Failed(error),
-                raw: None,
-            },
-            BumpPollOutcome::StillPending => BumpHandOverAction::Follow {
-                baseline_txid: splice_baseline,
-                bump_id,
-            },
-        }
-    } else {
-        match classify_bump_payment(baseline_txid, false, Ok(Some(raw)), fail_stop.is_set()) {
-            BumpPollOutcome::Bumped(bumped) => BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Bumped(bumped),
-                raw: None,
-            },
-            BumpPollOutcome::Confirmed(confirmed) => BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Confirmed(confirmed),
-                raw: None,
-            },
-            BumpPollOutcome::Halt(_) => {
-                BumpHandOverAction::Halt(onchain_stop_cause(fail_stop, None))
-            }
-            BumpPollOutcome::Refused(error) => {
-                let tag = matches!(error, NoBump::Unknown).then_some("UnchangedDirectTxid");
-                BumpHandOverAction::Answer {
-                    outcome: BumpAnswer::Failed(error),
-                    raw: tag,
-                }
-            }
-            BumpPollOutcome::StillPending => BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Failed(NoBump::Unknown),
-                raw: Some("UnchangedDirectTxid"),
-            },
-        }
+        BumpHandOver::Stopped(cause) => BumpHandOverAction::Halt(cause),
     }
 }
 
@@ -5023,7 +5011,6 @@ fn raw_bump_is_fail_stop(reason: &RawBumpReason) -> bool {
 
 fn classify_raw_bump_reason(
     reason: &RawBumpReason,
-    baseline_txid: UiTxid,
     carried_stop: Option<BoundedFailStop>,
     fail_stop: &FailStopCell,
 ) -> BumpHandOverAction {
@@ -5076,28 +5063,28 @@ fn classify_raw_bump_reason(
             outcome: BumpAnswer::Failed(NoBump::Unknown),
             raw,
         },
-        RawBumpReason::NotConfirming(existing) => {
-            match classify_bump_payment(
-                baseline_txid,
-                false,
-                Ok(Some(*existing)),
-                fail_stop.is_set(),
-            ) {
-                BumpPollOutcome::Bumped(_)
-                | BumpPollOutcome::Refused(_)
-                | BumpPollOutcome::StillPending => BumpHandOverAction::Answer {
-                    outcome: BumpAnswer::Failed(NoBump::NotConfirming),
-                    raw,
-                },
-                BumpPollOutcome::Confirmed(confirmed) => BumpHandOverAction::Answer {
-                    outcome: BumpAnswer::Confirmed(confirmed),
-                    raw: None,
-                },
-                BumpPollOutcome::Halt(_) => {
-                    BumpHandOverAction::Halt(onchain_stop_cause(fail_stop, None))
-                }
-            }
-        }
+        RawBumpReason::NotConfirming(existing) => match existing {
+            RawOnchainPayment::Signed {
+                state: SignedState::Confirmed { .. },
+                amount,
+                fee,
+                txid,
+                ..
+            } => BumpHandOverAction::Answer {
+                outcome: BumpAnswer::Confirmed(BumpedPayment {
+                    amount: *amount,
+                    fee: *fee,
+                    txid: *txid,
+                }),
+                raw: None,
+            },
+            RawOnchainPayment::Failed
+            | RawOnchainPayment::Negotiating
+            | RawOnchainPayment::Signed { .. } => BumpHandOverAction::Answer {
+                outcome: BumpAnswer::Failed(NoBump::NotConfirming),
+                raw,
+            },
+        },
         RawBumpReason::NotFound => BumpHandOverAction::Answer {
             outcome: BumpAnswer::Failed(NoBump::NotConfirming),
             raw,
@@ -5123,92 +5110,36 @@ fn carried_bump_stop(reason: &BumpOnchainReason) -> Option<BoundedFailStop> {
 
 fn classify_bump_reason(
     reason: &BumpOnchainReason,
-    baseline_txid: UiTxid,
     fail_stop: &FailStopCell,
 ) -> BumpHandOverAction {
     classify_raw_bump_reason(
         &raw_bump_reason(reason),
-        baseline_txid,
         carried_bump_stop(reason),
         fail_stop,
     )
 }
 
-#[derive(Clone, Copy)]
-enum BumpWake {
-    BumpFailed(OnchainSendFailure),
-    Ended,
-    Lagged,
-    Payment,
-}
-
-async fn wait_bump_event(
-    events: &mut Subscription,
-    id: OnchainSendId,
-    bump_id: UserSpliceId,
-) -> BumpWake {
-    loop {
-        match events.next().await {
-            Next::Ended => return BumpWake::Ended,
-            Next::Event(WalletEvent::OnchainPaymentBumpFailed {
-                id: of,
-                bump_id: ev_bump,
-                reason,
-            }) if of == id && ev_bump == bump_id => return BumpWake::BumpFailed(reason),
-            Next::Event(
-                WalletEvent::OnchainPaymentConfirmed { id: of, .. }
-                | WalletEvent::OnchainPaymentConfirming { id: of, .. }
-                | WalletEvent::OnchainPaymentConflicted { id: of, .. }
-                | WalletEvent::OnchainPaymentFailed { id: of, .. },
-            ) if of == id => return BumpWake::Payment,
-            Next::Event(_) => {}
-            Next::Lagged(_) => return BumpWake::Lagged,
-        }
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bump follower takes runtime, wallet, fail-stop cell, events, ids, baseline txid, and UI ticket"
-)]
 #[inline(never)]
 fn spawn_follow_bump(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     fail_stop: &FailStopCell,
     events: Subscription,
-    id: OnchainSendId,
-    bump_id: UserSpliceId,
-    baseline_txid: UiTxid,
+    payment: Box<OnchainPayment>,
+    prior_txid: tender_node::bitcoin::Txid,
     ui_ticket: Option<Ticket>,
 ) -> FollowingSend {
     let wallet = Arc::clone(wallet);
     let fail_stop = fail_stop.clone();
     let handle = runtime.spawn(async move {
         let wake = fail_stop.notified();
-        let work: Pin<Box<dyn Future<Output = BumpEnd> + Send + '_>> = Box::pin(follow_bump(
-            &wallet,
-            &fail_stop,
-            events,
-            id,
-            bump_id,
-            baseline_txid,
-        ));
-        let end = until_fail_stop(work, wake, || fail_stop.check())
-            .await
-            .unwrap_or_else(|Stopped { cause, .. }| BumpEnd {
-                outcome: BumpPollOutcome::Halt(SendHalt::FailStopped),
-                stop: cause.into_recorded(),
-            });
-        match &end.outcome {
-            BumpPollOutcome::Bumped(payment) => log_bump_end(&BumpAnswer::Bumped(*payment), None),
-            BumpPollOutcome::Confirmed(payment) => {
-                log_bump_end(&BumpAnswer::Confirmed(*payment), None);
-            }
-            BumpPollOutcome::Halt(_) | BumpPollOutcome::StillPending => {}
-            BumpPollOutcome::Refused(error) => {
-                log_bump_end(&BumpAnswer::Failed(error.clone()), None);
-            }
+        let work = wallet.follow_bump(events, payment, prior_txid, Some(ONCHAIN_REPOLL));
+        let end = classify_follow_bump(
+            until_fail_stop(work, wake, || fail_stop.check()).await,
+            fail_stop.is_set(),
+        );
+        if let BumpFollowEnd::Answer { outcome, raw } = &end {
+            log_bump_end(outcome, *raw);
         }
         FollowOutput::Bump(end)
     });
@@ -5219,78 +5150,118 @@ fn spawn_follow_bump(
     }
 }
 
-fn bump_wake_end(wake: BumpWake, re_read: BumpPollOutcome) -> Option<BumpPollOutcome> {
-    match wake {
-        BumpWake::BumpFailed(reason) => Some(if re_read == BumpPollOutcome::StillPending {
-            BumpPollOutcome::Refused(NoBump::SpliceFailed(onchain_fail_reason(reason)))
-        } else {
-            re_read
-        }),
-        BumpWake::Ended => Some(BumpPollOutcome::Halt(SendHalt::EventsEnded)),
-        BumpWake::Lagged => Some(if re_read == BumpPollOutcome::StillPending {
-            BumpPollOutcome::Refused(NoBump::Unknown)
-        } else {
-            re_read
-        }),
-        BumpWake::Payment => None,
-    }
-}
+type FollowBumpResult = Result<BumpEnd, FollowBumpError>;
 
-async fn follow_bump(
-    wallet: &Wallet,
-    fail_stop: &FailStopCell,
-    mut events: Subscription,
-    id: OnchainSendId,
-    bump_id: UserSpliceId,
-    baseline_txid: UiTxid,
-) -> BumpEnd {
-    loop {
-        let (read, stop) = read_onchain(wallet, id).await;
-        let outcome = classify_bump_payment(baseline_txid, true, read, fail_stop.is_set());
-        if outcome != BumpPollOutcome::StillPending {
-            return BumpEnd { outcome, stop };
-        }
-        if let Ok(wake) =
-            tokio::time::timeout(ONCHAIN_REPOLL, wait_bump_event(&mut events, id, bump_id)).await
-        {
-            let (re_read, stop) = match wake {
-                BumpWake::BumpFailed(_) | BumpWake::Lagged => {
-                    let (read, stop) = read_onchain(wallet, id).await;
-                    (
-                        classify_bump_payment(baseline_txid, true, read, fail_stop.is_set()),
-                        stop,
-                    )
+fn classify_follow_bump(
+    result: Result<FollowBumpResult, Stopped<FailStopReason, FollowBumpResult>>,
+    fail_stopped: bool,
+) -> BumpFollowEnd {
+    let outcome = match result {
+        Err(Stopped { cause, .. }) => return BumpFollowEnd::FailStopped(cause.into_recorded()),
+        Ok(outcome) => outcome,
+    };
+    if fail_stopped {
+        let carried = match outcome {
+            Err(
+                FollowBumpError::ReadAfterBumpFailed { source, .. } | FollowBumpError::Send(source),
+            ) => carried_stop(source.reason()),
+            _ => None,
+        };
+        return BumpFollowEnd::FailStopped(carried);
+    }
+    match outcome {
+        Ok(BumpEnd::Bumped(payment)) => match bumped_payment(&payment) {
+            Some(bumped) => BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Bumped(bumped),
+                raw: None,
+            },
+            None => BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Failed(NoBump::Unknown),
+                raw: Some("UnsignedBumpEnd"),
+            },
+        },
+        Ok(BumpEnd::BumpFailed { reason, .. }) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::SpliceFailed(onchain_fail_reason(reason))),
+            raw: None,
+        },
+        Ok(BumpEnd::Confirmed(payment)) => match bumped_payment(&payment) {
+            Some(confirmed) => BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Confirmed(confirmed),
+                raw: None,
+            },
+            None => BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Failed(NoBump::Unknown),
+                raw: Some("UnsignedBumpEnd"),
+            },
+        },
+        Ok(BumpEnd::Conflicted(_)) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::NotConfirming),
+            raw: Some("Conflicted"),
+        },
+        Ok(BumpEnd::Failed(_)) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::NotConfirming),
+            raw: Some("Failed"),
+        },
+        Ok(BumpEnd::Negotiating(_)) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::NotConfirming),
+            raw: Some("Negotiating"),
+        },
+        Err(FollowBumpError::Ended { source, .. }) => BumpFollowEnd::EventsEnded(source),
+        Err(FollowBumpError::Lagged { .. }) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::Unknown),
+            raw: Some("Lagged"),
+        },
+        Err(FollowBumpError::MissingAfterBumpFailed { .. }) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::Unknown),
+            raw: Some("MissingAfterBumpFailed"),
+        },
+        Err(FollowBumpError::NoBumpInProgress { .. }) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::Unknown),
+            raw: Some("UnchangedDirectTxid"),
+        },
+        Err(FollowBumpError::NoSend { .. }) => BumpFollowEnd::Answer {
+            outcome: BumpAnswer::Failed(NoBump::Unknown),
+            raw: Some("NoSend"),
+        },
+        Err(FollowBumpError::ReadAfterBumpFailed { source, .. }) => {
+            if let Some(stop) = classify_onchain_read_fail_stop(source.reason()) {
+                BumpFollowEnd::FailStopped(stop.into_recorded())
+            } else {
+                BumpFollowEnd::Answer {
+                    outcome: BumpAnswer::Failed(NoBump::Unknown),
+                    raw: Some("ReadAfterBumpFailed"),
                 }
-                BumpWake::Ended | BumpWake::Payment => (BumpPollOutcome::StillPending, None),
-            };
-            if let Some(outcome) = bump_wake_end(wake, re_read) {
-                return BumpEnd { outcome, stop };
+            }
+        }
+        Err(FollowBumpError::Send(source)) => {
+            if let Some(stop) = classify_onchain_read_fail_stop(source.reason()) {
+                BumpFollowEnd::FailStopped(stop.into_recorded())
+            } else {
+                BumpFollowEnd::Answer {
+                    outcome: BumpAnswer::Failed(NoBump::Unknown),
+                    raw: Some("ReadError"),
+                }
             }
         }
     }
 }
 
-fn followed_bump(
-    wallet: &Wallet,
-    BumpEnd { outcome, stop }: BumpEnd,
-    fail_stop: &FailStopCell,
-) -> Result<BumpAnswer, FollowHalt> {
+fn followed_bump(end: BumpFollowEnd, fail_stop: &FailStopCell) -> Result<BumpAnswer, FollowHalt> {
     if fail_stop.is_set() {
-        return Err(FollowHalt::FailStopped(onchain_stop_cause(fail_stop, stop)));
+        let carried = match end {
+            BumpFollowEnd::FailStopped(stop) => stop,
+            _ => None,
+        };
+        return Err(FollowHalt::FailStopped(onchain_stop_cause(
+            fail_stop, carried,
+        )));
     }
-    match outcome {
-        BumpPollOutcome::Bumped(payment) => Ok(BumpAnswer::Bumped(payment)),
-        BumpPollOutcome::Confirmed(payment) => Ok(BumpAnswer::Confirmed(payment)),
-        BumpPollOutcome::Halt(SendHalt::EventsEnded) => wallet
-            .events_ended()
-            .map_or(Ok(BumpAnswer::Failed(NoBump::Unknown)), |ended| {
-                Err(FollowHalt::EventsEnded(ended))
-            }),
-        BumpPollOutcome::Halt(SendHalt::FailStopped) => {
+    match end {
+        BumpFollowEnd::Answer { outcome, .. } => Ok(outcome),
+        BumpFollowEnd::EventsEnded(ended) => Err(FollowHalt::EventsEnded(ended)),
+        BumpFollowEnd::FailStopped(stop) => {
             Err(FollowHalt::FailStopped(onchain_stop_cause(fail_stop, stop)))
         }
-        BumpPollOutcome::Refused(error) => Ok(BumpAnswer::Failed(error)),
-        BumpPollOutcome::StillPending => Ok(BumpAnswer::Failed(NoBump::Unknown)),
     }
 }
 
@@ -5422,13 +5393,9 @@ fn fail_stop_cause(fail_stop: &FailStopCell, pay_error: Option<&PayError>) -> Fa
 fn parsed_invoice(payable: &Payable) -> ParsedInvoice {
     let invoice = payable.invoice();
     let amount = invoice.amount_milli_satoshis().map(Msat);
-    let signed = invoice.clone().into_signed_raw();
-    let description = signed
-        .raw_invoice()
-        .description()
-        .map(|desc| desc.as_inner().0.as_str());
+    let description = tender_node::core::scan::description_of(invoice);
     let expires = Time(invoice.expires_at().unwrap_or(Duration::MAX));
-    ParsedInvoice::new(amount, description, expires)
+    ParsedInvoice::new(amount, Some(&description), expires)
 }
 
 const fn raw_page_error(error: &ActivityPageError) -> RawPageError {
@@ -5577,27 +5544,9 @@ fn raw_onchain_read_error(reason: &OnchainSendReason) -> RawOnchainReadError {
     }
 }
 
-const fn raw_onchain_fail_reason(reason: OnchainSendFailure) -> RawOnchainFailReason {
-    match reason {
-        OnchainSendFailure::CannotInitiateRbf => RawOnchainFailReason::CannotInitiateRbf,
-        OnchainSendFailure::ChannelClosing => RawOnchainFailReason::ChannelClosing,
-        OnchainSendFailure::ContributionInvalid => RawOnchainFailReason::ContributionInvalid,
-        OnchainSendFailure::CounterpartyAborted => RawOnchainFailReason::CounterpartyAborted,
-        OnchainSendFailure::FeeRateTooLow => RawOnchainFailReason::FeeRateTooLow,
-        OnchainSendFailure::Interrupted => RawOnchainFailReason::Interrupted,
-        OnchainSendFailure::LocallyCanceled => RawOnchainFailReason::LocallyCanceled,
-        OnchainSendFailure::NegotiationError => RawOnchainFailReason::NegotiationError,
-        OnchainSendFailure::PeerDisconnected => RawOnchainFailReason::PeerDisconnected,
-        OnchainSendFailure::Refused => RawOnchainFailReason::Refused,
-        OnchainSendFailure::Unknown => RawOnchainFailReason::Unknown,
-    }
-}
-
 fn raw_onchain_payment(payment: &OnchainPayment) -> RawOnchainPayment {
     match payment.state {
-        OnchainSendState::Failed(reason) => {
-            RawOnchainPayment::Failed(raw_onchain_fail_reason(reason))
-        }
+        OnchainSendState::Failed(_) => RawOnchainPayment::Failed,
         OnchainSendState::Negotiating => RawOnchainPayment::Negotiating,
         OnchainSendState::Signed(SignedSend { state, version }) => RawOnchainPayment::Signed {
             state,
@@ -5925,7 +5874,7 @@ mod tests {
     use std::sync::mpsc::{self, SyncSender, TrySendError};
 
     use tender_fw_ui::Unsent;
-    use tender_node::FeeRate;
+    use tender_node::{FeeRate, destination};
 
     use super::*;
 
@@ -6174,7 +6123,6 @@ mod tests {
 
     #[test]
     fn bump_reason_classifier_maps_refusals_and_nested_fail_stops() {
-        let baseline = UiTxid([0xAA; 32]);
         let cell = || FailStopCell::new(Arc::new(Condvar::new()), Arc::new(AtomicBool::new(false)));
 
         let cases = [
@@ -6230,7 +6178,7 @@ mod tests {
         ];
         for (reason, expected) in cases {
             assert!(matches!(
-                classify_bump_reason(&reason, baseline, &cell()),
+                classify_bump_reason(&reason, &cell()),
                 BumpHandOverAction::Answer {
                     outcome: BumpAnswer::Failed(got),
                     ..
@@ -6243,7 +6191,7 @@ mod tests {
             source: NodeError::FailStopped,
         };
         assert!(matches!(
-            classify_bump_reason(&direct_stop, baseline, &cell()),
+            classify_bump_reason(&direct_stop, &cell()),
             BumpHandOverAction::Halt(_)
         ));
         let splice_stop = BumpOnchainReason::CannotBumpSplice {
@@ -6251,7 +6199,7 @@ mod tests {
             source: NodeError::FailStopped,
         };
         assert!(matches!(
-            classify_bump_reason(&splice_stop, baseline, &cell()),
+            classify_bump_reason(&splice_stop, &cell()),
             BumpHandOverAction::Halt(_)
         ));
 
@@ -6260,7 +6208,7 @@ mod tests {
             raw: "BaselineReadError",
         };
         assert!(matches!(
-            classify_bump_hand_over(&baseline_refused, &cell()),
+            classify_bump_hand_over(baseline_refused, &cell()),
             BumpHandOverAction::Answer {
                 outcome: BumpAnswer::Failed(NoBump::Refused),
                 raw: Some("BaselineReadError"),
@@ -6268,7 +6216,7 @@ mod tests {
         ));
         let baseline_stop = BumpHandOver::BaselineFailStop(None);
         assert!(matches!(
-            classify_bump_hand_over(&baseline_stop, &cell()),
+            classify_bump_hand_over(baseline_stop, &cell()),
             BumpHandOverAction::Halt(_)
         ));
     }
@@ -6331,113 +6279,322 @@ mod tests {
         ));
     }
 
+    fn sample_onchain_payment(id: OnchainSendId, state: OnchainSendState) -> Box<OnchainPayment> {
+        let address = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080"
+            .parse::<Address<NetworkUnchecked>>()
+            .unwrap()
+            .assume_checked();
+        Box::new(OnchainPayment {
+            address,
+            amount: SendAmount::All,
+            built_amount: Some(tender_node::Sat(50_000)),
+            bump_id: None,
+            estimate: FeeRate::from(SatPerKvb::new(2_000).unwrap()),
+            id,
+            rate: tender_node::ResolvedRate::Named(SatPerKvb::new(2_000).unwrap()),
+            state,
+        })
+    }
+
     #[test]
-    fn bump_payment_result_dispatches_direct_and_splice_baselines() {
-        let baseline = UiTxid([0xAA; 32]);
-        let returned = UiTxid([0xBB; 32]);
-        let bump_id = UserSpliceId(0x42);
-        let cell = || FailStopCell::new(Arc::new(Condvar::new()), Arc::new(AtomicBool::new(false)));
-
-        let splice_pending = RawOnchainPayment::Signed {
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(200)),
-            rate: UiSatPerKvb::new(1_000),
-            state: SignedState::Confirming,
-            txid: returned,
+    fn follow_onchain_classifier_maps_ends_and_enforces_fail_stop() {
+        let id = OnchainSendId([0x11; 32]);
+        let txid = tender_node::bitcoin::Txid::from_byte_array([0xBB; 32]);
+        let version = tender_node::Version {
+            cost: Some(tender_node::Cost {
+                fee: tender_node::Sat(350),
+                rate: FeeRate::from(SatPerKvb::new(2_500).unwrap()),
+            }),
+            txid,
         };
-        assert!(matches!(
-            classify_bump_payment_result(baseline, Some(bump_id), splice_pending, &cell()),
-            BumpHandOverAction::Follow {
-                baseline_txid,
-                bump_id: got_id,
-            } if baseline_txid == returned && got_id == bump_id
-        ));
-
-        let direct_bumped = RawOnchainPayment::Signed {
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(350)),
-            rate: UiSatPerKvb::new(2_500),
+        let confirming = SignedSend {
             state: SignedState::Confirming,
-            txid: returned,
+            version,
         };
-        assert!(matches!(
-            classify_bump_payment_result(baseline, None, direct_bumped, &cell()),
-            BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Bumped(BumpedPayment { txid, .. }),
-                raw: None,
-            } if txid == returned
-        ));
-
-        let direct_unchanged = RawOnchainPayment::Signed {
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(200)),
-            rate: UiSatPerKvb::new(1_000),
-            state: SignedState::Confirming,
-            txid: baseline,
-        };
-        assert!(matches!(
-            classify_bump_payment_result(baseline, None, direct_unchanged, &cell()),
-            BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Failed(NoBump::Unknown),
-                raw: Some("UnchangedDirectTxid"),
-            }
-        ));
-
-        let direct_conflicted = RawOnchainPayment::Signed {
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(200)),
-            rate: UiSatPerKvb::new(1_000),
+        let conflicted = SignedSend {
             state: SignedState::Conflicted,
-            txid: baseline,
+            version,
         };
+
         assert!(matches!(
-            classify_bump_payment_result(baseline, None, direct_conflicted, &cell()),
-            BumpHandOverAction::Answer {
-                outcome: BumpAnswer::Failed(NoBump::NotConfirming),
-                raw: None,
-            }
+            classify_follow_onchain(
+                Ok(Ok(OnchainSendEnd::Signed {
+                    payment: sample_onchain_payment(id, OnchainSendState::Signed(confirming)),
+                    signed: confirming,
+                })),
+                false,
+            ),
+            OnchainFollowEnd::Sent(SentPayment::OnChain {
+                amount: Some(Sats(50_000)),
+                txid: UiTxid(bytes),
+                ..
+            }) if bytes == [0xBB; 32]
+        ));
+        assert!(matches!(
+            classify_follow_onchain(
+                Ok(Ok(OnchainSendEnd::Signed {
+                    payment: sample_onchain_payment(id, OnchainSendState::Signed(conflicted)),
+                    signed: conflicted,
+                })),
+                false,
+            ),
+            OnchainFollowEnd::Refused(NoSend::OnchainConflicted)
+        ));
+        assert!(matches!(
+            classify_follow_onchain(
+                Ok(Ok(OnchainSendEnd::Failed {
+                    payment: sample_onchain_payment(
+                        id,
+                        OnchainSendState::Failed(OnchainSendFailure::PeerDisconnected),
+                    ),
+                    reason: OnchainSendFailure::PeerDisconnected,
+                })),
+                false,
+            ),
+            OnchainFollowEnd::Refused(NoSend::OnchainFailed {
+                reason: OnchainFailReason::PeerDisconnected
+            })
+        ));
+        assert!(matches!(
+            classify_follow_onchain(Ok(Err(FollowOnchainError::NoSend { id })), false),
+            OnchainFollowEnd::Refused(NoSend::Unknown)
+        ));
+        assert!(matches!(
+            classify_follow_onchain(Ok(Err(FollowOnchainError::NoSend { id })), true),
+            OnchainFollowEnd::FailStopped(None)
         ));
     }
 
     #[test]
-    fn bump_wake_end_maps_ended_lagged_and_bump_failed() {
-        let bumped = BumpPollOutcome::Bumped(BumpedPayment {
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(350)),
-            txid: UiTxid([0xBB; 32]),
-        });
-        assert_eq!(
-            bump_wake_end(BumpWake::Ended, BumpPollOutcome::StillPending),
-            Some(BumpPollOutcome::Halt(SendHalt::EventsEnded))
-        );
-        assert_eq!(
-            bump_wake_end(BumpWake::Lagged, BumpPollOutcome::StillPending),
-            Some(BumpPollOutcome::Refused(NoBump::Unknown))
-        );
-        assert_eq!(
-            bump_wake_end(BumpWake::Lagged, bumped.clone()),
-            Some(bumped.clone())
-        );
-        assert_eq!(
-            bump_wake_end(
-                BumpWake::BumpFailed(OnchainSendFailure::FeeRateTooLow),
-                BumpPollOutcome::StillPending
+    fn follow_bump_classifier_maps_ends_and_enforces_fail_stop() {
+        let id = OnchainSendId([0x11; 32]);
+        let txid = tender_node::bitcoin::Txid::from_byte_array([0xBB; 32]);
+        let version = tender_node::Version {
+            cost: Some(tender_node::Cost {
+                fee: tender_node::Sat(350),
+                rate: FeeRate::from(SatPerKvb::new(2_500).unwrap()),
+            }),
+            txid,
+        };
+        let confirming = SignedSend {
+            state: SignedState::Confirming,
+            version,
+        };
+        let confirmed = SignedSend {
+            state: SignedState::Confirmed {
+                confirmations: core::num::NonZeroU32::MIN,
+            },
+            version,
+        };
+
+        assert!(matches!(
+            classify_follow_bump(
+                Ok(Ok(BumpEnd::Bumped(sample_onchain_payment(id, OnchainSendState::Signed(confirming))))),
+                false,
             ),
-            Some(BumpPollOutcome::Refused(NoBump::SpliceFailed(
-                OnchainFailReason::FeeRateTooLow
-            )))
-        );
-        assert_eq!(
-            bump_wake_end(
-                BumpWake::BumpFailed(OnchainSendFailure::PeerDisconnected),
-                bumped.clone()
+            BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Bumped(BumpedPayment {
+                    amount: Some(Sats(50_000)),
+                    fee: Some(Sats(350)),
+                    txid: UiTxid(bytes),
+                }),
+                raw: None,
+            } if bytes == [0xBB; 32]
+        ));
+        assert!(matches!(
+            classify_follow_bump(
+                Ok(Ok(BumpEnd::Confirmed(sample_onchain_payment(id, OnchainSendState::Signed(confirmed))))),
+                false,
             ),
-            Some(bumped)
-        );
-        assert_eq!(
-            bump_wake_end(BumpWake::Payment, BumpPollOutcome::StillPending),
-            None
-        );
+            BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Confirmed(BumpedPayment { txid: UiTxid(bytes), .. }),
+                raw: None,
+            } if bytes == [0xBB; 32]
+        ));
+        assert!(matches!(
+            classify_follow_bump(
+                Ok(Ok(BumpEnd::BumpFailed {
+                    payment: sample_onchain_payment(id, OnchainSendState::Signed(confirming)),
+                    reason: OnchainSendFailure::FeeRateTooLow,
+                })),
+                false,
+            ),
+            BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Failed(NoBump::SpliceFailed(OnchainFailReason::FeeRateTooLow)),
+                raw: None,
+            }
+        ));
+        let unknown_cases = [
+            (
+                FollowBumpError::Lagged {
+                    id,
+                    baseline_txid: txid,
+                },
+                "Lagged",
+            ),
+            (
+                FollowBumpError::NoBumpInProgress { id, txid },
+                "UnchangedDirectTxid",
+            ),
+            (
+                FollowBumpError::MissingAfterBumpFailed {
+                    id,
+                    reason: OnchainSendFailure::PeerDisconnected,
+                },
+                "MissingAfterBumpFailed",
+            ),
+        ];
+        for (error, tag) in unknown_cases {
+            assert!(matches!(
+                classify_follow_bump(Ok(Err(error)), false),
+                BumpFollowEnd::Answer {
+                    outcome: BumpAnswer::Failed(NoBump::Unknown),
+                    raw: Some(got),
+                } if got == tag
+            ));
+        }
+        assert!(matches!(
+            classify_follow_bump(Ok(Err(FollowBumpError::NoSend { id })), true),
+            BumpFollowEnd::FailStopped(None)
+        ));
+    }
+
+    #[test]
+    fn follow_classifiers_cover_non_confirming_stopped_and_read_fail_stops() {
+        let id = OnchainSendId([0x11; 32]);
+        let txid = tender_node::bitcoin::Txid::from_byte_array([0xBB; 32]);
+        let conflicted = SignedSend {
+            state: SignedState::Conflicted,
+            version: tender_node::Version { cost: None, txid },
+        };
+        for (end, tag) in [
+            (
+                BumpEnd::Conflicted(sample_onchain_payment(
+                    id,
+                    OnchainSendState::Signed(conflicted),
+                )),
+                "Conflicted",
+            ),
+            (
+                BumpEnd::Failed(sample_onchain_payment(
+                    id,
+                    OnchainSendState::Failed(OnchainSendFailure::Unknown),
+                )),
+                "Failed",
+            ),
+            (
+                BumpEnd::Negotiating(sample_onchain_payment(id, OnchainSendState::Negotiating)),
+                "Negotiating",
+            ),
+        ] {
+            assert!(matches!(
+                classify_follow_bump(Ok(Ok(end)), false),
+                BumpFollowEnd::Answer {
+                    outcome: BumpAnswer::Failed(NoBump::NotConfirming),
+                    raw: Some(got),
+                } if got == tag
+            ));
+        }
+        assert!(matches!(
+            classify_follow_bump(
+                Ok(Ok(BumpEnd::Bumped(sample_onchain_payment(
+                    id,
+                    OnchainSendState::Negotiating,
+                )))),
+                false,
+            ),
+            BumpFollowEnd::Answer {
+                outcome: BumpAnswer::Failed(NoBump::Unknown),
+                raw: Some("UnsignedBumpEnd"),
+            }
+        ));
+        assert!(matches!(
+            classify_follow_onchain(
+                Err(Stopped {
+                    cause: FailStopReason::Unrecorded,
+                    finished: None,
+                }),
+                false,
+            ),
+            OnchainFollowEnd::FailStopped(None)
+        ));
+        assert!(matches!(
+            classify_follow_bump(
+                Err(Stopped {
+                    cause: FailStopReason::Unrecorded,
+                    finished: None,
+                }),
+                false,
+            ),
+            BumpFollowEnd::FailStopped(None)
+        ));
+
+        let stop = FailStop {
+            cause: FailStopCause::Cancelled,
+            operation: tender_node::FailStopOperation::ReserveWrite,
+            record: tender_node::FailStopRecord::Wallet,
+        };
+        assert!(classify_onchain_read_fail_stop(&OnchainSendReason::Offline).is_none());
+        assert!(matches!(
+            classify_onchain_read_fail_stop(&OnchainSendReason::FailStopped(Box::new(stop))),
+            Some(FailStopReason::Recorded(_))
+        ));
+        assert!(matches!(
+            classify_onchain_read_fail_stop(&OnchainSendReason::Unread(SettleError::Broadcast {
+                id,
+                source: NodeError::FailStopped,
+                version: 1,
+            })),
+            Some(FailStopReason::Unrecorded)
+        ));
+    }
+
+    #[test]
+    fn every_onchain_failure_reason_is_retryable_under_its_own_name() {
+        let all_reasons = [
+            (
+                OnchainSendFailure::CannotInitiateRbf,
+                OnchainFailReason::CannotInitiateRbf,
+            ),
+            (
+                OnchainSendFailure::ChannelClosing,
+                OnchainFailReason::ChannelClosing,
+            ),
+            (
+                OnchainSendFailure::ContributionInvalid,
+                OnchainFailReason::ContributionInvalid,
+            ),
+            (
+                OnchainSendFailure::CounterpartyAborted,
+                OnchainFailReason::CounterpartyAborted,
+            ),
+            (
+                OnchainSendFailure::FeeRateTooLow,
+                OnchainFailReason::FeeRateTooLow,
+            ),
+            (
+                OnchainSendFailure::Interrupted,
+                OnchainFailReason::Interrupted,
+            ),
+            (
+                OnchainSendFailure::LocallyCanceled,
+                OnchainFailReason::LocallyCanceled,
+            ),
+            (
+                OnchainSendFailure::NegotiationError,
+                OnchainFailReason::NegotiationError,
+            ),
+            (
+                OnchainSendFailure::PeerDisconnected,
+                OnchainFailReason::PeerDisconnected,
+            ),
+            (OnchainSendFailure::Refused, OnchainFailReason::Refused),
+            (OnchainSendFailure::Unknown, OnchainFailReason::Unknown),
+        ];
+        for (raw, expected) in all_reasons {
+            assert_eq!(onchain_fail_reason(raw), expected);
+            assert!(NoSend::OnchainFailed { reason: expected }.retryable());
+        }
     }
 
     #[test]
@@ -6457,7 +6614,6 @@ mod tests {
         assert!(matches!(
             classify_raw_bump_reason(
                 &RawBumpReason::NotConfirming(confirmed_existing),
-                baseline,
                 None,
                 &cell()
             ),
@@ -6515,7 +6671,7 @@ mod tests {
         ];
         for (reason, expected, tag) in remaining {
             assert!(matches!(
-                classify_raw_bump_reason(&reason, baseline, None, &cell()),
+                classify_raw_bump_reason(&reason, None, &cell()),
                 BumpHandOverAction::Answer {
                     outcome: BumpAnswer::Failed(got),
                     raw: Some(got_tag),
@@ -6539,7 +6695,7 @@ mod tests {
         ];
         for reason in fail_stops {
             assert!(matches!(
-                classify_raw_bump_reason(&reason, baseline, None, &cell()),
+                classify_raw_bump_reason(&reason, None, &cell()),
                 BumpHandOverAction::Halt(_)
             ));
         }

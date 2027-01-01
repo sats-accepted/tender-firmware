@@ -8,9 +8,8 @@ use tender_core::onchain_send::{RateRefused, Refused as OnchainRefused, SignedSt
 use tender_core::scan::{Method, ScanError};
 use tender_fw_ui::{
     BumpInfo, BumpReadAnswer, BumpedPayment, FeeEstimate, Msat, NoBump, NoParse, NoPreflight,
-    NoSend, OnchainAmount, OnchainFailReason, OnchainSendId, QuotedRate, SatPerKvb, Sats,
-    SendFailReason, SendFee, SentPayment, Ticket, Txid, Typed, UnsupportedMethod,
-    default_routing_fee,
+    NoSend, OnchainAmount, OnchainSendId, QuotedRate, SatPerKvb, Sats, SendFailReason, SendFee,
+    SentPayment, Ticket, Txid, Typed, UnsupportedMethod, default_routing_fee,
 };
 
 /// Projects Tender's validated `SatPerKvb` into the UI's zero-`bitcoin`-dep newtype.
@@ -193,26 +192,10 @@ pub enum RawOnchainSendReason<'a, Tx = ()> {
     },
 }
 
-/// 1:1 mirror of all 11 Tender `OnchainSendFailure` variants.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawOnchainFailReason {
-    CannotInitiateRbf,
-    ChannelClosing,
-    ContributionInvalid,
-    CounterpartyAborted,
-    FeeRateTooLow,
-    Interrupted,
-    LocallyCanceled,
-    NegotiationError,
-    PeerDisconnected,
-    Refused,
-    Unknown,
-}
-
-/// An on-chain send's record as read: Tender's `OnchainSendState` and what the screen shows.
+/// An on-chain send's record as read: Tender's `OnchainSendState` and what the bump screen shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawOnchainPayment {
-    Failed(RawOnchainFailReason),
+    Failed,
     Negotiating,
     Signed {
         state: SignedState,
@@ -230,15 +213,6 @@ pub enum RawOnchainPayment {
 pub enum RawOnchainReadError {
     FailStopped,
     Other,
-}
-
-/// What the follower of an on-chain send does after a read of its record.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OnchainPollOutcome {
-    Halt(SendHalt),
-    KeepWaiting,
-    Refused(NoSend),
-    Sent(SentPayment),
 }
 
 /// Disposition of a finished fee estimate.
@@ -618,74 +592,10 @@ const fn onchain_refusal<Tx>(refused: &OnchainRefused<Tx>) -> NoSend {
     }
 }
 
-const fn onchain_fail_reason(reason: RawOnchainFailReason) -> OnchainFailReason {
-    match reason {
-        RawOnchainFailReason::CannotInitiateRbf => OnchainFailReason::CannotInitiateRbf,
-        RawOnchainFailReason::ChannelClosing => OnchainFailReason::ChannelClosing,
-        RawOnchainFailReason::ContributionInvalid => OnchainFailReason::ContributionInvalid,
-        RawOnchainFailReason::CounterpartyAborted => OnchainFailReason::CounterpartyAborted,
-        RawOnchainFailReason::FeeRateTooLow => OnchainFailReason::FeeRateTooLow,
-        RawOnchainFailReason::Interrupted => OnchainFailReason::Interrupted,
-        RawOnchainFailReason::LocallyCanceled => OnchainFailReason::LocallyCanceled,
-        RawOnchainFailReason::NegotiationError => OnchainFailReason::NegotiationError,
-        RawOnchainFailReason::PeerDisconnected => OnchainFailReason::PeerDisconnected,
-        RawOnchainFailReason::Refused => OnchainFailReason::Refused,
-        RawOnchainFailReason::Unknown => OnchainFailReason::Unknown,
-    }
-}
-
-/// Maps a read of an on-chain send's record, the one `Wallet::send_onchain` returns included,
-/// with fail-stop precedence over every state.
-#[must_use]
-pub fn classify_onchain_payment(
-    payment: Result<Option<RawOnchainPayment>, RawOnchainReadError>,
-    fail_stopped: bool,
-) -> OnchainPollOutcome {
-    if fail_stopped {
-        return OnchainPollOutcome::Halt(SendHalt::FailStopped);
-    }
-    match payment {
-        Err(RawOnchainReadError::FailStopped) => OnchainPollOutcome::Halt(SendHalt::FailStopped),
-        Err(RawOnchainReadError::Other) | Ok(None) => OnchainPollOutcome::Refused(NoSend::Unknown),
-        Ok(Some(RawOnchainPayment::Failed(reason))) => {
-            OnchainPollOutcome::Refused(NoSend::OnchainFailed {
-                reason: onchain_fail_reason(reason),
-            })
-        }
-        Ok(Some(RawOnchainPayment::Negotiating)) => OnchainPollOutcome::KeepWaiting,
-        Ok(Some(RawOnchainPayment::Signed {
-            state,
-            amount,
-            fee,
-            txid,
-            ..
-        })) => match state {
-            SignedState::Confirmed { .. } | SignedState::Confirming => {
-                OnchainPollOutcome::Sent(SentPayment::OnChain {
-                    amount,
-                    fee: SendFee::from(fee.map(|fee| Msat(fee.0.saturating_mul(1_000)))),
-                    txid,
-                })
-            }
-            SignedState::Conflicted => OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
-        },
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BumpReadOutcome {
     Answer(BumpReadAnswer),
     Halt(SendHalt),
-}
-
-/// Outcome of classifying a payment record against `baseline_txid` during a fee bump.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum BumpPollOutcome {
-    Bumped(BumpedPayment),
-    Confirmed(BumpedPayment),
-    Halt(SendHalt),
-    Refused(NoBump),
-    StillPending,
 }
 
 /// Classifies `Wallet::onchain_payment` for `Request::ReadBump`, with fail-stop precedence.
@@ -703,7 +613,7 @@ pub fn classify_bump_read(
         Err(RawOnchainReadError::Other) => {
             BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::ReadFailed))
         }
-        Ok(None | Some(RawOnchainPayment::Failed(_) | RawOnchainPayment::Negotiating)) => {
+        Ok(None | Some(RawOnchainPayment::Failed | RawOnchainPayment::Negotiating)) => {
             BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
         }
         Ok(Some(RawOnchainPayment::Signed {
@@ -730,43 +640,6 @@ pub fn classify_bump_read(
             SignedState::Conflicted => {
                 BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
             }
-        },
-    }
-}
-
-/// Any `Confirmed` version maps to `Confirmed`; unchanged `Confirming` without `has_bump_id` is `Unknown`.
-#[must_use]
-pub fn classify_bump_payment(
-    baseline_txid: Txid,
-    has_bump_id: bool,
-    payment: Result<Option<RawOnchainPayment>, RawOnchainReadError>,
-    fail_stopped: bool,
-) -> BumpPollOutcome {
-    if fail_stopped {
-        return BumpPollOutcome::Halt(SendHalt::FailStopped);
-    }
-    match payment {
-        Err(RawOnchainReadError::FailStopped) => BumpPollOutcome::Halt(SendHalt::FailStopped),
-        Err(RawOnchainReadError::Other) | Ok(None) => BumpPollOutcome::Refused(NoBump::Unknown),
-        Ok(Some(RawOnchainPayment::Failed(_) | RawOnchainPayment::Negotiating)) => {
-            BumpPollOutcome::Refused(NoBump::NotConfirming)
-        }
-        Ok(Some(RawOnchainPayment::Signed {
-            state,
-            amount,
-            fee,
-            txid,
-            ..
-        })) => match state {
-            SignedState::Confirmed { .. } => {
-                BumpPollOutcome::Confirmed(BumpedPayment { amount, fee, txid })
-            }
-            SignedState::Confirming if txid != baseline_txid => {
-                BumpPollOutcome::Bumped(BumpedPayment { amount, fee, txid })
-            }
-            SignedState::Confirming if has_bump_id => BumpPollOutcome::StillPending,
-            SignedState::Confirming => BumpPollOutcome::Refused(NoBump::Unknown),
-            SignedState::Conflicted => BumpPollOutcome::Refused(NoBump::NotConfirming),
         },
     }
 }
@@ -1130,7 +1003,7 @@ mod tests {
     use tender_core::onchain_send::LeftOut;
     use tender_core::receive::UnlockedSplice;
     use tender_core::scan::{Found, InvoiceCurrency, Malformed, ParserContract, scan};
-    use tender_fw_ui::{PositiveSats, Sats, Unsent};
+    use tender_fw_ui::{OnchainFailReason, PositiveSats, Sats, Unsent};
 
     use super::*;
 
@@ -2280,120 +2153,6 @@ mod tests {
         }
     }
 
-    fn signed(state: SignedState, fee: Option<u64>) -> RawOnchainPayment {
-        RawOnchainPayment::Signed {
-            state,
-            amount: Some(Sats(9_000)),
-            fee: fee.map(Sats),
-            rate: SatPerKvb::new(1_000),
-            txid: Txid([3; 32]),
-        }
-    }
-
-    #[test]
-    fn bump_classifier_maps_confirmed_even_on_earlier_txid_and_enforces_fail_stop() {
-        let baseline = Txid([0xBB; 32]);
-        let original = Txid([0xAA; 32]);
-        let replacement = Txid([0xCC; 32]);
-        let rate_v1 = SatPerKvb::new(1_500);
-
-        let t0_confirmed = RawOnchainPayment::Signed {
-            state: SignedState::Confirmed {
-                confirmations: ONE_CONF,
-            },
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(141)),
-            rate: SatPerKvb::new(1_000),
-            txid: original,
-        };
-        assert_eq!(
-            classify_bump_payment(baseline, true, Ok(Some(t0_confirmed)), false),
-            BumpPollOutcome::Confirmed(BumpedPayment {
-                amount: Some(Sats(50_000)),
-                fee: Some(Sats(141)),
-                txid: original,
-            })
-        );
-
-        let t2_confirming = RawOnchainPayment::Signed {
-            state: SignedState::Confirming,
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(300)),
-            rate: SatPerKvb::new(2_500),
-            txid: replacement,
-        };
-        assert_eq!(
-            classify_bump_payment(baseline, true, Ok(Some(t2_confirming)), false),
-            BumpPollOutcome::Bumped(BumpedPayment {
-                amount: Some(Sats(50_000)),
-                fee: Some(Sats(300)),
-                txid: replacement,
-            })
-        );
-        let unchanged = RawOnchainPayment::Signed {
-            state: SignedState::Confirming,
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(200)),
-            rate: rate_v1,
-            txid: baseline,
-        };
-        assert_eq!(
-            classify_bump_payment(baseline, true, Ok(Some(unchanged)), false),
-            BumpPollOutcome::StillPending
-        );
-        assert_eq!(
-            classify_bump_payment(baseline, false, Ok(Some(unchanged)), false),
-            BumpPollOutcome::Refused(NoBump::Unknown)
-        );
-        let conflicted = RawOnchainPayment::Signed {
-            state: SignedState::Conflicted,
-            amount: Some(Sats(50_000)),
-            fee: Some(Sats(200)),
-            rate: rate_v1,
-            txid: baseline,
-        };
-        assert_eq!(
-            classify_bump_payment(baseline, true, Ok(Some(conflicted)), false),
-            BumpPollOutcome::Refused(NoBump::NotConfirming)
-        );
-        assert_eq!(
-            classify_bump_payment(
-                baseline,
-                true,
-                Ok(Some(RawOnchainPayment::Failed(
-                    RawOnchainFailReason::Unknown
-                ))),
-                false,
-            ),
-            BumpPollOutcome::Refused(NoBump::NotConfirming)
-        );
-        assert_eq!(
-            classify_bump_payment(
-                baseline,
-                true,
-                Ok(Some(RawOnchainPayment::Negotiating)),
-                false
-            ),
-            BumpPollOutcome::Refused(NoBump::NotConfirming)
-        );
-        assert_eq!(
-            classify_bump_payment(baseline, true, Ok(None), false),
-            BumpPollOutcome::Refused(NoBump::Unknown)
-        );
-        assert_eq!(
-            classify_bump_payment(baseline, true, Err(RawOnchainReadError::Other), false),
-            BumpPollOutcome::Refused(NoBump::Unknown)
-        );
-        assert_eq!(
-            classify_bump_payment(baseline, true, Err(RawOnchainReadError::FailStopped), false),
-            BumpPollOutcome::Halt(SendHalt::FailStopped)
-        );
-        assert_eq!(
-            classify_bump_payment(baseline, true, Ok(Some(t2_confirming)), true),
-            BumpPollOutcome::Halt(SendHalt::FailStopped)
-        );
-    }
-
     #[test]
     fn bump_read_classifier_maps_live_state_and_enforces_fail_stop() {
         let baseline = Txid([0xBB; 32]);
@@ -2440,6 +2199,14 @@ mod tests {
             BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
         );
         assert_eq!(
+            classify_bump_read(id, Ok(Some(RawOnchainPayment::Failed)), false),
+            BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
+        );
+        assert_eq!(
+            classify_bump_read(id, Ok(Some(RawOnchainPayment::Negotiating)), false),
+            BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
+        );
+        assert_eq!(
             classify_bump_read(id, Err(RawOnchainReadError::Other), false),
             BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::ReadFailed))
         );
@@ -2450,111 +2217,6 @@ mod tests {
         assert_eq!(
             classify_bump_read(id, Ok(Some(unchanged)), true),
             BumpReadOutcome::Halt(SendHalt::FailStopped)
-        );
-    }
-
-    #[test]
-    fn every_onchain_record_state_maps_and_a_fail_stop_takes_precedence() {
-        let sent = |fee| {
-            OnchainPollOutcome::Sent(SentPayment::OnChain {
-                amount: Some(Sats(9_000)),
-                fee,
-                txid: Txid([3; 32]),
-            })
-        };
-        let two_sats = SendFee::from(Some(Msat(2_000)));
-        let cases = [
-            (
-                Ok(Some(RawOnchainPayment::Negotiating)),
-                OnchainPollOutcome::KeepWaiting,
-            ),
-            (
-                Ok(Some(signed(SignedState::Confirming, Some(2)))),
-                sent(two_sats),
-            ),
-            (
-                Ok(Some(signed(
-                    SignedState::Confirmed {
-                        confirmations: ONE_CONF,
-                    },
-                    Some(0),
-                ))),
-                sent(SendFee::Zero),
-            ),
-            (
-                Ok(Some(signed(
-                    SignedState::Confirmed {
-                        confirmations: ONE_CONF,
-                    },
-                    None,
-                ))),
-                sent(SendFee::Unknown),
-            ),
-            (
-                Ok(Some(signed(SignedState::Conflicted, None))),
-                OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
-            ),
-            (Ok(None), OnchainPollOutcome::Refused(NoSend::Unknown)),
-            (
-                Err(RawOnchainReadError::Other),
-                OnchainPollOutcome::Refused(NoSend::Unknown),
-            ),
-            (
-                Err(RawOnchainReadError::FailStopped),
-                OnchainPollOutcome::Halt(SendHalt::FailStopped),
-            ),
-        ];
-        for (read, expected) in cases {
-            assert_eq!(classify_onchain_payment(read, false), expected, "{read:?}");
-            assert_eq!(
-                classify_onchain_payment(read, true),
-                OnchainPollOutcome::Halt(SendHalt::FailStopped)
-            );
-        }
-    }
-
-    #[test]
-    fn every_onchain_failure_reason_is_retryable_under_its_own_name() {
-        use OnchainFailReason as Shown;
-        use RawOnchainFailReason as Raw;
-        let reasons = [
-            (Raw::CannotInitiateRbf, Shown::CannotInitiateRbf),
-            (Raw::ChannelClosing, Shown::ChannelClosing),
-            (Raw::ContributionInvalid, Shown::ContributionInvalid),
-            (Raw::CounterpartyAborted, Shown::CounterpartyAborted),
-            (Raw::FeeRateTooLow, Shown::FeeRateTooLow),
-            (Raw::Interrupted, Shown::Interrupted),
-            (Raw::LocallyCanceled, Shown::LocallyCanceled),
-            (Raw::NegotiationError, Shown::NegotiationError),
-            (Raw::PeerDisconnected, Shown::PeerDisconnected),
-            (Raw::Refused, Shown::Refused),
-            (Raw::Unknown, Shown::Unknown),
-        ];
-        for (raw, reason) in reasons {
-            let outcome = classify_onchain_payment(Ok(Some(RawOnchainPayment::Failed(raw))), false);
-            let failure = NoSend::OnchainFailed { reason };
-            assert_eq!(outcome, OnchainPollOutcome::Refused(failure));
-            assert!(failure.retryable());
-        }
-    }
-
-    /// LDK can report a splice's failure before the record shows it, and a retry under the same
-    /// id can be woken by the failure of the attempt before it, so only the read decides.
-    #[test]
-    fn a_failed_wake_up_reading_negotiating_keeps_waiting_until_a_read_shows_failed() {
-        let reads = [
-            RawOnchainPayment::Negotiating,
-            RawOnchainPayment::Failed(RawOnchainFailReason::PeerDisconnected),
-        ]
-        .map(|read| classify_onchain_payment(Ok(Some(read)), false));
-        assert_eq!(
-            reads,
-            [
-                OnchainPollOutcome::KeepWaiting,
-                OnchainPollOutcome::Refused(NoSend::OnchainFailed {
-                    reason: OnchainFailReason::PeerDisconnected
-                }),
-            ]
         );
     }
 
