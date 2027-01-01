@@ -404,10 +404,20 @@ node to lock.
 
 ### Console observability and faucet safety
 
-- For send-path observability without leaking QR contents, the node logs six
+- For send-path observability without leaking QR contents, the node logs
   redacted send lines:
   - `send parse ok: amount=<N|none> msat`
+  - `send parse ok: lnurl min=<MIN> max=<MAX> msat`
   - `send parse refused: <variant>`
+  - `send lnurl resolve refused (<tag>) for ticket <T>`
+  - `send lnurl resolve for superseded ticket <T> discarded`
+  - `send lnurl prepare ok: amount=<N> msat max_fee=<F> msat clamped=<bool>`
+  - `send lnurl prepare refused (<tag>) for ticket <T>`
+  - `send lnurl prepare for superseded ticket <T> discarded`
+  - `send prepare refused: <variant> for ticket <T>`
+  - `bolt11 send-all ok: amount=<N> msat max_fee=<F> msat for ticket <T>`
+  - `bolt11 send-all refused: <variant> for ticket <T>`
+  - `bolt11 send-all for superseded ticket <T> discarded`
   - `send attempt: amount=<N> msat max_fee=<F> msat`
   - `send succeeded: amount=<N> msat fee=<F|unknown> msat`
   - `send refused: <variant> retryable=<bool>`

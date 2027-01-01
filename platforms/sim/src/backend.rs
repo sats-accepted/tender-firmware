@@ -381,13 +381,6 @@ impl Node {
         }
     }
 
-    #[cfg_attr(
-        not(feature = "live"),
-        expect(
-            unused_variables,
-            reason = "the simulated wallet refuses BOLT 11 send-all preparation"
-        )
-    )]
     fn prepare_bolt11_send_all(&self, parse_ticket: Ticket, ticket: Ticket) -> Option<Answer> {
         match self {
             #[cfg(feature = "live")]
@@ -407,25 +400,19 @@ impl Node {
                     }
                 },
             ),
-            Self::Simulated(_) => Some(Answer::LightningPrepared {
-                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+            Self::Simulated(wallet) => Some(Answer::LightningPrepared {
+                outcome: wallet.prepare_bolt11_send_all(parse_ticket),
                 ticket,
             }),
         }
     }
 
-    #[cfg_attr(
-        not(feature = "live"),
-        expect(
-            unused_variables,
-            reason = "the simulated wallet refuses LNURL send preparation"
-        )
-    )]
     fn prepare_lnurl(
-        &self,
+        &mut self,
         amount: tender_fw_ui::LightningSendAmount,
         parse_ticket: Ticket,
         ticket: Ticket,
+        now: Time,
     ) -> Option<Answer> {
         match self {
             #[cfg(feature = "live")]
@@ -443,8 +430,8 @@ impl Node {
                     }
                 },
             ),
-            Self::Simulated(_) => Some(Answer::LightningPrepared {
-                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+            Self::Simulated(wallet) => Some(Answer::LightningPrepared {
+                outcome: wallet.prepare_lnurl(parse_ticket, ticket, amount, now),
                 ticket,
             }),
         }
@@ -1782,7 +1769,9 @@ impl Backend {
                 parse_ticket,
                 ticket,
                 ..
-            } => self.node.prepare_lnurl(amount, parse_ticket, ticket),
+            } => self
+                .node
+                .prepare_lnurl(amount, parse_ticket, ticket, clock.wall),
             Request::ReadBump { id, ticket } => self.node.read_bump(id, ticket),
             Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed(clock, out))),
             Request::ReadSweep { ticket, .. } => {

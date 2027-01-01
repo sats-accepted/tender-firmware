@@ -86,6 +86,8 @@ SEND = (237, 444)
 # The two-button bar: Back or Cancel on the left, ScanAgain, Next, Pay or Remove on the right.
 LEFT = (83, 444)
 RIGHT = (237, 444)
+# Center third of a three-button bar: `Send all` on SendAmount, `Type address` on CameraFailed.
+SEND_ALL = (160, 444)
 # `Next`, the right of `Back`, `Send all` and `Next` on the on-chain amount screen.
 ONCHAIN_NEXT = (263, 444)
 # `Custom` on the single-tier regtest Confirm screen (`CUSTOM_BTN_SINGLE_Y = 255`, h=36).
@@ -129,6 +131,7 @@ BACK_UP_SEED = (160, 344)
 WRITTEN_DOWN = (237, 444)
 # Shop Till menu and More / Auto-sweep buttons (320x480 panel).
 ACTIVITY_MERCHANT = (83, 104)
+SEND_MERCHANT = (237, 104)
 MORE_MODE = (160, 104)
 MODE_SHOP_TILL = (160, 104)
 MODE_PERSONAL = (160, 164)
@@ -146,6 +149,16 @@ SWEEP_RECEIVE_SATS = 10_000
 SWEEP_PAUSED_RECEIVE_SATS = 5_000
 SWEEP_RESOLVE_S = 35
 SWEEP_QUIET_S = 5.0
+# Manual LNURL-pay and Lightning Send-All regtest stage parameters.
+LNURL_EXACT_SATS = 500
+LNURL_FIXED_SATS = 1_000
+LNURL_FIXED_MSAT = LNURL_FIXED_SATS * 1000
+LNURL_CLAMP_MAX_SATS = 2_000
+LNURL_CLAMP_MAX_MSAT = LNURL_CLAMP_MAX_SATS * 1000
+LNURL_HIGHMIN_SATS = 500_000
+LNURL_HIGHMIN_MSAT = LNURL_HIGHMIN_SATS * 1000
+LNURL_SLOW_DELAY_S = 5.0
+MIN_LNURL_SEND_SPENDABLE_MSAT = 10_000_000
 # Official BOLT 11 mainnet test vector; triggers LnurlVerifyError::Network on regtest.
 MAINNET_BOLT11_VECTOR = (
     "lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwz"
@@ -202,7 +215,23 @@ PAID_RE = re.compile(r"paid: ([0-9]+) msat received, ([0-9]+) msat withheld$")
 PENDING_PARTS_RE = re.compile(r"balance read: pending [0-9]+ msat in [0-9]+ parts: (.*)$")
 PENDING_ITEM_RE = re.compile(r"([a-z_]+) ([0-9]+) msat")
 PARSE_OK_RE = re.compile(r"send parse ok: amount=([0-9]+|none) msat$")
+PARSE_LNURL_OK_RE = re.compile(r"send parse ok: lnurl min=([0-9]+) max=([0-9]+) msat$")
 PARSE_REFUSED_RE = re.compile(r"send parse refused: ([A-Za-z0-9]+)$")
+LNURL_PREPARE_OK_RE = re.compile(
+    r"send lnurl prepare ok: amount=([0-9]+) msat max_fee=([0-9]+) msat clamped=(true|false)$"
+)
+LNURL_PREPARE_REFUSED_RE = re.compile(
+    r"send lnurl prepare refused \(([A-Za-z0-9]+)\) for ticket [0-9]+$"
+)
+SEND_PREPARE_REFUSED_RE = re.compile(
+    r"send prepare refused: ([A-Za-z0-9]+) for ticket [0-9]+$"
+)
+BOLT11_SEND_ALL_OK_RE = re.compile(
+    r"bolt11 send-all ok: amount=([0-9]+) msat max_fee=([0-9]+) msat for ticket [0-9]+$"
+)
+BOLT11_SEND_ALL_REFUSED_RE = re.compile(
+    r"bolt11 send-all refused: ([A-Za-z0-9]+) for ticket [0-9]+$"
+)
 ATTEMPT_RE = re.compile(r"send attempt: amount=([0-9]+) msat max_fee=([0-9]+) msat$")
 SUCCEEDED_RE = re.compile(r"send succeeded: amount=([0-9]+) msat fee=([0-9]+|unknown) msat$")
 REFUSED_RE = re.compile(r"send refused: ([A-Za-z0-9]+) retryable=(true|false)$")
@@ -554,6 +583,25 @@ def convert_bits(data, from_bits, to_bits, pad=False):
     return bytes(out)
 
 
+def encode_bech32(hrp, words):
+    """Encode 5-bit `words` with `hrp` using standard Bech32 (BIP-173)."""
+    checksum_words = list(words) + [0] * 6
+    mod = polymod(hrp_expand(hrp) + checksum_words) ^ BECH32_CONST
+    checksum = [(mod >> 5 * (5 - idx)) & 31 for idx in range(6)]
+    return hrp + "1" + "".join(CHARSET[word] for word in list(words) + checksum)
+
+
+def encode_lnurl(url):
+    """Encode an ASCII HTTP(S) URL as a lowercase LUD-01 `lnurl1...` string."""
+    try:
+        raw = url.encode("ascii")
+    except UnicodeEncodeError as error:
+        raise ProtocolError(f"LNURL URL is not ASCII: {url!r}") from error
+    if not raw:
+        raise ProtocolError("LNURL URL is empty")
+    return encode_bech32("lnurl", convert_bits(raw, 8, 5, pad=True))
+
+
 def decode_bolt11(invoice):
     """Decode currency, amount, and payment hash of a lowercase BOLT 11 invoice."""
     hrp, separator, data = invoice.rpartition("1")
@@ -706,8 +754,38 @@ def parse_parse_ok_line(line):
     return None if amount == "none" else int(amount)
 
 
+def parse_lnurl_parse_ok_line(line):
+    """The LNURL target's `(min_msat, max_msat)` bounds."""
+    low, high = _fields(PARSE_LNURL_OK_RE, line, "parsed lnurl")
+    return int(low), int(high)
+
+
 def parse_parse_refused_line(line):
     return _fields(PARSE_REFUSED_RE, line, "parse refusal")[0]
+
+
+def parse_lnurl_prepare_ok_line(line):
+    """The prepared LNURL `(amount_msat, max_fee_msat, clamped)` tuple."""
+    amount, max_fee, clamped = _fields(LNURL_PREPARE_OK_RE, line, "prepared lnurl")
+    return int(amount), int(max_fee), clamped == "true"
+
+
+def parse_lnurl_prepare_refused_line(line):
+    return _fields(LNURL_PREPARE_REFUSED_RE, line, "lnurl prepare refusal")[0]
+
+
+def parse_send_prepare_refused_line(line):
+    return _fields(SEND_PREPARE_REFUSED_RE, line, "send prepare refusal")[0]
+
+
+def parse_bolt11_send_all_ok_line(line):
+    """The prepared BOLT 11 Send-All `(amount_msat, max_fee_msat)` tuple."""
+    amount, max_fee = _fields(BOLT11_SEND_ALL_OK_RE, line, "bolt11 send-all")
+    return int(amount), int(max_fee)
+
+
+def parse_bolt11_send_all_refused_line(line):
+    return _fields(BOLT11_SEND_ALL_REFUSED_RE, line, "bolt11 send-all refusal")[0]
 
 
 def parse_attempt_line(line):
@@ -831,6 +909,64 @@ def check_wifi_qr(payload):
 def amount_points(sats):
     """Where to tap, in order, to type `sats` on the keypad."""
     return [key(digit) for digit in str(sats)]
+
+
+# Mirrors `crates/ui/src/keyboard.rs` geometry: MARGIN=12, HALF=15, GAP=4, KEY_HEIGHT=40, ROW_STEP=46, TOP=230.
+_KB_LAYERS = {
+    "lower": ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
+    "upper": ("QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"),
+    "digits": ("1234567890", "-/:;()$&@", ".,?!'\"_"),
+    "symbols": ("[]{}#%^*+=", "\\|~<>`", ""),
+}
+
+
+def _kb_center(row, col_half, wide_half):
+    x = 12 + col_half * 15 + (wide_half * 15 - 4 - 1) // 2
+    y = 230 + row * 46 + (40 - 1) // 2
+    return (x, y)
+
+
+_KB_SHIFT = _kb_center(2, 0, 3)
+_KB_LAYER = _kb_center(3, 0, 5)
+_KB_SPACE = _kb_center(3, 5, 10)
+_KB_CHAR_MAP = {}
+for _layer_name, (_r0, _r1, _r2) in _KB_LAYERS.items():
+    for _row_idx, (_from_half, _chars) in enumerate(((0, _r0), (1, _r1), (3, _r2))):
+        for _idx, _ch in enumerate(_chars):
+            _KB_CHAR_MAP[_ch] = (_layer_name, _kb_center(_row_idx, _from_half + 2 * _idx, 2))
+
+_KB_SWITCH = {
+    ("lower", "upper"): (_KB_SHIFT,),
+    ("lower", "digits"): (_KB_LAYER,),
+    ("lower", "symbols"): (_KB_LAYER, _KB_SHIFT),
+    ("upper", "lower"): (_KB_SHIFT,),
+    ("upper", "digits"): (_KB_LAYER,),
+    ("upper", "symbols"): (_KB_LAYER, _KB_SHIFT),
+    ("digits", "lower"): (_KB_LAYER,),
+    ("digits", "upper"): (_KB_LAYER, _KB_SHIFT),
+    ("digits", "symbols"): (_KB_SHIFT,),
+    ("symbols", "digits"): (_KB_SHIFT,),
+    ("symbols", "lower"): (_KB_LAYER,),
+    ("symbols", "upper"): (_KB_LAYER, _KB_SHIFT),
+}
+
+
+def keyboard_points(text):
+    """Tap points on the on-screen QWERTY keyboard (starting on Lower) to type printable ASCII `text`."""
+    layer = "lower"
+    points = []
+    for ch in text:
+        if ch == " ":
+            points.append(_KB_SPACE)
+            continue
+        if ch not in _KB_CHAR_MAP:
+            raise ProtocolError(f"character {ch!r} cannot be typed on the on-screen keyboard")
+        target_layer, point = _KB_CHAR_MAP[ch]
+        if target_layer != layer:
+            points.extend(_KB_SWITCH[(layer, target_layer)])
+            layer = target_layer
+        points.append(point)
+    return points
 
 
 def bolt11_receive_args(sats):
@@ -1086,6 +1222,11 @@ def parse_args(argv):
         "sweep",
         parents=[shared],
         help="Shop Till auto-sweep against a loopback HTTP LNURL-pay server",
+    )
+    sub.add_parser(
+        "lnurl-send",
+        parents=[shared],
+        help="manual LNURL-pay, Lightning Send-All, and Shop Till PIN-gated Send",
     )
     sub.add_parser(
         "suite",
@@ -2310,17 +2451,25 @@ def run_onboarding(session, wifi_qr, sleep=time.sleep):
 
 
 class LoopbackLnurlServer:
-    """Loopback HTTP LNURL-pay mock backed by `clients.lsp_invoice` for regtest auto-sweep E2E."""
+    """Loopback HTTP LNURL-pay mock backed by `clients.lsp_invoice` for regtest LNURL E2E."""
 
     def __init__(
         self,
         invoice_fn,
         clamped_max_msat=SWEEP_CLAMP_MAX_MSAT,
         wrongnet_invoice=MAINNET_BOLT11_VECTOR,
+        fixed_msat=LNURL_FIXED_MSAT,
+        highmin_msat=LNURL_HIGHMIN_MSAT,
+        slow_delay_s=LNURL_SLOW_DELAY_S,
     ):
         self._invoice_fn = invoice_fn
         self._clamped_max_msat = clamped_max_msat
         self._wrongnet_invoice = wrongnet_invoice
+        self._fixed_msat = fixed_msat
+        self._highmin_msat = highmin_msat
+        self._slow_delay_s = slow_delay_s
+        self._slow_started = threading.Event()
+        self._slow_release = threading.Event()
         self._lock = threading.Lock()
         self._issued = []
         outer = self
@@ -2365,6 +2514,44 @@ class LoopbackLnurlServer:
                         },
                     )
                     return
+                if path == "/.well-known/lnurlp/fixed":
+                    self._send_json(
+                        200,
+                        {
+                            "tag": "payRequest",
+                            "callback": f"{base}/callback/fixed",
+                            "minSendable": outer._fixed_msat,
+                            "maxSendable": outer._fixed_msat,
+                            "metadata": json.dumps([["text/plain", "Regtest fixed LNURL"]]),
+                        },
+                    )
+                    return
+                if path == "/.well-known/lnurlp/highmin":
+                    self._send_json(
+                        200,
+                        {
+                            "tag": "payRequest",
+                            "callback": f"{base}/callback/highmin",
+                            "minSendable": outer._highmin_msat,
+                            "maxSendable": outer._highmin_msat * 10,
+                            "metadata": json.dumps([["text/plain", "Regtest high-min LNURL"]]),
+                        },
+                    )
+                    return
+                if path == "/.well-known/lnurlp/slow":
+                    outer._slow_started.set()
+                    outer._slow_release.wait(outer._slow_delay_s)
+                    self._send_json(
+                        200,
+                        {
+                            "tag": "payRequest",
+                            "callback": f"{base}/callback/till",
+                            "minSendable": 1_000,
+                            "maxSendable": 1_000_000_000,
+                            "metadata": json.dumps([["text/plain", "Regtest slow LNURL"]]),
+                        },
+                    )
+                    return
                 if path == "/.well-known/lnurlp/wrongnet":
                     self._send_json(
                         200,
@@ -2380,9 +2567,14 @@ class LoopbackLnurlServer:
                 if path == "/callback/wrongnet":
                     self._send_json(200, {"pr": outer._wrongnet_invoice, "routes": []})
                     return
-                if path in ("/callback/till", "/callback/clamped"):
-                    route = path.rsplit("/", 1)[1]
-                    max_msat = 1_000_000_000 if route == "till" else outer._clamped_max_msat
+                bounds = {
+                    "/callback/till": ("till", 1_000, 1_000_000_000),
+                    "/callback/clamped": ("clamped", 1_000, outer._clamped_max_msat),
+                    "/callback/fixed": ("fixed", outer._fixed_msat, outer._fixed_msat),
+                    "/callback/highmin": ("highmin", outer._highmin_msat, outer._highmin_msat * 10),
+                }
+                if path in bounds:
+                    route, min_msat, max_msat = bounds[path]
                     params = parse_qs(parsed.query)
                     raw_amount = params.get("amount", [None])[0]
                     try:
@@ -2391,7 +2583,7 @@ class LoopbackLnurlServer:
                         self._send_json(400, {"status": "ERROR", "reason": "invalid amount"})
                         return
                     if (
-                        amount_msat < 1_000
+                        amount_msat < min_msat
                         or amount_msat > max_msat
                         or amount_msat % 1_000 != 0
                     ):
@@ -2412,6 +2604,16 @@ class LoopbackLnurlServer:
     def address(self, user):
         return f"{user}@127.0.0.1:{self.port}"
 
+    def lnurl(self, user):
+        return encode_lnurl(f"http://127.0.0.1:{self.port}/.well-known/lnurlp/{user}")
+
+    def wait_slow_started(self, timeout_s=LOGGED_S):
+        if not self._slow_started.wait(timeout_s):
+            raise CaseFailed(f"slow LNURL endpoint was not requested within {timeout_s} s")
+
+    def release_slow(self):
+        self._slow_release.set()
+
     def issued(self, route=None):
         with self._lock:
             if route is None:
@@ -2419,6 +2621,7 @@ class LoopbackLnurlServer:
             return [item for item in self._issued if item[0] == route]
 
     def close(self):
+        self._slow_release.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
@@ -2672,6 +2875,211 @@ def run_sweep(session, clients, sleep=time.sleep):
     )
 
 
+def _expect_lnurl_parsed(board, since, expected_bounds):
+    line = board.wait(SWEEP_RESOLVE_S, since, "send parse ok: lnurl ")
+    bounds = parse_lnurl_parse_ok_line(line)
+    if bounds != expected_bounds:
+        raise CaseFailed(f"expected LNURL bounds {expected_bounds}, got {bounds}")
+    return line
+
+
+def _expect_lnurl_prepared(board, since, expected_amount, expected_clamped):
+    line = board.wait(SWEEP_RESOLVE_S, since, "send lnurl prepare ok: ")
+    amount_msat, max_fee_msat, clamped = parse_lnurl_prepare_ok_line(line)
+    expected_fee = default_max_fee_msat(expected_amount)
+    if (amount_msat, max_fee_msat, clamped) != (expected_amount, expected_fee, expected_clamped):
+        raise CaseFailed(
+            f"expected LNURL prepare {(expected_amount, expected_fee, expected_clamped)}, "
+            f"got {(amount_msat, max_fee_msat, clamped)}"
+        )
+    return amount_msat
+
+
+def _verify_lnurl_settled(session, clients, lnurl, route, before_count, cursor, spendable, amount_msat, outcome):
+    issued = lnurl.issued(route)[before_count:]
+    if len(issued) != 1 or issued[0][1] != amount_msat:
+        raise CaseFailed(f"expected 1 {route} callback invoice for {amount_msat} msat, got {issued}")
+    invoice = Invoice("", issued[0][2])
+    return _paid(session, clients, cursor, spendable, invoice, amount_msat, outcome)
+
+
+def run_lnurl_send(session, clients, sleep=time.sleep):
+    """Exercises manual LNURL-pay, Lightning Send-All, slow-server busy/superseding,
+    and Shop Till PIN-gated Send against a loopback HTTP LNURL-pay server."""
+    board = session.board
+    initial, cursor = session.home()
+    if _pin_state(session) != "unset":
+        raise CaseFailed("run_lnurl_send requires owner PIN unset at start")
+    if initial.spendable_msat < MIN_LNURL_SEND_SPENDABLE_MSAT:
+        raise CaseFailed(
+            f"spendable {initial.spendable_msat} msat is under {MIN_LNURL_SEND_SPENDABLE_MSAT}: "
+            "fund the board first, as `just regtest-smoke` does"
+        )
+
+    spendable = initial.spendable_msat
+    with LoopbackLnurlServer(
+        clients.lsp_invoice,
+        clamped_max_msat=LNURL_CLAMP_MAX_MSAT,
+        fixed_msat=LNURL_FIXED_MSAT,
+        highmin_msat=LNURL_HIGHMIN_MSAT,
+    ) as lnurl:
+        board.tap(WAKE)
+
+        # 1. Manual Lightning Address typed via keyboard -> exact-amount send.
+        exact_msat = LNURL_EXACT_SATS * 1000
+        board.tap(SEND)
+        board.tap(RIGHT)
+        for point in keyboard_points(lnurl.address("till")):
+            board.tap(point)
+        sleep(SETTLE_S)
+        board.shot("lnurl-type-address")
+        since = board.tap(RIGHT)
+        _expect_lnurl_parsed(board, since, (1_000, 1_000_000_000))
+        sleep(SETTLE_S)
+        board.shot("lnurl-send-amount")
+        for point in amount_points(LNURL_EXACT_SATS):
+            board.tap(point)
+        till_before = len(lnurl.issued("till"))
+        prep_since = board.tap(RIGHT)
+        _expect_lnurl_prepared(board, prep_since, exact_msat, False)
+        outcome = _pay(board, exact_msat, prep_since, "lnurl-confirm-exact", sleep)
+        exact_fee, spendable, cursor = _verify_lnurl_settled(
+            session, clients, lnurl, "till", till_before, cursor, spendable, exact_msat, outcome
+        )
+        board.tap(WAKE)
+        board.tap(BACK)
+
+        # 2. Fixed-amount LUD-01 bech32 QR skips SendAmount straight to Preparing -> Confirm.
+        board.tap(SEND)
+        fixed_before = len(lnurl.issued("fixed"))
+        since = _scan(board, lnurl.lnurl("fixed"))
+        _expect_lnurl_parsed(board, since, (LNURL_FIXED_MSAT, LNURL_FIXED_MSAT))
+        _expect_lnurl_prepared(board, since, LNURL_FIXED_MSAT, False)
+        outcome = _pay(board, LNURL_FIXED_MSAT, since, "lnurl-confirm-fixed", sleep)
+        fixed_fee, spendable, cursor = _verify_lnurl_settled(
+            session,
+            clients,
+            lnurl,
+            "fixed",
+            fixed_before,
+            cursor,
+            spendable,
+            LNURL_FIXED_MSAT,
+            outcome,
+        )
+        board.tap(WAKE)
+        board.tap(BACK)
+
+        # 3. Clamped LNURL-pay Send-All (maxSendable < spendable).
+        board.tap(SEND)
+        since = _scan(board, lnurl.address("clamped"))
+        _expect_lnurl_parsed(board, since, (1_000, LNURL_CLAMP_MAX_MSAT))
+        clamped_before = len(lnurl.issued("clamped"))
+        prep_since = board.tap(SEND_ALL)
+        _expect_lnurl_prepared(board, prep_since, LNURL_CLAMP_MAX_MSAT, True)
+        outcome = _pay(board, LNURL_CLAMP_MAX_MSAT, prep_since, "lnurl-confirm-clamped", sleep)
+        clamped_fee, spendable, cursor = _verify_lnurl_settled(
+            session,
+            clients,
+            lnurl,
+            "clamped",
+            clamped_before,
+            cursor,
+            spendable,
+            LNURL_CLAMP_MAX_MSAT,
+            outcome,
+        )
+        board.tap(WAKE)
+        board.tap(BACK)
+
+        # 4. LNURL-pay Send-All BelowMinimum keeps SendAmount open with fee-inclusive notice.
+        board.tap(SEND)
+        since = _scan(board, lnurl.address("highmin"))
+        _expect_lnurl_parsed(board, since, (LNURL_HIGHMIN_MSAT, LNURL_HIGHMIN_MSAT * 10))
+        prep_since = board.tap(SEND_ALL)
+        tag = parse_lnurl_prepare_refused_line(
+            board.wait(SWEEP_RESOLVE_S, prep_since, "send lnurl prepare refused (")
+        )
+        if tag != "BelowMinimum":
+            raise CaseFailed(f"expected BelowMinimum prepare refusal, got {tag}")
+        sleep(SETTLE_S)
+        board.shot("lnurl-below-minimum")
+        board.tap(LEFT)
+
+        # 5. Slow server abandon -> immediate retry gets LnurlBusy -> release discards superseded.
+        board.tap(SEND)
+        slow_since = _scan(board, lnurl.address("slow"))
+        lnurl.wait_slow_started(LOGGED_S)
+        board.tap(BACK)
+        board.tap(SEND)
+        _expect_parse_refusal(board, lnurl.address("till"), "LnurlBusy")
+        lnurl.release_slow()
+        board.wait(SWEEP_RESOLVE_S, slow_since, "send lnurl resolve for superseded ticket ")
+        board.tap(RIGHT)
+        since = _scan(board, lnurl.address("till"))
+        _expect_lnurl_parsed(board, since, (1_000, 1_000_000_000))
+        board.tap(LEFT)
+
+        # 6. Shop Till PIN-gated Send (I75) + amountless BOLT 11 Send-All.
+        cleaned = False
+        try:
+            _switch_mode(board, MODE_SHOP_TILL, sleep=sleep)
+            board.tap(MENU)
+            board.tap(MENU_PIN)
+            _type_pin(board, TEST_PIN)
+            since = _type_pin(board, TEST_PIN)
+            parse_pin_stored_line(board.wait(LOGGED_S, since, "pin stored"))
+            sleep(SETTLE_S)
+            board.tap(BACK)
+            board.tap(BACK)
+
+            board.tap(MENU)
+            board.tap(SEND_MERCHANT)
+            sleep(SETTLE_S)
+            board.shot("lnurl-merchant-send-pin")
+            _verify_pin(board, sleep)
+
+            amountless = clients.lsp_invoice(None)
+            _expect_parsed(board, amountless, None)
+            prep_since = board.tap(SEND_ALL)
+            bolt11_all_msat, bolt11_max_fee = parse_bolt11_send_all_ok_line(
+                board.wait(LOGGED_S, prep_since, "bolt11 send-all ok: ")
+            )
+            if bolt11_all_msat <= 0 or bolt11_max_fee != default_max_fee_msat(bolt11_all_msat):
+                raise CaseFailed(
+                    f"unexpected bolt11 send-all quote: amount={bolt11_all_msat} "
+                    f"max_fee={bolt11_max_fee}"
+                )
+            outcome = _pay(board, bolt11_all_msat, prep_since, "lnurl-confirm-bolt11-all", sleep)
+            bolt11_fee, spendable, cursor = _paid(
+                session, clients, cursor, spendable, amountless, bolt11_all_msat, outcome
+            )
+            board.tap(WAKE)
+            board.tap(BACK)
+
+            _switch_mode(board, MODE_PERSONAL, pin_code=TEST_PIN, sleep=sleep)
+            _remove_pin(board, sleep)
+            cleaned = True
+        finally:
+            if not cleaned:
+                _clean_up_pin(session, sleep)
+
+    restarted, _ = session.home()
+    if restarted.spendable_msat != spendable:
+        raise CaseFailed(
+            f"spendable is {restarted.spendable_msat} msat after a restart, not {spendable}"
+        )
+    session.unasked_reset()
+    print(
+        f"PASS lnurl-send: exact={exact_msat} msat fee={exact_fee} msat "
+        f"fixed={LNURL_FIXED_MSAT} msat fee={fixed_fee} msat "
+        f"clamped={LNURL_CLAMP_MAX_MSAT} msat fee={clamped_fee} msat "
+        f"bolt11_all={bolt11_all_msat} msat fee={bolt11_fee} msat "
+        f"spendable={restarted.spendable_msat} msat",
+        flush=True,
+    )
+
+
 def run_suite(session, clients, sleep=time.sleep):
     stages = (
         ("smoke", lambda: run_smoke(session, clients)),
@@ -2701,6 +3109,7 @@ def main(argv):
         run = {
             "activity": run_activity,
             "force-close": run_force_close,
+            "lnurl-send": run_lnurl_send,
             "onboarding": lambda session, _clients: run_onboarding(session, env.wifi_qr),
             "onchain-rbf": run_onchain_rbf,
             "onchain-send": run_onchain_send,

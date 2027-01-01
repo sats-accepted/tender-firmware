@@ -726,6 +726,10 @@ regtest-sleep env_file port="/dev/ttyACM0" log="target/regtest-board.log":
 regtest-sweep env_file port log="target/regtest-board.log":
     python3 scripts/regtest-board.py sweep --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
 
+# Regtest simulator LNURL-pay and Lightning Send-All test: typed address, fixed QR, clamped Send-All, BelowMinimum, slow busy/superseding, Shop Till PIN-gated Send, and amountless BOLT 11 Send-All; requires the host simulator's remote.sock (spec 05)
+regtest-lnurl-send env_file port log="target/regtest-board.log":
+    python3 scripts/regtest-board.py lnurl-send --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
 # Every regtest board test in order: smoke, send, onchain-send, onchain-rbf, activity, pin, force-close; needs a fresh wallet (spec 05)
 regtest-suite env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py suite --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}

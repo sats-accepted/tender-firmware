@@ -26,7 +26,7 @@ const SHARED: [Aim; 6] = [
     ("ADDRESS", "amount-typed", Target::Button(Button::Address)),
 ];
 
-const REGTEST_ONLY: [Aim; 57] = [
+const REGTEST_ONLY: [Aim; 67] = [
     ("ACTIVITY", "settings", Target::Button(Button::Activity)),
     (
         "ACTIVITY_BACK_PAGED",
@@ -208,6 +208,36 @@ const REGTEST_ONLY: [Aim; 57] = [
         Target::Button(Button::SweepNow),
     ),
     ("SWEEP_PAUSE", "sweep-active", Target::Button(Button::Pause)),
+    ("LEFT", "pay-camera", Target::Button(Button::Back)),
+    ("RIGHT", "pay-camera", Target::Button(Button::TypeAddress)),
+    (
+        "SEND_ALL",
+        "pay-camera-failed",
+        Target::Button(Button::TypeAddress),
+    ),
+    (
+        "SEND_ALL",
+        "pay-parse-failed",
+        Target::Button(Button::TypeAddress),
+    ),
+    ("LEFT", "pay-type-address", Target::Button(Button::Back)),
+    ("RIGHT", "pay-type-address", Target::Button(Button::Next)),
+    (
+        "SEND_ALL",
+        "pay-amount-typed",
+        Target::Button(Button::SendAll),
+    ),
+    (
+        "SEND_ALL",
+        "pay-lnurl-amount",
+        Target::Button(Button::SendAll),
+    ),
+    ("BACK", "pay-preparing", Target::Button(Button::Cancel)),
+    (
+        "SEND_MERCHANT",
+        "settings-merchant",
+        Target::Button(Button::Send),
+    ),
 ];
 
 #[test]

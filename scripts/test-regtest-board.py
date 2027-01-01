@@ -2003,5 +2003,496 @@ class TestSweepStage(unittest.TestCase):
         self.assertLessEqual(first_pin_idx + len(pin_taps), board.taps.index(MOD.MODE_PERSONAL))
 
 
+def decode_lnurl_for_test(encoded):
+    hrp, sep, data = encoded.rpartition("1")
+    assert sep and hrp == "lnurl"
+    words = [MOD.CHARSET.index(ch) for ch in data]
+    assert MOD.polymod(MOD.hrp_expand(hrp) + words) == MOD.BECH32_CONST
+    return MOD.convert_bits(words[:-6], 5, 8, pad=False).decode("ascii")
+
+
+def replay_keyboard_points(points):
+    """Replays tap points against the exact `crates/ui/src/keyboard.rs` key geometry."""
+    layer = "lower"
+    out = []
+    shift_next = {"lower": "upper", "upper": "lower", "digits": "symbols", "symbols": "digits"}
+    layer_next = {"lower": "digits", "upper": "digits", "digits": "lower", "symbols": "lower"}
+    by_layer = {}
+    for name, (r0, r1, r2) in MOD._KB_LAYERS.items():
+        keys = {}
+        for row_idx, (from_half, chars) in enumerate(((0, r0), (1, r1), (3, r2))):
+            for idx, ch in enumerate(chars):
+                keys[MOD._kb_center(row_idx, from_half + 2 * idx, 2)] = ch
+        by_layer[name] = keys
+    for point in points:
+        if point == MOD._KB_SHIFT:
+            layer = shift_next[layer]
+        elif point == MOD._KB_LAYER:
+            layer = layer_next[layer]
+        elif point == MOD._KB_SPACE:
+            out.append(" ")
+        else:
+            out.append(by_layer[layer][point])
+    return "".join(out)
+
+
+class FakeLnurlSendBoard:
+    """Drives real HTTP requests against `LoopbackLnurlServer` to exercise `run_lnurl_send`."""
+
+    def __init__(
+        self,
+        spendable_msat=20_000_000,
+        pin_state="unset",
+        force_unclamped=False,
+        fail_bolt11_prepare=False,
+    ):
+        self.spendable_msat = spendable_msat
+        self.pin_state = pin_state
+        self.force_unclamped = force_unclamped
+        self.fail_bolt11_prepare = fail_bolt11_prepare
+        self.pin = None
+        self.first_pin = None
+        self.mode = "personal"
+        self.screen = "status"
+        self.typed_pin = ""
+        self.typed_amount = ""
+        self.typed_points = []
+        self.invoices = {}
+        self.parsed_lnurl = None
+        self.parsed_bolt11 = None
+        self.prepared_amount = None
+        self.prepared_route_amount = None
+        self.slow_thread = None
+        self.slow_ticket = None
+        self.ticket = 0
+        self.resets = 0
+        self.lines = []
+        self.steps = []
+        self.sent = 0
+        self.shots = "out"
+        self._lock = MOD.threading.Lock()
+
+    def _log(self, line):
+        with self._lock:
+            self.lines.append(line)
+
+    def _next_ticket(self):
+        self.ticket += 1
+        return self.ticket
+
+    def _status(self):
+        self._log(
+            f"node {'03' + 'ab' * 32}: running true, lsp_connected true, graph, "
+            f"spendable {self.spendable_msat} msat pending 0 msat held 0 sat uncounted false, "
+            "balance synced at Some(1)"
+        )
+
+    def _lnurl_busy(self):
+        return self.slow_thread is not None and self.slow_thread.is_alive()
+
+    def _resolve_url(self, raw):
+        if raw.startswith("lnurl1"):
+            return decode_lnurl_for_test(raw)
+        if "@" in raw:
+            user, host = raw.split("@", 1)
+            return f"http://{host}/.well-known/lnurlp/{user}"
+        return None
+
+    def _handle_lnurl_parse(self, raw):
+        import json as _json
+        import urllib.request
+
+        if self._lnurl_busy():
+            self.screen = "camera-failed"
+            self._log("send parse refused: LnurlBusy")
+            return
+        url = self._resolve_url(raw)
+        if url.endswith("/slow"):
+            ticket = self._next_ticket()
+            self.slow_ticket = ticket
+            self.screen = "parsing"
+
+            def worker():
+                with urllib.request.urlopen(url) as resp:
+                    resp.read()
+                self._log(f"send lnurl resolve for superseded ticket {ticket} discarded")
+
+            self.slow_thread = MOD.threading.Thread(target=worker, daemon=True)
+            self.slow_thread.start()
+            return
+        with urllib.request.urlopen(url) as resp:
+            params = _json.loads(resp.read())
+        min_msat = params["minSendable"]
+        max_msat = params["maxSendable"]
+        self.parsed_lnurl = (params["callback"], min_msat, max_msat)
+        self.parsed_bolt11 = None
+        self.typed_amount = ""
+        self._log(f"send parse ok: lnurl min={min_msat} max={max_msat} msat")
+        if min_msat == max_msat:
+            self._prepare_lnurl(min_msat, False)
+        else:
+            self.screen = "send-amount"
+
+    def _prepare_lnurl(self, amount_msat, clamped):
+        import json as _json
+        import urllib.request
+
+        callback, _min_msat, _max_msat = self.parsed_lnurl
+        with urllib.request.urlopen(f"{callback}?amount={amount_msat}") as resp:
+            _json.loads(resp.read())
+        ticket = self._next_ticket()
+        max_fee = MOD.default_max_fee_msat(amount_msat)
+        reported_clamped = False if self.force_unclamped else clamped
+        self.prepared_amount = amount_msat
+        self.screen = "confirm"
+        self._log(
+            f"send lnurl prepare ok: amount={amount_msat} msat max_fee={max_fee} msat "
+            f"clamped={'true' if reported_clamped else 'false'}"
+        )
+        self._log(f"Est. fee 0 sat for ticket {ticket}")
+
+    def done(self, line):
+        self.steps.append(line)
+        with self._lock:
+            at = self.sent = len(self.lines)
+        if line == "reset":
+            self.resets += 1
+            self.screen = "status"
+            self.typed_pin = ""
+            self.typed_amount = ""
+            self.typed_points = []
+            self._log("rst:0x1 (POWERON)")
+            state = self.pin_state if self.pin is None else "set"
+            self._log(f"owner PIN: {state}")
+            self._status()
+        elif line.startswith("scan "):
+            raw = line.removeprefix("scan ")
+            if raw in self.invoices:
+                self.parsed_bolt11 = raw
+                self.parsed_lnurl = None
+                self.typed_amount = ""
+                self.screen = "send-amount"
+                self._log("send parse ok: amount=none msat")
+            else:
+                self._handle_lnurl_parse(raw)
+        return MOD.Report(True, at, "")
+
+    def _handle_pin_digit(self, digit):
+        self.typed_pin += digit
+        if len(self.typed_pin) < 6:
+            return
+        typed, self.typed_pin = self.typed_pin, ""
+        if self.screen == "pin-new":
+            self.first_pin = typed
+            self.screen = "pin-repeat"
+        elif self.screen == "pin-repeat" and typed == self.first_pin:
+            self.pin = typed
+            self.screen = "pin-done"
+            self._log("pin stored (12 ms)")
+        elif typed == self.pin:
+            self._log("pin verified (11 ms)")
+            if self.screen == "pin-send":
+                self.screen = "camera"
+            elif self.screen == "pin-mode":
+                self.screen = "mode"
+            elif self.screen == "pin-manage":
+                self.screen = "manage"
+
+    def tap(self, point):
+        self.steps.append(f"tap {point[0]} {point[1]}")
+        with self._lock:
+            at = self.sent = len(self.lines)
+        digits = {MOD.key(digit): digit for digit in "0123456789"}
+        if self.screen in ("pin-new", "pin-repeat", "pin-send", "pin-mode", "pin-manage") and point in digits:
+            self._handle_pin_digit(digits[point])
+            return at
+        if self.screen == "type-address":
+            if point == MOD.RIGHT:
+                text = replay_keyboard_points(self.typed_points)
+                self.typed_points = []
+                self._handle_lnurl_parse(text)
+            elif point == MOD.LEFT:
+                self.typed_points = []
+                self.screen = "camera"
+            else:
+                self.typed_points.append(point)
+            return at
+        if self.screen == "send-amount":
+            if point in digits:
+                self.typed_amount += digits[point]
+            elif point == MOD.LEFT:
+                self.screen = "status"
+            elif point == MOD.RIGHT and self.parsed_lnurl is not None:
+                self._prepare_lnurl(int(self.typed_amount) * 1000, False)
+            elif point == MOD.SEND_ALL and self.parsed_lnurl is not None:
+                _cb, min_msat, max_msat = self.parsed_lnurl
+                avail = (self.spendable_msat - 50_000) * 100 // 101
+                whole = avail - avail % 1000
+                if whole < min_msat:
+                    ticket = self._next_ticket()
+                    self._log(f"send lnurl prepare refused (BelowMinimum) for ticket {ticket}")
+                else:
+                    clamped = whole > max_msat
+                    self._prepare_lnurl(min(whole, max_msat), clamped)
+            elif point == MOD.SEND_ALL and self.parsed_bolt11 is not None:
+                ticket = self._next_ticket()
+                if self.fail_bolt11_prepare:
+                    self._log(f"bolt11 send-all refused: NoChannel for ticket {ticket}")
+                    return at
+                avail = (self.spendable_msat - 50_000) * 100 // 101
+                amount = avail - avail % 1000
+                max_fee = MOD.default_max_fee_msat(amount)
+                self.prepared_amount = amount
+                self.screen = "confirm"
+                self._log(f"bolt11 send-all ok: amount={amount} msat max_fee={max_fee} msat for ticket {ticket}")
+                self._log(f"Est. fee 0 sat for ticket {ticket}")
+            return at
+        if self.screen == "confirm" and point == MOD.RIGHT:
+            amount = self.prepared_amount
+            max_fee = MOD.default_max_fee_msat(amount)
+            self._log(f"send attempt: amount={amount} msat max_fee={max_fee} msat")
+            self.spendable_msat -= amount
+            self._log(f"send succeeded: amount={amount} msat fee=0 msat")
+            self._status()
+            self.screen = "sent"
+            return at
+        if self.screen == "remove-pin" and point == MOD.RIGHT:
+            self.pin = None
+            self.screen = "pin-done"
+            self._log("pin removed")
+            return at
+        transitions = {
+            ("status", MOD.SEND): "camera",
+            ("status", MOD.MENU): "menu",
+            ("camera", MOD.RIGHT): "type-address",
+            ("camera", MOD.LEFT): "status",
+            ("camera-failed", MOD.RIGHT): "camera",
+            ("camera-failed", MOD.LEFT): "status",
+            ("parsing", MOD.BACK): "status",
+            ("sent", MOD.BACK): "status",
+            ("menu", MOD.MENU_MORE): "more",
+            ("menu", MOD.MENU_PIN): "pin-manage" if self.pin else "pin-new",
+            ("menu", MOD.SEND_MERCHANT): "pin-send" if self.pin else "camera",
+            ("menu", MOD.BACK): "status",
+            ("more", MOD.MORE_MODE): "pin-mode" if self.pin else "mode",
+            ("more", MOD.BACK): "menu",
+            ("mode", MOD.MODE_SHOP_TILL): "more",
+            ("mode", MOD.MODE_PERSONAL): "more",
+            ("pin-done", MOD.BACK): "menu",
+            ("manage", MOD.REMOVE_PIN): "remove-pin",
+        }
+        if self.screen == "mode" and point == MOD.MODE_SHOP_TILL:
+            self.mode = "merchant"
+        elif self.screen == "mode" and point == MOD.MODE_PERSONAL:
+            self.mode = "personal"
+        self.screen = transitions.get((self.screen, point), self.screen)
+        return at
+
+    def shot(self, name):
+        self.steps.append(f"shot {name}")
+        return MOD.Codes((), "")
+
+    def find(self, _seconds, since, needle):
+        deadline = MOD.time.monotonic() + 2.0
+        while True:
+            with self._lock:
+                start = self.sent if since == "-" else since
+                for index in range(start, len(self.lines)):
+                    if needle in self.lines[index]:
+                        return self.lines[index], index + 1
+            if self._lnurl_busy() and MOD.time.monotonic() < deadline:
+                MOD.time.sleep(0.01)
+                continue
+            return None
+
+    def wait(self, seconds, since, needle):
+        found = self.find(seconds, since, needle)
+        if found is None:
+            raise MOD.CaseFailed(f"no line holding {needle!r}")
+        return found[0]
+
+
+class FakeLnurlSendClients:
+    def __init__(self, board):
+        self.board = board
+        self.made = {}
+
+    def lsp_invoice(self, sats):
+        idx = len(self.made)
+        payment_hash = f"{idx:064x}"
+        invoice = MOD.Invoice(f"lnbcrt{idx}x", payment_hash)
+        if sats is None:
+            self.board.invoices[invoice.bolt11] = None
+            self.made[payment_hash] = None
+        else:
+            self.made[payment_hash] = sats * 1000
+        return invoice
+
+    def lsp_payment(self, payment_hash):
+        amount = self.made[payment_hash]
+        if amount is None:
+            amount = self.board.prepared_amount
+        return "SUCCEEDED", amount
+
+
+class TestLnurlSendStage(unittest.TestCase):
+    def test_encode_lnurl_round_trip_and_errors(self):
+        url = "http://127.0.0.1:41234/.well-known/lnurlp/fixed"
+        encoded = MOD.encode_lnurl(url)
+        self.assertTrue(encoded.startswith("lnurl1"))
+        self.assertEqual(decode_lnurl_for_test(encoded), url)
+        with self.assertRaisesRegex(MOD.ProtocolError, "empty"):
+            MOD.encode_lnurl("")
+        with self.assertRaisesRegex(MOD.ProtocolError, "ASCII"):
+            MOD.encode_lnurl("https://caf\u00e9.example")
+
+    def test_keyboard_points_replays_all_printable_ascii(self):
+        all_printable = "".join(chr(code) for code in range(0x20, 0x7F))
+        self.assertEqual(replay_keyboard_points(MOD.keyboard_points(all_printable)), all_printable)
+        address = "Till_01@127.0.0.1:41234"
+        self.assertEqual(replay_keyboard_points(MOD.keyboard_points(address)), address)
+        with self.assertRaisesRegex(MOD.ProtocolError, "cannot be typed"):
+            MOD.keyboard_points("a\nb")
+
+    def test_lnurl_and_bolt11_send_all_log_parsers_and_args(self):
+        prefix = "I (500) tender_fw_runtime::node: "
+        self.assertEqual(
+            MOD.parse_lnurl_parse_ok_line(prefix + "send parse ok: lnurl min=1000 max=2000000 msat"),
+            (1_000, 2_000_000),
+        )
+        self.assertEqual(
+            MOD.parse_lnurl_prepare_ok_line(
+                prefix + "send lnurl prepare ok: amount=2000000 msat max_fee=70000 msat clamped=true"
+            ),
+            (2_000_000, 70_000, True),
+        )
+        self.assertEqual(
+            MOD.parse_lnurl_prepare_refused_line(
+                prefix + "send lnurl prepare refused (BelowMinimum) for ticket 7"
+            ),
+            "BelowMinimum",
+        )
+        self.assertEqual(
+            MOD.parse_send_prepare_refused_line(
+                prefix + "send prepare refused: Busy for ticket 8"
+            ),
+            "Busy",
+        )
+        self.assertEqual(
+            MOD.parse_bolt11_send_all_ok_line(
+                prefix + "bolt11 send-all ok: amount=5000000 msat max_fee=100000 msat for ticket 9"
+            ),
+            (5_000_000, 100_000),
+        )
+        self.assertEqual(
+            MOD.parse_bolt11_send_all_refused_line(
+                prefix + "bolt11 send-all refused: NoChannel for ticket 10"
+            ),
+            "NoChannel",
+        )
+        with self.assertRaisesRegex(MOD.ProtocolError, "no parsed lnurl"):
+            MOD.parse_lnurl_parse_ok_line(prefix + "send parse ok: amount=5000 msat")
+        self.assertEqual(MOD.parse_args(["lnurl-send", "--env-file", "e"]).command, "lnurl-send")
+
+    def test_loopback_lnurl_server_fixed_highmin_and_slow_routes(self):
+        import json as _json
+        import urllib.error
+        import urllib.request
+
+        minted = []
+
+        def fake_invoice(sats):
+            inv = MOD.Invoice(make_bolt11("bcrt", f"{sats * 10}n"), f"{len(minted):064x}")
+            minted.append(sats)
+            return inv
+
+        with MOD.LoopbackLnurlServer(
+            fake_invoice, fixed_msat=1_000_000, highmin_msat=500_000_000, slow_delay_s=2.0
+        ) as srv:
+            base = f"http://127.0.0.1:{srv.port}"
+            self.assertEqual(decode_lnurl_for_test(srv.lnurl("fixed")), f"{base}/.well-known/lnurlp/fixed")
+
+            with urllib.request.urlopen(f"{base}/.well-known/lnurlp/fixed") as resp:
+                fixed = _json.loads(resp.read())
+            self.assertEqual((fixed["minSendable"], fixed["maxSendable"]), (1_000_000, 1_000_000))
+            with urllib.request.urlopen(f"{base}/callback/fixed?amount=1000000") as resp:
+                self.assertTrue(_json.loads(resp.read())["pr"].startswith("lnbcrt"))
+            with self.assertRaises(urllib.error.HTTPError) as wrong_fixed:
+                urllib.request.urlopen(f"{base}/callback/fixed?amount=2000000")
+            self.assertEqual(wrong_fixed.exception.code, 400)
+
+            with urllib.request.urlopen(f"{base}/.well-known/lnurlp/highmin") as resp:
+                highmin = _json.loads(resp.read())
+            self.assertEqual(highmin["minSendable"], 500_000_000)
+
+            slow_result = []
+
+            def fetch_slow():
+                with urllib.request.urlopen(f"{base}/.well-known/lnurlp/slow") as resp:
+                    slow_result.append(_json.loads(resp.read())["tag"])
+
+            thread = MOD.threading.Thread(target=fetch_slow, daemon=True)
+            thread.start()
+            srv.wait_slow_started(2.0)
+            srv.release_slow()
+            thread.join(timeout=2.0)
+            self.assertEqual(slow_result, ["payRequest"])
+
+    def test_run_lnurl_send_full_flow_passes(self):
+        board = FakeLnurlSendBoard(spendable_msat=20_000_000)
+        clients = FakeLnurlSendClients(board)
+        sleeps = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            MOD.run_lnurl_send(MOD.BoardSession(board), clients, sleep=sleeps.append)
+        self.assertIn("PASS lnurl-send: exact=500000 msat fee=0 msat fixed=1000000 msat", out.getvalue())
+        self.assertIn("clamped=2000000 msat fee=0 msat bolt11_all=", out.getvalue())
+        self.assertIsNone(board.pin)
+        self.assertEqual(board.mode, "personal")
+        self.assertEqual(
+            [step for step in board.steps if step.startswith("shot ")],
+            [
+                "shot lnurl-type-address",
+                "shot lnurl-send-amount",
+                "shot lnurl-confirm-exact",
+                "shot lnurl-confirm-fixed",
+                "shot lnurl-confirm-clamped",
+                "shot lnurl-below-minimum",
+                "shot lnurl-merchant-send-pin",
+                "shot lnurl-confirm-bolt11-all",
+            ],
+        )
+
+    def test_run_lnurl_send_preconditions_and_failures(self):
+        with self.assertRaisesRegex(MOD.CaseFailed, "owner PIN unset"):
+            MOD.run_lnurl_send(
+                MOD.BoardSession(FakeLnurlSendBoard(pin_state="set")),
+                FakeLnurlSendClients(FakeLnurlSendBoard()),
+                sleep=lambda _: None,
+            )
+        with self.assertRaisesRegex(MOD.CaseFailed, "fund the board first"):
+            MOD.run_lnurl_send(
+                MOD.BoardSession(FakeLnurlSendBoard(spendable_msat=5_000_000)),
+                FakeLnurlSendClients(FakeLnurlSendBoard()),
+                sleep=lambda _: None,
+            )
+        unclamped_board = FakeLnurlSendBoard(force_unclamped=True)
+        with self.assertRaisesRegex(MOD.CaseFailed, "expected LNURL prepare"):
+            MOD.run_lnurl_send(
+                MOD.BoardSession(unclamped_board),
+                FakeLnurlSendClients(unclamped_board),
+                sleep=lambda _: None,
+            )
+        cleanup_board = FakeLnurlSendBoard(fail_bolt11_prepare=True)
+        with self.assertRaisesRegex(MOD.CaseFailed, "bolt11 send-all ok"):
+            MOD.run_lnurl_send(
+                MOD.BoardSession(cleanup_board),
+                FakeLnurlSendClients(cleanup_board),
+                sleep=lambda _: None,
+            )
+        self.assertIsNone(cleanup_board.pin)
+        self.assertEqual(cleanup_board.resets, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

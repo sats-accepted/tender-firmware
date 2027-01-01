@@ -2,15 +2,18 @@
 
 use std::time::Duration;
 
-use tender_core::lnurl::LnurlTarget;
+use tender_core::amount::Msat as CoreMsat;
 use tender_core::network::Network as CoreNetwork;
 use tender_core::scan::{Destination, ScanError, destination};
+use tender_core::send::send_all_amount;
+use tender_fw_boot::send::{classify_send_all_error, lnurl_display_target};
 use tender_fw_ui::{
     ActivityCursor, ActivityItem, ActivityPage, ActivityStatus, Address, Answer, FeeEstimate,
-    Invoice, InvoiceText, LnSendState, Msat, Network, NoActivity, NoAddress, NoInvoice, NoParse,
-    NoSend, OnchainAmount, Paid, ParsedDestination, ParsedInvoice, ParsedOnchain, PaymentHash,
-    Pending, Readings, Sats, ScanText, SendFee, SentPayment, Ticket, Time, Txid, Typed,
-    UnsupportedMethod, sample_address,
+    Invoice, InvoiceText, LightningSendAmount, LnSendState, Msat, Network, NoActivity, NoAddress,
+    NoInvoice, NoParse, NoPrepare, NoSend, OnchainAmount, Paid, ParsedDestination, ParsedInvoice,
+    ParsedLnurl, ParsedOnchain, PaymentHash, Pending, PreparedLightningQuote, Readings, Sats,
+    ScanText, SendConsent, SendFee, SentPayment, Ticket, Time, Txid, Typed, UnsupportedMethod,
+    default_routing_fee, sample_address,
 };
 
 /// BIP 173's P2WPKH witness program, as a regtest address.
@@ -35,9 +38,17 @@ const JIT: usize = 6 + 7 + 55 + 55 + 3 + 13 + 5 + 6 + 85 + 42 + 104 + 6;
 const BECH32: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 /// What a parse left for a send to pay.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Payable {
-    Bolt11 { amount: Option<Msat> },
+    Bolt11 {
+        amount: Option<Msat>,
+    },
+    Lnurl {
+        description: &'static str,
+        max_sendable: Msat,
+        min_sendable: Msat,
+        prepared: Option<(Ticket, Msat, Msat)>,
+    },
     OnChain,
 }
 
@@ -313,11 +324,42 @@ impl Wallet {
                 )
             }
             Destination::Lnurl(target) => {
-                let method = match target {
-                    LnurlTarget::Address(_) => UnsupportedMethod::HumanReadableName,
-                    LnurlTarget::Url(_) => UnsupportedMethod::Lnurl,
+                let display = lnurl_display_target(&target, core_network(self.network))?;
+                let probe = raw.as_str().to_ascii_lowercase();
+                if probe.contains("wrongnet") {
+                    return Err(NoParse::WrongNetwork);
+                }
+                if probe.contains("unreachable") {
+                    return Err(NoParse::LnurlUnavailable);
+                }
+                let (min_sendable, max_sendable, description) = if probe.contains("clamped") {
+                    (Msat(1_000), Msat(10_000_000), "Simulated clamped LNURL-pay")
+                } else if probe.contains("fixed") {
+                    (
+                        Msat(5_000_000),
+                        Msat(5_000_000),
+                        "Simulated fixed LNURL-pay",
+                    )
+                } else if probe.contains("highmin") {
+                    (
+                        Msat(50_000_000),
+                        Msat(100_000_000),
+                        "Simulated high-min LNURL-pay",
+                    )
+                } else {
+                    (Msat(1_000), Msat(100_000_000), "Simulated LNURL-pay")
                 };
-                return Err(NoParse::UnsupportedMethod(method));
+                let parsed =
+                    ParsedLnurl::new(display, min_sendable, max_sendable, Some(description));
+                (
+                    Payable::Lnurl {
+                        description,
+                        max_sendable,
+                        min_sendable,
+                        prepared: None,
+                    },
+                    ParsedDestination::Lnurl(parsed),
+                )
             }
             Destination::OnChain(payee) => {
                 let asked = payee.asked().map(|sat| Sats(sat.0));
@@ -335,17 +377,89 @@ impl Wallet {
         Ok(parsed)
     }
 
-    fn payable(&self, parse_ticket: Ticket) -> Option<Payable> {
+    fn payable(&self, parse_ticket: Ticket) -> Option<&Payable> {
         self.parsed
+            .as_ref()
             .filter(|(ticket, _)| *ticket == parse_ticket)
             .map(|(_, payable)| payable)
     }
 
     pub(crate) fn estimate(&self, parse_ticket: Ticket) -> FeeEstimate {
         match self.payable(parse_ticket) {
-            Some(Payable::Bolt11 { .. }) => FeeEstimate::from(SEND_FEE),
+            Some(Payable::Bolt11 { .. } | Payable::Lnurl { .. }) => FeeEstimate::from(SEND_FEE),
             Some(Payable::OnChain) | None => FeeEstimate::Unavailable,
         }
+    }
+
+    pub(crate) fn prepare_bolt11_send_all(
+        &self,
+        parse_ticket: Ticket,
+    ) -> Result<PreparedLightningQuote, NoPrepare> {
+        if !matches!(
+            self.payable(parse_ticket),
+            Some(Payable::Bolt11 { amount: None })
+        ) {
+            return Err(NoPrepare::Stale);
+        }
+        let plan = send_all_amount(CoreMsat(self.spendable.0), None, None)
+            .map_err(|error| classify_send_all_error(&error))?;
+        Ok(PreparedLightningQuote::new(
+            Msat(plan.amount.0),
+            Msat(plan.max_fee.0.0),
+            plan.clamped,
+            None,
+            None,
+        ))
+    }
+
+    pub(crate) fn prepare_lnurl(
+        &mut self,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+        amount: LightningSendAmount,
+        now: Time,
+    ) -> Result<PreparedLightningQuote, NoPrepare> {
+        let spendable = self.spendable;
+        let Some((
+            stored_ticket,
+            Payable::Lnurl {
+                description,
+                max_sendable,
+                min_sendable,
+                prepared,
+            },
+        )) = self.parsed.as_mut()
+        else {
+            return Err(NoPrepare::Stale);
+        };
+        if *stored_ticket != parse_ticket {
+            return Err(NoPrepare::Stale);
+        }
+        let (quoted_amount, max_fee, clamped) = match amount {
+            LightningSendAmount::All => {
+                let plan = send_all_amount(
+                    CoreMsat(spendable.0),
+                    None,
+                    Some((CoreMsat(min_sendable.0), CoreMsat(max_sendable.0))),
+                )
+                .map_err(|error| classify_send_all_error(&error))?;
+                (Msat(plan.amount.0), Msat(plan.max_fee.0.0), plan.clamped)
+            }
+            LightningSendAmount::Exact(msat) => {
+                if msat.0 < min_sendable.0 || msat.0 > max_sendable.0 || msat.0 == 0 {
+                    return Err(NoPrepare::InvalidRange);
+                }
+                (msat, default_routing_fee(msat), false)
+            }
+        };
+        *prepared = Some((ticket, quoted_amount, max_fee));
+        Ok(PreparedLightningQuote::new(
+            quoted_amount,
+            max_fee,
+            clamped,
+            Some(Time(now.0.saturating_add(INVOICE_LIFE))),
+            Some(description),
+        ))
     }
 
     pub(crate) fn preflight_onchain_tiers(
@@ -454,7 +568,7 @@ impl Wallet {
         &mut self,
         parse_ticket: Ticket,
         ticket: Ticket,
-        consent: tender_fw_ui::SendConsent,
+        consent: SendConsent,
         max_fee: Msat,
         due: Duration,
     ) -> Result<(), NoSend> {
@@ -462,27 +576,39 @@ impl Wallet {
             return Err(NoSend::AlreadyPending);
         }
         let amount = match (self.payable(parse_ticket), consent) {
-            (None | Some(Payable::OnChain), _)
-            | (_, tender_fw_ui::SendConsent::PreparedLnurl { .. }) => return Err(NoSend::Stale),
-            (
-                Some(Payable::Bolt11 { amount: Some(_) }),
-                tender_fw_ui::SendConsent::AmountlessBolt11(_),
-            ) => {
+            (Some(Payable::Bolt11 { amount: Some(_) }), SendConsent::AmountlessBolt11(_)) => {
                 return Err(NoSend::AmountGiven);
             }
-            (Some(Payable::Bolt11 { amount: None }), tender_fw_ui::SendConsent::FixedBolt11) => {
+            (Some(Payable::Bolt11 { amount: None }), SendConsent::FixedBolt11) => {
                 return Err(NoSend::AmountMissing);
             }
             (
                 Some(Payable::Bolt11 {
                     amount: Some(amount),
                 }),
-                tender_fw_ui::SendConsent::FixedBolt11,
-            )
-            | (
-                Some(Payable::Bolt11 { amount: None }),
-                tender_fw_ui::SendConsent::AmountlessBolt11(amount),
-            ) => amount,
+                SendConsent::FixedBolt11,
+            ) => *amount,
+            (Some(Payable::Bolt11 { amount: None }), SendConsent::AmountlessBolt11(amount)) => {
+                amount
+            }
+            (
+                Some(Payable::Lnurl {
+                    prepared: Some((prep_ticket, prep_amount, prep_max_fee)),
+                    ..
+                }),
+                SendConsent::PreparedLnurl {
+                    amount,
+                    prepare_ticket,
+                },
+            ) if *prep_ticket == prepare_ticket
+                && *prep_amount == amount
+                && *prep_max_fee == max_fee =>
+            {
+                amount
+            }
+            (None | Some(Payable::Bolt11 { .. } | Payable::Lnurl { .. } | Payable::OnChain), _) => {
+                return Err(NoSend::Stale);
+            }
         };
         if max_fee.0 < SEND_FEE.0 {
             return Err(NoSend::NoRoute);
@@ -933,5 +1059,131 @@ mod tests {
         };
         assert_eq!(after.current_rate, Some(high_rate));
         assert_eq!(after.txid, payment.txid);
+    }
+
+    #[test]
+    fn simulated_lnurl_parse_prepare_clamped_highmin_and_send_consent() {
+        let now = Time(Duration::from_hours(500_000));
+        let mut wallet = Wallet::new(Network::Regtest, now);
+
+        assert_eq!(
+            wallet.parse(
+                Ticket(1),
+                &ScanText::new("wrongnet@example.com").unwrap(),
+                now
+            ),
+            Err(NoParse::WrongNetwork)
+        );
+        assert_eq!(
+            wallet.parse(
+                Ticket(2),
+                &ScanText::new("unreachable@example.com").unwrap(),
+                now
+            ),
+            Err(NoParse::LnurlUnavailable)
+        );
+
+        let ParsedDestination::Lnurl(highmin) = wallet
+            .parse(
+                Ticket(3),
+                &ScanText::new("highmin@example.com").unwrap(),
+                now,
+            )
+            .unwrap()
+        else {
+            panic!("expected highmin LNURL");
+        };
+        assert_eq!(highmin.min_sendable, Msat(50_000_000));
+        assert!(matches!(
+            wallet.prepare_lnurl(Ticket(3), Ticket(4), LightningSendAmount::All, now),
+            Err(NoPrepare::BelowMinimum { needed }) if needed.0 > 50_000_000
+        ));
+
+        let ParsedDestination::Lnurl(clamped) = wallet
+            .parse(
+                Ticket(5),
+                &ScanText::new("clamped@example.com").unwrap(),
+                now,
+            )
+            .unwrap()
+        else {
+            panic!("expected clamped LNURL");
+        };
+        assert_eq!(clamped.max_sendable, Msat(10_000_000));
+        let quote = wallet
+            .prepare_lnurl(Ticket(5), Ticket(6), LightningSendAmount::All, now)
+            .unwrap();
+        assert_eq!(quote.amount, Msat(10_000_000));
+        assert!(quote.clamped);
+        assert_eq!(wallet.estimate(Ticket(5)), FeeEstimate::from(SEND_FEE));
+
+        assert_eq!(
+            wallet.send(
+                Ticket(5),
+                Ticket(7),
+                SendConsent::PreparedLnurl {
+                    amount: quote.amount,
+                    prepare_ticket: Ticket(999),
+                },
+                quote.max_fee,
+                Duration::from_secs(1),
+            ),
+            Err(NoSend::Stale)
+        );
+
+        wallet
+            .send(
+                Ticket(5),
+                Ticket(8),
+                SendConsent::PreparedLnurl {
+                    amount: quote.amount,
+                    prepare_ticket: Ticket(6),
+                },
+                quote.max_fee,
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        let settled = wallet.settle(Duration::from_secs(2), now);
+        assert!(matches!(
+            settled.as_slice(),
+            [Answer::Sent {
+                outcome: Ok(SentPayment::Bolt11 { amount, .. }),
+                ticket: Ticket(8),
+            }] if *amount == Msat(10_000_000)
+        ));
+    }
+
+    #[test]
+    fn simulated_fixed_lnurl_and_bolt11_send_all() {
+        let now = Time(Duration::from_hours(500_000));
+        let mut wallet = Wallet::new(Network::Regtest, now);
+
+        let ParsedDestination::Lnurl(fixed) = wallet
+            .parse(Ticket(1), &ScanText::new("fixed@example.com").unwrap(), now)
+            .unwrap()
+        else {
+            panic!("expected fixed LNURL");
+        };
+        assert_eq!(fixed.fixed_whole_sat(), Some(Msat(5_000_000)));
+        let quote = wallet
+            .prepare_lnurl(
+                Ticket(1),
+                Ticket(2),
+                LightningSendAmount::Exact(Msat(5_000_000)),
+                now,
+            )
+            .unwrap();
+        assert!(!quote.clamped);
+        assert_eq!(quote.amount, Msat(5_000_000));
+
+        wallet.parsed = Some((Ticket(3), Payable::Bolt11 { amount: None }));
+        let all_quote = wallet.prepare_bolt11_send_all(Ticket(3)).unwrap();
+        assert!(!all_quote.clamped);
+        assert!(all_quote.amount.0 > 0);
+        assert!(all_quote.amount.0 + all_quote.max_fee.0 <= wallet.spendable.0);
+        assert_eq!(
+            wallet.prepare_bolt11_send_all(Ticket(99)),
+            Err(NoPrepare::Stale)
+        );
     }
 }
