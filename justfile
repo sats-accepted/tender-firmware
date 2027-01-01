@@ -650,10 +650,10 @@ release-bundle update_key out="target/release-bundle" sign_key="":
     [[ -z $sign_key ]] || args+=(--sign-key "$sign_key")
     python3 -B scripts/release-bundle.py assemble "${args[@]}"
 
-# Reset the board and print its console until interrupted, symbolising with the image's ELF
-monitor port="/dev/ttyACM0" image="tender-fw-esp32p4":
+# Reset the board and print its console until interrupted, symbolising with elf
+monitor port="/dev/ttyACM0" elf=(out + "/tender-fw-esp32p4"):
     {{port_lock}} {{quote(port)}}
-    espflash monitor {{headless}} --port {{quote(port)}} --elf {{out}}/{{image}}
+    espflash monitor {{headless}} --port {{quote(port)}} --elf {{quote(elf)}}
 
 # Print the console until interrupted, unsymbolised, without a reset (spec 01, Evidence)
 console port="/dev/ttyACM0":
