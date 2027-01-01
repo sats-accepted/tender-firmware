@@ -406,9 +406,11 @@ pub fn remove(
     gate: &mut PinGate,
     sweep_state: &mut SweepPersistence,
     epoch: PinEpoch,
+    on_revoke: impl FnOnce(),
 ) -> Result<(), NoPin> {
     gate.check_gated(GateCheck::RunningAction, epoch)
         .map_err(no_pin)?;
+    on_revoke();
     let decode_err = sweep_state
         .disable_before_transition(&sweep::SweepNvs(namespace))
         .map_err(|error| NoPin::Write {

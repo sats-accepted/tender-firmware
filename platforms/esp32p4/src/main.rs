@@ -39,12 +39,14 @@ use tender_fw_boot::opening::{self, Opening, Setup};
 use tender_fw_boot::outbox::{Outbox, Sent};
 use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
 use tender_fw_boot::sweep::{SweepPersistence, SweepWalletId};
+use tender_fw_boot::sweep_loop::{SweepControl, SweepPolicy};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use tender_fw_pin::PinGate;
 use tender_fw_runtime::asks::{self, Asker};
 use tender_fw_runtime::config::LoadedConfig;
 use tender_fw_runtime::node;
+use tender_fw_runtime::sweep::SweepInput;
 use tender_fw_seed::slot;
 use tender_fw_ui::{
     Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoBackup,
@@ -1270,6 +1272,15 @@ fn run(
     let stopping = Arc::clone(&stop_flag);
     let offline = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&offline);
+    let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
+    let merchant_mode = mode::read(&held.namespace).mode == DeviceMode::Merchant;
+    let sweep_control = Arc::new(SweepControl::new(
+        held.sweep.active_target(pin_set, merchant_mode).cloned(),
+    ));
+    let sweep_input = SweepInput {
+        control: Arc::clone(&sweep_control),
+        holds_sweeps: Arc::new(AtomicBool::new(false)),
+    };
     let fail_stop = boot.fail_stop.clone();
     let ran = Arc::clone(boot);
     let halted_boot = Arc::clone(boot);
@@ -1295,6 +1306,7 @@ fn run(
                     halted: || !halted_boot.goes_on(),
                     halting: |error| halting.halt_node(error),
                     started: || ran.ran(),
+                    sweep: sweep_input,
                 },
             )
         })
@@ -1319,7 +1331,16 @@ fn run(
             flag: &stop_flag,
             state: &mut update_stop,
         };
-        serve(wifi, backer, &forward, outboxes, held, boot, &mut update);
+        serve(
+            wifi,
+            backer,
+            &forward,
+            &sweep_control,
+            outboxes,
+            held,
+            boot,
+            &mut update,
+        );
     }
     Err(finish_node(node, update_stop, boot, &held.namespace))
 }
@@ -1509,11 +1530,16 @@ impl Outboxes {
 /// without forwarding; after a halt, answers as [`halted_answer`] does (serving PIN verify,
 /// `SaveTimeZone`, Setup, halted recovery, and Update only).
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serves running requests across Wi-Fi, node, sweep control, and NVS"
+)]
 #[expect(clippy::too_many_lines, reason = "one arm per request")]
 fn serve(
     wifi: &mut EspWifi<'static>,
     backer: &Backer,
     forward: &Asker<node::NodeAsk>,
+    sweep_control: &SweepControl,
     outboxes: &mut Outboxes,
     held: &mut Held,
     boot: &Boot,
@@ -1693,7 +1719,10 @@ fn serve(
         }
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
         Request::RemovePin { epoch, ticket } => {
-            let outcome = pin::remove(namespace, &mut held.gate, &mut held.sweep, epoch);
+            let outcome = pin::remove(namespace, &mut held.gate, &mut held.sweep, epoch, || {
+                let _ = sweep_control.publish_policy(SweepPolicy::Paused);
+                forward.wake();
+            });
             boot.publish_pin(&held.gate);
             Some(Answer::PinRemoved { outcome, ticket })
         }
@@ -1758,7 +1787,17 @@ fn serve(
         )),
         Request::SetMode { mode, .. } => {
             let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
-            Some(save_mode(boot, namespace, &mut held.sweep, pin_set, mode))
+            Some(save_mode(
+                boot,
+                namespace,
+                &mut held.sweep,
+                pin_set,
+                mode,
+                || {
+                    let _ = sweep_control.publish_policy(SweepPolicy::Paused);
+                    forward.wake();
+                },
+            ))
         }
         Request::SetPin { epoch, pin, ticket } => {
             let merchant_mode = mode::read(namespace).mode == DeviceMode::Merchant;
@@ -1804,8 +1843,9 @@ fn save_mode(
     sweep_state: &mut SweepPersistence,
     pin_set: bool,
     mode: DeviceMode,
+    on_revoke: impl FnOnce(),
 ) -> Answer {
-    let saved = mode::save_mode(namespace, sweep_state, pin_set, mode);
+    let saved = mode::save_mode(namespace, sweep_state, pin_set, mode, on_revoke);
     if saved.is_ok() {
         boot.note_preferences(mode::read(namespace));
     }

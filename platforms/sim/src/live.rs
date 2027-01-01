@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use tender_fw_boot::sweep::SweepTarget;
+use tender_fw_boot::sweep_loop::{SweepControl, SweepPolicy};
 use tender_fw_config::{Config as Endpoints, ConfigError};
 use tender_fw_runtime::asks::{self, Asker};
 use tender_fw_runtime::config::{LoadedConfig, ParseError};
@@ -16,6 +18,7 @@ use tender_fw_runtime::node::{self, NodeAsk, ProvisionError};
 use tender_fw_runtime::start_mode::{
     self, DeviceIdError, StartModeError, request_new_store, request_takeover, settle_new_store,
 };
+use tender_fw_runtime::sweep::SweepInput;
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{Answer, Halt, Network, ROOM, Recovery, Report, Unsent, chain};
 use tender_node::VssLeaseLost;
@@ -181,6 +184,7 @@ pub struct LiveNode {
     cell: FileFreshnessCell,
     config: LoadedConfig,
     forward: Option<Asker<NodeAsk>>,
+    sweep_control: Arc<SweepControl>,
     ui: SimUi,
     answered: Receiver<Answer>,
     /// Once set, by the node, its answers are dropped.
@@ -206,6 +210,7 @@ impl LiveNode {
             cell: FileFreshnessCell::new(state),
             config,
             forward: None,
+            sweep_control: Arc::new(SweepControl::new(None)),
             ui,
             answered,
             fail_stopped: Arc::default(),
@@ -223,8 +228,22 @@ impl LiveNode {
             .map(|id| tender_fw_boot::sweep::SweepWalletId(id.to_bytes()))
     }
 
+    /// Publishes `policy` to the live node and wakes its serve loop without using a `NodeAsk` slot.
+    pub(crate) fn publish_sweep_policy(&self, policy: SweepPolicy) -> (u64, bool) {
+        let result = self.sweep_control.publish_policy(policy);
+        if let Some(forward) = &self.forward {
+            forward.wake();
+        }
+        result
+    }
+
     /// Runs the node of the seed of `entropy` on a thread of its own, using up a takeover request.
-    pub(crate) fn start(&mut self, state: &StateDir, entropy: &Entropy) -> Result<(), StartError> {
+    pub(crate) fn start(
+        &mut self,
+        state: &StateDir,
+        entropy: &Entropy,
+        initial_sweep: Option<SweepTarget>,
+    ) -> Result<(), StartError> {
         let device_id = start_mode::device_id(state, || {
             let mut id = [0; tender_fw_boot::freshness::IDENTITY_LEN];
             getrandom::fill(&mut id).map(|()| id)
@@ -247,6 +266,11 @@ impl LiveNode {
             start_mode,
         };
         let (forward, asks) = asks::line();
+        self.sweep_control = Arc::new(SweepControl::new(initial_sweep));
+        let sweep_input = SweepInput {
+            control: Arc::clone(&self.sweep_control),
+            holds_sweeps: Arc::new(AtomicBool::new(false)),
+        };
         let ui = self.ui.clone();
         let fail_stop =
             node::FailStopCell::new(Arc::new(Condvar::new()), Arc::clone(&self.fail_stopped));
@@ -272,6 +296,7 @@ impl LiveNode {
                             ui.report(Report::Halted { error, on });
                         },
                         started: || true,
+                        sweep: sweep_input,
                     },
                 );
                 if matches!(ended, node::RunEnd::StartTimedOut) {

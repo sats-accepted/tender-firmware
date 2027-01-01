@@ -118,19 +118,23 @@ pub fn save(namespace: &EspNvs<NvsDefault>, preference: Preference) -> Result<Pr
     Ok(preference)
 }
 
-/// Stores `mode`, first ensuring pending sweep repair (for Shop Till) or durably disabling any
-/// active auto-sweep record (for Personal Wallet).
+/// Stores `mode`, first ensuring pending sweep repair (for Shop Till) or revoking and durably
+/// disabling any active auto-sweep record (for Personal Wallet).
 #[inline(never)]
 pub fn save_mode(
     namespace: &EspNvs<NvsDefault>,
     sweep_state: &mut SweepPersistence,
     pin_set: bool,
     mode: DeviceMode,
+    on_revoke: impl FnOnce(),
 ) -> Result<Preference, NoSave> {
     let kv = sweep::SweepNvs(namespace);
     let step = match mode {
         DeviceMode::Merchant => sweep_state.ensure_repaired(&kv, pin_set, false),
-        DeviceMode::Personal => sweep_state.disable_before_transition(&kv),
+        DeviceMode::Personal => {
+            on_revoke();
+            sweep_state.disable_before_transition(&kv)
+        }
     };
     match step {
         Ok(decode_err) => sweep::log_decode_error(decode_err),
@@ -159,7 +163,7 @@ pub fn welcome(
             // `BackToWelcome` is a second tap of Back, already here.
             None | Some(Request::BackToWelcome) => continue,
             Some(Request::ChooseMode(mode)) => {
-                match save_mode(namespace, sweep_state, pin_set, mode) {
+                match save_mode(namespace, sweep_state, pin_set, mode, || {}) {
                     Ok(_) => {
                         reporter.preferences(read(namespace));
                         return Ok(());

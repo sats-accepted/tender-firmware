@@ -77,6 +77,13 @@ use tokio::task::{JoinError, JoinHandle};
 use crate::asks::Asks;
 use crate::config::{LoadedConfig, node_network, screen_network};
 use crate::host::{RuntimeHost, UiBridge};
+use crate::sweep::{
+    LnurlTask, ReconcileHandle, SweepInput, SweepLoopSnapshot, SweepRuntime, SweepSignals,
+    classify_sweep_pay_error,
+};
+use tender_fw_boot::sweep_loop::{
+    SweepSendOutcome, SweepStatus, SweepStatusReason, balance_blocks_sweep,
+};
 
 const GRAPH_NODES: usize = 1_000;
 const GRAPH_CHANNELS: usize = 5_000;
@@ -98,8 +105,9 @@ const MAX_SEND_FEE_RATE: MaxOnchainSendFeeRate = MaxOnchainSendFeeRate(match Sat
 });
 
 const WORKERS: usize = 1;
-/// Fewer lets stopped followers' lookups, send work, a page read and a fee estimate fill the pool.
-const BLOCKING_THREADS: usize = 9 + ABANDONED_MAX;
+/// Fewer lets stopped followers' lookups, send work, a page read, a fee estimate, and the
+/// single-flight LNURL lane (1 live + 1 DNS cooldown margin) fill the pool.
+const BLOCKING_THREADS: usize = 9 + ABANDONED_MAX + 2;
 /// ESP-IDF eventfd VFS descriptors, needed by tokio's I/O driver (spec 00, External evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
@@ -533,7 +541,7 @@ const fn wake(event: &WalletEvent) -> Option<Wake> {
 }
 
 #[derive(Clone, Debug)]
-enum FailStopReason {
+pub(crate) enum FailStopReason {
     Recorded(BoundedFailStop),
     Unrecorded,
 }
@@ -678,6 +686,7 @@ pub struct Hooks<S, H, E> {
     pub halted: H,
     pub halting: E,
     pub started: S,
+    pub sweep: SweepInput,
 }
 
 #[derive(Default)]
@@ -706,11 +715,13 @@ struct WalletTasks {
     estimate: Option<Estimating>,
     follow: Option<Following>,
     follow_send: Option<FollowingSend>,
+    lnurl: Option<LnurlTask>,
     parse: Option<Parsing>,
     reader: JoinHandle<()>,
     receive: Option<Receiving>,
     send: Option<Sending>,
     slot: Arc<BalanceSlot>,
+    sweep_reconcile: Option<ReconcileHandle>,
     waker: JoinHandle<()>,
 }
 
@@ -760,14 +771,30 @@ struct Following {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SendOwner {
+    Bump {
+        ticket: Ticket,
+    },
+    Pay {
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
+    Sweep {
+        generation: u64,
+        payment_hash: PaymentHash,
+    },
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FollowOwner {
     Bump,
-    Parsed(Ticket),
+    Pay { parse_ticket: Ticket },
+    Sweep { generation: u64 },
 }
 
 /// The one send or fee bump followed; `ui_ticket` is `None` once superseded.
 struct FollowingSend {
     handle: JoinHandle<FollowOutput>,
-    owner: SendOwner,
+    owner: FollowOwner,
     ui_ticket: Option<Ticket>,
 }
 
@@ -806,11 +833,10 @@ struct Receiving {
     ticket: Ticket,
 }
 
-/// The one send or fee-bump hand-over under way, for `ticket`.
+/// The one send, fee bump, or auto-sweep hand-over under way.
 struct Sending {
     handle: JoinHandle<Box<SendOutput>>,
     owner: SendOwner,
-    ticket: Ticket,
 }
 
 type HandOver = Result<(Attempt, OnchainPayment), OnchainSendError>;
@@ -987,15 +1013,20 @@ impl BalanceReader {
         wallet: Arc<Wallet>,
         mut subscription: Subscription,
         loop_wake: Waker,
+        sweep_signals: Arc<Mutex<SweepSignals>>,
     ) -> (Self, WalletTasks) {
         let refresh = Arc::new(Notify::new());
         let slot = Arc::new(BalanceSlot::default());
         let waker_refresh = Arc::clone(&refresh);
+        let event_loop_wake = loop_wake.clone();
         let waker = runtime.spawn(async move {
             loop {
                 match subscription.next().await {
                     Next::Ended => return,
                     Next::Event(event) => {
+                        if SweepSignals::on_event(&sweep_signals, &event) {
+                            event_loop_wake.wake_by_ref();
+                        }
                         if let Some(wake) = wake(&event) {
                             log::info!("balance read woken by {wake}");
                             waker_refresh.notify_one();
@@ -1003,6 +1034,8 @@ impl BalanceReader {
                     }
                     Next::Lagged(missed) => {
                         log::info!("balance read woken by lagged {missed}");
+                        SweepSignals::on_lagged(&sweep_signals);
+                        event_loop_wake.wake_by_ref();
                         waker_refresh.notify_one();
                     }
                 }
@@ -1051,11 +1084,13 @@ impl BalanceReader {
             estimate: None,
             follow: None,
             follow_send: None,
+            lnurl: None,
             parse: None,
             reader,
             receive: None,
             send: None,
             slot: Arc::clone(&slot),
+            sweep_reconcile: None,
             waker,
         };
         (Self { refresh, slot }, tasks)
@@ -1143,54 +1178,53 @@ fn drain_send(
     within: Duration,
     fail_stop: &FailStopCell,
 ) -> Drained {
-    let Some(Sending { handle, ticket, .. }) = send else {
+    let Some(Sending { handle, owner }) = send else {
         return Drained::Clear;
+    };
+    let label = match owner {
+        SendOwner::Bump { ticket } => format!("bump for ticket {}", ticket.0),
+        SendOwner::Pay { ticket, .. } => format!("send for ticket {}", ticket.0),
+        SendOwner::Sweep { .. } => "auto-sweep".to_owned(),
     };
     let (joined, drained) = waited(runtime, handle, within);
     match joined.map(|output| *output) {
         Err(_) if drained == Drained::Abandoned => {
-            log::warn!(
-                "abandoned send for ticket {} after {HALT_DRAIN:?}",
-                ticket.0
-            );
+            log::warn!("abandoned {label} after {HALT_DRAIN:?}");
         }
         Err(_) => {
-            log::warn!(
-                "send for ticket {} ended without result while stopping",
-                ticket.0
-            );
+            log::warn!("{label} ended without result while stopping");
         }
         Ok(SendOutput::Bolt11 {
             result: Err(error), ..
         }) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
             PayOutcome::Halt => {
                 let _ = fail_stop_cause(fail_stop, Some(&error));
-                log::warn!("send for ticket {} hit fail-stop while stopping", ticket.0);
+                log::warn!("{label} hit fail-stop while stopping");
             }
             PayOutcome::Refused(refusal) => log_refusal(refusal),
         },
         Ok(SendOutput::Bolt11 { result: Ok(_), .. }) => {
-            log::info!("send for ticket {} handed over while stopping", ticket.0);
+            log::info!("{label} handed over while stopping");
         }
         Ok(SendOutput::Bump(output)) => match classify_bump_hand_over(&output.hand_over, fail_stop)
         {
             BumpHandOverAction::Answer { outcome, raw } => log_bump_end(&outcome, raw),
             BumpHandOverAction::Follow { .. } => {
-                log::info!("bump for ticket {} negotiating while stopping", ticket.0);
+                log::info!("{label} negotiating while stopping");
             }
             BumpHandOverAction::Halt(_) => {
-                log::warn!("bump for ticket {} hit fail-stop while stopping", ticket.0);
+                log::warn!("{label} hit fail-stop while stopping");
             }
         },
         Ok(SendOutput::OnChain { result, .. }) => {
             let end = hand_over_end(&result, fail_stop.is_set());
             match end.outcome {
                 OnchainPollOutcome::Halt(SendHalt::EventsEnded) => {
-                    log::warn!("send for ticket {} saw events end while stopping", ticket.0);
+                    log::warn!("{label} saw events end while stopping");
                 }
                 OnchainPollOutcome::Halt(SendHalt::FailStopped) => {
                     let _ = onchain_stop_cause(fail_stop, end.stop);
-                    log::warn!("send for ticket {} hit fail-stop while stopping", ticket.0);
+                    log::warn!("{label} hit fail-stop while stopping");
                 }
                 OnchainPollOutcome::KeepWaiting => log::info!("onchain send negotiating"),
                 OnchainPollOutcome::Refused(refusal) => log_onchain_end(&Err(refusal)),
@@ -1377,7 +1411,7 @@ fn unfollow<T, R>(runtime: &Runtime, follow: Option<T>, handle: impl FnOnce(T) -
 }
 
 /// Leaves `slot` filled when cancelled mid-flight so `stop_wallet` still joins it before unwrap.
-fn unfollow_or_fail_stop<T, R>(
+pub(crate) fn unfollow_or_fail_stop<T, R>(
     runtime: &Runtime,
     slot: &mut Option<T>,
     handle: impl FnOnce(&mut T) -> &mut JoinHandle<R>,
@@ -1444,8 +1478,8 @@ fn stop_unshared(runtime: &Runtime, wallet: Arc<Wallet>, fail_stop: &FailStopCel
     }
 }
 
-/// Drains receive, send, parse, the page read and the fee estimate within one shared deadline, then
-/// stops the rest (spec 00).
+/// Stops `lnurl` and `sweep_reconcile`, drains receive, send, parse, the page read and the fee
+/// estimate within one shared deadline, then stops the rest (spec 00).
 fn stop_wallet(
     runtime: &Runtime,
     WalletTasks {
@@ -1453,16 +1487,22 @@ fn stop_wallet(
         estimate,
         follow,
         follow_send,
+        lnurl,
         parse,
         reader,
         receive,
         send,
         slot,
+        sweep_reconcile,
         waker,
     }: WalletTasks,
     wallet: Arc<Wallet>,
     fail_stop: &FailStopCell,
 ) -> Drained {
+    unfollow(runtime, lnurl, |task| match task {
+        LnurlTask::SweepPrepare { handle, .. } => handle,
+    });
+    unfollow(runtime, sweep_reconcile, |handle| handle);
     let deadline = Instant::now() + HALT_DRAIN;
     let receive_drained = drain_receive(
         runtime,
@@ -1729,6 +1769,7 @@ pub fn run<R, U, S, H, E>(
         halted,
         halting,
         started,
+        sweep,
     }: Hooks<S, H, E>,
 ) -> RunEnd
 where
@@ -1769,8 +1810,14 @@ where
         // Kept out of `start`, which is near its frame limit (`just frames`).
         warn_of_locks(&runtime, &wallet, &fail_stop);
         let subscription = wallet.subscribe();
-        let (reader, mut tasks) =
-            BalanceReader::spawn(&runtime, Arc::clone(&wallet), subscription, asks.waker());
+        let sweep_signals = Arc::new(Mutex::new(SweepSignals::default()));
+        let (reader, mut tasks) = BalanceReader::spawn(
+            &runtime,
+            Arc::clone(&wallet),
+            subscription,
+            asks.waker(),
+            Arc::clone(&sweep_signals),
+        );
         let starting = match wait_for_initial_balance(&wallet, &reader, &halted, &fail_stop) {
             Ok(starting) => starting,
             Err(reason) => {
@@ -1796,7 +1843,7 @@ where
         host.share_core_with_idle();
         ui.report(Report::Running(initial));
         log_status(host, &wallet, &initial_status, running.last_balance());
-        match serve_loop(
+        let loop_end = serve_loop(
             host,
             &runtime,
             &wallet,
@@ -1810,25 +1857,20 @@ where
             update_stop,
             offline_flag,
             network,
-        ) {
-            LoopEnd::Halt(reason) => {
-                let error = halt_error(reason, &fail_stop, &store_id, &vss_url);
-                if update_stop.load(Ordering::Acquire) {
-                    log_raced_halt(&error);
-                    let drained = stop_for_update(&runtime, tasks, wallet, &fail_stop);
-                    (RunEnd::Stopped, drained, false)
-                } else {
-                    let fail_stopped = is_fail_stop_error(&error);
-                    let (stopped, drained) =
-                        stop(&runtime, tasks, wallet, error, &fail_stop, halting);
-                    (RunEnd::Halted(stopped), drained, fail_stopped)
-                }
-            }
-            LoopEnd::Update => {
-                let drained = stop_for_update(&runtime, tasks, wallet, &fail_stop);
-                (RunEnd::Stopped, drained, false)
-            }
-        }
+            sweep,
+            sweep_signals,
+        );
+        finish_run(
+            loop_end,
+            &runtime,
+            tasks,
+            wallet,
+            &fail_stop,
+            update_stop,
+            &store_id,
+            &vss_url,
+            halting,
+        )
     };
     // Detached shutdown or drained work may still poll timers (ldk-node a533ce2
     // `src/runtime.rs:303-312`, tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
@@ -2112,7 +2154,51 @@ fn next_status(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the loop's state and eleven inputs from `run`, each one it polls, checks, answers or notes through"
+    reason = "maps serve_loop termination to node shutdown and halt reporting"
+)]
+#[inline(never)]
+fn finish_run<E, F>(
+    loop_end: LoopEnd,
+    runtime: &Runtime,
+    tasks: WalletTasks,
+    wallet: Arc<Wallet>,
+    fail_stop: &FailStopCell,
+    update_stop: &AtomicBool,
+    store_id: &VssStoreId,
+    vss_url: &VssUrl,
+    halting: F,
+) -> (RunEnd, Drained, bool)
+where
+    E: std::error::Error + 'static,
+    F: FnOnce(Error<E>),
+{
+    match loop_end {
+        LoopEnd::Halt(reason) => {
+            let error = halt_error(reason, fail_stop, store_id, vss_url);
+            if update_stop.load(Ordering::Acquire) {
+                log_raced_halt(&error);
+                let drained = stop_for_update(runtime, tasks, wallet, fail_stop);
+                (RunEnd::Stopped, drained, false)
+            } else {
+                let fail_stopped = is_fail_stop_error(&error);
+                let (stopped, drained) = stop(runtime, tasks, wallet, error, fail_stop, halting);
+                (RunEnd::Halted(stopped), drained, fail_stopped)
+            }
+        }
+        LoopEnd::Update => {
+            let drained = stop_for_update(runtime, tasks, wallet, fail_stop);
+            (RunEnd::Stopped, drained, false)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the loop's state and inputs from `run`, each one it polls, checks, answers or notes through"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single-threaded node event loop polling tasks, balance, sweeper, and UI asks in strict order"
 )]
 fn serve_loop<R: RuntimeHost, U: UiBridge>(
     host: &R,
@@ -2128,6 +2214,8 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
     update_stop: &AtomicBool,
     offline_flag: &AtomicBool,
     network: tender_fw_config::Network,
+    sweep: SweepInput,
+    sweep_signals: Arc<Mutex<SweepSignals>>,
 ) -> LoopEnd {
     let running_since = Instant::now();
     let mut clock = RunningClock::since(running_since);
@@ -2135,6 +2223,7 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
     let mut activity = ActivityLoop::default();
     let mut send_loop = SendLoop::default();
     let mut abandoned = AbandonedClock::since(running_since);
+    let mut sweep_rt = SweepRuntime::new(sweep, sweep_signals);
     let waker = asks.waker();
     loop {
         if update_stop.load(Ordering::Acquire) {
@@ -2168,6 +2257,8 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
             wallet,
             tasks,
             &mut send_loop,
+            &mut sweep_rt,
+            running_since.elapsed(),
             ui,
             &waker,
             fail_stop,
@@ -2198,6 +2289,29 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
         };
         tick_balance(host, wallet, reader, &mut running, ui, &status, &mut clock);
         note_offline(offline_flag, &status, &running, running_since);
+        let balance = running.last_balance();
+        let blocked = balance_blocks_sweep(&balance)
+            || tasks.lnurl.is_some()
+            || tasks.send.is_some()
+            || tasks.parse.is_some()
+            || tasks.follow_send.is_some();
+        if let Err(error) = sweep_rt.tick(
+            running_since.elapsed(),
+            runtime,
+            wallet,
+            &mut tasks.lnurl,
+            &mut tasks.sweep_reconcile,
+            &waker,
+            SweepLoopSnapshot {
+                blocked,
+                following_send: tasks.follow_send.is_some(),
+                lsp_connected: status.lsp_connected,
+                spendable_msat: balance.spendable.0,
+            },
+        ) {
+            let cause = fail_stop_cause(fail_stop, Some(&error));
+            return LoopEnd::Halt(running.on_fail_stopped(cause));
+        }
         let ask = asks.next(POLL);
         if update_stop.load(Ordering::Acquire) {
             if let Some(ask) = ask {
@@ -2217,6 +2331,8 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
                 &mut outbox,
                 &mut activity,
                 &mut send_loop,
+                &mut sweep_rt,
+                running_since.elapsed(),
                 &abandoned,
                 ui,
                 fail_stop,
@@ -2232,7 +2348,7 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the platform, the loop's task slots, send state, UI and fail-stop cell"
+    reason = "the platform, the loop's task slots, send and sweep state, UI and fail-stop cell"
 )]
 fn poll_send_tasks<R: RuntimeHost, U: UiBridge>(
     host: &R,
@@ -2240,17 +2356,28 @@ fn poll_send_tasks<R: RuntimeHost, U: UiBridge>(
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
     ui: &U,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FollowHalt> {
+    let can_send = tasks.parse.is_none() && tasks.send.is_none();
+    if let Some((generation, prepared)) = sweep_rt
+        .poll_prepare(runtime, now, &mut tasks.lnurl, waker, can_send, fail_stop)
+        .map_err(FollowHalt::FailStopped)?
+    {
+        tasks.send = Some(spawn_sweep_send(runtime, wallet, generation, *prepared));
+    }
     finish_parse(host, tasks, send_loop, ui, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
     finish_estimate(runtime, wallet, tasks, send_loop, waker, fail_stop)
         .map_err(FollowHalt::FailStopped)?;
     // Before `follow_send`, so a follower spawned here registers its waker on this round.
-    finish_send(runtime, wallet, tasks, send_loop, waker, fail_stop)
-        .map_err(FollowHalt::FailStopped)?;
-    finish_follow_send(wallet, tasks, send_loop, waker, fail_stop)?;
+    finish_send(
+        runtime, wallet, tasks, send_loop, sweep_rt, now, waker, fail_stop,
+    )
+    .map_err(FollowHalt::FailStopped)?;
+    finish_follow_send(wallet, tasks, send_loop, sweep_rt, now, waker, fail_stop)?;
     for outbox in [&mut send_loop.outbox, &mut send_loop.estimates] {
         flush_unless_fail_stopped(outbox, ui, fail_stop).map_err(FollowHalt::FailStopped)?;
     }
@@ -2286,6 +2413,8 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
     outbox: &mut Outbox<Answer>,
     activity: &mut ActivityLoop,
     send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
     abandoned: &AbandonedClock,
     ui: &U,
     fail_stop: &FailStopCell,
@@ -2316,8 +2445,9 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
             id,
             ticket,
         } => {
+            sweep_rt.abort_prepare(runtime, now, &mut tasks.lnurl, fail_stop)?;
             ask_bump_onchain(
-                runtime, wallet, tasks, send_loop, fail_stop, fee_rate, id, ticket,
+                runtime, wallet, tasks, send_loop, sweep_rt, fail_stop, fee_rate, id, ticket,
             )?;
         }
         NodeAsk::EstimateFee {
@@ -2358,7 +2488,10 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
             }
         }
         NodeAsk::ParseInvoice { raw, ticket } => {
-            ask_parse(runtime, wallet, tasks, ui, fail_stop, ticket, &raw, network)?;
+            sweep_rt.abort_prepare(runtime, now, &mut tasks.lnurl, fail_stop)?;
+            ask_parse(
+                runtime, wallet, tasks, sweep_rt, ui, fail_stop, ticket, &raw, network,
+            )?;
         }
         NodeAsk::PreflightOnchainCustom {
             amount,
@@ -2403,11 +2536,13 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
             parse_ticket,
             ticket,
         } => {
+            sweep_rt.abort_prepare(runtime, now, &mut tasks.lnurl, fail_stop)?;
             ask_send(
                 runtime,
                 wallet,
                 tasks,
                 send_loop,
+                sweep_rt,
                 fail_stop,
                 parse_ticket,
                 ticket,
@@ -2420,12 +2555,14 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
             parse_ticket,
             ticket,
         } => {
+            sweep_rt.abort_prepare(runtime, now, &mut tasks.lnurl, fail_stop)?;
             ask_send_onchain(
                 host,
                 runtime,
                 wallet,
                 tasks,
                 send_loop,
+                sweep_rt,
                 fail_stop,
                 parse_ticket,
                 ticket,
@@ -2545,12 +2682,13 @@ fn finish_activity<U: UiBridge>(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "one ask's task slots, fail-stop cell and request"
+    reason = "one ask's task slots, sweep coordinator, fail-stop cell and request"
 )]
 fn ask_parse<U: UiBridge>(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
+    sweep_rt: &SweepRuntime,
     ui: &U,
     fail_stop: &FailStopCell,
     ticket: Ticket,
@@ -2560,12 +2698,7 @@ fn ask_parse<U: UiBridge>(
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
-    unfollow_or_fail_stop(
-        runtime,
-        &mut tasks.follow_send,
-        |following| &mut following.handle,
-        fail_stop,
-    )?;
+    unfollow_send(runtime, tasks, sweep_rt, fail_stop)?;
     if tasks.parse.is_some() {
         let refusal = NoParse::Busy;
         log::warn!("send parse refused: {}", parse_refusal_tag(refusal));
@@ -2776,6 +2909,7 @@ fn ask_send(
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &SweepRuntime,
     fail_stop: &FailStopCell,
     parse_ticket: Ticket,
     ticket: Ticket,
@@ -2787,7 +2921,7 @@ fn ask_send(
     }
     send_loop.latest = Some(ticket);
     send_loop.outbox.supersede(ticket);
-    unfollow_other_send(runtime, tasks, fail_stop, parse_ticket)?;
+    unfollow_other_send(runtime, tasks, sweep_rt, fail_stop, parse_ticket)?;
     let prepared = send_loop
         .slot
         .prepare(tasks.send.is_some(), parse_ticket, amount, max_fee)
@@ -2834,6 +2968,7 @@ fn ask_send_onchain<R: RuntimeHost>(
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &SweepRuntime,
     fail_stop: &FailStopCell,
     parse_ticket: Ticket,
     ticket: Ticket,
@@ -2844,7 +2979,7 @@ fn ask_send_onchain<R: RuntimeHost>(
     }
     send_loop.latest = Some(ticket);
     send_loop.outbox.supersede(ticket);
-    unfollow_other_send(runtime, tasks, fail_stop, parse_ticket)?;
+    unfollow_other_send(runtime, tasks, sweep_rt, fail_stop, parse_ticket)?;
     let busy = tasks.send.is_some();
     match onchain_attempt(host, &mut send_loop.slot, busy, parse_ticket, order) {
         Err(refusal) => {
@@ -2866,31 +3001,53 @@ fn ask_send_onchain<R: RuntimeHost>(
     Ok(())
 }
 
+/// Stops the active send follower, notifying `sweep_rt` if it was observing an auto-sweep so
+/// `unresolved` remains owned until `Wallet::payment` confirms settlement.
+fn unfollow_send(
+    runtime: &Runtime,
+    tasks: &mut WalletTasks,
+    sweep_rt: &SweepRuntime,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    if let Some(FollowingSend {
+        owner: FollowOwner::Sweep { generation },
+        ..
+    }) = tasks.follow_send.as_ref()
+    {
+        sweep_rt.on_unfollowed(*generation);
+    }
+    unfollow_or_fail_stop(
+        runtime,
+        &mut tasks.follow_send,
+        |following| &mut following.handle,
+        fail_stop,
+    )
+}
+
 /// Stops the follower of a send to anything but what `parse_ticket` parsed.
 fn unfollow_other_send(
     runtime: &Runtime,
     tasks: &mut WalletTasks,
+    sweep_rt: &SweepRuntime,
     fail_stop: &FailStopCell,
     parse_ticket: Ticket,
 ) -> Result<(), FailStopReason> {
-    if tasks
-        .follow_send
-        .as_ref()
-        .is_some_and(|following| following.owner != SendOwner::Parsed(parse_ticket))
-    {
-        unfollow_or_fail_stop(
-            runtime,
-            &mut tasks.follow_send,
-            |following| &mut following.handle,
-            fail_stop,
-        )?;
+    if tasks.follow_send.as_ref().is_some_and(|following| {
+        !matches!(
+            following.owner,
+            FollowOwner::Pay {
+                parse_ticket: owner_parse,
+            } if owner_parse == parse_ticket
+        )
+    }) {
+        unfollow_send(runtime, tasks, sweep_rt, fail_stop)?;
     }
     Ok(())
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "bump ask handler takes the loop's task slots, send state, fail-stop cell, and ask fields"
+    reason = "bump ask handler takes the loop's task slots, send and sweep state, fail-stop cell, and ask fields"
 )]
 #[inline(never)]
 fn ask_bump_onchain(
@@ -2898,6 +3055,7 @@ fn ask_bump_onchain(
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &SweepRuntime,
     fail_stop: &FailStopCell,
     fee_rate: UiSatPerKvb,
     id: UiOnchainSendId,
@@ -2908,12 +3066,7 @@ fn ask_bump_onchain(
     }
     send_loop.latest = Some(ticket);
     send_loop.outbox.supersede(ticket);
-    unfollow_or_fail_stop(
-        runtime,
-        &mut tasks.follow_send,
-        |following| &mut following.handle,
-        fail_stop,
-    )?;
+    unfollow_send(runtime, tasks, sweep_rt, fail_stop)?;
     if tasks.send.is_some() {
         let outcome = BumpAnswer::Failed(NoBump::Busy);
         log_bump_end(&outcome, None);
@@ -3457,12 +3610,18 @@ fn map_custom_quote(rate: SatPerKvb, preflight: OnchainPreflight) -> CustomQuote
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "completes interactive send, fee bump, or background auto-sweep hand-over"
+)]
 #[inline(never)]
 fn finish_send(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FailStopReason> {
@@ -3473,14 +3632,36 @@ fn finish_send(
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
     }
-    let ui_ticket = (send_loop.latest == Some(sending.ticket)).then_some(sending.ticket);
-    let parse_ticket = match sending.owner {
-        SendOwner::Bump => {
+    let (parse_ticket, ui_ticket) = match sending.owner {
+        SendOwner::Bump { ticket } => {
+            let ui_ticket = (send_loop.latest == Some(ticket)).then_some(ticket);
             return finish_bump(
-                runtime, wallet, tasks, send_loop, joined, ui_ticket, fail_stop,
+                runtime, wallet, tasks, send_loop, sweep_rt, joined, ui_ticket, fail_stop,
             );
         }
-        SendOwner::Parsed(parse_ticket) => parse_ticket,
+        SendOwner::Pay {
+            parse_ticket,
+            ticket,
+        } => {
+            let ui_ticket = (send_loop.latest == Some(ticket)).then_some(ticket);
+            (parse_ticket, ui_ticket)
+        }
+        SendOwner::Sweep {
+            generation,
+            payment_hash,
+        } => {
+            return finish_sweep_send(
+                runtime,
+                wallet,
+                tasks,
+                sweep_rt,
+                now,
+                generation,
+                payment_hash,
+                joined,
+                fail_stop,
+            );
+        }
     };
     let outcome = match joined.map(|output| *output) {
         Err(_) | Ok(SendOutput::Bump(_)) => {
@@ -3491,59 +3672,41 @@ fn finish_send(
             amount,
             payment_hash,
             result,
-        }) => match result {
-            Err(error) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
-                PayOutcome::Halt => return Err(fail_stop_cause(fail_stop, Some(&error))),
-                PayOutcome::Refused(refusal) => {
-                    log_refusal(refusal);
-                    Err(refusal)
-                }
-            },
-            Ok(_attempt) => {
-                if make_way(runtime, tasks, fail_stop, ui_ticket)? {
-                    tasks.follow_send = Some(spawn_follow_send(
-                        runtime,
-                        wallet,
-                        amount,
-                        parse_ticket,
-                        payment_hash,
-                        ui_ticket,
-                        fail_stop.clone(),
-                    ));
-                }
+        }) => {
+            let Some(outcome) = finish_bolt11_hand_over(
+                runtime,
+                wallet,
+                tasks,
+                sweep_rt,
+                fail_stop,
+                amount,
+                payment_hash,
+                result,
+                parse_ticket,
+                ui_ticket,
+            )?
+            else {
                 return Ok(());
-            }
-        },
+            };
+            outcome
+        }
         Ok(SendOutput::OnChain { events, id, result }) => {
-            let end = hand_over_end(&result, fail_stop.is_set());
-            match end.outcome {
-                OnchainPollOutcome::Halt(_) => {
-                    return Err(onchain_stop_cause(fail_stop, end.stop));
-                }
-                OnchainPollOutcome::KeepWaiting => {
-                    log::info!("onchain send negotiating");
-                    if make_way(runtime, tasks, fail_stop, ui_ticket)? {
-                        tasks.follow_send = Some(spawn_follow_onchain(
-                            runtime,
-                            wallet,
-                            fail_stop,
-                            events,
-                            id,
-                            parse_ticket,
-                            ui_ticket,
-                        ));
-                    }
-                    return Ok(());
-                }
-                OnchainPollOutcome::Refused(refusal) => {
-                    log_onchain_end(&Err(refusal));
-                    Err(refusal)
-                }
-                OnchainPollOutcome::Sent(sent) => {
-                    log_onchain_end(&Ok(sent));
-                    Ok(sent)
-                }
-            }
+            let Some(outcome) = finish_onchain_hand_over(
+                runtime,
+                wallet,
+                tasks,
+                sweep_rt,
+                fail_stop,
+                events,
+                id,
+                &result,
+                parse_ticket,
+                ui_ticket,
+            )?
+            else {
+                return Ok(());
+            };
+            outcome
         }
     };
     send_loop.slot.finish(parse_ticket, &outcome);
@@ -3557,12 +3720,105 @@ fn finish_send(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "completes BOLT 11 hand-over or spawns its settlement follower"
+)]
+#[inline(never)]
+fn finish_bolt11_hand_over(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    sweep_rt: &mut SweepRuntime,
+    fail_stop: &FailStopCell,
+    amount: Msat,
+    payment_hash: PaymentHash,
+    result: Result<Attempt, PayError>,
+    parse_ticket: Ticket,
+    ui_ticket: Option<Ticket>,
+) -> Result<Option<Result<SentPayment, NoSend>>, FailStopReason> {
+    match result {
+        Err(error) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
+            PayOutcome::Halt => Err(fail_stop_cause(fail_stop, Some(&error))),
+            PayOutcome::Refused(refusal) => {
+                log_refusal(refusal);
+                Ok(Some(Err(refusal)))
+            }
+        },
+        Ok(_attempt) => {
+            if make_way(runtime, tasks, sweep_rt, fail_stop, ui_ticket)? {
+                tasks.follow_send = Some(spawn_follow_send(
+                    runtime,
+                    wallet,
+                    amount,
+                    FollowOwner::Pay { parse_ticket },
+                    payment_hash,
+                    ui_ticket,
+                    fail_stop.clone(),
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "completes on-chain hand-over or spawns its settlement follower"
+)]
+#[inline(never)]
+fn finish_onchain_hand_over(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    sweep_rt: &mut SweepRuntime,
+    fail_stop: &FailStopCell,
+    events: Subscription,
+    id: OnchainSendId,
+    result: &Result<HandOver, Stopped<FailStopReason, HandOver>>,
+    parse_ticket: Ticket,
+    ui_ticket: Option<Ticket>,
+) -> Result<Option<Result<SentPayment, NoSend>>, FailStopReason> {
+    let end = hand_over_end(result, fail_stop.is_set());
+    match end.outcome {
+        OnchainPollOutcome::Halt(_) => Err(onchain_stop_cause(fail_stop, end.stop)),
+        OnchainPollOutcome::KeepWaiting => {
+            log::info!("onchain send negotiating");
+            if make_way(runtime, tasks, sweep_rt, fail_stop, ui_ticket)? {
+                tasks.follow_send = Some(spawn_follow_onchain(
+                    runtime,
+                    wallet,
+                    fail_stop,
+                    events,
+                    id,
+                    parse_ticket,
+                    ui_ticket,
+                ));
+            }
+            Ok(None)
+        }
+        OnchainPollOutcome::Refused(refusal) => {
+            log_onchain_end(&Err(refusal));
+            Ok(Some(Err(refusal)))
+        }
+        OnchainPollOutcome::Sent(sent) => {
+            log_onchain_end(&Ok(sent));
+            Ok(Some(Ok(sent)))
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bump hand-over completion shares runtime, wallet, tasks, send/sweep state, and fail-stop"
+)]
 #[inline(never)]
 fn finish_bump(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &SweepRuntime,
     joined: Result<Box<SendOutput>, JoinError>,
     ui_ticket: Option<Ticket>,
     fail_stop: &FailStopCell,
@@ -3589,7 +3845,7 @@ fn finish_bump(
                     bump_id,
                 } => {
                     log::info!("onchain bump negotiating");
-                    if make_way(runtime, tasks, fail_stop, ui_ticket)? {
+                    if make_way(runtime, tasks, sweep_rt, fail_stop, ui_ticket)? {
                         tasks.follow_send = Some(spawn_follow_bump(
                             runtime,
                             wallet,
@@ -3622,18 +3878,68 @@ fn finish_bump(
 fn make_way(
     runtime: &Runtime,
     tasks: &mut WalletTasks,
+    sweep_rt: &SweepRuntime,
     fail_stop: &FailStopCell,
     ui_ticket: Option<Ticket>,
 ) -> Result<bool, FailStopReason> {
     if ui_ticket.is_some() {
-        unfollow_or_fail_stop(
-            runtime,
-            &mut tasks.follow_send,
-            |following| &mut following.handle,
-            fail_stop,
-        )?;
+        unfollow_send(runtime, tasks, sweep_rt, fail_stop)?;
     }
     Ok(tasks.follow_send.is_none())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sweep send hand-over completion needs runtime, wallet, tasks, sweep state, clock, and fail-stop"
+)]
+#[inline(never)]
+fn finish_sweep_send(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
+    generation: u64,
+    payment_hash: PaymentHash,
+    joined: Result<Box<SendOutput>, JoinError>,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    match joined.map(|output| *output) {
+        Err(_) | Ok(SendOutput::Bump(_) | SendOutput::OnChain { .. }) => {
+            log::warn!("auto-sweep: hand-over task ended without result");
+            sweep_rt.on_handed_over(now, generation, payment_hash);
+        }
+        Ok(SendOutput::Bolt11 {
+            amount,
+            payment_hash,
+            result,
+        }) => match result {
+            Err(error) => match classify_pay(raw_pay_error(&error), fail_stop.is_set()) {
+                PayOutcome::Halt => return Err(fail_stop_cause(fail_stop, Some(&error))),
+                PayOutcome::Refused(_) => {
+                    let (outcome, status, tag) = classify_sweep_pay_error(&error);
+                    log::info!("auto-sweep: send refused ({tag})");
+                    sweep_rt.on_terminal_send(now, generation, outcome, status);
+                }
+            },
+            Ok(_attempt) => {
+                log::info!("auto-sweep: handed over ({} msat)", amount.0);
+                sweep_rt.on_handed_over(now, generation, payment_hash);
+                if tasks.follow_send.is_none() {
+                    tasks.follow_send = Some(spawn_follow_send(
+                        runtime,
+                        wallet,
+                        amount,
+                        FollowOwner::Sweep { generation },
+                        payment_hash,
+                        None,
+                        fail_stop.clone(),
+                    ));
+                }
+            }
+        },
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -3641,6 +3947,8 @@ fn finish_follow_send(
     wallet: &Wallet,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
     waker: &Waker,
     fail_stop: &FailStopCell,
 ) -> Result<(), FollowHalt> {
@@ -3650,7 +3958,7 @@ fn finish_follow_send(
         return Ok(());
     };
     let parse_ticket = match following.owner {
-        SendOwner::Bump => {
+        FollowOwner::Bump => {
             let outcome = match joined {
                 Err(_) => {
                     let outcome = BumpAnswer::Failed(NoBump::Unknown);
@@ -3671,7 +3979,46 @@ fn finish_follow_send(
             }
             return Ok(());
         }
-        SendOwner::Parsed(parse_ticket) => parse_ticket,
+        FollowOwner::Pay { parse_ticket } => parse_ticket,
+        FollowOwner::Sweep { generation } => {
+            let outcome = match joined {
+                Err(_) => {
+                    followed_bolt11(wallet, Msat(0), RawFollowOutcome::Joined, None, fail_stop)?
+                }
+                Ok(FollowOutput::Bolt11 { amount, ended }) => {
+                    let raw = match &ended {
+                        Err(error) => RawFollowOutcome::Error(raw_follow_error(error)),
+                        Ok(end) => RawFollowOutcome::End(raw_send_end(*end)),
+                    };
+                    followed_bolt11(wallet, amount, raw, ended.err(), fail_stop)?
+                }
+                Ok(FollowOutput::Bump(_) | FollowOutput::OnChain(_)) => Err(NoSend::Unknown),
+            };
+            match outcome {
+                Ok(SentPayment::Bolt11 { amount, .. }) => {
+                    sweep_rt.on_terminal_send(
+                        now,
+                        generation,
+                        SweepSendOutcome::Succeeded,
+                        SweepStatus::Sent { amount },
+                    );
+                }
+                Err(NoSend::Failed { .. }) => {
+                    log::info!("auto-sweep: payment failed while following");
+                    sweep_rt.on_terminal_send(
+                        now,
+                        generation,
+                        SweepSendOutcome::FailedTransient(SweepStatusReason::CouldNotRoute),
+                        SweepStatus::Refused(SweepStatusReason::CouldNotRoute),
+                    );
+                }
+                Ok(SentPayment::OnChain { .. }) | Err(_) => {
+                    log::warn!("auto-sweep: follow ended ambiguously; holding unresolved");
+                    sweep_rt.on_unfollowed(generation);
+                }
+            }
+            return Ok(());
+        }
     };
     let outcome = match joined {
         Err(_) => followed_bolt11(wallet, Msat(0), RawFollowOutcome::Joined, None, fail_stop)?,
@@ -4084,8 +4431,40 @@ fn spawn_send(
     });
     Sending {
         handle,
-        owner: SendOwner::Parsed(parse_ticket),
-        ticket,
+        owner: SendOwner::Pay {
+            parse_ticket,
+            ticket,
+        },
+    }
+}
+
+#[inline(never)]
+fn spawn_sweep_send(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    generation: u64,
+    prepared: crate::sweep::RedactedPreparedSend,
+) -> Sending {
+    let wallet = Arc::clone(wallet);
+    let prepared = prepared.0;
+    let amount = Msat(prepared.amount.0);
+    let payment_hash = prepared.payable.invoice().payment_hash();
+    let max_fee = Some(prepared.max_fee);
+    let payable = prepared.payable;
+    let handle = runtime.spawn(async move {
+        let result = wallet.send(payable, None, max_fee).await;
+        Box::new(SendOutput::Bolt11 {
+            amount,
+            payment_hash,
+            result,
+        })
+    });
+    Sending {
+        handle,
+        owner: SendOwner::Sweep {
+            generation,
+            payment_hash,
+        },
     }
 }
 
@@ -4118,8 +4497,10 @@ fn spawn_send_onchain(
     });
     Sending {
         handle,
-        owner: SendOwner::Parsed(parse_ticket),
-        ticket,
+        owner: SendOwner::Pay {
+            parse_ticket,
+            ticket,
+        },
     }
 }
 
@@ -4154,7 +4535,7 @@ fn spawn_follow_onchain(
     });
     FollowingSend {
         handle,
-        owner: SendOwner::Parsed(parse_ticket),
+        owner: FollowOwner::Pay { parse_ticket },
         ui_ticket,
     }
 }
@@ -4272,8 +4653,7 @@ fn spawn_bump_onchain(
     });
     Sending {
         handle,
-        owner: SendOwner::Bump,
-        ticket,
+        owner: SendOwner::Bump { ticket },
     }
 }
 
@@ -4782,7 +5162,7 @@ fn spawn_follow_bump(
     });
     FollowingSend {
         handle,
-        owner: SendOwner::Bump,
+        owner: FollowOwner::Bump,
         ui_ticket,
     }
 }
@@ -4944,7 +5324,7 @@ fn spawn_follow_send(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     amount: Msat,
-    parse_ticket: Ticket,
+    owner: FollowOwner,
     payment_hash: PaymentHash,
     ui_ticket: Option<Ticket>,
     fail_stop: FailStopCell,
@@ -4974,7 +5354,7 @@ fn spawn_follow_send(
     });
     FollowingSend {
         handle,
-        owner: SendOwner::Parsed(parse_ticket),
+        owner,
         ui_ticket,
     }
 }

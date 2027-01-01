@@ -297,6 +297,26 @@ node must come back without losing what it signed.
   boots and receives without sweeping. Recover by erasing NVS over USB
   (`espflash erase-region 0x9000 0x6000`) and restoring the seed from its
   backup words (spec 03).
+- **Balance `uncounted` holds off automatic sweeps:** Tender sets
+  `BalanceReading.uncounted` on unreadable or missing outgoing, closing, or
+  splice-in records, closing, mutating, or closed-channel balances, or
+  unattributed locked coins (spec 01, External evidence). Because the runtime
+  cannot distinguish an unreadable outgoing payment from the other `uncounted`
+  conditions, automatic sweeps pause until `uncounted` and pending outgoing
+  amounts both clear (which after a force-close can last up to 4,038 blocks,
+  or longer if an output is uneconomical to sweep). The till keeps receiving
+  normally and funds can still be sent manually.
+- **Transient sweep retries exhausted:** after 3 transient failures (30 s,
+  2 min, 10 min), background sweeping stops retrying until a new incoming
+  payment, lagged event stream, or policy change arrives.
+- **Unresolved sweep record never appears:** if an admitted sweep is unfollowed
+  and `Wallet::payment` keeps returning `Ok(None)` or a non-fail-stop read
+  error, the runtime retains ownership and holds off further automatic sweeps
+  until a terminal state appears or the node restarts.
+- **NVS write failure after policy revocation:** `RemovePin` and mode changes
+  revoke the live `SweepControl` generation before writing NVS, so if the NVS
+  write fails sweeping stays paused in memory for this boot but can resume
+  after a reboot unless the policy is repaired.
 
 ### VSS connectivity and writes
 
@@ -540,7 +560,7 @@ A running node halts in a fixed order:
    waits up to 10 s for blocking threads, leaving stuck DNS lookups running and
    logged.
 
-Stopping tasks and `Wallet::stop` can queue behind the 25-thread blocking pool
+Stopping tasks and `Wallet::stop` can queue behind the 27-thread blocking pool
 because `event_handled` (`block_on`) and `Wallet::stop` need blocking threads,
 and dropped DNS lookups stay queued until lwIP gives up. Halt-to-stopped takes
 at most 70 s (60 s `HALT_DRAIN` plus 10 s runtime shutdown) beyond
@@ -640,11 +660,32 @@ has not yet delivered to the LSP.
 
 To prevent deadlock from invoice and send lookups waiting on `ldk-node` locks
 during a VSS stall (while `event_handled` holds the worker), the blocking pool
-has 25 threads (`9 + 16`): 16 for abandoned invoice followers (one stranded
+has 27 threads (`9 + 16 + 2`): 16 for abandoned invoice followers (one stranded
 lookup each), 4 baseline, 3 for the send path (single-slot QR
-parse, in-flight send, aborted send follower), 1 for the activity-page read and
-1 for the shared quote lane (Lightning fee estimates and on-chain preflights).
-QR parse refuses concurrent scans as busy instead of aborting.
+parse, in-flight send, aborted send follower), 1 for the activity-page read,
+1 for the shared quote lane (Lightning fee estimates and on-chain preflights),
+and 2 for the single-flight LNURL lane (1 live request plus 1 cooldown margin;
+any LNURL timeout or abort starts a 45 s cooldown before another LNURL call
+starts, though unbounded tokio blocking-pool queueing remains a documented
+assumption). QR parse refuses concurrent scans as busy instead of aborting.
+
+Background auto-sweeping in the node loop uses that shared single-flight LNURL
+slot (`prepare_lnurl_send_all`). Sweeps trigger on boot, incoming payments or
+splice-in confirmations, a lagged event stream, or a new active policy
+generation, holding off before preparing whenever the latest balance reports
+pending outgoing payments or any `uncounted` condition (unreadable or missing
+payment or splice-in records, closing, mutating, or closed-channel balances,
+or unattributed locked coins). A fresh funding trigger that lands below the
+1,000 sat floor schedules one 2 s holding-cell re-check; transient failures
+retry after 30 s, 2 min, and 10 min (woken early on LSP reconnect without
+resetting the retry count); clamped single-chunk successes schedule no
+immediate follow-up. Before handing a prepared invoice to `Wallet::send`, the
+loop verifies the 1,000 sat floor and interactive hold, then acquires the short
+`SweepControl` lock shared with policy revocation (`RemovePin`, mode changes,
+pause, remove) to verify the active generation and atomically mark the sweep
+admitted. Admitted sweep sends are never aborted and keep ownership in an
+unresolved-payment slot independent of `follow_send`, reconciling via
+`Wallet::payment` on settlement events or every 5 s if unfollowed.
 
 A new invoice aborts the follower of the one before it if that follower is still
 running, and the aborted follower's lookup keeps its thread until it returns. A

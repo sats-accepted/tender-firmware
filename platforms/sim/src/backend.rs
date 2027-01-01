@@ -11,6 +11,8 @@ use tender_fw_boot::opening::{self, Marker, Opening, Setup};
 use tender_fw_boot::sweep::{
     RECORD_MAX_BYTES, SWEEP_KEY, SweepKv, SweepPersistence, SweepWalletId,
 };
+#[cfg(feature = "live")]
+use tender_fw_boot::sweep_loop::SweepPolicy;
 use tender_fw_pin::{
     FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
     Unreadable as PinUnreadable, VerifyStep,
@@ -1133,6 +1135,9 @@ impl Backend {
         expect(unused_variables, reason = "the simulated node takes no seed")
     )]
     fn start(&mut self, entropy: &Entropy, clock: Clock, out: &mut Vec<Output>) {
+        let pin_set = matches!(self.gate.status(clock.mono), PinStatus::Set { .. });
+        let merchant_mode = self.preferences().mode == DeviceMode::Merchant;
+        let initial_sweep = self.sweep.active_target(pin_set, merchant_mode).cloned();
         self.stage = Stage::Running {
             refreshed: clock.mono,
         };
@@ -1140,12 +1145,13 @@ impl Backend {
             #[cfg(feature = "live")]
             Node::Live(node) => {
                 out.push(Output::Report(Report::Starting(Step::Node)));
-                if let Err(error) = node.start(&self.state, entropy) {
+                if let Err(error) = node.start(&self.state, entropy, initial_sweep) {
                     let on = error.halted_on();
                     self.halt(chain(&error), on, out);
                 }
             }
             Node::Simulated(wallet) => {
+                let _ = initial_sweep;
                 out.push(Output::Report(Report::Running(wallet.readings(clock.wall))));
             }
         }
@@ -1569,7 +1575,13 @@ impl Backend {
             let kv = SimSweepKv(&self.state);
             let step = match mode {
                 DeviceMode::Merchant => self.sweep.ensure_repaired(&kv, pin_set, false),
-                DeviceMode::Personal => self.sweep.disable_before_transition(&kv),
+                DeviceMode::Personal => {
+                    #[cfg(feature = "live")]
+                    if let Node::Live(node) = &self.node {
+                        let _ = node.publish_sweep_policy(SweepPolicy::Paused);
+                    }
+                    self.sweep.disable_before_transition(&kv)
+                }
             };
             match step {
                 Ok(Some(err)) => log::warn!("auto-sweep: {}", chain(&err)),
@@ -1959,6 +1971,10 @@ impl Backend {
         self.gate
             .check_gated(GateCheck::RunningAction, epoch)
             .map_err(no_pin)?;
+        #[cfg(feature = "live")]
+        if let Node::Live(node) = &self.node {
+            let _ = node.publish_sweep_policy(SweepPolicy::Paused);
+        }
         let decode_err = self
             .sweep
             .disable_before_transition(&SimSweepKv(&self.state))
