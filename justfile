@@ -354,6 +354,7 @@ lint-host:
 test:
     PROPTEST_RNG_SEED={{proptest_seed}} cargo test {{host}} {{sim_live}}
     scripts/test-commit-msg.sh
+    scripts/test-guard.sh
     scripts/test-regtest-env.sh
     python3 -B scripts/test-regtest-board.py
     python3 -B scripts/test-release-bundle.py

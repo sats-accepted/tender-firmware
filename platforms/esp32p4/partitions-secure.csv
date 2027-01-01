@@ -1,0 +1,10 @@
+# Name,    Type, SubType,   Offset,   Size,     Flags
+# Bootloader occupies 0x2000..0x10000 (56 KiB, outside partition table).
+# Partition table occupies 0x10000..0x11000 (4 KiB, MD5 mandatory in Release mode).
+nvs_keys,  data, nvs_keys,  0x11000,  0x1000,   encrypted
+nvs,       data, nvs,       0x12000,  0x6000,
+node,      app,  ota_0,     0x20000,  0xDE0000,
+freshness, data, nvs,       0xEDC000, 0x20000,
+config,    data, undefined, 0xEFC000, 0x2000,   encrypted
+otadata,   data, ota,       0xEFE000, 0x2000,
+updater,   app,  factory,   0xF00000, 0x100000,

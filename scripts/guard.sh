@@ -34,12 +34,67 @@ calls='\bets_efuse_(program|write_key)\b|\befuse_hal_program\b|\befuse_ll_set_(c
 # eFuse write API (efuse/src/esp_efuse_startup.c, esp_security/src/init.c, bootloader_support,
 # app_update, nvs_flash, nvs_sec_provider); a bool set to n, or "# ... is not set", enables nothing.
 options='\bCONFIG_(BOOT_ROM_LOG_(ALWAYS_OFF|ON_GPIO_HIGH|ON_GPIO_LOW)|BOOTLOADER_APP_ANTI_ROLLBACK|ESP32_DISABLE_BASIC_ROM_CONSOLE|ESP_CRYPTO_FORCE_ECC_CONSTANT_TIME_POINT_MUL|ESP_ECDSA_ENABLE_P192_CURVE|NVS_ENCRYPTION|NVS_SEC_KEY_PROTECT_USING_HMAC|SECURE_BOOT[A-Z0-9_]*|SECURE_DISABLE_ROM_DL_MODE|SECURE_ENABLE_SECURE_ROM_DL_MODE|SECURE_FLASH_ENC[A-Z0-9_]*)=[^n]'
-efuse=(-e "$commands" -e "$calls" -e "$options")
+efuse_code=(-e "$commands" -e "$calls")
+efuse_opts=(-e "$options")
 rule="eFuse write (only the maintainer burns eFuses)"
 flashed=(-- . ':!*.md' ':!scripts/guard.sh')
-matches "$rule" --untracked "${efuse[@]}" "${flashed[@]}"
-matches "$rule" --cached "${efuse[@]}" "${flashed[@]}"
+# eFuse write commands and API calls are forbidden everywhere.
+matches "$rule" --untracked "${efuse_code[@]}" "${flashed[@]}"
+matches "$rule" --cached "${efuse_code[@]}" "${flashed[@]}"
+# Declarative eFuse Kconfig options are forbidden everywhere except the opt-in fused overlay.
+flashed_opts=(-- . ':!*.md' ':!scripts/guard.sh' ':!platforms/esp32p4/sdkconfig.fused')
+matches "$rule" --untracked "${efuse_opts[@]}" "${flashed_opts[@]}"
+matches "$rule" --cached "${efuse_opts[@]}" "${flashed_opts[@]}"
+# Positive unfused isolation checks: default/dev configs and justfile never load the fused profile.
+unfused_files=(
+    .cargo/config.toml
+    platforms/esp32p4/Cargo.toml
+    platforms/esp32p4/updater/Cargo.toml
+    platforms/esp32p4/sdkconfig.defaults
+    platforms/esp32p4/updater/sdkconfig.defaults
+    justfile
+)
+matches "default/dev config references fused profile" --cached -e 'sdkconfig\.fused|partitions-secure\.csv|\bflash-fused\b' -- "${unfused_files[@]}"
+matches "default/dev config references fused profile" --untracked -e 'sdkconfig\.fused|partitions-secure\.csv|\bflash-fused\b' -- "${unfused_files[@]}"
+# Verify sdkconfig.fused keeps Release-mode unsigned-build invariants (never Development/Insecure).
+check_fused_overlay() {
+    local label=$1 content=$2
+    for required in \
+        CONFIG_PARTITION_TABLE_OFFSET=0x10000 \
+        CONFIG_PARTITION_TABLE_MD5=y \
+        CONFIG_SECURE_BOOT=y \
+        CONFIG_SECURE_BOOT_V2_ENABLED=y \
+        CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y \
+        CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n \
+        CONFIG_SECURE_BOOT_ENABLE_AGGRESSIVE_KEY_REVOKE=n \
+        CONFIG_SECURE_FLASH_ENC_ENABLED=y \
+        CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE=y \
+        CONFIG_SECURE_FLASH_ENCRYPTION_AES256=y \
+        CONFIG_SECURE_FLASH_CHECK_ENC_EN_IN_APP=y \
+        CONFIG_SECURE_FLASH_ENCRYPT_ONLY_IMAGE_LEN_IN_APP_PART=y \
+        CONFIG_SECURE_DISABLE_ROM_DL_MODE=y \
+        CONFIG_NVS_ENCRYPTION=y \
+        CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC=y \
+        CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK=n; do
+        grep -qx "$required" <<< "$content" \
+            || fail "$label missing $required"
+    done
+    if grep -qE 'CONFIG_SECURE_(BOOT_INSECURE|BOOT_ALLOW_[A-Z0-9_]+|BOOT_V2_ALLOW_[A-Z0-9_]+|INSECURE_ALLOW_[A-Z0-9_]+|FLASH_ENCRYPTION_MODE_DEVELOPMENT|FLASH_UART_BOOTLOADER_ALLOW_[A-Z0-9_]+)=y' <<< "$content"; then
+        fail "$label must never enable INSECURE, ALLOW, or DEVELOPMENT mode"
+    fi
+}
+if [ -f platforms/esp32p4/sdkconfig.fused ]; then
+    check_fused_overlay "platforms/esp32p4/sdkconfig.fused" "$(cat platforms/esp32p4/sdkconfig.fused)"
+fi
+staged_fused=$(git ls-files -s -- platforms/esp32p4/sdkconfig.fused)
+if [ -n "$staged_fused" ]; then
+    read -r _ fused_obj fused_stage <<< "$staged_fused"
+    if [ "$fused_stage" = 0 ]; then
+        check_fused_overlay "staged platforms/esp32p4/sdkconfig.fused" "$(git cat-file blob "$fused_obj")"
+    fi
+fi
 # grep, not git grep, which skips symlinks `just wt` makes; -q, as env files hold secrets.
+efuse=(-e "$commands" -e "$calls" -e "$options")
 for env_file in .env.local .env.regtest; do
     if [ -e "$env_file" ]; then
         grep -qE "${efuse[@]}" "$env_file" && rc=0 || rc=$?
@@ -145,8 +200,8 @@ firmware_features() {
     printf ',%s,\n' "$line"
 }
 default_features=$(firmware_features "$target")
-if [[ $default_features == *,remote,* || $default_features == *,regtest,* ]]; then
-    fail "the node's default build enables remote or regtest ($default_features) (spec 05, Image)"
+if [[ $default_features == *,remote,* || $default_features == *,regtest,* || $default_features == *,fused,* ]]; then
+    fail "the node's default build enables remote, regtest or fused ($default_features) (spec 05, Image)"
 fi
 if links tender-fw-remote "$target"; then
     fail "the node's image links tender-fw-remote (spec 05, Image)"
