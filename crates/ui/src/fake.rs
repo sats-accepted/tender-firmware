@@ -1025,6 +1025,7 @@ impl Fake {
                     incoming: None,
                     sending: None,
                 },
+                routing_paused: false,
                 spendable: Sats(0),
                 synced: None,
                 uncounted: false,
@@ -1046,6 +1047,7 @@ impl Fake {
                 incoming: (seen(PAID) && !confirmed).then_some(PAYMENT),
                 sending: None,
             },
+            routing_paused: false,
             spendable: Sats(
                 if confirmed {
                     HELD.0.saturating_add(PAYMENT.0)
@@ -1127,6 +1129,7 @@ mod tests {
                         incoming: None,
                         sending: None,
                     },
+                    routing_paused: false,
                     spendable: Sats(0),
                     synced: None,
                     uncounted: false,

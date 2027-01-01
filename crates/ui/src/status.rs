@@ -148,6 +148,17 @@ fn held_lines(held: PositiveSats) -> Vec<String> {
     )
 }
 
+fn routing_paused_lines(can_receive: bool) -> &'static [&'static str] {
+    if can_receive {
+        &[
+            "You can still receive payments.",
+            "Sending may fail - contact support",
+        ]
+    } else {
+        &["Sending may fail - contact support"]
+    }
+}
+
 /// The lines under the balance, each with its colour.
 fn details(readings: &Readings, age: Synced, view: View) -> Vec<(String, Rgb565)> {
     let hidden = view == View::Till(BalanceDisplay::Hidden);
@@ -182,6 +193,14 @@ fn details(readings: &Readings, age: Synced, view: View) -> Vec<(String, Rgb565)
         readings
             .uncounted
             .then(|| ("some funds may be left out".to_owned(), WAIT)),
+    )
+    .chain(
+        readings
+            .routing_paused
+            .then(|| routing_paused_lines(Readiness::of(readings, age) == Readiness::Ready))
+            .into_iter()
+            .flatten()
+            .map(|&line| (line.to_owned(), WAIT)),
     )
     .chain(link.into_iter().flatten())
     .collect()
@@ -219,6 +238,7 @@ mod tests {
             offline: false,
             peers: usize::MAX,
             pending: every_line(u64::MAX),
+            routing_paused: true,
             spendable: Sats(u64::MAX),
             synced: None,
             uncounted: true,
@@ -239,14 +259,15 @@ mod tests {
         let readings = Readings {
             held: PositiveSats::new(Sats(u64::MAX)),
             offline: false,
-            peers: 0,
+            peers: 1,
             pending: every_line(0),
+            routing_paused: true,
             spendable: Sats(0),
             synced: None,
             uncounted: true,
         };
-        let lines = details(&readings, Synced::Never, View::Wallet).len();
-        assert_eq!(lines, 9);
+        let lines = details(&readings, Synced::Ago { minutes: 1 }, View::Wallet).len();
+        assert_eq!(lines, 11);
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
@@ -334,6 +355,7 @@ mod tests {
             offline: false,
             peers: 1,
             pending: incoming(Some(1)),
+            routing_paused: false,
             spendable: Sats(0),
             synced: None,
             uncounted: false,
@@ -368,6 +390,7 @@ mod tests {
                 offline: false,
                 peers: 1,
                 pending,
+                routing_paused: false,
                 spendable: Sats(0),
                 synced: None,
                 uncounted: false,
@@ -422,6 +445,7 @@ mod tests {
                 offline: false,
                 peers: 1,
                 pending: incoming(Some(1)),
+                routing_paused: false,
                 spendable: Sats(0),
                 synced: None,
                 uncounted,
@@ -480,6 +504,7 @@ mod tests {
                 offline: false,
                 peers: 1,
                 pending: incoming(None),
+                routing_paused: false,
                 spendable: Sats(0),
                 synced: None,
                 uncounted,
@@ -515,6 +540,7 @@ mod tests {
                 offline: false,
                 peers: 1,
                 pending,
+                routing_paused: false,
                 spendable: Sats(0),
                 synced: None,
                 uncounted: false,
@@ -540,9 +566,67 @@ mod tests {
             offline,
             peers,
             pending: incoming(Some(1)),
+            routing_paused: false,
             spendable: Sats(0),
             synced: None,
             uncounted: false,
+        }
+    }
+
+    #[test]
+    fn routing_paused_warns_without_dropping_readiness() {
+        let paused = Readings {
+            routing_paused: true,
+            ..link(1, false)
+        };
+        let fresh = Synced::Ago { minutes: 1 };
+        assert_eq!(Readiness::of(&paused, fresh), Readiness::Ready);
+        let expected: Vec<_> = routing_paused_lines(true)
+            .iter()
+            .map(|&line| (line.to_owned(), WAIT))
+            .collect();
+        for &line in routing_paused_lines(true) {
+            assert!(
+                line.len() <= columns(BODY_FONT, LINE),
+                "line exceeds BODY_FONT width: {line:?}"
+            );
+        }
+        assert_eq!(
+            routing_paused_lines(true),
+            [
+                "You can still receive payments.",
+                "Sending may fail - contact support",
+            ]
+        );
+        for view in [View::Wallet, TILL_SHOWN, TILL_HIDDEN] {
+            let shown = details(&paused, fresh, view);
+            for line in &expected {
+                assert!(shown.contains(line), "{view:?}: {shown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn routing_paused_omits_receive_reassurance_unless_ready() {
+        let send_only = ("Sending may fail - contact support".to_owned(), WAIT);
+        let receive = ("You can still receive payments.".to_owned(), WAIT);
+        let cases = [
+            (link(0, true), Synced::Ago { minutes: 1 }),
+            (link(0, false), Synced::Ago { minutes: 1 }),
+            (link(1, false), Synced::Ago { minutes: 5 }),
+            (link(1, false), Synced::Never),
+        ];
+        for (base, age) in cases {
+            let paused = Readings {
+                routing_paused: true,
+                ..base
+            };
+            assert_ne!(Readiness::of(&paused, age), Readiness::Ready);
+            for view in [View::Wallet, TILL_SHOWN, TILL_HIDDEN] {
+                let shown = details(&paused, age, view);
+                assert!(shown.contains(&send_only), "{view:?} {age:?}: {shown:?}");
+                assert!(!shown.contains(&receive), "{view:?} {age:?}: {shown:?}");
+            }
         }
     }
 

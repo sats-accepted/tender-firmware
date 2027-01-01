@@ -63,12 +63,12 @@ use tender_node::{
     OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
     OnchainSendReason, OnchainSendState, OnchainTierPreflight, OnchainTierQuote, ParseInvoiceError,
     PayError, Payable, PaymentHash, PendingPart, PersistentDeviceId, RateRefused, Receivable,
-    ReceiveError, RgsLimits, RoutingFeeError, RoutingFeeEstimate, SatPerKvb, SatPerVb, ScanError,
-    SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
-    SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity, StuckSendAfter,
-    Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UserSpliceId, VssConfig,
-    VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet,
-    WalletEvent, WalletStatus, destination, receive_qr,
+    ReceiveError, RgsLimits, RgsSyncStatus, RoutingFeeError, RoutingFeeEstimate, SatPerKvb,
+    SatPerVb, ScanError, SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend,
+    SignedState, SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity,
+    StuckSendAfter, Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UserSpliceId,
+    VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl,
+    Wallet, WalletEvent, WalletStatus, destination, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -472,12 +472,8 @@ fn esplora_limits() -> Result<EsploraLimits, SettingsError> {
     .with_max_response_bytes(MAX_RESPONSE)
 }
 
-fn log_status<R: RuntimeHost>(
-    host: &R,
-    wallet: &Wallet,
-    status: &WalletStatus,
-    balance: BalanceReading,
-) {
+fn log_status<R: RuntimeHost>(host: &R, wallet: &Wallet, status: &WalletStatus, running: &Running) {
+    let balance = running.last_balance();
     log::info!(
         "node {}: running {}, lsp_connected {}, graph {} nodes and {} channels, \
          RGS snapshot of {:?}, lightning synced at {:?}, onchain synced at {:?}, \
@@ -496,6 +492,17 @@ fn log_status<R: RuntimeHost>(
         balance.uncounted,
         balance.synced.map(|synced| synced.0),
     );
+    match status.rgs_sync {
+        RgsSyncStatus::Rejected(err) => {
+            log::warn!("RGS snapshot rejected (routing paused): {err}");
+        }
+        other if running.routing_paused() => {
+            log::warn!(
+                "RGS routing warning still active (last attempt {other:?}; awaiting next synced snapshot)"
+            );
+        }
+        _ => {}
+    }
     host.log_telemetry();
 }
 
@@ -515,9 +522,18 @@ const fn pending_reason<Tx, Ch, Ph>(part: &PendingPart<Tx, Ch, Ph>) -> PendingRe
     }
 }
 
-fn status_sample(status: &WalletStatus) -> StatusSample {
+const fn next_routing_paused(was_paused: bool, rgs_sync: RgsSyncStatus) -> bool {
+    match rgs_sync {
+        RgsSyncStatus::Failed | RgsSyncStatus::NotSynced => was_paused,
+        RgsSyncStatus::Rejected(_) => true,
+        RgsSyncStatus::Synced { .. } => false,
+    }
+}
+
+fn status_sample(status: &WalletStatus, was_routing_paused: bool) -> StatusSample {
     StatusSample {
         lsp_connected: status.lsp_connected,
+        routing_paused: next_routing_paused(was_routing_paused, status.rgs_sync),
         synced_onchain: status.synced.onchain.map(Time),
     }
 }
@@ -1752,7 +1768,7 @@ fn finish_start(
         return Err(starting.on_fail_stopped(cause));
     }
     starting
-        .on_started(accepted, status_sample(&status))
+        .on_started(accepted, status_sample(&status, false))
         .map(|(running, initial)| (running, initial, status))
 }
 
@@ -1872,7 +1888,7 @@ where
         node_started.set();
         host.share_core_with_idle();
         ui.report(Report::Running(initial));
-        log_status(host, &wallet, &initial_status, running.last_balance());
+        log_status(host, &wallet, &initial_status, &running);
         let loop_end = serve_loop(
             host,
             &runtime,
@@ -4297,7 +4313,21 @@ fn tick_balance<R: RuntimeHost, U: UiBridge>(
             BalanceRead::Failed
         }
     });
-    let tick = running.on_tick(status_sample(status), clock.since.elapsed(), balance_update);
+    let was_routing_paused = running.routing_paused();
+    let tick = running.on_tick(
+        status_sample(status, was_routing_paused),
+        clock.since.elapsed(),
+        balance_update,
+    );
+    match (was_routing_paused, status.rgs_sync) {
+        (false, RgsSyncStatus::Rejected(err)) => {
+            log::warn!("RGS snapshot rejected (routing paused): {err}");
+        }
+        (true, RgsSyncStatus::Synced { timestamp }) => {
+            log::info!("RGS snapshot accepted (timestamp {timestamp}); routing resumed");
+        }
+        _ => {}
+    }
     if tick.trigger_balance {
         reader.trigger();
     }
@@ -4305,7 +4335,7 @@ fn tick_balance<R: RuntimeHost, U: UiBridge>(
         ui.report(Report::Running(readings));
     }
     if clock.logged.elapsed() >= STATUS_INTERVAL {
-        log_status(host, wallet, status, running.last_balance());
+        log_status(host, wallet, status, running);
         clock.logged = Instant::now();
     }
 }
@@ -6835,5 +6865,29 @@ mod tests {
             assert!(GRAPH_NODES > 8_192 * 7 / 8);
             assert!((RGS_MAX_NODES as usize + 1) * 2 <= 16_384 * 7 / 8);
         }
+    }
+
+    #[test]
+    fn routing_paused_latches_until_rgs_syncs() {
+        let rejected = RgsSyncStatus::Rejected(tender_node::GraphSyncBoundError::TooManyChannels {
+            count: 28_672,
+            max: 28_671,
+        });
+        assert!(!next_routing_paused(false, RgsSyncStatus::NotSynced));
+        assert!(!next_routing_paused(false, RgsSyncStatus::Failed));
+        assert!(!next_routing_paused(
+            false,
+            RgsSyncStatus::Synced { timestamp: 1 }
+        ));
+
+        let paused = next_routing_paused(false, rejected);
+        assert!(paused);
+        assert!(next_routing_paused(paused, RgsSyncStatus::Failed));
+        assert!(next_routing_paused(paused, RgsSyncStatus::NotSynced));
+        assert!(next_routing_paused(paused, rejected));
+        assert!(!next_routing_paused(
+            paused,
+            RgsSyncStatus::Synced { timestamp: 2 }
+        ));
     }
 }

@@ -656,6 +656,7 @@ mod tests {
                 ("status-running", status),
                 ("status-held", status),
                 ("status-never-synced", status),
+                ("status-routing-paused", status),
                 ("status-supply", status),
                 ("status-battery-charging", status),
                 ("status-battery-discharging", status),
@@ -664,6 +665,11 @@ mod tests {
                 ("status-merchant-ready", Bar::one(Button::Receive)),
                 ("status-merchant-connecting", Bar::one(Button::Receive)),
                 ("status-merchant-offline", Bar::one(Button::Receive)),
+                ("status-merchant-routing-paused", Bar::one(Button::Receive)),
+                (
+                    "status-merchant-hidden-routing-paused",
+                    Bar::one(Button::Receive),
+                ),
                 ("status-merchant-hidden", Bar::one(Button::Receive)),
                 (
                     "status-running-locked",

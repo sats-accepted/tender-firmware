@@ -115,6 +115,7 @@ pub enum BalanceRead {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StatusSample {
     pub lsp_connected: bool,
+    pub routing_paused: bool,
     pub synced_onchain: Option<Time>,
 }
 
@@ -287,6 +288,12 @@ impl Running {
             trigger_balance,
         }
     }
+
+    /// Whether the last reported status warned that RGS rejected a snapshot against its bounds.
+    #[must_use]
+    pub const fn routing_paused(&self) -> bool {
+        self.reported.routing_paused
+    }
 }
 
 /// Single-publication fail-stop latch; readers check the shared Acquire flag before reading cause.
@@ -393,6 +400,7 @@ fn build_readings(balance: BalanceReading, status: StatusSample, offline: bool) 
         offline,
         peers: usize::from(status.lsp_connected),
         pending: balance.pending.lines(),
+        routing_paused: status.routing_paused,
         spendable: balance.spendable_sats(),
         synced: balance.synced,
         uncounted: balance.uncounted,
@@ -445,6 +453,7 @@ mod tests {
     fn status(lsp_connected: bool, secs: Option<u64>) -> StatusSample {
         StatusSample {
             lsp_connected,
+            routing_paused: false,
             synced_onchain: secs.map(at),
         }
     }
@@ -544,6 +553,7 @@ mod tests {
                 offline: false,
                 peers: 0,
                 pending: shown(Some(40_000)),
+                routing_paused: false,
                 spendable: Sats(0),
                 synced: Some(at(60)),
                 uncounted: false,
@@ -564,6 +574,7 @@ mod tests {
                     offline: false,
                     peers: 1,
                     pending: shown(Some(40_000)),
+                    routing_paused: false,
                     spendable: Sats(0),
                     synced: Some(at(60)),
                     uncounted: false,
@@ -593,6 +604,7 @@ mod tests {
                     offline: false,
                     peers: 1,
                     pending: shown(None),
+                    routing_paused: false,
                     spendable: Sats(50_000),
                     synced: Some(at(100)),
                     uncounted: false,
@@ -600,6 +612,28 @@ mod tests {
                 trigger_balance: false,
             }
         );
+    }
+
+    #[test]
+    fn routing_paused_changes_emit_a_fresh_report() {
+        let (mut state, initial) = running(pending_40k(), status(true, None));
+        assert!(!initial.routing_paused);
+        assert!(!state.routing_paused());
+
+        let paused = StatusSample {
+            routing_paused: true,
+            ..status(true, None)
+        };
+        let tick = state.on_tick(paused, Duration::ZERO, None);
+        assert!(tick.report.is_some_and(|r| r.routing_paused));
+        assert!(state.routing_paused());
+
+        let steady = state.on_tick(paused, Duration::ZERO, None);
+        assert_eq!(steady.report, None);
+
+        let resumed = state.on_tick(status(true, None), Duration::ZERO, None);
+        assert!(resumed.report.is_some_and(|r| !r.routing_paused));
+        assert!(!state.routing_paused());
     }
 
     #[test]

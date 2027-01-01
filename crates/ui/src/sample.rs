@@ -166,9 +166,17 @@ pub fn samples() -> Vec<Sample> {
                 incoming: None,
                 sending: None,
             },
+            routing_paused: false,
             spendable: Sats(0),
             synced: None,
             uncounted: false,
+        }),
+    );
+    push(
+        "status-routing-paused",
+        status(Readings {
+            routing_paused: true,
+            ..running()
         }),
     );
     // The whole supply, as the widest balance and pending amounts, with every line under them.
@@ -183,6 +191,7 @@ pub fn samples() -> Vec<Sample> {
                 incoming: Some(Sats(2_100_000_000_000_000)),
                 sending: Some(Sats(2_100_000_000_000_000)),
             },
+            routing_paused: false,
             spendable: Sats(2_100_000_000_000_000),
             synced: Some(ago(1_440)),
             uncounted: true,
@@ -231,6 +240,26 @@ pub fn samples() -> Vec<Sample> {
     push(
         "status-merchant-offline",
         till_status(unlinked(true), BalanceDisplay::Shown),
+    );
+    push(
+        "status-merchant-routing-paused",
+        till_status(
+            Readings {
+                routing_paused: true,
+                ..running()
+            },
+            BalanceDisplay::Shown,
+        ),
+    );
+    push(
+        "status-merchant-hidden-routing-paused",
+        till_status(
+            Readings {
+                routing_paused: true,
+                ..running()
+            },
+            BalanceDisplay::Hidden,
+        ),
     );
     push(
         "status-merchant-hidden",
@@ -2009,6 +2038,7 @@ pub fn running() -> Readings {
             incoming: Some(Sats(9_567)),
             sending: None,
         },
+        routing_paused: false,
         spendable: Sats(25_000),
         synced: Some(ago(3)),
         uncounted: false,

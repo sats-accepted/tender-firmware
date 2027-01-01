@@ -198,6 +198,7 @@ impl Wallet {
                 incoming: None,
                 sending: None,
             },
+            routing_paused: false,
             spendable: self.spendable.floored(),
             synced: Some(now),
             uncounted: false,

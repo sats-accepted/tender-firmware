@@ -851,6 +851,7 @@ impl Model {
                             offline: left_offline,
                             peers: left_peers,
                             pending: left_pending,
+                            routing_paused: left_routing_paused,
                             spendable: left_spendable,
                             synced: _,
                             uncounted: left_uncounted,
@@ -865,6 +866,7 @@ impl Model {
                             offline: right_offline,
                             peers: right_peers,
                             pending: right_pending,
+                            routing_paused: right_routing_paused,
                             spendable: right_spendable,
                             synced: _,
                             uncounted: right_uncounted,
@@ -877,6 +879,7 @@ impl Model {
                     && left_offline == right_offline
                     && left_peers == right_peers
                     && left_pending == right_pending
+                    && left_routing_paused == right_routing_paused
                     && left_spendable == right_spendable
                     && left_uncounted == right_uncounted
             }
@@ -3151,6 +3154,7 @@ mod tests {
                 incoming: None,
                 sending: None,
             },
+            routing_paused: false,
             spendable: Sats(0),
             synced,
             uncounted: false,
@@ -3699,6 +3703,7 @@ mod tests {
                 incoming: Some(Sats(23_457)),
                 sending: None,
             },
+            routing_paused: false,
             spendable: Sats(99_999),
             synced: Some(later),
             uncounted: false,
@@ -3929,6 +3934,22 @@ mod tests {
         };
         assert!(!uncounted(false).same_shown(&uncounted(true)));
         assert!(uncounted(true).same_shown(&uncounted(true)));
+    }
+
+    #[test]
+    fn readings_differing_only_in_routing_paused_are_not_shown_the_same() {
+        let base = status();
+        let paused = |routing_paused| {
+            base.clone().reported(
+                Report::Running(Readings {
+                    routing_paused,
+                    ..crate::sample::running()
+                }),
+                NOW,
+            )
+        };
+        assert!(!paused(false).same_shown(&paused(true)));
+        assert!(paused(true).same_shown(&paused(true)));
     }
 
     #[test]

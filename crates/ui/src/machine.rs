@@ -467,23 +467,27 @@ fn report() -> BoxedStrategy<Report> {
         prop::option::of(time()),
         any::<bool>(),
         any::<bool>(),
+        any::<bool>(),
     )
         .prop_map(
-            |(held, peers, pending, spendable, synced, uncounted, offline)| Readings {
-                held: held.and_then(|sats| crate::amount::PositiveSats::new(Sats(sats))),
-                offline,
-                peers,
-                pending: {
-                    let [closing, incoming, sending] = pending.map(|sats| sats.map(Sats));
-                    Pending {
-                        closing,
-                        incoming,
-                        sending,
-                    }
-                },
-                spendable: Sats(spendable),
-                synced,
-                uncounted,
+            |(held, peers, pending, spendable, synced, uncounted, offline, routing_paused)| {
+                Readings {
+                    held: held.and_then(|sats| crate::amount::PositiveSats::new(Sats(sats))),
+                    offline,
+                    peers,
+                    pending: {
+                        let [closing, incoming, sending] = pending.map(|sats| sats.map(Sats));
+                        Pending {
+                            closing,
+                            incoming,
+                            sending,
+                        }
+                    },
+                    routing_paused,
+                    spendable: Sats(spendable),
+                    synced,
+                    uncounted,
+                }
             },
         );
     let password = prop_oneof!["[ -~]{8,63}", "[0-9a-f]{64}"]
@@ -1975,6 +1979,7 @@ fn asked() -> Result<Ui, TestCaseError> {
             incoming: None,
             sending: None,
         },
+        routing_paused: false,
         spendable: Sats(0),
         synced: None,
         uncounted: false,
@@ -2077,6 +2082,7 @@ fn an_end_shown_outlives_every_later_end_report_and_tick() -> Result<(), TestCas
             incoming: None,
             sending: None,
         },
+        routing_paused: false,
         spendable: Sats(19_800),
         synced: Some(BOOT),
         uncounted: false,

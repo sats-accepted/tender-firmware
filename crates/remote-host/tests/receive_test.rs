@@ -161,6 +161,7 @@ fn running(balance_msat: u64) -> Report {
             incoming: None,
             sending: None,
         },
+        routing_paused: false,
         spendable: Msat(balance_msat).floored(),
         synced: Some(NOW),
         uncounted: false,

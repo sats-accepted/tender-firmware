@@ -141,6 +141,9 @@ pub struct Readings {
     pub peers: usize,
     /// Never added to `spendable`.
     pub pending: Pending,
+    /// Rapid Gossip Sync rejected a snapshot against the board's bounds (a cold rejection leaves
+    /// the graph empty for non-LSP sends; a warm rejection retains the previous graph) (spec 00 and 01).
+    pub routing_paused: bool,
     pub spendable: Sats,
     /// When the chain view behind the balance last synced, if both of the node's wallets have.
     pub synced: Option<Time>,
