@@ -1,0 +1,125 @@
+name: Firmware
+
+on:
+  push:
+    branches:
+      - master
+  schedule:
+    - cron: "0 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  firmware:
+    name: Firmware images
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Setup Cachix
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: sats-accepted
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build node image
+        run: nix build --print-build-logs --out-link result-node .#tender-fw-node
+
+      - name: Build updater image
+        run: nix build --print-build-logs --out-link result-updater .#tender-fw-updater
+
+      - name: Record frames and size summary
+        run: |
+          nix develop -c bash -euo pipefail <<'EOF'
+          {
+            echo '### Node stack frames'
+            echo '```'
+            just frames result-node/tender-fw-esp32p4
+            echo '```'
+            echo
+            echo '### Node size'
+            echo '```'
+            just size result-node/tender-fw-esp32p4
+            echo '```'
+            echo
+            echo '### Updater size'
+            echo '```'
+            just size result-updater/tender-fw-updater
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          EOF
+
+  tender-master-compat:
+    name: Tender master compatibility
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 45
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+
+      - name: Setup Cachix
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: sats-accepted
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Clippy firmware against sats-accepted/tender master
+        run: |
+          nix develop -c bash -euo pipefail <<'EOF'
+          rev=$(git ls-remote https://github.com/sats-accepted/tender.git refs/heads/master | awk '{print $1}')
+          if [[ ! $rev =~ ^[0-9a-f]{40}$ ]]; then
+            echo "failed to resolve sats-accepted/tender master rev: '$rev'" >&2
+            exit 1
+          fi
+          echo "Checking against sats-accepted/tender@$rev"
+
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          git archive HEAD | tar -x -C "$tmp"
+
+          python3 - "$tmp/Cargo.toml" "$rev" <<'PY'
+          import pathlib, re, sys
+
+          path = pathlib.Path(sys.argv[1])
+          rev = sys.argv[2]
+          text = path.read_text()
+          pattern = re.compile(
+              r'(git\s*=\s*"https://github\.com/sats-accepted/tender",\s*rev\s*=\s*")[0-9a-f]{40}(")'
+          )
+          updated, count = pattern.subn(rf'\g<1>{rev}\g<2>', text)
+          if count < 2:
+              sys.exit(f"expected at least 2 tender rev pins in {path}, replaced {count}")
+          path.write_text(updated)
+          PY
+
+          cd "$tmp" || exit
+          clippy_fw() {
+            cargo clippy --profile firmware -p tender-fw-esp32p4 \
+              --target riscv32imafc-esp-espidf \
+              -Zbuild-std=std,panic_abort \
+              -Zbuild-std-features=backtrace-trace-only \
+              -Zpanic-immediate-abort \
+              --config 'profile.firmware.panic="immediate-abort"' \
+              "$@" \
+              -- --deny warnings
+          }
+          clippy_fw
+          clippy_fw --features remote
+          clippy_fw --features regtest
+          EOF
