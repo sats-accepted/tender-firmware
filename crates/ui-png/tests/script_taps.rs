@@ -26,7 +26,7 @@ const SHARED: [Aim; 6] = [
     ("ADDRESS", "amount-typed", Target::Button(Button::Address)),
 ];
 
-const REGTEST_ONLY: [Aim; 47] = [
+const REGTEST_ONLY: [Aim; 57] = [
     ("ACTIVITY", "settings", Target::Button(Button::Activity)),
     (
         "ACTIVITY_BACK_PAGED",
@@ -166,6 +166,48 @@ const REGTEST_ONLY: [Aim; 47] = [
         Target::Button(Button::SpeedUp),
     ),
     ("RIGHT", "bump-confirm", Target::Button(Button::SpeedUp)),
+    (
+        "ACTIVITY_MERCHANT",
+        "settings-merchant",
+        Target::Button(Button::Activity),
+    ),
+    (
+        "MORE_MODE",
+        "more-merchant",
+        Target::Button(Button::Mode(tender_fw_ui::DeviceMode::Merchant)),
+    ),
+    (
+        "MODE_SHOP_TILL",
+        "mode",
+        Target::Button(Button::PickMode(tender_fw_ui::DeviceMode::Merchant)),
+    ),
+    (
+        "MODE_PERSONAL",
+        "mode",
+        Target::Button(Button::PickMode(tender_fw_ui::DeviceMode::Personal)),
+    ),
+    (
+        "MORE_AUTO_SWEEP_MERCHANT",
+        "more-merchant",
+        Target::Button(Button::AutoSweep),
+    ),
+    (
+        "SWEEP_CHANGE",
+        "sweep-active",
+        Target::Button(Button::Change),
+    ),
+    (
+        "SWEEP_REMOVE",
+        "sweep-active",
+        Target::Button(Button::Remove),
+    ),
+    ("SWEEP_SCAN_QR", "sweep-off", Target::Button(Button::ScanQr)),
+    (
+        "SWEEP_NOW",
+        "sweep-active",
+        Target::Button(Button::SweepNow),
+    ),
+    ("SWEEP_PAUSE", "sweep-active", Target::Button(Button::Pause)),
 ];
 
 #[test]

@@ -1870,5 +1870,138 @@ class TestRunOnboarding(unittest.TestCase):
         self.assertEqual(args.remote, ["host", "x"])
 
 
+class TestSweepStage(unittest.TestCase):
+    def test_sweep_log_parsers_and_args(self):
+        prefix = "I (1000) tender: "
+        self.assertEqual(
+            MOD.parse_sweep_resolve_refused_line(
+                prefix + "auto-sweep: resolve refused (InvoiceWrongNetwork)"
+            ),
+            "InvoiceWrongNetwork",
+        )
+        self.assertEqual(
+            MOD.parse_sweep_handed_over_line(prefix + "auto-sweep: handed over (25000000 msat)"),
+            25_000_000,
+        )
+        self.assertEqual(
+            MOD.parse_sweep_succeeded_line(prefix + "auto-sweep: succeeded (25000000 msat)"),
+            25_000_000,
+        )
+        self.assertEqual(MOD.parse_args(["sweep", "--env-file", "e"]).command, "sweep")
+
+    def test_loopback_lnurl_server_routes_and_validation(self):
+        import json as _json
+        import urllib.error
+        import urllib.request
+
+        minted = []
+
+        def fake_invoice(sats):
+            inv = MOD.Invoice(make_bolt11("bcrt", f"{sats * 10}n"), f"{len(minted):064x}")
+            minted.append((sats, inv.payment_hash))
+            return inv
+
+        with MOD.LoopbackLnurlServer(fake_invoice, clamped_max_msat=25_000_000) as srv:
+            base = f"http://127.0.0.1:{srv.port}"
+            self.assertEqual(srv.address("till"), f"till@127.0.0.1:{srv.port}")
+
+            with urllib.request.urlopen(f"{base}/.well-known/lnurlp/clamped") as resp:
+                data = _json.loads(resp.read())
+            self.assertEqual(data["tag"], "payRequest")
+            self.assertEqual(data["maxSendable"], 25_000_000)
+            self.assertEqual(data["callback"], f"{base}/callback/clamped")
+
+            with urllib.request.urlopen(f"{base}/callback/clamped?amount=25000000") as resp:
+                cb = _json.loads(resp.read())
+            self.assertTrue(cb["pr"].startswith("lnbcrt"))
+            self.assertEqual(len(srv.issued("clamped")), 1)
+            self.assertEqual(srv.issued("clamped")[0][1], 25_000_000)
+
+            with urllib.request.urlopen(f"{base}/callback/wrongnet?amount=1000000") as resp:
+                wn = _json.loads(resp.read())
+            self.assertTrue(wn["pr"].startswith("lnbc"))
+
+            with self.assertRaises(urllib.error.HTTPError) as over:
+                urllib.request.urlopen(f"{base}/callback/clamped?amount=26000000")
+            self.assertEqual(over.exception.code, 400)
+
+            with self.assertRaises(urllib.error.HTTPError) as sub_sat:
+                urllib.request.urlopen(f"{base}/callback/till?amount=1500")
+            self.assertEqual(sub_sat.exception.code, 400)
+
+    def test_receive_on_till_returns_offset_before_payment_and_sweep(self):
+        bolt11 = make_bolt11("bcrt", "200000n")
+        payment_hash = MOD.decode_bolt11(bolt11).payment_hash
+
+        class FakeBoard:
+            def __init__(self):
+                self.lines = []
+                self.taps = []
+
+            def tap(self, point):
+                self.taps.append(point)
+                offset = len(self.lines)
+                if point == MOD.RIGHT:
+                    self.lines.append(f"invoice {payment_hash} recorded: 20000000 msat")
+                    self.lines.append(f"invoice created: {bolt11}")
+                elif point == MOD.BACK:
+                    self.lines.append("returned to status")
+                return offset
+
+            def wait(self, _seconds, since, needle):
+                for line in self.lines[since:]:
+                    if needle in line:
+                        return line
+                raise MOD.CaseFailed(f"missing {needle!r} after offset {since}")
+
+            def shot(self, _name):
+                return MOD.Codes((), "")
+
+        board = FakeBoard()
+
+        class FakeClients:
+            def payer_bolt11_send(self, _invoice):
+                board.lines.append(f"PaymentReceived {payment_hash}")
+                board.lines.append(f"invoice {payment_hash} paid: 20000000 msat")
+                board.lines.append("auto-sweep: succeeded (19950000 msat)")
+                return "pid-1"
+
+            def payer_payment_status(self, _pid):
+                return "SUCCEEDED"
+
+        session = type("Session", (), {"board": board})()
+        since = MOD._receive_on_till(
+            session, FakeClients(), 20_000, "test-sweep", sleep=lambda _: None
+        )
+        line = board.wait(MOD.PAYMENT_S, since, "auto-sweep: succeeded")
+        self.assertEqual(MOD.parse_sweep_succeeded_line(line), 19_950_000)
+
+    def test_switch_mode_unlocks_pin_when_requested(self):
+        class PinBoard:
+            def __init__(self):
+                self.taps = []
+                self.lines = []
+
+            def tap(self, point):
+                self.taps.append(point)
+                offset = len(self.lines)
+                if point == MOD.key(MOD.TEST_PIN[-1]):
+                    self.lines.append("pin verified (12 ms)")
+                return offset
+
+            def wait(self, _seconds, since, needle):
+                for line in self.lines[since:]:
+                    if needle in line:
+                        return line
+                raise MOD.CaseFailed(f"missing {needle!r}")
+
+        board = PinBoard()
+        MOD._switch_mode(board, MOD.MODE_PERSONAL, pin_code=MOD.TEST_PIN, sleep=lambda _: None)
+        pin_taps = [MOD.key(digit) for digit in MOD.TEST_PIN]
+        first_pin_idx = board.taps.index(pin_taps[0])
+        self.assertEqual(board.taps[first_pin_idx : first_pin_idx + len(pin_taps)], pin_taps)
+        self.assertLessEqual(first_pin_idx + len(pin_taps), board.taps.index(MOD.MODE_PERSONAL))
+
+
 if __name__ == "__main__":
     unittest.main()

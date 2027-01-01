@@ -533,6 +533,7 @@ impl SweepRuntime {
                 if self.control.generation() == policy_gen
                     && self.pending.store(ticket, epoch, policy_gen, target)
                 {
+                    log::info!("auto-sweep: resolve ok");
                     Ok(preview)
                 } else {
                     Err(NoSweep::Stale)

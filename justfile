@@ -703,6 +703,10 @@ regtest-pin env_file port="/dev/ttyACM0" log="target/regtest-board.log":
 regtest-sleep env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py sleep --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
 
+# Regtest simulator auto-sweep test: loopback HTTP LNURL-pay validation, clamped and full sweeps, pause/resume across restart, and Activity; requires the host simulator's remote.sock (spec 05)
+regtest-sweep env_file port log="target/regtest-board.log":
+    python3 scripts/regtest-board.py sweep --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}
+
 # Every regtest board test in order: smoke, send, onchain-send, onchain-rbf, activity, pin, force-close; needs a fresh wallet (spec 05)
 regtest-suite env_file port="/dev/ttyACM0" log="target/regtest-board.log":
     python3 scripts/regtest-board.py suite --env-file {{quote(env_file)}} --port {{quote(port)}} --log {{quote(log)}} -- just remote {{quote(port)}} {{quote(log)}}

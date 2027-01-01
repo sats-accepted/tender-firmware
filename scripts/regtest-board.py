@@ -8,9 +8,12 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 CONNECTED_S = 300
 ADDRESS_S = 60
@@ -124,6 +127,31 @@ BACK_UP_LATER = (83, 444)
 MENU_MORE = (160, 344)
 BACK_UP_SEED = (160, 344)
 WRITTEN_DOWN = (237, 444)
+# Shop Till menu and More / Auto-sweep buttons (320x480 panel).
+ACTIVITY_MERCHANT = (83, 104)
+MORE_MODE = (160, 104)
+MODE_SHOP_TILL = (160, 104)
+MODE_PERSONAL = (160, 164)
+MORE_AUTO_SWEEP_MERCHANT = (237, 164)
+SWEEP_CHANGE = (83, 324)
+SWEEP_REMOVE = (237, 324)
+SWEEP_SCAN_QR = (83, 384)
+SWEEP_NOW = (83, 384)
+SWEEP_PAUSE = (237, 384)
+# Auto-sweep regtest stage parameters (msat).
+SWEEP_CLAMP_MAX_SATS = 25_000
+SWEEP_CLAMP_MAX_MSAT = SWEEP_CLAMP_MAX_SATS * 1000
+SWEEP_FUND_SATS = 40_000
+SWEEP_RECEIVE_SATS = 10_000
+SWEEP_PAUSED_RECEIVE_SATS = 5_000
+SWEEP_RESOLVE_S = 35
+SWEEP_QUIET_S = 5.0
+# Official BOLT 11 mainnet test vector; triggers LnurlVerifyError::Network on regtest.
+MAINNET_BOLT11_VECTOR = (
+    "lnbc2500u1pvjluezsp5zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygspp5qqqsyqcyq5rqwz"
+    "qfqqqsyqcyq5rqwzqfqqqsyqcyq5rqwzqfqypqdq5xysxxatsyp3k7enxv4jsxqzpu9qrsgquk0rl77nj30yxdy8j9vdx85f"
+    "kpmdla2087ne0xh8nhedh8w27kyke0lp53ut353s06fv3qfegext0eh0ymjpf39tuven09sam30g4vgpfna3rh"
+)
 # The keypad of the amount and PIN screens.
 KEYS = {
     "0": (160, 384),
@@ -202,6 +230,9 @@ PIN_STORED_RE = re.compile(r"pin stored \(([0-9]+) ms\)$")
 PIN_VERIFIED_RE = re.compile(r"pin verified \(([0-9]+) ms\)$")
 PIN_WRONG_RE = re.compile(r"pin wrong: attempts=([0-9]+), cooldown=([0-9]+)s \(([0-9]+) ms\)$")
 PIN_REMOVED_RE = re.compile(r"pin removed$")
+SWEEP_RESOLVE_REFUSED_RE = re.compile(r"auto-sweep: resolve refused \(([A-Za-z0-9]+)\)$")
+SWEEP_HANDED_OVER_RE = re.compile(r"auto-sweep: handed over \(([0-9]+) msat\)$")
+SWEEP_SUCCEEDED_RE = re.compile(r"auto-sweep: succeeded \(([0-9]+) msat\)$")
 
 QR_PREFIX = "bitcoin:?lightning="
 # The boot ROM's line, one at every reset.
@@ -765,6 +796,18 @@ def parse_pin_removed_line(line):
     _fields(PIN_REMOVED_RE, line, "removed PIN")
 
 
+def parse_sweep_resolve_refused_line(line):
+    return _fields(SWEEP_RESOLVE_REFUSED_RE, line, "sweep resolve refused")[0]
+
+
+def parse_sweep_handed_over_line(line):
+    return int(_fields(SWEEP_HANDED_OVER_RE, line, "sweep handed over")[0])
+
+
+def parse_sweep_succeeded_line(line):
+    return int(_fields(SWEEP_SUCCEEDED_RE, line, "sweep succeeded")[0])
+
+
 def default_max_fee_msat(amount_msat):
     """The board's routing-fee cap, 1% plus 50 sat (spec 01)."""
     return amount_msat // 100 + 50_000
@@ -1038,6 +1081,11 @@ def parse_args(argv):
     )
     sub.add_parser(
         "sleep", parents=[shared], help="the screen sleeps, and a tap wakes it"
+    )
+    sub.add_parser(
+        "sweep",
+        parents=[shared],
+        help="Shop Till auto-sweep against a loopback HTTP LNURL-pay server",
     )
     sub.add_parser(
         "suite",
@@ -2261,6 +2309,369 @@ def run_onboarding(session, wifi_qr, sleep=time.sleep):
     print(f"PASS onboarding: node={till.node_id} shots={board.shots}", flush=True)
 
 
+class LoopbackLnurlServer:
+    """Loopback HTTP LNURL-pay mock backed by `clients.lsp_invoice` for regtest auto-sweep E2E."""
+
+    def __init__(
+        self,
+        invoice_fn,
+        clamped_max_msat=SWEEP_CLAMP_MAX_MSAT,
+        wrongnet_invoice=MAINNET_BOLT11_VECTOR,
+    ):
+        self._invoice_fn = invoice_fn
+        self._clamped_max_msat = clamped_max_msat
+        self._wrongnet_invoice = wrongnet_invoice
+        self._lock = threading.Lock()
+        self._issued = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def _send_json(self, status, payload):
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                path = parsed.path
+                base = f"http://127.0.0.1:{outer.port}"
+                if path == "/.well-known/lnurlp/till":
+                    self._send_json(
+                        200,
+                        {
+                            "tag": "payRequest",
+                            "callback": f"{base}/callback/till",
+                            "minSendable": 1_000,
+                            "maxSendable": 1_000_000_000,
+                            "metadata": json.dumps([["text/plain", "Regtest till sweep"]]),
+                        },
+                    )
+                    return
+                if path == "/.well-known/lnurlp/clamped":
+                    self._send_json(
+                        200,
+                        {
+                            "tag": "payRequest",
+                            "callback": f"{base}/callback/clamped",
+                            "minSendable": 1_000,
+                            "maxSendable": outer._clamped_max_msat,
+                            "metadata": json.dumps([["text/plain", "Regtest clamped sweep"]]),
+                        },
+                    )
+                    return
+                if path == "/.well-known/lnurlp/wrongnet":
+                    self._send_json(
+                        200,
+                        {
+                            "tag": "payRequest",
+                            "callback": f"{base}/callback/wrongnet",
+                            "minSendable": 1_000,
+                            "maxSendable": 1_000_000_000,
+                            "metadata": json.dumps([["text/plain", "Wrong network target"]]),
+                        },
+                    )
+                    return
+                if path == "/callback/wrongnet":
+                    self._send_json(200, {"pr": outer._wrongnet_invoice, "routes": []})
+                    return
+                if path in ("/callback/till", "/callback/clamped"):
+                    route = path.rsplit("/", 1)[1]
+                    max_msat = 1_000_000_000 if route == "till" else outer._clamped_max_msat
+                    params = parse_qs(parsed.query)
+                    raw_amount = params.get("amount", [None])[0]
+                    try:
+                        amount_msat = int(raw_amount)
+                    except (TypeError, ValueError):
+                        self._send_json(400, {"status": "ERROR", "reason": "invalid amount"})
+                        return
+                    if (
+                        amount_msat < 1_000
+                        or amount_msat > max_msat
+                        or amount_msat % 1_000 != 0
+                    ):
+                        self._send_json(400, {"status": "ERROR", "reason": "amount out of range"})
+                        return
+                    invoice = outer._invoice_fn(amount_msat // 1_000)
+                    with outer._lock:
+                        outer._issued.append((route, amount_msat, invoice.payment_hash))
+                    self._send_json(200, {"pr": invoice.bolt11, "routes": []})
+                    return
+                self._send_json(404, {"status": "ERROR", "reason": "not found"})
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self._server.server_address[1]
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def address(self, user):
+        return f"{user}@127.0.0.1:{self.port}"
+
+    def issued(self, route=None):
+        with self._lock:
+            if route is None:
+                return list(self._issued)
+            return [item for item in self._issued if item[0] == route]
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def _receive_on_till(session, clients, sats, shot_prefix, sleep=time.sleep):
+    """Issues a `sats` invoice in Shop Till mode, pays it from payer, and returns to Status.
+
+    Returns the log offset captured when the invoice was requested so callers waiting for an
+    auto-sweep triggered by `PaymentReceived` do not miss completions emitted before `BACK`.
+    """
+    board = session.board
+    board.tap(WAKE)
+    board.tap(RECEIVE)
+    for digit in str(sats):
+        board.tap(key(digit))
+    since = board.tap(RIGHT)
+    board.wait(RECORDED_S, since, " recorded: ")
+    created = board.wait(LOGGED_S, since, "nvoice created: ")
+    bolt11 = created.rsplit("nvoice created: ", 1)[1].strip()
+    decoded = decode_bolt11(bolt11)
+    payment_id = clients.payer_bolt11_send(bolt11)
+    _wait_payer_succeeded(clients, payment_id)
+    board.wait(PAYMENT_S, since, f"PaymentReceived {decoded.payment_hash}")
+    board.wait(PAID_S, since, f"invoice {decoded.payment_hash} paid: ")
+    sleep(SETTLE_S)
+    board.shot(f"{shot_prefix}-paid")
+    board.tap(WAKE)
+    board.tap(BACK)
+    return since
+
+
+def _wait_lsp_settled(clients, payment_hash, expected_msat):
+    def check():
+        found = clients.lsp_payment(payment_hash)
+        if found is None:
+            return False
+        status, received_msat = found
+        if status == "FAILED":
+            raise CaseFailed(f"LSP sweep payment {payment_hash} failed")
+        return status == "SUCCEEDED" and (received_msat,)
+
+    (received_msat,) = poll_until(check, PAID_S, POLL_S, f"LSP sweep payment {payment_hash}")
+    if received_msat != expected_msat:
+        raise CaseFailed(
+            f"LSP sweep payment {payment_hash} received {received_msat} msat, "
+            f"expected {expected_msat}"
+        )
+
+
+def _switch_mode(board, mode_point, pin_code=None, sleep=time.sleep):
+    """From Status, switches device mode via Menu -> More -> Mode and returns to Status."""
+    board.tap(MENU)
+    board.tap(MENU_MORE)
+    board.tap(MORE_MODE)
+    if pin_code is not None:
+        sleep(SETTLE_S)
+        _verify_pin(board, sleep)
+    board.tap(mode_point)
+    sleep(SETTLE_S)
+    board.tap(BACK)
+    board.tap(BACK)
+
+
+def run_sweep(session, clients, sleep=time.sleep):
+    """Exercises Shop Till auto-sweep against a loopback HTTP LNURL-pay server."""
+    board = session.board
+    initial, _ = session.home()
+    if _pin_state(session) != "unset":
+        raise CaseFailed("run_sweep requires owner PIN unset at start")
+
+    with LoopbackLnurlServer(clients.lsp_invoice) as lnurl:
+        board.tap(WAKE)
+        _switch_mode(board, MODE_SHOP_TILL, sleep=sleep)
+        if initial.spendable_msat < SWEEP_FUND_SATS * 1000:
+            _receive_on_till(session, clients, SWEEP_FUND_SATS, "sweep-fund", sleep=sleep)
+
+        cleaned = False
+        try:
+            # Open Auto-sweep -> SetForSweep prompts for a new PIN -> ReadSweep -> Off.
+            board.tap(MENU)
+            board.tap(MENU_MORE)
+            board.tap(MORE_AUTO_SWEEP_MERCHANT)
+            sleep(SETTLE_S)
+            _type_pin(board, TEST_PIN)
+            since = _type_pin(board, TEST_PIN)
+            parse_pin_stored_line(board.wait(LOGGED_S, since, "pin stored"))
+            sleep(SETTLE_S)
+            board.shot("sweep-off")
+
+            # Wrong-network refusal.
+            board.tap(SWEEP_SCAN_QR)
+            since = _scan(board, lnurl.address("wrongnet"))
+            tag = parse_sweep_resolve_refused_line(
+                board.wait(SWEEP_RESOLVE_S, since, "auto-sweep: resolve refused")
+            )
+            if tag != "InvoiceWrongNetwork":
+                raise CaseFailed(f"expected InvoiceWrongNetwork, got {tag}")
+            sleep(SETTLE_S)
+            board.shot("sweep-wrong-network")
+            board.tap(LEFT)
+            sleep(SETTLE_S)
+
+            # Clamped target: verify exactly one 25,000 sat sweep settles and no follow-up loop.
+            board.tap(SWEEP_SCAN_QR)
+            since = _scan(board, lnurl.address("clamped"))
+            board.wait(SWEEP_RESOLVE_S, since, "auto-sweep: resolve ok")
+            sleep(GUARD_S)
+            board.shot("sweep-confirm-clamped")
+            clamped_before = len(lnurl.issued("clamped"))
+            enable_since = board.tap(RIGHT)
+            handed_msat = parse_sweep_handed_over_line(
+                board.wait(PAYMENT_S, enable_since, "auto-sweep: handed over")
+            )
+            settled_msat = parse_sweep_succeeded_line(
+                board.wait(PAYMENT_S, enable_since, "auto-sweep: succeeded")
+            )
+            if handed_msat != SWEEP_CLAMP_MAX_MSAT or settled_msat != SWEEP_CLAMP_MAX_MSAT:
+                raise CaseFailed(
+                    f"expected clamped sweep {SWEEP_CLAMP_MAX_MSAT} msat, "
+                    f"got handed={handed_msat} settled={settled_msat}"
+                )
+            sleep(SWEEP_QUIET_S)
+            clamped_after = lnurl.issued("clamped")[clamped_before:]
+            if len(clamped_after) != 1:
+                raise CaseFailed(
+                    f"expected exactly 1 clamped callback invoice, got {len(clamped_after)}"
+                )
+            _wait_lsp_settled(clients, clamped_after[0][2], SWEEP_CLAMP_MAX_MSAT)
+
+            # Change target to full till address -> sweeps remaining balance automatically.
+            board.tap(SWEEP_CHANGE)
+            since = _scan(board, lnurl.address("till"))
+            board.wait(SWEEP_RESOLVE_S, since, "auto-sweep: resolve ok")
+            sleep(GUARD_S)
+            board.shot("sweep-confirm-till")
+            till_before = len(lnurl.issued("till"))
+            change_since = board.tap(RIGHT)
+            first_full = parse_sweep_succeeded_line(
+                board.wait(PAYMENT_S, change_since, "auto-sweep: succeeded")
+            )
+            till_issued = lnurl.issued("till")[till_before:]
+            if not till_issued:
+                raise CaseFailed("expected at least 1 till callback invoice after Change")
+            _wait_lsp_settled(clients, till_issued[-1][2], first_full)
+            board.shot("sweep-active")
+
+            # Return to Status, receive a fresh payment, and verify automatic sweep on receive.
+            board.tap(BACK)
+            board.tap(BACK)
+            board.tap(BACK)
+            till_before = len(lnurl.issued("till"))
+            recv_since = _receive_on_till(
+                session, clients, SWEEP_RECEIVE_SATS, "sweep-auto", sleep=sleep
+            )
+            auto_msat = parse_sweep_succeeded_line(
+                board.wait(PAYMENT_S, recv_since, "auto-sweep: succeeded")
+            )
+            till_issued = lnurl.issued("till")[till_before:]
+            if not till_issued:
+                raise CaseFailed("expected till callback invoice on automatic receive sweep")
+            _wait_lsp_settled(clients, till_issued[-1][2], auto_msat)
+
+            # Pause, restart, confirm paused persists across restart, then Resume and Sweep now.
+            board.tap(MENU)
+            board.tap(MENU_MORE)
+            board.tap(MORE_AUTO_SWEEP_MERCHANT)
+            sleep(SETTLE_S)
+            _verify_pin(board, sleep)
+            board.tap(SWEEP_PAUSE)
+            sleep(SETTLE_S)
+            board.shot("sweep-paused")
+
+            session.home()
+            board.tap(WAKE)
+            paused_before = len(lnurl.issued("till"))
+            _receive_on_till(
+                session, clients, SWEEP_PAUSED_RECEIVE_SATS, "sweep-while-paused", sleep=sleep
+            )
+            sleep(SWEEP_QUIET_S)
+            if len(lnurl.issued("till")) != paused_before:
+                raise CaseFailed("auto-sweep fired while paused across restart")
+
+            # Resume -> sweeps the balance accumulated while paused.
+            board.tap(MENU)
+            board.tap(MENU_MORE)
+            board.tap(MORE_AUTO_SWEEP_MERCHANT)
+            sleep(SETTLE_S)
+            _verify_pin(board, sleep)
+            resume_since = board.tap(RIGHT)
+            resumed_msat = parse_sweep_succeeded_line(
+                board.wait(PAYMENT_S, resume_since, "auto-sweep: succeeded")
+            )
+            till_issued = lnurl.issued("till")[paused_before:]
+            if not till_issued:
+                raise CaseFailed("expected till callback invoice after Resume")
+            _wait_lsp_settled(clients, till_issued[-1][2], resumed_msat)
+
+            # Manual Sweep now trigger and Activity visibility.
+            board.tap(SWEEP_NOW)
+            sleep(SETTLE_S)
+            board.shot("sweep-active-requested")
+            board.tap(BACK)
+            board.tap(BACK)
+            act_since = board.tap(ACTIVITY_MERCHANT)
+            entries = parse_activity_page_line(
+                board.wait(ACTIVITY_S, act_since, "activity page of ")
+            )
+            if entries < ACTIVITY_ROWS + 1:
+                raise CaseFailed(
+                    f"expected paged Activity entries (> {ACTIVITY_ROWS}) after auto-sweeps, "
+                    f"got {entries}"
+                )
+            sleep(SETTLE_S)
+            board.shot("sweep-activity")
+            board.tap(BACK if entries <= ACTIVITY_ROWS else ACTIVITY_BACK_PAGED)
+
+            # Remove auto-sweep, switch back to Personal, and remove PIN.
+            board.tap(MENU_MORE)
+            board.tap(MORE_AUTO_SWEEP_MERCHANT)
+            sleep(SETTLE_S)
+            board.tap(SWEEP_REMOVE)
+            sleep(GUARD_S)
+            board.tap(RIGHT)
+            sleep(SETTLE_S)
+            board.tap(BACK)
+            board.tap(BACK)
+            board.tap(BACK)
+            _switch_mode(board, MODE_PERSONAL, pin_code=TEST_PIN, sleep=sleep)
+            _remove_pin(board, sleep)
+            # Confirm Status is back in Personal Wallet (SEND opens camera, not Shop Till Receive).
+            board.tap(SEND)
+            _expect_parse_refusal(board, GARBAGE_QR, "Malformed")
+            board.tap(LEFT)
+            cleaned = True
+        finally:
+            if not cleaned:
+                _clean_up_pin(session, sleep)
+
+    session.unasked_reset()
+    print(
+        f"PASS sweep: clamped={SWEEP_CLAMP_MAX_MSAT} msat auto={auto_msat} msat "
+        f"resumed={resumed_msat} msat shots={board.shots}",
+        flush=True,
+    )
+
+
 def run_suite(session, clients, sleep=time.sleep):
     stages = (
         ("smoke", lambda: run_smoke(session, clients)),
@@ -2298,6 +2709,7 @@ def main(argv):
             "sleep": lambda session, _clients: run_sleep(session),
             "smoke": run_smoke,
             "suite": run_suite,
+            "sweep": run_sweep,
         }
         run[args.command](session, clients)
         return 0

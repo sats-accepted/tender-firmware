@@ -4038,6 +4038,7 @@ fn finish_follow_send(
             };
             match outcome {
                 Ok(SentPayment::Bolt11 { amount, .. }) => {
+                    log::info!("auto-sweep: succeeded ({} msat)", amount.0);
                     sweep_rt.on_terminal_send(
                         now,
                         generation,

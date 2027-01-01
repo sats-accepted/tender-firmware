@@ -422,6 +422,15 @@ node to lock.
   - `onchain-bumped txid=<txid> fee_msat=<F|unknown>`
   - `onchain-bump-confirmed txid=<txid>`
   - `bump refused: <variant> [(<raw>) | reason=<variant>] retryable=<bool>`
+- Auto-sweep logs redacted lifecycle lines, none holding the saved target,
+  service host, or service-controlled text:
+  - `auto-sweep: resolve ok`
+  - `auto-sweep: resolve refused (<tag>)`
+  - `auto-sweep: handed over (<N> msat)`
+  - `auto-sweep: succeeded (<N> msat)`
+  - `auto-sweep: send refused (<tag>)`
+  - `auto-sweep: payment failed while following`
+  - `auto-sweep: reconciled succeeded (<N> msat)` / `auto-sweep: reconciled failed`
 - Automated mutinynet faucet tests pay an invoice only after verifying both
   that the shot's QR decodes to `bitcoin:?lightning=` plus the uppercased
   invoice logged since the tap and that the console logged the invoice as
