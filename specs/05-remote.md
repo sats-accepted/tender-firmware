@@ -123,9 +123,9 @@ node to lock.
     auto-sweep screens (`Off`, `Type`, `Resolving`, `Confirm`, `Active`,
     `Paused`, `Removing`, `Saving`, `Damaged`, `Failed`, `Loading`, and
     `CameraFailed`), and the
-    send screens (`Parsing`, `SendAmount`, `Confirm`, `CustomFee`,
-    `PreflightFailed`, `Sending`, `Sent`, `SendFailed`, and `CameraFailed`) on
-    mutinynet and regtest
+    send screens (`TypeAddress`, `Parsing`, `Preparing`, `SendAmount`,
+    `Confirm`, `CustomFee`, `PreflightFailed`, `Sending`, `Sent`, `SendFailed`,
+    and `CameraFailed`) on mutinynet and regtest
   - a halt, with its recovery warnings
   - on regtest alone, Back up seed with the PIN screens that lead to it, the
     welcome screen, a shop till's onboarding with its wallet screens, seed
@@ -166,12 +166,12 @@ node to lock.
   - on the fee-bump screens, on mutinynet and regtest: `Back`, `Next`,
     `Speed up`, `Try again`, and the fee-rate keypad keys (`Key::Char(_)` and
     `Key::Backspace`)
-  - on the send screens (`Camera`, `Parsing`, `SendAmount`, `Confirm`,
-    `CustomFee`, `PreflightFailed`, `Sending`, `Sent`, `SendFailed`, and
-    `CameraFailed`), on mutinynet and regtest: `Back`, `Cancel`, `CustomFee`,
-    `Next`, `Pay`, `RefreshFees`, `ScanAgain`, `SendAll`, `SendAnyway`,
-    `Speeds`, `TryAgain`, `Target::FeeTier(_)`, and the amount or fee keypad
-    keys (`Key::Char(_)` and `Key::Backspace`)
+  - on the send screens (`Camera`, `TypeAddress`, `Parsing`, `Preparing`,
+    `SendAmount`, `Confirm`, `CustomFee`, `PreflightFailed`, `Sending`, `Sent`,
+    `SendFailed`, and `CameraFailed`), on mutinynet and regtest: `Back`,
+    `Cancel`, `CustomFee`, `Next`, `Pay`, `RefreshFees`, `ScanAgain`, `SendAll`,
+    `SendAnyway`, `Speeds`, `TryAgain`, `TypeAddress`, `Target::FeeTier(_)`, and
+    the amount, fee, or address keyboard keys (`Target::Key(_)`)
 
   - on regtest alone, on the welcome screen, on onboarding, on seed setup, on
     setup opened by the boot or from the menu screen, and on the boot's PIN

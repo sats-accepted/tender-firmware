@@ -283,6 +283,12 @@ const fn unanswerable(request: &Request, error: Unsent) -> Option<Answer> {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         },
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::Unsent(error)),
+                ticket: *ticket,
+            }
+        }
         Request::ReadBump { ticket, .. } => Answer::BumpRead {
             outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::Unsent(error)),
             ticket: *ticket,

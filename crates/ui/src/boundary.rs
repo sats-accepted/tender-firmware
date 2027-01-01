@@ -21,7 +21,10 @@ use crate::onchain::{
     CustomQuote, NoPreflight, OnchainAmount, OnchainDuplicate, OnchainSendId, QuotedRate,
     SatPerKvb, TiersQuote,
 };
-use crate::pay::{FeeEstimate, NoParse, NoSend, ParsedDestination, ScanText, SentPayment};
+use crate::pay::{
+    EstimateTarget, FeeEstimate, LightningSendAmount, NoParse, NoPrepare, NoSend,
+    ParsedDestination, PreparedLightningQuote, ScanText, SendConsent, SentPayment,
+};
 use crate::pin::{NoPin, Pin, PinEpoch, PinOutcome, Unlocked};
 use crate::sweep::{NoSweep, SweepChanged, SweepConfig, SweepPreview, SweepTargetText};
 use crate::text;
@@ -196,13 +199,13 @@ pub enum Request {
     /// Draw a shop till's 12-word seed, store it with its backup put off, and answer with it
     /// (spec 03).
     CreateMerchantSeed,
-    /// Estimate the routing fee of a send for the parsed invoice bound to `parse_ticket`,
+    /// Estimate the routing fee of a send for the parsed destination bound to `parse_ticket`,
     /// answered with `ticket`.
     EstimateFee {
-        amount: Option<Typed>,
         epoch: PinEpoch,
         max_fee: Msat,
         parse_ticket: Ticket,
+        target: EstimateTarget,
         ticket: Ticket,
     },
     /// Restart into the node with the backup put off (spec 03); answered only if it cannot.
@@ -248,6 +251,21 @@ pub enum Request {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    /// Quote the spendable amount and routing fee for sending all to the amountless BOLT 11
+    /// invoice bound to `parse_ticket`, answered with `ticket`.
+    PrepareBolt11SendAll {
+        epoch: PinEpoch,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
+    /// Fetch and verify an invoice from the resolved LNURL-pay target bound to `parse_ticket`,
+    /// answered with `ticket`.
+    PrepareLnurl {
+        amount: LightningSendAmount,
+        epoch: PinEpoch,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     /// Read live fee/rate state of an on-chain send before bumping, answered with `ticket`.
     ReadBump { id: OnchainSendId, ticket: Ticket },
     /// The seed whose backup is owed, answered with [`Answer::SeedForBackup`] (spec 07).
@@ -274,9 +292,9 @@ pub enum Request {
     SaveTimeZone { offset: TzOffset },
     /// The access points in range (spec 02).
     Scan { epoch: PinEpoch },
-    /// Send a payment for the parsed invoice bound to `parse_ticket`, answered with `ticket`.
+    /// Send a payment for the parsed destination bound to `parse_ticket`, answered with `ticket`.
     Send {
-        amount: Option<Typed>,
+        consent: SendConsent,
         epoch: PinEpoch,
         max_fee: Msat,
         parse_ticket: Ticket,
@@ -370,6 +388,8 @@ impl Request {
             | Self::ParseInvoice { epoch, .. }
             | Self::PreflightOnchainCustom { epoch, .. }
             | Self::PreflightOnchainTiers { epoch, .. }
+            | Self::PrepareBolt11SendAll { epoch, .. }
+            | Self::PrepareLnurl { epoch, .. }
             | Self::ReadSeedForBackup { epoch }
             | Self::ReadSweep { epoch, .. }
             | Self::RemovePin { epoch, .. }
@@ -430,6 +450,8 @@ impl Request {
             | Self::ParseInvoice { .. }
             | Self::PreflightOnchainCustom { .. }
             | Self::PreflightOnchainTiers { .. }
+            | Self::PrepareBolt11SendAll { .. }
+            | Self::PrepareLnurl { .. }
             | Self::ReadBump { .. }
             | Self::ReadSweep { .. }
             | Self::RemovePin { .. }
@@ -488,6 +510,11 @@ pub enum Answer {
         end: Result<Paid, NoPayment>,
     },
     Join(NoJoin),
+    /// The answer to the Lightning send preparation that carried `ticket`.
+    LightningPrepared {
+        outcome: Result<PreparedLightningQuote, NoPrepare>,
+        ticket: Ticket,
+    },
     /// The answer to the custom on-chain preflight that carried `ticket`.
     OnchainCustomPreflight {
         outcome: Result<CustomQuote, NoPreflight>,
@@ -588,6 +615,7 @@ impl Answer {
             | Self::EstimatedFee { .. }
             | Self::Invoice { .. }
             | Self::Invoiced { .. }
+            | Self::LightningPrepared { .. }
             | Self::OnchainCustomPreflight { .. }
             | Self::OnchainTiersPreflight { .. }
             | Self::Parsed { .. }

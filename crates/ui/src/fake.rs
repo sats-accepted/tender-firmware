@@ -441,6 +441,8 @@ impl Fake {
             | Request::Invoice { .. }
             | Request::PreflightOnchainCustom { .. }
             | Request::PreflightOnchainTiers { .. }
+            | Request::PrepareBolt11SendAll { .. }
+            | Request::PrepareLnurl { .. }
             | Request::ReadBump { .. }
             | Request::ReadSeedForBackup { .. }
             | Request::ReadSweep { .. }
@@ -473,7 +475,7 @@ impl Fake {
                 ..self
             },
             Request::Send {
-                amount,
+                consent,
                 parse_ticket,
                 ticket,
                 ..
@@ -481,17 +483,25 @@ impl Fake {
                 let pending = match self.scenario {
                     Scenario::AddressFails => PendingSend::Refuse(NoSend::RecordFailed),
                     Scenario::Halted | Scenario::Setup => PendingSend::Refuse(NoSend::NotServing),
-                    Scenario::Boot | Scenario::Seed => match (self.parsed_invoice, amount) {
-                        (Some((pt, Some(fixed))), None) if pt == *parse_ticket => {
+                    Scenario::Boot | Scenario::Seed => match (self.parsed_invoice, consent) {
+                        (Some((pt, Some(fixed))), crate::pay::SendConsent::FixedBolt11)
+                            if pt == *parse_ticket =>
+                        {
                             PendingSend::Amount(fixed)
                         }
-                        (Some((pt, Some(_))), Some(_)) if pt == *parse_ticket => {
+                        (Some((pt, Some(_))), crate::pay::SendConsent::AmountlessBolt11(_))
+                            if pt == *parse_ticket =>
+                        {
                             PendingSend::Refuse(NoSend::AmountGiven)
                         }
-                        (Some((pt, None)), Some(typed)) if pt == *parse_ticket => {
-                            PendingSend::Amount(Msat::from(*typed))
+                        (Some((pt, None)), crate::pay::SendConsent::AmountlessBolt11(amount))
+                            if pt == *parse_ticket =>
+                        {
+                            PendingSend::Amount(*amount)
                         }
-                        (Some((pt, None)), None) if pt == *parse_ticket => {
+                        (Some((pt, None)), crate::pay::SendConsent::FixedBolt11)
+                            if pt == *parse_ticket =>
+                        {
                             PendingSend::Refuse(NoSend::AmountMissing)
                         }
                         _ => PendingSend::Refuse(NoSend::Stale),
@@ -1689,8 +1699,8 @@ mod tests {
         let send_at = synced + PARSED;
         let fake = fake.asked(
             &Request::Send {
+                consent: crate::pay::SendConsent::FixedBolt11,
                 epoch: PinEpoch::default(),
-                amount: None,
                 max_fee: Msat(55_000),
                 parse_ticket: Ticket(1),
                 ticket: Ticket(2),
@@ -1723,11 +1733,11 @@ mod tests {
         );
         let (fake, _, _) = fake.at(send_at + SENT + PARSED);
 
-        let too_much = Typed::try_from(Sats(HELD.0)).ok();
+        let too_much = Msat(HELD.0 * 1_000);
         let over = fake.asked(
             &Request::Send {
+                consent: crate::pay::SendConsent::AmountlessBolt11(too_much),
                 epoch: PinEpoch::default(),
-                amount: too_much,
                 max_fee: Msat(55_000),
                 parse_ticket: Ticket(3),
                 ticket: Ticket(4),
@@ -1788,8 +1798,8 @@ mod tests {
         let fake = fake
             .asked(
                 &Request::Send {
+                    consent: crate::pay::SendConsent::FixedBolt11,
                     epoch: PinEpoch::default(),
-                    amount: None,
                     max_fee: Msat(55_000),
                     parse_ticket: Ticket(1),
                     ticket: Ticket(3),
@@ -1798,8 +1808,8 @@ mod tests {
             )
             .asked(
                 &Request::Send {
+                    consent: crate::pay::SendConsent::FixedBolt11,
                     epoch: PinEpoch::default(),
-                    amount: None,
                     max_fee: Msat(55_000),
                     parse_ticket: Ticket(1),
                     ticket: Ticket(4),
@@ -1828,8 +1838,8 @@ mod tests {
         let synced = STARTED + FIRST_SYNC;
         let stale = Fake::new(Scenario::Boot, BOOT).asked(
             &Request::Send {
+                consent: crate::pay::SendConsent::AmountlessBolt11(Msat(100_000)),
                 epoch: PinEpoch::default(),
-                amount: Typed::try_from(Sats(100)).ok(),
                 max_fee: Msat(51_000),
                 parse_ticket: Ticket(99),
                 ticket: Ticket(1),
@@ -1856,8 +1866,8 @@ mod tests {
         let (fake, _, _) = fake.at(synced + PARSED);
         let given = fake.clone().asked(
             &Request::Send {
+                consent: crate::pay::SendConsent::AmountlessBolt11(Msat(100_000)),
                 epoch: PinEpoch::default(),
-                amount: Typed::try_from(Sats(100)).ok(),
                 max_fee: Msat(51_000),
                 parse_ticket: Ticket(2),
                 ticket: Ticket(3),
@@ -1884,8 +1894,8 @@ mod tests {
         let (fake, _, _) = fake.at(synced + PARSED * 2);
         let missing = fake.asked(
             &Request::Send {
+                consent: crate::pay::SendConsent::FixedBolt11,
                 epoch: PinEpoch::default(),
-                amount: None,
                 max_fee: Msat(51_000),
                 parse_ticket: Ticket(4),
                 ticket: Ticket(5),
@@ -1905,8 +1915,8 @@ mod tests {
     fn send_fails_after_vss_down_in_address_fails_and_not_serving_in_halted() {
         let synced = STARTED + FIRST_SYNC;
         let req = Request::Send {
+            consent: crate::pay::SendConsent::AmountlessBolt11(Msat(100_000)),
             epoch: PinEpoch::default(),
-            amount: Typed::try_from(Sats(100)).ok(),
             max_fee: Msat(51_000),
             parse_ticket: Ticket(1),
             ticket: Ticket(2),

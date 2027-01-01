@@ -36,8 +36,10 @@ use crate::onchain::{
     SatPerKvb, TierOutcome, TierQuote, TiersQuote,
 };
 use crate::pay::{
-    CONFIRM_GUARD, CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedInvoice, PayScreen,
-    SendFailReason, SendFee, default_routing_fee,
+    CONFIRM_GUARD, CameraError, CameraFail, ConfirmLnurl, ConfirmTarget, FeeEstimate, NoParse,
+    NoPrepare, NoSend, ParseOrigin, ParsedInvoice, ParsedLnurl, PayScreen, PayTargetText,
+    PrepareBack, PrepareKind, SendAmountTarget, SendConsent, SendFailReason, SendFee,
+    default_routing_fee,
 };
 use crate::pin::{NoPin, PinOutcome, PinScreen, PinSession, PinSetting, PinStatus};
 use crate::rate::FiatQuote;
@@ -927,85 +929,190 @@ pub fn samples() -> Vec<Sample> {
     };
     let fixed_amount = Msat(500_500);
     let fixed_fee = default_routing_fee(fixed_amount);
+    let sample_lnurl = || {
+        Box::new(ParsedLnurl::new(
+            PayTargetText::sample("cafe@wallet.example"),
+            Msat(1_000),
+            Msat(500_000_000),
+            Some("Coffee at corner cafe"),
+        ))
+    };
+    let typed_pay_addr = |text: &str, notice: Option<NoParse>| {
+        let typing = Box::new(text.chars().map(Key::Char).fold(
+            crate::keyboard::Typing::new(crate::pay::PAY_TARGET_MAX),
+            crate::keyboard::Typing::pressed,
+        ));
+        pay(PayScreen::TypeAddress { notice, typing })
+    };
     push("pay-camera", pay(PayScreen::Camera { started: NOW }));
+    push(
+        "pay-type-address",
+        typed_pay_addr("cafe@wallet.example", None),
+    );
+    push(
+        "pay-type-address-error",
+        typed_pay_addr("cafe@bad", Some(NoParse::Malformed)),
+    );
     push(
         "pay-parsing",
         pay(PayScreen::Parsing {
             asked: NOW,
+            origin: ParseOrigin::Camera,
             spinner: Spinner::at(NOW),
             ticket: Ticket(1),
+        }),
+    );
+    push(
+        "pay-preparing",
+        pay(PayScreen::Preparing {
+            asked: NOW,
+            back: PrepareBack::SendAmount { amount: None },
+            kind: PrepareKind::Lnurl {
+                info: sample_lnurl(),
+            },
+            parse_ticket: Ticket(1),
+            spinner: Spinner::at(NOW),
+            ticket: Ticket(2),
         }),
     );
     push(
         "pay-amount-empty",
         pay(PayScreen::SendAmount {
             amount: None,
-            invoice: sample_invoice(None),
+            notice: None,
             parse_ticket: Ticket(1),
+            target: SendAmountTarget::Bolt11(sample_invoice(None)),
         }),
     );
     push(
         "pay-amount-typed",
         pay(PayScreen::SendAmount {
             amount: Typed::try_from(Sats(300)).ok(),
-            invoice: sample_invoice(None),
+            notice: None,
             parse_ticket: Ticket(1),
+            target: SendAmountTarget::Bolt11(sample_invoice(None)),
+        }),
+    );
+    push(
+        "pay-lnurl-amount",
+        pay(PayScreen::SendAmount {
+            amount: Typed::try_from(Sats(10_000)).ok(),
+            notice: None,
+            parse_ticket: Ticket(1),
+            target: SendAmountTarget::Lnurl(sample_lnurl()),
+        }),
+    );
+    push(
+        "pay-lnurl-amount-error",
+        pay(PayScreen::SendAmount {
+            amount: None,
+            notice: Some(NoPrepare::BelowMinimum {
+                needed: Msat(1_050_000),
+            }),
+            parse_ticket: Ticket(1),
+            target: SendAmountTarget::Lnurl(sample_lnurl()),
         }),
     );
     push(
         "pay-confirm",
         pay(PayScreen::Confirm {
             amount: fixed_amount,
-            entered: None,
+            clamped: false,
+            consent: SendConsent::FixedBolt11,
             entered_at: guarded_done,
             expired: false,
             fee_estimate: FeeEstimate::from(Msat(1_000)),
             fee_ticket: Ticket(2),
-            invoice: sample_invoice(Some(fixed_amount)),
             max_fee: fixed_fee,
             parse_ticket: Ticket(1),
             ready: true,
+            target: ConfirmTarget::Bolt11(sample_invoice(Some(fixed_amount))),
         }),
     );
     push(
         "pay-confirm-guarded",
         pay(PayScreen::Confirm {
             amount: fixed_amount,
-            entered: None,
+            clamped: false,
+            consent: SendConsent::FixedBolt11,
             entered_at: NOW,
             expired: false,
             fee_estimate: FeeEstimate::Checking,
             fee_ticket: Ticket(2),
-            invoice: sample_invoice(Some(fixed_amount)),
             max_fee: fixed_fee,
             parse_ticket: Ticket(1),
             ready: false,
+            target: ConfirmTarget::Bolt11(sample_invoice(Some(fixed_amount))),
         }),
     );
     push(
         "pay-confirm-expired",
         pay(PayScreen::Confirm {
             amount: fixed_amount,
-            entered: None,
+            clamped: false,
+            consent: SendConsent::FixedBolt11,
             entered_at: guarded_done,
             expired: true,
             fee_estimate: FeeEstimate::Unavailable,
             fee_ticket: Ticket(2),
-            invoice: Box::new(ParsedInvoice::new(
-                Some(fixed_amount),
-                Some("Coffee at corner cafe"),
-                NOW,
-            )),
             max_fee: fixed_fee,
             parse_ticket: Ticket(1),
             ready: true,
+            target: ConfirmTarget::Bolt11(Box::new(ParsedInvoice::new(
+                Some(fixed_amount),
+                Some("Coffee at corner cafe"),
+                NOW,
+            ))),
+        }),
+    );
+    let lnurl_clamped_amount = Msat(25_000_000);
+    let lnurl_clamped_fee = default_routing_fee(lnurl_clamped_amount);
+    push(
+        "pay-confirm-lnurl-clamped",
+        pay(PayScreen::Confirm {
+            amount: lnurl_clamped_amount,
+            clamped: true,
+            consent: SendConsent::PreparedLnurl {
+                amount: lnurl_clamped_amount,
+                prepare_ticket: Ticket(2),
+            },
+            entered_at: guarded_done,
+            expired: false,
+            fee_estimate: FeeEstimate::from(Msat(2_000)),
+            fee_ticket: Ticket(3),
+            max_fee: lnurl_clamped_fee,
+            parse_ticket: Ticket(1),
+            ready: true,
+            target: ConfirmTarget::Lnurl(Box::new(ConfirmLnurl {
+                description: Some("Coffee at corner cafe".to_owned()),
+                expires: Time(NOW.0 + Duration::from_hours(1)),
+                target: PayTargetText::sample("cafe@wallet.example"),
+            })),
+        }),
+    );
+    let bolt11_all_amount = Msat(42_000_000);
+    let bolt11_all_fee = default_routing_fee(bolt11_all_amount);
+    push(
+        "pay-confirm-bolt11-send-all",
+        pay(PayScreen::Confirm {
+            amount: bolt11_all_amount,
+            clamped: false,
+            consent: SendConsent::AmountlessBolt11(bolt11_all_amount),
+            entered_at: guarded_done,
+            expired: false,
+            fee_estimate: FeeEstimate::from(Msat(3_000)),
+            fee_ticket: Ticket(3),
+            max_fee: bolt11_all_fee,
+            parse_ticket: Ticket(1),
+            ready: true,
+            target: ConfirmTarget::Bolt11(sample_invoice(None)),
         }),
     );
     push(
         "pay-sending",
         pay(PayScreen::Sending {
             amount: fixed_amount,
-            entered: None,
+            consent: SendConsent::FixedBolt11,
             entered_at: NOW,
             max_fee: fixed_fee,
             parse_ticket: Ticket(1),
@@ -1039,7 +1146,7 @@ pub fn samples() -> Vec<Sample> {
         "pay-failed-retryable",
         pay(PayScreen::SendFailed {
             amount: fixed_amount,
-            entered: None,
+            consent: SendConsent::FixedBolt11,
             entered_at: guarded_done,
             failure: NoSend::Failed {
                 reason: Some(SendFailReason::RouteNotFound),
@@ -1054,7 +1161,7 @@ pub fn samples() -> Vec<Sample> {
         "pay-failed-terminal",
         pay(PayScreen::SendFailed {
             amount: fixed_amount,
-            entered: None,
+            consent: SendConsent::FixedBolt11,
             entered_at: guarded_done,
             failure: NoSend::AlreadyPaid,
             max_fee: fixed_fee,

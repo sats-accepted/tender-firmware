@@ -122,8 +122,9 @@ evidence).
   6. `quirc` (`quirc_destroy` and `heap_caps_free` of PSRAM-allocated
      `quirc_code` and `quirc_data`) (External evidence)
 - **Sensor missing or init failure:** returns a structured `CameraError`, and
-  the UI moves to `CameraFailed` (`"Can't scan"`) with `Scan again` and `Back`
-  (spec 01) or, in setup, `Networks` (spec 02).
+  the UI moves to `CameraFailed` (`"Can't scan"`) with `Back`, `Type address`,
+  and `Scan again` on send (spec 01), `Back` and `Scan again` on auto-sweep
+  (spec 01), or `Back` and `Networks` in setup (spec 02).
 - **Frame timeout (`FRAME_TIMEOUT = 1 s`):** keeps the CSI receive transaction
   in flight and never requeues `frame_buf` until `FRAME_COUNT` advances,
   preventing DMA from overwriting memory the CPU is reading. A stalled sensor

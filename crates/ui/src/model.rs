@@ -607,6 +607,7 @@ impl Model {
                     screen: Screen::Pay {
                         pay: PayScreen::Parsing {
                             asked: now,
+                            origin: crate::pay::ParseOrigin::Camera,
                             spinner: Spinner::at(now),
                             ticket,
                         },
@@ -2176,6 +2177,7 @@ impl Screen {
             },
             (
                 answer @ (Answer::EstimatedFee { .. }
+                | Answer::LightningPrepared { .. }
                 | Answer::OnchainCustomPreflight { .. }
                 | Answer::OnchainTiersPreflight { .. }
                 | Answer::Parsed { .. }
@@ -2846,13 +2848,16 @@ impl Screen {
                 PayScreen::Onchain(onchain) => {
                     matches!(onchain.stage, OnchainStage::Sending { .. })
                 }
-                PayScreen::Parsing { .. } | PayScreen::Sending { .. } => true,
+                PayScreen::Parsing { .. }
+                | PayScreen::Preparing { .. }
+                | PayScreen::Sending { .. } => true,
                 PayScreen::Camera { .. }
                 | PayScreen::CameraFailed { .. }
                 | PayScreen::Confirm { .. }
                 | PayScreen::SendAmount { .. }
                 | PayScreen::SendFailed { .. }
-                | PayScreen::Sent { .. } => false,
+                | PayScreen::Sent { .. }
+                | PayScreen::TypeAddress { .. } => false,
             },
             Self::Pin { pin, .. } => pin.waiting(),
             Self::Receive { receive, .. } => matches!(receive, Receive::Asking { .. }),

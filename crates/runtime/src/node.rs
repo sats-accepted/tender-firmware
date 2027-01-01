@@ -171,9 +171,9 @@ pub enum NodeAsk {
         ticket: Ticket,
     },
     EstimateFee {
-        amount: Option<Typed>,
         max_fee: Msat,
         parse_ticket: Ticket,
+        target: tender_fw_ui::EstimateTarget,
         ticket: Ticket,
     },
     Invoice {
@@ -208,7 +208,7 @@ pub enum NodeAsk {
         ticket: Ticket,
     },
     Send {
-        amount: Option<Typed>,
+        consent: tender_fw_ui::SendConsent,
         max_fee: Msat,
         parse_ticket: Ticket,
         ticket: Ticket,
@@ -1011,9 +1011,9 @@ enum PendingEstimate {
         ticket: Ticket,
     },
     Lightning {
-        amount: Option<Typed>,
         max_fee: Msat,
         parse_ticket: Ticket,
+        target: tender_fw_ui::EstimateTarget,
         ticket: Ticket,
     },
     OnchainCustom {
@@ -2516,15 +2516,15 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
             )?;
         }
         NodeAsk::EstimateFee {
-            amount,
             max_fee,
             parse_ticket,
+            target,
             ticket,
         } => {
             let request = PendingEstimate::Lightning {
-                amount,
                 max_fee,
                 parse_ticket,
+                target,
                 ticket,
             };
             ask_estimate(runtime, wallet, tasks, send_loop, fail_stop, request)?;
@@ -2617,7 +2617,7 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
             }
         }
         NodeAsk::Send {
-            amount,
+            consent,
             max_fee,
             parse_ticket,
             ticket,
@@ -2632,7 +2632,7 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
                 fail_stop,
                 parse_ticket,
                 ticket,
-                amount,
+                consent,
                 max_fee,
             )?;
         }
@@ -2848,16 +2848,19 @@ fn start_estimate(
             Some(spawn_read_bump(runtime, wallet, id, ticket))
         }
         PendingEstimate::Lightning {
-            amount,
             max_fee,
             parse_ticket,
+            target,
             ticket,
         } => {
-            let held = slot.payable(parse_ticket).and_then(|held| match held {
-                PendingDestination::Bolt11(payable) => Some(payable),
-                PendingDestination::OnChain { .. } => None,
-            });
-            let Some(payable) = held else {
+            let held = match (slot.payable(parse_ticket), target) {
+                (
+                    Some(PendingDestination::Bolt11(payable)),
+                    tender_fw_ui::EstimateTarget::Bolt11 { amount },
+                ) => Some((payable, amount)),
+                _ => None,
+            };
+            let Some((payable, amount)) = held else {
                 log::warn!(
                     "fee estimate for ticket {}: invoice no longer held",
                     ticket.0
@@ -2869,7 +2872,7 @@ fn start_estimate(
                 runtime,
                 wallet,
                 Payable::clone(payable),
-                amount.map(Msat::from),
+                amount,
                 max_fee,
                 ticket,
             ))
@@ -2998,7 +3001,7 @@ fn ask_send(
     fail_stop: &FailStopCell,
     parse_ticket: Ticket,
     ticket: Ticket,
-    amount: Option<Typed>,
+    consent: tender_fw_ui::SendConsent,
     max_fee: Msat,
 ) -> Result<(), FailStopReason> {
     if let Some(cause) = fail_stop.check() {
@@ -3009,7 +3012,7 @@ fn ask_send(
     unfollow_other_send(runtime, tasks, sweep_rt, fail_stop, parse_ticket)?;
     let prepared = send_loop
         .slot
-        .prepare(tasks.send.is_some(), parse_ticket, amount, max_fee)
+        .prepare(tasks.send.is_some(), parse_ticket, consent, max_fee)
         .and_then(|prepared| match prepared.payable {
             PendingDestination::Bolt11(payable) => Ok((Payable::clone(payable), prepared)),
             PendingDestination::OnChain { .. } => Err(NoSend::Stale),
@@ -3335,6 +3338,11 @@ fn finish_parse<R: RuntimeHost, U: UiBridge>(
             Some(amount) => log::info!("send parse ok: amount={} msat", amount.0),
             None => log::info!("send parse ok: amount=none msat"),
         },
+        Ok(ParsedDestination::Lnurl(info)) => log::info!(
+            "send parse ok: lnurl min={} max={} msat",
+            info.min_sendable.0,
+            info.max_sendable.0
+        ),
         Ok(ParsedDestination::OnChain(payee)) => match payee.asked {
             Some(asked) => log::info!("onchain parse ok: asked={} sat", asked.0),
             None => log::info!("onchain parse ok: asked=none sat"),

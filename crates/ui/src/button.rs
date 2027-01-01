@@ -441,13 +441,18 @@ impl Button {
     /// Its outline, inside `area`, and its label, in `color`.
     pub(crate) fn draw(self, area: Rectangle, color: Rgb565, frame: &mut Frame) {
         Self::outline(area, color, frame);
-        self.draw_label(area.center(), color, frame);
+        self.draw_label(area.center(), area.size.width, color, frame);
     }
 
     /// As [`Self::draw`], with a muted `note` under the label.
     pub(crate) fn draw_noted(self, area: Rectangle, color: Rgb565, note: &str, frame: &mut Frame) {
         Self::outline(area, color, frame);
-        self.draw_label(area.center() - Point::new(0, 8), color, frame);
+        self.draw_label(
+            area.center() - Point::new(0, 8),
+            area.size.width,
+            color,
+            frame,
+        );
         frame.draw_text(
             note,
             SMALL_FONT,
@@ -497,12 +502,13 @@ impl Button {
             .draw(frame);
     }
 
-    fn draw_label(self, centre: Point, color: Rgb565, frame: &mut Frame) {
+    fn draw_label(self, centre: Point, width: u32, color: Rgb565, frame: &mut Frame) {
         let label = self.label();
+        let inner = width.saturating_sub(8);
         let font = if label.len() > HEADING_LABEL_MAX {
-            BODY_FONT
+            crate::text::fitting(&label, inner, &[BODY_FONT], SMALL_FONT)
         } else {
-            HEADING_FONT
+            crate::text::fitting(&label, inner, &[HEADING_FONT, BODY_FONT], SMALL_FONT)
         };
         frame.draw_text(
             &label,
@@ -649,7 +655,7 @@ mod tests {
         let pay_confirm = Bar::two(Button::Cancel, Button::Pay);
         let pay_guarded = Bar::Two(Shown::Live(Button::Cancel), Shown::Muted(Button::Pay));
         let pay_retry = Bar::two(Button::Back, Button::TryAgain);
-        let pay_scan_again = Bar::two(Button::Back, Button::ScanAgain);
+        let pay_scan_again = Bar::three(Button::Back, Button::TypeAddress, Button::ScanAgain);
         let onchain_amount = Bar::three(Button::Back, Button::SendAll, Button::Next);
         let onchain_refresh = Bar::two(Button::Back, Button::RefreshFees);
         let onchain_duplicate = Bar::two(Button::Back, Button::SendAnyway);
@@ -800,16 +806,37 @@ mod tests {
                 ("invoice-lapsed", back),
                 ("invoice-expired", back),
                 ("invoice-unwatched", back),
-                ("pay-camera", back),
+                ("pay-camera", Bar::two(Button::Back, Button::TypeAddress)),
+                ("pay-type-address", Bar::two(Button::Back, Button::Next)),
+                (
+                    "pay-type-address-error",
+                    Bar::two(Button::Back, Button::Next)
+                ),
                 ("pay-parsing", back),
+                ("pay-preparing", Bar::one(Button::Cancel)),
                 (
                     "pay-amount-empty",
-                    Bar::Two(Shown::Live(Button::Back), Shown::Muted(Button::Next))
+                    Bar::Three(
+                        Shown::Live(Button::Back),
+                        Shown::Live(Button::SendAll),
+                        Shown::Muted(Button::Next),
+                    )
                 ),
-                ("pay-amount-typed", Bar::two(Button::Back, Button::Next)),
+                ("pay-amount-typed", onchain_amount),
+                ("pay-lnurl-amount", onchain_amount),
+                (
+                    "pay-lnurl-amount-error",
+                    Bar::Three(
+                        Shown::Live(Button::Back),
+                        Shown::Live(Button::SendAll),
+                        Shown::Muted(Button::Next),
+                    )
+                ),
                 ("pay-confirm", pay_confirm),
                 ("pay-confirm-guarded", pay_guarded),
                 ("pay-confirm-expired", back),
+                ("pay-confirm-lnurl-clamped", pay_confirm),
+                ("pay-confirm-bolt11-send-all", pay_confirm),
                 ("pay-sending", Bar::One(Shown::Muted(Button::Back))),
                 ("pay-sent", back),
                 ("pay-sent-zero-fee", back),

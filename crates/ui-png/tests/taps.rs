@@ -53,6 +53,8 @@ fn tapped(model: Model, at: Point) -> Model {
                     | Request::ParseInvoice { .. }
                     | Request::PreflightOnchainCustom { .. }
                     | Request::PreflightOnchainTiers { .. }
+                    | Request::PrepareBolt11SendAll { .. }
+                    | Request::PrepareLnurl { .. }
                     | Request::ReadBump { .. }
                     | Request::ReadSeedForBackup { .. }
                     | Request::ReadSweep { .. }

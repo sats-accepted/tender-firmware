@@ -93,8 +93,9 @@ would save nothing and make desktop and device measurements incomparable.
   node. A node image is built without any network or service endpoint: it takes
   them from the board's config partition and does not start the node unless
   that holds a valid configuration (Config partition).
-- To send Lightning payments, the device scans BOLT 11 and BIP 321 payment QR
-  codes with its camera (specs 01 and 06).
+- To send Lightning payments, the device scans BOLT 11, BIP 321, or LNURL-pay
+  QR codes with its camera, or types a Lightning Address or LNURL-pay target on
+  screen, including sending the full spendable balance (specs 01 and 06).
 - The node uses Tender's default fee limits: `max_liquidity_fee` at 2%
   proportional (no total cap), `max_splice_in_fee_rate` at 25 sat/vB,
   `max_splice_in_fee_share` at 30%, `max_close_fee_rate` at 25 sat/vB with
@@ -726,18 +727,22 @@ during a VSS stall (while `event_handled` holds the worker), the blocking pool
 has 28 threads (`9 + 16 + 3`): 16 for abandoned invoice followers (one stranded
 lookup each), 4 baseline, 3 for the send path (single-slot QR
 parse, in-flight send, aborted send follower), 1 for the activity-page read,
-1 for the shared quote lane (Lightning fee estimates and on-chain preflights),
+1 for the shared quote lane (Lightning fee estimates, BOLT 11 Send-All plans,
+and on-chain preflights),
 1 for unresolved-sweep payment reconciliation,
 and 2 for the single-flight LNURL lane (1 live request plus 1 cooldown margin;
-any LNURL timeout or abort starts a 45 s cooldown before another LNURL call
-starts, except that one interactive address check may preempt an in-flight
-background prepare using the cooldown-margin thread while the 45 s cooldown
-blocks further calls; unbounded tokio blocking-pool queueing remains a
-documented assumption). QR parse refuses concurrent scans as busy instead of aborting.
+preempting an in-flight background `SweepPrepare` starts a 45 s `Preempted`
+cooldown that holds off only background `SweepPrepare`, letting interactive
+LNURL calls proceed immediately; an LNURL timeout or task panic starts a 45 s
+`TimedOut` cooldown that blocks both background and interactive LNURL calls and
+is never downgraded by a later preemption; unbounded tokio blocking-pool
+queueing remains a documented assumption). QR parse refuses concurrent scans as
+busy instead of aborting.
 
-Background auto-sweeping and interactive `Auto-sweep` address validation share
-that single-flight LNURL slot (`prepare_lnurl_send_all` and `resolve_lnurl` +
-a 1 sat (1,000 msat) / `min_sendable` probe via `prepare_lnurl_send`). Sweeps trigger on
+Background auto-sweeping, interactive `Auto-sweep` address validation, and
+interactive send LNURL resolution and preparation share that single-flight
+LNURL slot (`prepare_lnurl_send_all`, `prepare_lnurl_send`, and `resolve_lnurl`
+plus a 1 sat (1,000 msat) / `min_sendable` probe for auto-sweep). Sweeps trigger on
 boot, incoming payments or splice-in confirmations, a lagged event stream, a new
 active policy generation, or a manual `Sweep now` tap, holding off before
 preparing whenever the latest balance reports pending outgoing payments or any
@@ -768,7 +773,8 @@ not a limit on the lookup: one queued behind several stalled writes can outlast
 it.
 
 The activity-page read (`Wallet::activity`) and the shared quote lane
-(Lightning fee estimates and on-chain preflights, spec 01) are single-flight:
+(Lightning fee estimates, BOLT 11 Send-All plans, and on-chain preflights,
+spec 01) are single-flight:
 aborting one would leave its blocking call running, so at
 most one of each runs, the newest request waits behind it, and a newer one
 replaces that. The price is that during a VSS stall, where the live join of a

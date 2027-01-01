@@ -236,12 +236,14 @@ fn allows_sleep(model: &Model) -> bool {
                 PayScreen::Camera { .. }
                 | PayScreen::Confirm { expired: false, .. }
                 | PayScreen::Parsing { .. }
+                | PayScreen::Preparing { .. }
                 | PayScreen::Sending { .. } => false,
                 PayScreen::CameraFailed { .. }
                 | PayScreen::Confirm { expired: true, .. }
                 | PayScreen::SendAmount { .. }
                 | PayScreen::SendFailed { .. }
-                | PayScreen::Sent { .. } => true,
+                | PayScreen::Sent { .. }
+                | PayScreen::TypeAddress { .. } => true,
             },
             Screen::Pin { pin, .. } => !pin.waiting(),
             Screen::Sweep { sweep, .. } => !sweep.in_flight() && !sweep.is_camera(),
@@ -649,8 +651,11 @@ mod tests {
         "invoice-lapsed",
         "pay-camera",
         "pay-parsing",
+        "pay-preparing",
         "pay-confirm",
         "pay-confirm-guarded",
+        "pay-confirm-lnurl-clamped",
+        "pay-confirm-bolt11-send-all",
         "pay-sending",
         "pay-onchain-confirm",
         "pay-onchain-confirm-equal",

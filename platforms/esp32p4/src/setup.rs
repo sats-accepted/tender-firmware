@@ -226,6 +226,12 @@ fn handle_request(
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket,
         },
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                ticket,
+            }
+        }
         Request::ReadBump { ticket, .. } => Answer::BumpRead {
             outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
             ticket,

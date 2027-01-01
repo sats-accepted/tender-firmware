@@ -229,12 +229,44 @@ fn parsed_answer() -> impl Strategy<Value = Answer> {
             asked: asked.map(Sats),
         }))
     });
+    let lnurl = (1_000_u64..10_000_000, 0_u64..10_000_000).prop_map(|(min, span)| {
+        Ok(ParsedDestination::Lnurl(crate::pay::ParsedLnurl::new(
+            crate::pay::PayTargetText::new("cafe@example.com").unwrap(),
+            Msat(min),
+            Msat(min.saturating_add(span)),
+            Some("Coffee"),
+        )))
+    });
     let parsed = prop_oneof![
         3 => parsed.prop_map(|parsed| parsed.map(ParsedDestination::Bolt11)),
         1 => onchain,
+        1 => lnurl,
     ];
     let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
     (ticket, parsed).prop_map(|(ticket, parsed)| Answer::Parsed { parsed, ticket })
+}
+
+fn lightning_prepared_answer() -> impl Strategy<Value = Answer> {
+    let outcome = prop_oneof![
+        (1_000_u64..10_000_000, any::<bool>(), time()).prop_map(|(amount, clamped, expires)| {
+            let amount = Msat(amount);
+            Ok(crate::pay::PreparedLightningQuote::new(
+                amount,
+                crate::pay::default_routing_fee(amount),
+                clamped,
+                Some(expires),
+                Some("Fresh"),
+            ))
+        }),
+        Just(Err(crate::pay::NoPrepare::BelowMinimum {
+            needed: Msat(1_050_000),
+        })),
+        Just(Err(crate::pay::NoPrepare::Busy)),
+        Just(Err(crate::pay::NoPrepare::NothingToSend)),
+        Just(Err(crate::pay::NoPrepare::TimedOut)),
+    ];
+    let ticket = prop_oneof![0..4_u32, any::<u32>()].prop_map(Ticket);
+    (ticket, outcome).prop_map(|(ticket, outcome)| Answer::LightningPrepared { outcome, ticket })
 }
 
 fn sent_answer() -> impl Strategy<Value = Answer> {
@@ -425,6 +457,7 @@ fn answer() -> BoxedStrategy<Answer> {
         invoice_answer(),
         end_answer(),
         no_join().prop_map(Answer::Join),
+        lightning_prepared_answer(),
         parsed_answer(),
         prop_oneof![scan().prop_map(Ok), no_scan().prop_map(Err)].prop_map(Answer::Scan),
         saved().prop_map(Answer::Saved),
@@ -840,7 +873,27 @@ fn asks_from(request: &Request, phase: &Phase) -> bool {
             phase,
             Phase::Running {
                 screen: Screen::Pay {
-                    pay: PayScreen::Camera { .. },
+                    pay: PayScreen::Camera { .. } | PayScreen::TypeAddress { .. },
+                    ..
+                },
+                ..
+            }
+        ),
+        Request::PrepareBolt11SendAll { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::SendAmount { .. },
+                    ..
+                },
+                ..
+            }
+        ),
+        Request::PrepareLnurl { .. } => matches!(
+            phase,
+            Phase::Running {
+                screen: Screen::Pay {
+                    pay: PayScreen::Parsing { .. } | PayScreen::SendAmount { .. },
                     ..
                 },
                 ..
@@ -1112,6 +1165,17 @@ fn takes(answer: &Answer, model: &Model) -> bool {
             },
         )
         | (
+            Answer::LightningPrepared { ticket, .. },
+            Phase::Running {
+                screen:
+                    Screen::Pay {
+                        pay: PayScreen::Preparing { ticket: asked, .. },
+                        ..
+                    },
+                ..
+            },
+        )
+        | (
             Answer::Parsed { ticket, .. },
             Phase::Running {
                 screen:
@@ -1293,6 +1357,7 @@ fn setup_takes(answer: &Answer, setup: &Setup) -> bool {
         | Answer::Import(_)
         | Answer::Invoice { .. }
         | Answer::Invoiced { .. }
+        | Answer::LightningPrepared { .. }
         | Answer::OnchainCustomPreflight { .. }
         | Answer::OnchainTiersPreflight { .. }
         | Answer::Parsed { .. }
@@ -1576,6 +1641,8 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
                 | Request::ParseInvoice { .. }
                 | Request::PreflightOnchainCustom { .. }
                 | Request::PreflightOnchainTiers { .. }
+                | Request::PrepareBolt11SendAll { .. }
+                | Request::PrepareLnurl { .. }
                 | Request::ReadBump { .. }
                 | Request::ReadSeedForBackup { .. }
                 | Request::ReadSweep { .. }
@@ -1610,6 +1677,8 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
             | Request::ParseInvoice { .. }
             | Request::PreflightOnchainCustom { .. }
             | Request::PreflightOnchainTiers { .. }
+            | Request::PrepareBolt11SendAll { .. }
+            | Request::PrepareLnurl { .. }
             | Request::ReadBump { .. }
             | Request::ReadSweep { .. }
             | Request::RemovePin { .. }
@@ -1660,6 +1729,64 @@ fn sampled(mut ui: Ui, sample: Option<Point>) -> Result<(Ui, Option<Request>), T
     ))
 }
 
+fn is_pay_confirm(model: &Model) -> bool {
+    matches!(
+        model.phase,
+        Phase::Running {
+            screen: Screen::Pay {
+                pay: PayScreen::Confirm { .. },
+                ..
+            },
+            ..
+        }
+    )
+}
+
+fn is_pay_parsing(model: &Model) -> bool {
+    matches!(
+        model.phase,
+        Phase::Running {
+            screen: Screen::Pay {
+                pay: PayScreen::Parsing { .. },
+                ..
+            },
+            ..
+        }
+    )
+}
+
+fn is_pay_preparing(model: &Model) -> bool {
+    matches!(
+        model.phase,
+        Phase::Running {
+            screen: Screen::Pay {
+                pay: PayScreen::Preparing { .. },
+                ..
+            },
+            ..
+        }
+    )
+}
+
+fn is_pay_onchain_loading(model: &Model) -> bool {
+    matches!(
+        model.phase,
+        Phase::Running {
+            screen: Screen::Pay {
+                pay: PayScreen::Onchain(ref onchain),
+                ..
+            },
+            ..
+        } if matches!(
+            onchain.stage,
+            OnchainStage::Confirm {
+                preflight: crate::onchain::ConfirmPreflight::Loading { .. },
+                ..
+            }
+        )
+    )
+}
+
 fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     let address = matches!(answer, Answer::Address(_));
     let setup = ui.setup.filter(|_| !matches!(answer, Answer::Setup(_)));
@@ -1673,54 +1800,21 @@ fn answered(ui: Ui, answer: Answer) -> Result<Ui, TestCaseError> {
     }
     prop_assert!(explaining(&model).is_none_or(|code| explaining(&before) == Some(code)));
     code_shown_only_from(waited_on.as_ref(), None, &before, &model)?;
-    let opens_confirm = |model: &Model| {
-        matches!(
-            model.phase,
-            Phase::Running {
-                screen: Screen::Pay {
-                    pay: PayScreen::Confirm { .. },
-                    ..
-                },
-                ..
-            }
-        )
-    };
     let (tickets, setup, update) = match request {
         None => (before.tickets, setup, update),
         Some(Request::EstimateFee { ticket, .. }) => {
             prop_assert_eq!(ticket, before.tickets);
-            prop_assert!(!opens_confirm(&before) && opens_confirm(&model));
+            prop_assert!(!is_pay_confirm(&before) && is_pay_confirm(&model));
+            (before.tickets.next(), setup, update)
+        }
+        Some(Request::PrepareLnurl { ticket, .. }) => {
+            prop_assert_eq!(ticket, before.tickets);
+            prop_assert!(is_pay_parsing(&before) && is_pay_preparing(&model));
             (before.tickets.next(), setup, update)
         }
         Some(Request::PreflightOnchainTiers { ticket, .. }) => {
             prop_assert_eq!(ticket, before.tickets);
-            let from_parsing = matches!(
-                before.phase,
-                Phase::Running {
-                    screen: Screen::Pay {
-                        pay: PayScreen::Parsing { .. },
-                        ..
-                    },
-                    ..
-                }
-            );
-            let to_loading = matches!(
-                model.phase,
-                Phase::Running {
-                    screen: Screen::Pay {
-                        pay: PayScreen::Onchain(ref onchain),
-                        ..
-                    },
-                    ..
-                } if matches!(
-                    onchain.stage,
-                    OnchainStage::Confirm {
-                        preflight: crate::onchain::ConfirmPreflight::Loading { .. },
-                        ..
-                    }
-                )
-            );
-            prop_assert!(from_parsing && to_loading);
+            prop_assert!(is_pay_parsing(&before) && is_pay_onchain_loading(&model));
             (before.tickets.next(), setup, update)
         }
         Some(request) => {

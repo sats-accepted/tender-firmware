@@ -8,8 +8,8 @@ use tender_core::onchain_send::{RateRefused, Refused as OnchainRefused, SignedSt
 use tender_core::scan::{Method, ScanError};
 use tender_fw_ui::{
     BumpInfo, BumpReadAnswer, BumpedPayment, FeeEstimate, Msat, NoBump, NoParse, NoPreflight,
-    NoSend, OnchainAmount, OnchainSendId, QuotedRate, SatPerKvb, Sats, SendFailReason, SendFee,
-    SentPayment, Ticket, Txid, Typed, UnsupportedMethod, default_routing_fee,
+    NoSend, OnchainAmount, OnchainSendId, QuotedRate, SatPerKvb, Sats, SendConsent, SendFailReason,
+    SendFee, SentPayment, Ticket, Txid, UnsupportedMethod, default_routing_fee,
 };
 
 /// Projects Tender's validated `SatPerKvb` into the UI's zero-`bitcoin`-dep newtype.
@@ -710,6 +710,12 @@ pub const fn parse_refusal_tag(error: NoParse) -> &'static str {
         NoParse::Clock => "Clock",
         NoParse::Expired => "Expired",
         NoParse::Inconsistent => "Inconsistent",
+        NoParse::InvalidRange => "InvalidRange",
+        NoParse::LnurlBusy => "LnurlBusy",
+        NoParse::LnurlRejected => "LnurlRejected",
+        NoParse::LnurlService => "LnurlService",
+        NoParse::LnurlTimedOut => "LnurlTimedOut",
+        NoParse::LnurlUnavailable => "LnurlUnavailable",
         NoParse::Locked => "Locked",
         NoParse::Malformed => "Malformed",
         NoParse::NoChannel => "NoChannel",
@@ -721,6 +727,7 @@ pub const fn parse_refusal_tag(error: NoParse) -> &'static str {
         NoParse::PinDamaged => "PinDamaged",
         NoParse::RequiredParameter => "RequiredParameter",
         NoParse::Stopping => "Stopping",
+        NoParse::TooLong => "TooLong",
         NoParse::Unchecked => "Unchecked",
         NoParse::Unsent(_) => "Unsent",
         NoParse::UnsupportedBolt12 => "UnsupportedBolt12",
@@ -934,12 +941,12 @@ impl<P> SendSlot<P> {
             .ok_or(NoSend::Stale)
     }
 
-    /// Validates busy state, ticket binding, fixed/amountless amount, and exact default fee cap.
+    /// Validates busy state, ticket binding, fixed/amountless consent, and exact default fee cap.
     pub fn prepare(
         &self,
         busy: bool,
         parse_ticket: Ticket,
-        amount: Option<Typed>,
+        consent: SendConsent,
         max_fee: Msat,
     ) -> Result<PreparedSend<&P>, NoSend> {
         if busy {
@@ -951,12 +958,11 @@ impl<P> SendSlot<P> {
         if pending.parse_ticket != parse_ticket {
             return Err(NoSend::Stale);
         }
-        let (resolved, override_amount) = match (pending.invoice_amount, amount) {
-            (Some(invoice_msat), None) if invoice_msat.0 > 0 => (invoice_msat, None),
-            (None, Some(typed)) => {
-                let resolved = Msat::from(typed);
-                (resolved, Some(resolved))
+        let (resolved, override_amount) = match (pending.invoice_amount, consent) {
+            (Some(invoice_msat), SendConsent::FixedBolt11) if invoice_msat.0 > 0 => {
+                (invoice_msat, None)
             }
+            (None, SendConsent::AmountlessBolt11(msat)) if msat.0 > 0 => (msat, Some(msat)),
             _ => return Err(NoSend::Stale),
         };
         if max_fee != default_routing_fee(resolved) {
@@ -1016,6 +1022,12 @@ mod tests {
         | NoParse::Clock
         | NoParse::Expired
         | NoParse::Inconsistent
+        | NoParse::InvalidRange
+        | NoParse::LnurlBusy
+        | NoParse::LnurlRejected
+        | NoParse::LnurlService
+        | NoParse::LnurlTimedOut
+        | NoParse::LnurlUnavailable
         | NoParse::Locked
         | NoParse::Malformed
         | NoParse::NoChannel
@@ -1027,6 +1039,7 @@ mod tests {
         | NoParse::PinDamaged
         | NoParse::RequiredParameter
         | NoParse::Stopping
+        | NoParse::TooLong
         | NoParse::Unchecked
         | NoParse::Unsent(Unsent::Closed | Unsent::Full)
         | NoParse::UnsupportedBolt12
@@ -1215,10 +1228,6 @@ mod tests {
         SendFailReason::UnknownRequiredFeatures,
         SendFailReason::UserAbandoned,
     ];
-
-    fn typed(sats: u64) -> Typed {
-        Typed::try_from(Sats(sats)).expect("valid typed amount")
-    }
 
     fn expired_scan_error() -> ScanError {
         let secp = Secp256k1::new();
@@ -2379,30 +2388,47 @@ mod tests {
         let fixed = Msat(500_000);
         let fixed_fee = default_routing_fee(fixed);
 
-        assert_eq!(slot.prepare(false, t1, None, fixed_fee), Err(NoSend::Stale));
+        assert_eq!(
+            slot.prepare(false, t1, SendConsent::FixedBolt11, fixed_fee),
+            Err(NoSend::Stale)
+        );
         assert_eq!(
             slot.store(t1, Some(Msat(0)), "zero"),
             Err(NoParse::ZeroAmount)
         );
-        assert_eq!(slot.prepare(false, t1, None, fixed_fee), Err(NoSend::Stale));
+        assert_eq!(
+            slot.prepare(false, t1, SendConsent::FixedBolt11, fixed_fee),
+            Err(NoSend::Stale)
+        );
 
         assert_eq!(slot.store(t1, Some(fixed), "fixed"), Ok(()));
         assert_eq!(
             slot.store(t2, Some(Msat(0)), "zero"),
             Err(NoParse::ZeroAmount)
         );
-        assert_eq!(slot.prepare(true, t2, None, Msat(1)), Err(NoSend::Busy));
-        assert_eq!(slot.prepare(false, t2, None, fixed_fee), Err(NoSend::Stale));
         assert_eq!(
-            slot.prepare(false, t1, Some(typed(500)), fixed_fee),
+            slot.prepare(true, t2, SendConsent::FixedBolt11, Msat(1)),
+            Err(NoSend::Busy)
+        );
+        assert_eq!(
+            slot.prepare(false, t2, SendConsent::FixedBolt11, fixed_fee),
             Err(NoSend::Stale)
         );
         assert_eq!(
-            slot.prepare(false, t1, None, Msat(fixed_fee.0 + 1)),
+            slot.prepare(
+                false,
+                t1,
+                SendConsent::AmountlessBolt11(Msat(500_000)),
+                fixed_fee
+            ),
             Err(NoSend::Stale)
         );
         assert_eq!(
-            slot.prepare(false, t1, None, fixed_fee),
+            slot.prepare(false, t1, SendConsent::FixedBolt11, Msat(fixed_fee.0 + 1)),
+            Err(NoSend::Stale)
+        );
+        assert_eq!(
+            slot.prepare(false, t1, SendConsent::FixedBolt11, fixed_fee),
             Ok(PreparedSend {
                 amount: fixed,
                 max_fee: fixed_fee,
@@ -2412,27 +2438,50 @@ mod tests {
         );
 
         slot.finish(t1, &Err(NoSend::NoRoute));
-        assert!(slot.prepare(false, t1, None, fixed_fee).is_ok());
+        assert!(
+            slot.prepare(false, t1, SendConsent::FixedBolt11, fixed_fee)
+                .is_ok()
+        );
         slot.finish(t2, &Err(NoSend::Unknown));
-        assert!(slot.prepare(false, t1, None, fixed_fee).is_ok());
+        assert!(
+            slot.prepare(false, t1, SendConsent::FixedBolt11, fixed_fee)
+                .is_ok()
+        );
 
         slot.finish(t1, &Err(NoSend::AlreadyPaid));
-        assert_eq!(slot.prepare(false, t1, None, fixed_fee), Err(NoSend::Stale));
+        assert_eq!(
+            slot.prepare(false, t1, SendConsent::FixedBolt11, fixed_fee),
+            Err(NoSend::Stale)
+        );
+    }
 
-        let typed_amt = typed(300);
-        let msat_amt = Msat::from(typed_amt);
+    #[test]
+    fn send_slot_guards_amountless_consent_and_clears_on_sent() {
+        let mut slot = SendSlot::default();
+        let t2 = Ticket(2);
+        let msat_amt = Msat(300_000);
         let amountless_fee = default_routing_fee(msat_amt);
         assert_eq!(slot.store(t2, None, "open"), Ok(()));
         assert_eq!(
-            slot.prepare(false, t2, None, amountless_fee),
+            slot.prepare(false, t2, SendConsent::FixedBolt11, amountless_fee),
             Err(NoSend::Stale)
         );
         assert_eq!(
-            slot.prepare(false, t2, Some(typed_amt), Msat(amountless_fee.0 - 1)),
+            slot.prepare(
+                false,
+                t2,
+                SendConsent::AmountlessBolt11(msat_amt),
+                Msat(amountless_fee.0 - 1)
+            ),
             Err(NoSend::Stale)
         );
         assert_eq!(
-            slot.prepare(false, t2, Some(typed_amt), amountless_fee),
+            slot.prepare(
+                false,
+                t2,
+                SendConsent::AmountlessBolt11(msat_amt),
+                amountless_fee
+            ),
             Ok(PreparedSend {
                 amount: msat_amt,
                 max_fee: amountless_fee,
@@ -2448,7 +2497,12 @@ mod tests {
             }),
         );
         assert_eq!(
-            slot.prepare(false, t2, Some(typed_amt), amountless_fee),
+            slot.prepare(
+                false,
+                t2,
+                SendConsent::AmountlessBolt11(msat_amt),
+                amountless_fee
+            ),
             Err(NoSend::Stale)
         );
     }
@@ -2659,15 +2713,18 @@ mod tests {
             let mut slot = SendSlot::default();
             prop_assert_eq!(slot.store(stored_ticket, invoice_amount, 7_u8), Ok(()));
 
-            let typed_override = override_sats.map(typed);
-            let resolved = match (invoice_amount, typed_override) {
-                (Some(amt), None) => Some(amt),
-                (None, Some(t)) => Some(Msat::from(t)),
+            let consent = match override_sats {
+                Some(sats) => SendConsent::AmountlessBolt11(Msat(sats * 1_000)),
+                None => SendConsent::FixedBolt11,
+            };
+            let resolved = match (invoice_amount, consent) {
+                (Some(amt), SendConsent::FixedBolt11)
+                | (None, SendConsent::AmountlessBolt11(amt)) => Some(amt),
                 _ => None,
             };
             let base_fee = resolved.map_or(Msat(50_000), default_routing_fee);
             let fee = Msat(base_fee.0.saturating_add_signed(fee_delta));
-            let prepared = slot.prepare(busy, asked_ticket, typed_override, fee);
+            let prepared = slot.prepare(busy, asked_ticket, consent, fee);
             if busy {
                 prop_assert_eq!(prepared, Err(NoSend::Busy));
             } else if asked_ticket != stored_ticket || resolved.is_none() || fee != base_fee {
@@ -2679,7 +2736,7 @@ mod tests {
                     Ok(PreparedSend {
                         amount: amt,
                         max_fee: base_fee,
-                        override_amount: typed_override.map(Msat::from),
+                        override_amount: override_sats.map(|sats| Msat(sats * 1_000)),
                         payable: &7_u8,
                     })
                 );
@@ -2692,8 +2749,12 @@ mod tests {
             };
             slot.finish(finish_ticket, &outcome);
             let check_amt = invoice_amount.unwrap_or(Msat(1_000));
-            let check_override = invoice_amount.is_none().then(|| typed(1));
-            let check = slot.prepare(false, stored_ticket, check_override, default_routing_fee(check_amt));
+            let check_consent = if invoice_amount.is_none() {
+                SendConsent::AmountlessBolt11(Msat(1_000))
+            } else {
+                SendConsent::FixedBolt11
+            };
+            let check = slot.prepare(false, stored_ticket, check_consent, default_routing_fee(check_amt));
             if terminal && finish_ticket == stored_ticket {
                 prop_assert_eq!(check, Err(NoSend::Stale));
             } else {

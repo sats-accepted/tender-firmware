@@ -211,29 +211,40 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
             PayScreen::CameraFailed { reason: _ }
             | PayScreen::Confirm {
                 amount: _,
-                entered: _,
+                clamped: _,
+                consent: _,
                 entered_at: _,
                 expired: _,
                 fee_estimate: _,
                 fee_ticket: _,
-                invoice: _,
                 max_fee: _,
                 parse_ticket: _,
                 ready: _,
+                target: _,
             }
             | PayScreen::Parsing {
                 asked: _,
+                origin: _,
+                spinner: _,
+                ticket: _,
+            }
+            | PayScreen::Preparing {
+                asked: _,
+                back: _,
+                kind: _,
+                parse_ticket: _,
                 spinner: _,
                 ticket: _,
             }
             | PayScreen::SendAmount {
                 amount: _,
-                invoice: _,
+                notice: _,
                 parse_ticket: _,
+                target: _,
             }
             | PayScreen::SendFailed {
                 amount: _,
-                entered: _,
+                consent: _,
                 entered_at: _,
                 failure: _,
                 max_fee: _,
@@ -243,7 +254,7 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
             }
             | PayScreen::Sending {
                 amount: _,
-                entered: _,
+                consent: _,
                 entered_at: _,
                 max_fee: _,
                 parse_ticket: _,
@@ -251,7 +262,11 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
                 spinner: _,
                 ticket: _,
             }
-            | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
+            | PayScreen::Sent { amount: _, fee: _ }
+            | PayScreen::TypeAddress {
+                notice: _,
+                typing: _,
+            } => on_network(network),
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
         Screen::SeedBackup { reveal, kept: _ } => seed_reveal(network, reveal),
@@ -378,29 +393,40 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             | PayScreen::CameraFailed { reason: _ }
             | PayScreen::Confirm {
                 amount: _,
-                entered: _,
+                clamped: _,
+                consent: _,
                 entered_at: _,
                 expired: _,
                 fee_estimate: _,
                 fee_ticket: _,
-                invoice: _,
                 max_fee: _,
                 parse_ticket: _,
                 ready: _,
+                target: _,
             }
             | PayScreen::Parsing {
                 asked: _,
+                origin: _,
+                spinner: _,
+                ticket: _,
+            }
+            | PayScreen::Preparing {
+                asked: _,
+                back: _,
+                kind: _,
+                parse_ticket: _,
                 spinner: _,
                 ticket: _,
             }
             | PayScreen::SendAmount {
                 amount: _,
-                invoice: _,
+                notice: _,
                 parse_ticket: _,
+                target: _,
             }
             | PayScreen::SendFailed {
                 amount: _,
-                entered: _,
+                consent: _,
                 entered_at: _,
                 failure: _,
                 max_fee: _,
@@ -410,7 +436,7 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             }
             | PayScreen::Sending {
                 amount: _,
-                entered: _,
+                consent: _,
                 entered_at: _,
                 max_fee: _,
                 parse_ticket: _,
@@ -418,7 +444,11 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
                 spinner: _,
                 ticket: _,
             }
-            | PayScreen::Sent { amount: _, fee: _ } => on_network(network),
+            | PayScreen::Sent { amount: _, fee: _ }
+            | PayScreen::TypeAddress {
+                notice: _,
+                typing: _,
+            } => on_network(network),
         },
         Screen::Pin { pin, kept: _ } => pin_screen(network, pin),
         Screen::SeedBackup { reveal, kept: _ } => seed_reveal(network, reveal),
@@ -780,10 +810,11 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::SendAll
                 | Button::SendAnyway
                 | Button::Speeds
-                | Button::TryAgain,
+                | Button::TryAgain
+                | Button::TypeAddress,
             )
             | Target::FeeTier(_)
-            | Target::Key(Key::Backspace | Key::Char(_)),
+            | Target::Key(_),
         )
         | (
             Screen::Pin { .. },
@@ -1075,13 +1106,20 @@ mod tests {
             ("invoice-lapsed", Open, "Back blank"),
             ("invoice-expired", Open, "Back blank"),
             ("invoice-unwatched", Open, "Back blank"),
-            ("pay-camera", Withheld, "Back blank"),
+            ("pay-camera", Withheld, "Back TypeAddress blank"),
+            ("pay-type-address", Open, "Back Next blank key"),
+            ("pay-type-address-error", Open, "Back Next blank key"),
             ("pay-parsing", Open, "Back blank"),
-            ("pay-amount-empty", Open, "Back blank key"),
-            ("pay-amount-typed", Open, "Back Next blank key"),
+            ("pay-preparing", Open, "Cancel blank"),
+            ("pay-amount-empty", Open, "Back SendAll blank key"),
+            ("pay-amount-typed", Open, "Back Next SendAll blank key"),
+            ("pay-lnurl-amount", Open, "Back Next SendAll blank key"),
+            ("pay-lnurl-amount-error", Open, "Back SendAll blank key"),
             ("pay-confirm", Open, "Cancel Pay blank"),
             ("pay-confirm-guarded", Open, "Cancel blank"),
             ("pay-confirm-expired", Open, "Back blank"),
+            ("pay-confirm-lnurl-clamped", Open, "Cancel Pay blank"),
+            ("pay-confirm-bolt11-send-all", Open, "Cancel Pay blank"),
             ("pay-sending", Open, "blank"),
             ("pay-sent", Open, "Back blank"),
             ("pay-sent-zero-fee", Open, "Back blank"),
@@ -1130,8 +1168,8 @@ mod tests {
             ("pay-onchain-rate-risen", Open, "Back RefreshFees blank"),
             ("pay-onchain-duplicate", Open, "Back SendAnyway blank"),
             ("pay-onchain-sent", Open, "Back blank"),
-            ("pay-camera-failed", Open, "Back ScanAgain blank"),
-            ("pay-parse-failed", Open, "Back ScanAgain blank"),
+            ("pay-camera-failed", Open, "Back ScanAgain TypeAddress blank"),
+            ("pay-parse-failed", Open, "Back ScanAgain TypeAddress blank"),
             ("setup-networks", Withheld, ""),
             ("setup-networks-more", Withheld, ""),
             ("setup-scanning", Withheld, ""),
@@ -1271,6 +1309,8 @@ mod tests {
             Request::ParseInvoice { .. } => "parse",
             Request::PreflightOnchainCustom { .. } => "preflight-onchain-custom",
             Request::PreflightOnchainTiers { .. } => "preflight-onchain-tiers",
+            Request::PrepareBolt11SendAll { .. } => "prepare-bolt11-send-all",
+            Request::PrepareLnurl { .. } => "prepare-lnurl",
             Request::ReadBump { .. } => "read-bump",
             Request::ReadSeedForBackup { .. } => "read-seed-for-backup",
             Request::ReadSweep { .. } => "read-sweep",
@@ -1324,8 +1364,11 @@ mod tests {
                 "cancel-sweep-resolve",
                 "estimate",
                 "invoice",
+                "parse",
                 "preflight-onchain-custom",
                 "preflight-onchain-tiers",
+                "prepare-bolt11-send-all",
+                "prepare-lnurl",
                 "read-bump",
                 "read-sweep",
                 "remove-sweep",
@@ -1388,9 +1431,12 @@ mod tests {
             Target::Button(Button::Next),
             Target::Button(Button::Pay),
             Target::Button(Button::ScanAgain),
+            Target::Button(Button::SendAll),
             Target::Button(Button::TryAgain),
+            Target::Button(Button::TypeAddress),
+            Target::Key(Key::Layer),
         ];
-        assert_eq!(pay_open.map(on_pay), [Open; 6]);
+        assert_eq!(pay_open.map(on_pay), [Open; 9]);
         assert_eq!(on_setup(Target::Button(Button::Cancel)), Withheld);
         assert_eq!(on_setup(Target::Button(Button::Next)), Withheld);
         assert_eq!(on_setup(Target::Button(Button::Pay)), Withheld);

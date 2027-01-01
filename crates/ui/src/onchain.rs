@@ -2014,6 +2014,7 @@ mod tests {
     fn parsed(asked: Option<u64>) -> (PayScreen, Option<Request>) {
         let parsing = PayScreen::Parsing {
             asked: T0,
+            origin: crate::pay::ParseOrigin::Camera,
             spinner: Spinner::at(T0),
             ticket: Ticket(1),
         };

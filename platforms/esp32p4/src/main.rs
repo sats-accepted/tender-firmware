@@ -1650,6 +1650,7 @@ impl Outboxes {
             | Answer::SetupUnlocked { ticket, .. } => Some((&mut self.pin, *ticket)),
             Answer::BumpRead { ticket, .. }
             | Answer::Bumped { ticket, .. }
+            | Answer::LightningPrepared { ticket, .. }
             | Answer::Sent { ticket, .. } => Some((&mut self.send, *ticket)),
             Answer::SweepChanged { ticket, .. }
             | Answer::SweepResolved { ticket, .. }
@@ -1779,18 +1780,18 @@ fn serve(
             Some(Answer::Create(Err(NoCreate::Elsewhere(Elsewhere::Running))))
         }
         Request::EstimateFee {
-            amount,
             max_fee,
             parse_ticket,
+            target,
             ticket,
             ..
         } => forward_estimate(
             forward,
             ticket,
             node::NodeAsk::EstimateFee {
-                amount,
                 max_fee,
                 parse_ticket,
+                target,
                 ticket,
             },
         ),
@@ -1860,6 +1861,12 @@ fn serve(
             } else {
                 None
             }
+        }
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Some(Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                ticket,
+            })
         }
         Request::ReadBump { id, ticket } => {
             if let Err(error) = forward.ask(node::NodeAsk::ReadBump { id, ticket }) {
@@ -1948,7 +1955,7 @@ fn serve(
             Some(Answer::Scan(setup::scan(wifi)))
         }
         Request::Send {
-            amount,
+            consent,
             max_fee,
             parse_ticket,
             ticket,
@@ -1958,7 +1965,7 @@ fn serve(
             &mut outboxes.send,
             ticket,
             node::NodeAsk::Send {
-                amount,
+                consent,
                 max_fee,
                 parse_ticket,
                 ticket,
@@ -2478,6 +2485,12 @@ fn halted_answer(request: &Request, held: Option<&mut Held>, boot: &Boot) -> Opt
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         },
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                ticket: *ticket,
+            }
+        }
         Request::ReadBump { ticket, .. } => Answer::BumpRead {
             outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
             ticket: *ticket,

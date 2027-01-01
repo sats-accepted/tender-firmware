@@ -468,6 +468,7 @@ impl Setup {
             | Answer::Import(_)
             | Answer::Invoice { .. }
             | Answer::Invoiced { .. }
+            | Answer::LightningPrepared { .. }
             | Answer::OnchainCustomPreflight { .. }
             | Answer::OnchainTiersPreflight { .. }
             | Answer::Parsed { .. }

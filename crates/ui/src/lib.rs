@@ -96,9 +96,12 @@ pub use onchain::{
     QuotedRate, SatPerKvb, TierOutcome, TierQuote, TiersQuote,
 };
 pub use pay::{
-    CameraError, CameraFail, FeeEstimate, NoParse, NoSend, ParsedDestination, ParsedInvoice,
-    PayScreen, SCAN_TEXT_MAX, ScanText, ScanTextError, SendFailReason, SendFee, SentPayment,
-    UnsupportedMethod, default_routing_fee, draw_roi_guide,
+    CameraError, CameraFail, ConfirmLnurl, ConfirmTarget, EstimateTarget, FeeEstimate,
+    LightningSendAmount, NoParse, NoPrepare, NoSend, PAY_TARGET_MAX, ParseOrigin,
+    ParsedDestination, ParsedInvoice, ParsedLnurl, PayScreen, PayTargetText, PrepareBack,
+    PrepareKind, PreparedLightningQuote, SCAN_TEXT_MAX, ScanText, ScanTextError, SendAmountTarget,
+    SendConsent, SendFailReason, SendFee, SentPayment, UnsupportedMethod, default_routing_fee,
+    draw_roi_guide,
 };
 pub use pin::{
     GatedAction, IDLE_LOCK_TIMEOUT, NoPin, Pin, PinDone, PinEntry, PinEpoch, PinOutcome, PinScreen,

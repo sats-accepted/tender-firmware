@@ -133,6 +133,8 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::ParseInvoice { epoch, .. }
         | Request::PreflightOnchainCustom { epoch, .. }
         | Request::PreflightOnchainTiers { epoch, .. }
+        | Request::PrepareBolt11SendAll { epoch, .. }
+        | Request::PrepareLnurl { epoch, .. }
         | Request::ReadSeedForBackup { epoch }
         | Request::ReadSweep { epoch, .. }
         | Request::RemovePin { epoch, .. }
@@ -281,6 +283,17 @@ pub fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         }),
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Some(Answer::LightningPrepared {
+                outcome: Err(match refused {
+                    GateRefusal::Damaged => tender_fw_ui::NoPrepare::PinDamaged,
+                    GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => {
+                        tender_fw_ui::NoPrepare::Locked
+                    }
+                }),
+                ticket: *ticket,
+            })
+        }
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(no_backup(refused)))),
         Request::ReadSweep { ticket, .. } => Some(Answer::SweepState {
             outcome: Err(no_sweep(refused)),

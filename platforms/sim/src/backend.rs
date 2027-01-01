@@ -349,7 +349,7 @@ impl Node {
     )]
     fn estimate(
         &self,
-        amount: Option<Typed>,
+        target: tender_fw_ui::EstimateTarget,
         max_fee: Msat,
         parse_ticket: Ticket,
         ticket: Ticket,
@@ -358,9 +358,9 @@ impl Node {
             #[cfg(feature = "live")]
             Self::Live(node) => node.ask(
                 NodeAsk::EstimateFee {
-                    amount,
                     max_fee,
                     parse_ticket,
+                    target,
                     ticket,
                 },
                 |error| {
@@ -421,7 +421,7 @@ impl Node {
 
     fn send(
         &mut self,
-        amount: Option<Typed>,
+        consent: tender_fw_ui::SendConsent,
         max_fee: Msat,
         parse_ticket: Ticket,
         ticket: Ticket,
@@ -435,7 +435,7 @@ impl Node {
             #[cfg(feature = "live")]
             Self::Live(node) => node.ask(
                 NodeAsk::Send {
-                    amount,
+                    consent,
                     max_fee,
                     parse_ticket,
                     ticket,
@@ -443,7 +443,7 @@ impl Node {
                 |error| refused(NoSend::Unsent(error)),
             ),
             Self::Simulated(wallet) => wallet
-                .send(parse_ticket, ticket, amount, max_fee, due)
+                .send(parse_ticket, ticket, consent, max_fee, due)
                 .err()
                 .map(refused),
         }
@@ -608,6 +608,8 @@ const fn epoch(request: &Request) -> Option<PinEpoch> {
         | Request::ParseInvoice { epoch, .. }
         | Request::PreflightOnchainCustom { epoch, .. }
         | Request::PreflightOnchainTiers { epoch, .. }
+        | Request::PrepareBolt11SendAll { epoch, .. }
+        | Request::PrepareLnurl { epoch, .. }
         | Request::ReadSeedForBackup { epoch }
         | Request::ReadSweep { epoch, .. }
         | Request::RemovePin { epoch, .. }
@@ -733,6 +735,17 @@ fn refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         }),
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Some(Answer::LightningPrepared {
+                outcome: Err(match refused {
+                    GateRefusal::Damaged => tender_fw_ui::NoPrepare::PinDamaged,
+                    GateRefusal::Locked | GateRefusal::Mandatory | GateRefusal::Unset => {
+                        tender_fw_ui::NoPrepare::Locked
+                    }
+                }),
+                ticket: *ticket,
+            })
+        }
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(Err(no_backup(refused)))),
         Request::ReadSweep { ticket, .. } => Some(Answer::SweepState {
             outcome: Err(no_sweep(refused)),
@@ -839,6 +852,12 @@ fn elsewhere(request: &Request, here: Elsewhere) -> Option<Answer> {
             outcome: Err(tender_fw_ui::NoPreflight::Unavailable),
             ticket: *ticket,
         },
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                ticket: *ticket,
+            }
+        }
         Request::ReadBump { ticket, .. } => Answer::BumpRead {
             outcome: tender_fw_ui::BumpReadAnswer::Refused(tender_fw_ui::NoBump::NotServing),
             ticket: *ticket,
@@ -1654,12 +1673,12 @@ impl Backend {
                 Some(Answer::BackupConfirmed(self.confirm(&entropy)))
             }
             Request::EstimateFee {
-                amount,
                 max_fee,
                 parse_ticket,
+                target,
                 ticket,
                 ..
-            } => self.node.estimate(amount, max_fee, parse_ticket, ticket),
+            } => self.node.estimate(target, max_fee, parse_ticket, ticket),
             Request::Invoice { ticket, amount } => {
                 self.node.invoice(ticket, amount, due, clock.wall)
             }
@@ -1684,6 +1703,12 @@ impl Backend {
             } => self
                 .node
                 .preflight_onchain_tiers(amount, duplicate, parse_ticket, ticket),
+            Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+                Some(Answer::LightningPrepared {
+                    outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                    ticket,
+                })
+            }
             Request::ReadBump { id, ticket } => self.node.read_bump(id, ticket),
             Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed(clock, out))),
             Request::ReadSweep { ticket, .. } => {
@@ -1718,12 +1743,12 @@ impl Backend {
             }
             Request::Scan { .. } => Some(Answer::Scan(Ok(access_points()))),
             Request::Send {
-                amount,
+                consent,
                 max_fee,
                 parse_ticket,
                 ticket,
                 ..
-            } => self.node.send(amount, max_fee, parse_ticket, ticket, due),
+            } => self.node.send(consent, max_fee, parse_ticket, ticket, due),
             Request::SendOnchain {
                 amount,
                 duplicate,

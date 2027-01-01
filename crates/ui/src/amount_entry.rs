@@ -449,12 +449,32 @@ pub fn draw_entry(entry: Entry, local: LocalRate, frame: &mut Frame) {
 
 /// A send's amount in sats, with an optional one-line muted preview above the figure.
 pub fn draw_with_subtitle(amount: Option<Typed>, subtitle: Option<&str>, frame: &mut Frame) {
+    draw_send_sats(amount, subtitle, &[], frame);
+}
+
+/// A send's amount in sats, with an optional preview above the figure and up to two notes beneath.
+pub(crate) fn draw_send_sats(
+    amount: Option<Typed>,
+    subtitle: Option<&str>,
+    notes: &[(String, Rgb565)],
+    frame: &mut Frame,
+) {
     title("Amount", TEXT, frame);
     if let Some(subtitle) = subtitle {
         let preview = cut(subtitle, columns(BODY_FONT, LINE));
         text(&preview, BODY_FONT, MUTED, 76, frame);
     }
-    draw_sats(amount, None, frame);
+    let under: Vec<_> = notes
+        .iter()
+        .take(2)
+        .cloned()
+        .chain(note(amount).map(|note| (note, MUTED)))
+        .collect();
+    match amount {
+        None => draw_figure("no amount", MUTED, &under, frame),
+        Some(typed) => draw_figure(&Sats::from(typed).to_string(), TEXT, &under, frame),
+    }
+    draw_keys(|key| live(amount, key), frame);
 }
 
 /// The keypad, a key that is not `live` muted.

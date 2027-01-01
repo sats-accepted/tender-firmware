@@ -454,26 +454,35 @@ impl Wallet {
         &mut self,
         parse_ticket: Ticket,
         ticket: Ticket,
-        typed: Option<Typed>,
+        consent: tender_fw_ui::SendConsent,
         max_fee: Msat,
         due: Duration,
     ) -> Result<(), NoSend> {
         if self.sending.is_some() {
             return Err(NoSend::AlreadyPending);
         }
-        let amount = match (self.payable(parse_ticket), typed) {
-            (None | Some(Payable::OnChain), _) => return Err(NoSend::Stale),
-            (Some(Payable::Bolt11 { amount: Some(_) }), Some(_)) => {
+        let amount = match (self.payable(parse_ticket), consent) {
+            (None | Some(Payable::OnChain), _)
+            | (_, tender_fw_ui::SendConsent::PreparedLnurl { .. }) => return Err(NoSend::Stale),
+            (
+                Some(Payable::Bolt11 { amount: Some(_) }),
+                tender_fw_ui::SendConsent::AmountlessBolt11(_),
+            ) => {
                 return Err(NoSend::AmountGiven);
             }
-            (Some(Payable::Bolt11 { amount: None }), None) => return Err(NoSend::AmountMissing),
+            (Some(Payable::Bolt11 { amount: None }), tender_fw_ui::SendConsent::FixedBolt11) => {
+                return Err(NoSend::AmountMissing);
+            }
             (
                 Some(Payable::Bolt11 {
                     amount: Some(amount),
                 }),
-                None,
+                tender_fw_ui::SendConsent::FixedBolt11,
+            )
+            | (
+                Some(Payable::Bolt11 { amount: None }),
+                tender_fw_ui::SendConsent::AmountlessBolt11(amount),
             ) => amount,
-            (Some(Payable::Bolt11 { amount: None }), Some(typed)) => Msat::from(typed),
         };
         if max_fee.0 < SEND_FEE.0 {
             return Err(NoSend::NoRoute);

@@ -3,13 +3,11 @@
 use embedded_graphics::prelude::Point;
 use tender_fw_seed::words::Letter;
 
-use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
 use crate::layout;
 use crate::model::{Invoicing, Model, Phase, Restart, Screen};
 use crate::onchain::FeeTier;
-use crate::pay::PayScreen;
 use crate::receive;
 use crate::settings;
 use crate::status;
@@ -54,7 +52,6 @@ impl From<Button> for Target {
 
 impl Target {
     /// What `point` lands on in the model's screen, if anything that takes a tap.
-    #[expect(clippy::too_many_lines, reason = "one arm per screen")]
     pub(crate) fn at(model: &Model, point: Point) -> Option<Self> {
         Bar::on(model)
             .at(point)
@@ -79,21 +76,9 @@ impl Target {
                     ..
                 } => bump.at(point),
                 Phase::Running {
-                    screen:
-                        Screen::Pay {
-                            pay: PayScreen::SendAmount { amount, .. },
-                            ..
-                        },
+                    screen: Screen::Pay { pay, .. },
                     ..
-                } => amount_entry::at(*amount, point).map(Self::Key),
-                Phase::Running {
-                    screen:
-                        Screen::Pay {
-                            pay: PayScreen::Onchain(onchain),
-                            ..
-                        },
-                    ..
-                } => onchain.at(point),
+                } => pay.at(point),
                 Phase::Running {
                     screen:
                         Screen::Invoice {

@@ -287,6 +287,7 @@ mod tests {
             "invoice-asking",
             "pay-onchain-confirm-loading",
             "pay-parsing",
+            "pay-preparing",
             "pay-sending",
             "receive-asking",
             "seed-creating",

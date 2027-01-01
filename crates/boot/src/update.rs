@@ -169,6 +169,12 @@ fn refuse(request: &Request) -> Option<Answer> {
             outcome: Err(NoPreflight::Unavailable),
             ticket: *ticket,
         }),
+        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
+            Some(Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                ticket: *ticket,
+            })
+        }
         Request::ReadBump { ticket, .. } => Some(Answer::BumpRead {
             outcome: BumpReadAnswer::Refused(NoBump::NotServing),
             ticket: *ticket,
@@ -314,8 +320,8 @@ mod tests {
                 epoch: PinEpoch::default(),
             },
             Request::Send {
+                consent: tender_fw_ui::SendConsent::AmountlessBolt11(Msat::from(amount)),
                 epoch: PinEpoch::default(),
-                amount: Some(amount),
                 max_fee: Msat(1_000),
                 parse_ticket: Ticket(5),
                 ticket: Ticket(9),
@@ -489,8 +495,8 @@ mod tests {
             ),
             (
                 Request::Send {
+                    consent: tender_fw_ui::SendConsent::AmountlessBolt11(Msat::from(amount)),
                     epoch: PinEpoch::default(),
-                    amount: Some(amount),
                     max_fee: Msat(1_000),
                     parse_ticket: Ticket(5),
                     ticket: Ticket(9),
