@@ -7,15 +7,22 @@ use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 
 use crate::amount::PositiveSats;
 use crate::boundary::{Pending, Readings};
-use crate::button::Button;
+use crate::button::{self, Button};
+use crate::diagnostic;
 use crate::frame::{Frame, WIDTH};
-use crate::layout::{BODY, BOTTOM, Body, LINE, LINE_HEIGHT, SUBTITLE, figure, text, title};
+use crate::layout::{
+    BODY, BOTTOM, Body, LINE, LINE_HEIGHT, MARGIN, SUBTITLE, SUBTITLE_SUPPORT, figure, text, title,
+};
 use crate::mode::{BalanceDisplay, DeviceMode, Preferences};
 use crate::model::{Step, Synced};
+use crate::receive;
 use crate::spinner::Spinner;
+use crate::target::Target;
 use embedded_graphics::pixelcolor::Rgb565;
 
-use crate::style::{BAD, BODY_FONT, GOOD, MUTED, SMALL_FONT, TEXT, WAIT};
+use crate::style::{
+    BAD, BODY_FONT, FIGURE_FALLBACK, FIGURE_FONTS, GOOD, MUTED, SMALL_FONT, TEXT, WAIT,
+};
 use crate::text::{columns, fitting, wrap};
 
 /// Fonts for the lines under the balance, which fit a `u64` at the fallback.
@@ -23,16 +30,35 @@ const DETAIL: [&MonoFont<'static>; 1] = [BODY_FONT];
 const DETAIL_FALLBACK: &MonoFont<'static> = SMALL_FONT;
 /// Even `u64::MAX` sat wraps inside 3 rows of `BODY_FONT` without truncation.
 const HELD_ROWS: usize = 3;
+/// Minimum vertical hit-strip height for the tappable degraded-routing Support row.
+const ROUTING_SUPPORT_MIN_HEIGHT: i32 = 40;
 /// Where a tap on the running screen's menu icon lands.
 const SETTINGS_AREA: Rectangle = Rectangle::new(Point::new(260, 48), Size::new_equal(48));
 
-/// The running screen's button in its body at `point`, if any.
-pub(crate) fn at(point: Point) -> Option<Button> {
-    SETTINGS_AREA.contains(point).then_some(Button::Settings)
+/// The running screen's target in its body at `point`, if any.
+pub(crate) fn at(
+    readings: &Readings,
+    age: Synced,
+    preferences: Preferences,
+    has_support: bool,
+    point: Point,
+) -> Option<Target> {
+    if SETTINGS_AREA.contains(point) {
+        return Some(Target::Button(Button::Settings));
+    }
+    routing_support_area(readings, age, preferences, has_support)
+        .filter(|area| area.contains(point))
+        .map(|_| Target::RoutingSupport)
 }
 
-pub fn halted(error: &str, body: Body, frame: &mut Frame) {
-    body.failure("Halted", error, frame);
+pub fn halted(error: &str, support: bool, body: Body, frame: &mut Frame) {
+    let top = if support {
+        diagnostic::draw_support_pill(frame);
+        SUBTITLE_SUPPORT
+    } else {
+        SUBTITLE
+    };
+    body.failure_at("Halted", error, top, frame);
 }
 
 /// Whether a shop till can take a payment.
@@ -79,7 +105,13 @@ impl From<Preferences> for View {
 }
 
 #[inline(never)]
-pub fn running(readings: &Readings, age: Synced, preferences: Preferences, frame: &mut Frame) {
+pub fn running(
+    readings: &Readings,
+    age: Synced,
+    preferences: Preferences,
+    has_support: bool,
+    frame: &mut Frame,
+) {
     let view = View::from(preferences);
     let (heading, color) = match view {
         View::Till(_) => Readiness::of(readings, age).heading(),
@@ -87,7 +119,7 @@ pub fn running(readings: &Readings, age: Synced, preferences: Preferences, frame
     };
     title(heading, color, frame);
     menu(frame);
-    figures(readings, age, view, frame);
+    figures(readings, age, view, has_support, frame);
 }
 
 pub fn starting(step: Step, spinner: Spinner, frame: &mut Frame) {
@@ -112,7 +144,7 @@ fn menu(frame: &mut Frame) {
 }
 
 /// The balance and the lines under it.
-fn figures(readings: &Readings, age: Synced, view: View, frame: &mut Frame) {
+fn figures(readings: &Readings, age: Synced, view: View, has_support: bool, frame: &mut Frame) {
     let font = match view {
         View::Till(BalanceDisplay::Hidden) => {
             text("Balance hidden", BODY_FONT, MUTED, BODY + 48, frame);
@@ -123,13 +155,68 @@ fn figures(readings: &Readings, age: Synced, view: View, frame: &mut Frame) {
             figure(&readings.spendable.to_string(), TEXT, BALANCE_TOP, frame)
         }
     };
-    details(readings, age, view)
+    details(readings, age, view, has_support)
         .iter()
         .zip(detail_rows(font))
-        .for_each(|((line, color), y)| {
-            let font = fitting(line, LINE, &DETAIL, DETAIL_FALLBACK);
-            text(line, font, *color, y, frame);
+        .for_each(|(row, y)| {
+            let font = fitting(&row.text, LINE, &DETAIL, DETAIL_FALLBACK);
+            text(&row.text, font, row.color, y, frame);
+            if row.support_mark {
+                let advance = BODY_FONT.character_size.width + BODY_FONT.character_spacing;
+                let chars = u32::try_from(row.text.chars().count()).unwrap_or(u32::MAX);
+                let text_w = chars
+                    .saturating_mul(advance)
+                    .saturating_sub(BODY_FONT.character_spacing);
+                let mark_x = MARGIN + text_w.saturating_add(receive::MARK_GAP).cast_signed();
+                receive::mark(Point::new(mark_x, y - 1), frame);
+            }
         });
+}
+
+/// The hit strip covering the degraded-routing warning rows when Support is configured, clamped
+/// inside `[BALANCE_TOP, button::ABOVE]` with at least `ROUTING_SUPPORT_MIN_HEIGHT` px height.
+pub(crate) fn routing_support_area(
+    readings: &Readings,
+    age: Synced,
+    preferences: Preferences,
+    has_support: bool,
+) -> Option<Rectangle> {
+    if !readings.routing_paused || !has_support {
+        return None;
+    }
+    let view = View::from(preferences);
+    let font = match view {
+        View::Till(BalanceDisplay::Hidden) => BODY_FONT,
+        View::Till(BalanceDisplay::Shown) | View::Wallet => fitting(
+            &readings.spendable.to_string(),
+            LINE,
+            &FIGURE_FONTS,
+            FIGURE_FALLBACK,
+        ),
+    };
+    let rows = details(readings, age, view, true);
+    let mut first_y = None;
+    let mut last_y = None;
+    for (row, y) in rows.iter().zip(detail_rows(font)) {
+        if row.routing_paused {
+            first_y.get_or_insert(y);
+            last_y = Some(y);
+        }
+    }
+    let (top, last) = (first_y?, last_y?);
+    let bottom = last + BODY_FONT.character_size.height.cast_signed();
+    let span = bottom - top;
+    let (rect_top, rect_bottom) = if span >= ROUTING_SUPPORT_MIN_HEIGHT {
+        (top.max(BALANCE_TOP), bottom.min(button::ABOVE))
+    } else {
+        let pad = (ROUTING_SUPPORT_MIN_HEIGHT - span + 1) / 2;
+        let top = (top - pad).max(BALANCE_TOP);
+        let bottom = (top + ROUTING_SUPPORT_MIN_HEIGHT).min(button::ABOVE);
+        let top = (bottom - ROUTING_SUPPORT_MIN_HEIGHT).max(BALANCE_TOP);
+        (top, bottom)
+    };
+    let height = u32::try_from(rect_bottom - rect_top).ok()?;
+    (height > 0).then(|| Rectangle::new(Point::new(0, rect_top), Size::new(WIDTH, height)))
 }
 
 const BALANCE_TOP: i32 = BODY + 70;
@@ -148,19 +235,35 @@ fn held_lines(held: PositiveSats) -> Vec<String> {
     )
 }
 
-fn routing_paused_lines(can_receive: bool) -> &'static [&'static str] {
-    if can_receive {
-        &[
-            "You can still receive payments.",
-            "Sending may fail - contact support",
-        ]
+fn routing_paused_lines(can_receive: bool, has_support: bool) -> &'static [(&'static str, bool)] {
+    let action = if has_support {
+        ("Sending may fail - Support", true)
     } else {
-        &["Sending may fail - contact support"]
+        ("Sending may fail - contact support", false)
+    };
+    match (can_receive, action.1) {
+        (true, true) => &[
+            ("You can still receive payments.", false),
+            ("Sending may fail - Support", true),
+        ],
+        (true, false) => &[
+            ("You can still receive payments.", false),
+            ("Sending may fail - contact support", false),
+        ],
+        (false, true) => &[("Sending may fail - Support", true)],
+        (false, false) => &[("Sending may fail - contact support", false)],
     }
 }
 
-/// The lines under the balance, each with its colour.
-fn details(readings: &Readings, age: Synced, view: View) -> Vec<(String, Rgb565)> {
+struct DetailRow {
+    color: Rgb565,
+    routing_paused: bool,
+    support_mark: bool,
+    text: String,
+}
+
+/// The lines under the balance, each with its colour and optional Support mark.
+fn details(readings: &Readings, age: Synced, view: View, has_support: bool) -> Vec<DetailRow> {
     let hidden = view == View::Till(BalanceDisplay::Hidden);
     let Pending {
         closing,
@@ -169,8 +272,18 @@ fn details(readings: &Readings, age: Synced, view: View) -> Vec<(String, Rgb565)
     } = readings.pending;
     let link = (view == View::Wallet).then(|| {
         [
-            (format!("peers {}", readings.peers), MUTED),
-            (age.to_string(), if age.warns() { WAIT } else { MUTED }),
+            DetailRow {
+                color: MUTED,
+                routing_paused: false,
+                support_mark: false,
+                text: format!("peers {}", readings.peers),
+            },
+            DetailRow {
+                color: if age.warns() { WAIT } else { MUTED },
+                routing_paused: false,
+                support_mark: false,
+                text: age.to_string(),
+            },
         ]
     });
     [
@@ -180,27 +293,50 @@ fn details(readings: &Readings, age: Synced, view: View) -> Vec<(String, Rgb565)
     ]
     .into_iter()
     .filter(|_| !hidden)
-    .filter_map(|(name, sats)| sats.map(|sats| (format!("{name} {sats}"), MUTED)))
+    .filter_map(|(name, sats)| {
+        sats.map(|sats| DetailRow {
+            color: MUTED,
+            routing_paused: false,
+            support_mark: false,
+            text: format!("{name} {sats}"),
+        })
+    })
     .chain(readings.held.into_iter().flat_map(|held| {
         let lines = if hidden {
             vec!["Some funds set aside.".to_owned()]
         } else {
             held_lines(held)
         };
-        lines.into_iter().map(|line| (line, WAIT))
+        lines.into_iter().map(|text| DetailRow {
+            color: WAIT,
+            routing_paused: false,
+            support_mark: false,
+            text,
+        })
+    }))
+    .chain(readings.uncounted.then(|| DetailRow {
+        color: WAIT,
+        routing_paused: false,
+        support_mark: false,
+        text: "some funds may be left out".to_owned(),
     }))
     .chain(
         readings
-            .uncounted
-            .then(|| ("some funds may be left out".to_owned(), WAIT)),
-    )
-    .chain(
-        readings
             .routing_paused
-            .then(|| routing_paused_lines(Readiness::of(readings, age) == Readiness::Ready))
+            .then(|| {
+                routing_paused_lines(
+                    Readiness::of(readings, age) == Readiness::Ready,
+                    has_support,
+                )
+            })
             .into_iter()
             .flatten()
-            .map(|&line| (line.to_owned(), WAIT)),
+            .map(|&(line, support_mark)| DetailRow {
+                color: WAIT,
+                routing_paused: true,
+                support_mark,
+                text: line.to_owned(),
+            }),
     )
     .chain(link.into_iter().flatten())
     .collect()
@@ -251,11 +387,11 @@ mod tests {
             Synced::Never,
         ];
         assert!(ages.into_iter().all(|age| {
-            details(&readings, age, View::Wallet)
+            details(&readings, age, View::Wallet, false)
                 .iter()
-                .all(|(line, _)| {
-                    line.chars().count()
-                        <= columns(fitting(line, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
+                .all(|row| {
+                    row.text.chars().count()
+                        <= columns(fitting(&row.text, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
                 })
         }));
     }
@@ -279,6 +415,7 @@ mod tests {
                 stale: false,
             },
             View::Wallet,
+            false,
         )
         .len();
         assert_eq!(lines, 11);
@@ -303,18 +440,74 @@ mod tests {
 
     #[test]
     fn a_tap_opens_settings_exactly_inside_its_area() {
+        let readings = link(1, false);
         let inside = [(260, 48), (284, 72), (307, 95)];
         let outside = [(259, 72), (308, 72), (284, 47), (284, 96)];
-        assert!(
-            inside
-                .into_iter()
-                .all(|(x, y)| at(Point::new(x, y)) == Some(Button::Settings))
+        assert!(inside.into_iter().all(|(x, y)| {
+            at(
+                &readings,
+                Synced::Never,
+                Preferences::default(),
+                false,
+                Point::new(x, y),
+            ) == Some(Target::Button(Button::Settings))
+        }));
+        assert!(outside.into_iter().all(|(x, y)| {
+            at(
+                &readings,
+                Synced::Never,
+                Preferences::default(),
+                false,
+                Point::new(x, y),
+            )
+            .is_none()
+        }));
+    }
+
+    #[test]
+    fn routing_support_strip_is_bounded_and_present_only_with_support_email() {
+        let paused = Readings {
+            routing_paused: true,
+            ..link(1, false)
+        };
+        let fresh = Synced::Ago {
+            minutes: 1,
+            stale: false,
+        };
+        assert_eq!(
+            routing_support_area(&paused, fresh, Preferences::default(), false),
+            None
         );
-        assert!(
-            outside
-                .into_iter()
-                .all(|(x, y)| at(Point::new(x, y)).is_none())
+        assert_eq!(
+            routing_support_area(&link(1, false), fresh, Preferences::default(), true),
+            None
         );
+        for prefs in [
+            Preferences::default(),
+            Preferences {
+                mode: DeviceMode::Merchant,
+                balance: BalanceDisplay::Shown,
+                ..Preferences::default()
+            },
+            Preferences {
+                mode: DeviceMode::Merchant,
+                balance: BalanceDisplay::Hidden,
+                ..Preferences::default()
+            },
+        ] {
+            let area = routing_support_area(&paused, fresh, prefs, true)
+                .expect("routing support strip present");
+            assert_eq!(area.top_left.x, 0);
+            assert_eq!(area.size.width, WIDTH);
+            assert!(area.size.height >= 40);
+            assert!(area.top_left.y >= BALANCE_TOP);
+            assert!(area.top_left.y + area.size.height.cast_signed() <= button::ABOVE);
+            assert!(area.intersection(&SETTINGS_AREA).is_zero_sized());
+            assert_eq!(
+                at(&paused, fresh, prefs, true, area.center()),
+                Some(Target::RoutingSupport)
+            );
+        }
     }
 
     #[test]
@@ -323,9 +516,14 @@ mod tests {
             let model = Model {
                 backup_needed: false,
                 battery: None,
+                fused: false,
+                fw: crate::model::workspace_version(),
+                last_peers: None,
+                last_synced_at: None,
                 preferences: crate::mode::Preferences::default(),
                 rates: std::sync::Arc::default(),
                 network: Some(Network::Mutinynet),
+                support_email: None,
                 time_zone: crate::time_zone::TzOffset::default(),
                 tickets: crate::Ticket::default(),
                 session: Box::default(),
@@ -375,9 +573,9 @@ mod tests {
             uncounted: false,
         };
         let colors = |age| {
-            details(&readings, age, View::Wallet)
+            details(&readings, age, View::Wallet, false)
                 .into_iter()
-                .map(|(_, color)| color)
+                .map(|row| row.color)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -415,10 +613,10 @@ mod tests {
                 synced: None,
                 uncounted: false,
             };
-            details(&readings, Synced::Never, View::Wallet)
+            details(&readings, Synced::Never, View::Wallet, false)
                 .into_iter()
-                .take_while(|(line, _)| !line.starts_with("peers"))
-                .map(|(line, color)| (line, color == MUTED))
+                .take_while(|row| !row.text.starts_with("peers"))
+                .map(|row| (row.text, row.color == MUTED))
                 .collect::<Vec<_>>()
         };
         let all = Pending {
@@ -470,12 +668,12 @@ mod tests {
                 synced: None,
                 uncounted,
             };
-            details(&readings, Synced::Never, View::Wallet)
+            details(&readings, Synced::Never, View::Wallet, false)
         };
         let text = |uncounted: bool| {
             lines(uncounted)
                 .into_iter()
-                .map(|(line, _)| line)
+                .map(|row| row.text)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -491,7 +689,7 @@ mod tests {
             ]
             .map(|lines| lines.into_iter().map(str::to_owned).collect::<Vec<_>>())
         );
-        assert_eq!(lines(true).get(1).map(|(_, color)| *color), Some(WAIT));
+        assert_eq!(lines(true).get(1).map(|row| row.color), Some(WAIT));
     }
 
     #[test]
@@ -529,7 +727,10 @@ mod tests {
                 synced: None,
                 uncounted,
             };
-            details(&readings, Synced::Never, View::Wallet)
+            details(&readings, Synced::Never, View::Wallet, false)
+                .into_iter()
+                .map(|row| (row.text, row.color))
+                .collect::<Vec<_>>()
         };
         assert_eq!(
             lines(held, true),
@@ -566,7 +767,13 @@ mod tests {
                 uncounted: false,
             };
             let mut frame = Frame::new();
-            running(&readings, Synced::Never, Preferences::default(), &mut frame);
+            running(
+                &readings,
+                Synced::Never,
+                Preferences::default(),
+                false,
+                &mut frame,
+            );
             frame
         };
         let first_detail = detail_rows(FIGURE_FONTS[0]).next();
@@ -604,25 +811,35 @@ mod tests {
             stale: false,
         };
         assert_eq!(Readiness::of(&paused, fresh), Readiness::Ready);
-        let expected: Vec<_> = routing_paused_lines(true)
+        let expected: Vec<_> = routing_paused_lines(true, false)
             .iter()
-            .map(|&line| (line.to_owned(), WAIT))
+            .map(|&(line, _)| (line.to_owned(), WAIT))
             .collect();
-        for &line in routing_paused_lines(true) {
+        for &(line, _) in routing_paused_lines(true, false) {
             assert!(
                 line.len() <= columns(BODY_FONT, LINE),
                 "line exceeds BODY_FONT width: {line:?}"
             );
         }
         assert_eq!(
-            routing_paused_lines(true),
+            routing_paused_lines(true, false),
             [
-                "You can still receive payments.",
-                "Sending may fail - contact support",
+                ("You can still receive payments.", false),
+                ("Sending may fail - contact support", false),
+            ]
+        );
+        assert_eq!(
+            routing_paused_lines(true, true),
+            [
+                ("You can still receive payments.", false),
+                ("Sending may fail - Support", true),
             ]
         );
         for view in [View::Wallet, TILL_SHOWN, TILL_HIDDEN] {
-            let shown = details(&paused, fresh, view);
+            let shown: Vec<_> = details(&paused, fresh, view, false)
+                .into_iter()
+                .map(|row| (row.text, row.color))
+                .collect();
             for line in &expected {
                 assert!(shown.contains(line), "{view:?}: {shown:?}");
             }
@@ -664,7 +881,10 @@ mod tests {
             };
             assert_ne!(Readiness::of(&paused, age), Readiness::Ready);
             for view in [View::Wallet, TILL_SHOWN, TILL_HIDDEN] {
-                let shown = details(&paused, age, view);
+                let shown: Vec<_> = details(&paused, age, view, false)
+                    .into_iter()
+                    .map(|row| (row.text, row.color))
+                    .collect();
                 assert!(shown.contains(&send_only), "{view:?} {age:?}: {shown:?}");
                 assert!(!shown.contains(&receive), "{view:?} {age:?}: {shown:?}");
             }
@@ -708,9 +928,9 @@ mod tests {
             ..link(0, true)
         };
         let lines = |view| {
-            details(&readings, Synced::Never, view)
+            details(&readings, Synced::Never, view, false)
                 .into_iter()
-                .map(|(line, _)| line)
+                .map(|row| row.text)
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -729,9 +949,9 @@ mod tests {
             ["Some funds set aside.", "some funds may be left out"]
         );
         assert!(
-            details(&readings, Synced::Never, TILL_HIDDEN)
+            details(&readings, Synced::Never, TILL_HIDDEN, false)
                 .into_iter()
-                .all(|(_, color)| color == WAIT)
+                .all(|row| row.color == WAIT)
         );
     }
 
@@ -747,6 +967,7 @@ mod tests {
                 &link(1, false),
                 Synced::Never,
                 preferences(balance),
+                false,
                 &mut frame,
             );
             frame

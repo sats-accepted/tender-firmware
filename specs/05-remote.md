@@ -209,9 +209,16 @@ node to lock.
   - capture of the live camera viewfinder
   - `Update` on the menu screen and every tap on Update's screen (erases
     `otadata` and leaves the node image for the updater)
-  - a halt's buttons (Wi-Fi stores a setup request for the next boot), and
-    every tap on a recovery warning and its PIN prompt (a recovery lets the next
-    boot take over a lease or start an empty store)
+  - on a halted screen, every mutating or blank tap (`Wi-Fi`, `Update`,
+    `Force takeover`, `Start fresh store`, `Take over`, `Start fresh`,
+    `Cancel`, PIN keys, and empty space): only read-only `Support` (when a
+    support email is set on a resting halt or recovery warning) and `Back` (on
+    the Support QR modal) are open on `mutinynet` and `regtest`, preserving the
+    invariant that remote control never writes NVS, erases flash, or restarts a
+    halted board; on an unknown network (such as `Halt::Config`), all halted
+    taps remain withheld. On a running node, `RoutingSupport` on `Status` and
+    `Back` on `Screen::Support` are open on `mutinynet` and `regtest`, and
+    `Capture` is open on both halted and running Support QR modals.
 - Both permissions are exhaustive matches naming every network, phase, screen,
   setup view, list state, button, and key kind. The networks are mutinynet and
   regtest, with no catch-all, so a future mainnet variant fails to compile

@@ -5,8 +5,9 @@ use embedded_graphics::prelude::Point;
 use crate::boundary::{Halt, NoRecovery, Recovery, Request};
 use crate::button::Button;
 use crate::causes::chain;
+use crate::diagnostic;
 use crate::frame::Frame;
-use crate::layout::{Body, LINE_HEIGHT, SUBTITLE, text, title};
+use crate::layout::{Body, LINE_HEIGHT, SUBTITLE, SUBTITLE_SUPPORT, text, title};
 use crate::model::{ANSWER_WITHIN, Time, waiting};
 use crate::pin::PinEpoch;
 use crate::spinner::Spinner;
@@ -60,7 +61,7 @@ impl Recovery {
         }
     }
 
-    pub(crate) fn draw_warning(self, body: Body, frame: &mut Frame) {
+    pub(crate) fn draw_warning(self, support: bool, body: Body, frame: &mut Frame) {
         let (heading, lead, note) = match self {
             Self::ForceTakeover { .. } => (
                 "Take over wallet?",
@@ -76,15 +77,27 @@ impl Recovery {
             ),
         };
         title(heading, BAD, frame);
-        let lines = body.paragraph(lead, TEXT, SUBTITLE, frame);
-        let next = SUBTITLE + i32::try_from(lines).unwrap_or(0) * LINE_HEIGHT + 12;
+        let top = if support {
+            diagnostic::draw_support_pill(frame);
+            SUBTITLE_SUPPORT
+        } else {
+            SUBTITLE
+        };
+        let lines = body.paragraph(lead, TEXT, top, frame);
+        let next = top + i32::try_from(lines).unwrap_or(0) * LINE_HEIGHT + 12;
         body.paragraph(note, MUTED, next, frame);
     }
 }
 
 /// Draws the plain-English halted screen for a recoverable VSS store refusal, with a muted
 /// diagnostic line for operators (full URL and cause chain stay on UART).
-pub(crate) fn draw_halted(on: Halt, why: Option<&str>, body: Body, frame: &mut Frame) {
+pub(crate) fn draw_halted(
+    on: Halt,
+    why: Option<&str>,
+    support: bool,
+    body: Body,
+    frame: &mut Frame,
+) {
     let (heading, explanation, detail) = match on {
         Halt::LeaseHeld { epoch } => (
             "Wallet in use",
@@ -101,8 +114,14 @@ pub(crate) fn draw_halted(on: Halt, why: Option<&str>, body: Body, frame: &mut F
         Halt::Config | Halt::Floor | Halt::Freshness | Halt::Other | Halt::Seed => return,
     };
     title(heading, BAD, frame);
-    let lines = body.paragraph(explanation, TEXT, SUBTITLE, frame);
-    let mut next = SUBTITLE + i32::try_from(lines).unwrap_or(0) * LINE_HEIGHT + 12;
+    let top = if support {
+        diagnostic::draw_support_pill(frame);
+        SUBTITLE_SUPPORT
+    } else {
+        SUBTITLE
+    };
+    let lines = body.paragraph(explanation, TEXT, top, frame);
+    let mut next = top + i32::try_from(lines).unwrap_or(0) * LINE_HEIGHT + 12;
     let detail_lines = body.paragraph(&detail, MUTED, next, frame);
     if let Some(why) = why {
         next += i32::try_from(detail_lines).unwrap_or(0) * LINE_HEIGHT + 12;
@@ -214,6 +233,7 @@ mod tests {
 
     fn halted(model: Model, on: Halt) -> Model {
         let report = Report::Halted {
+            code: on.into(),
             error: "halted".to_owned(),
             on,
         };

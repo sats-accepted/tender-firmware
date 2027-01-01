@@ -1587,6 +1587,7 @@ mod tests {
             "{setup:?}"
         );
         let report = Report::Halted {
+            code: crate::DiagnosticCode::HaltOther,
             error: String::new(),
             on: Halt::Other,
         };
@@ -1641,6 +1642,7 @@ mod tests {
 
     fn halt() -> Report {
         Report::Halted {
+            code: crate::DiagnosticCode::HaltOther,
             error: String::new(),
             on: Halt::Other,
         }

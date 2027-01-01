@@ -413,6 +413,7 @@ mod tests {
     #[test]
     fn a_halt_drops_the_words() {
         let report = Report::Halted {
+            code: crate::DiagnosticCode::HaltOther,
             error: "halted".to_owned(),
             on: Halt::Other,
         };

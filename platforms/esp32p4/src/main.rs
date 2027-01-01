@@ -758,10 +758,11 @@ impl Boot {
             HaltAction::LogAfter => log::error!("after the halt: {}", chain(error)),
             HaltAction::Report => {
                 let on = halted_on(error);
+                let code = on.into();
                 self.halted_on.set(on).ok();
                 let error = chain(error);
                 log::error!("halted: {error}");
-                self.reporter.report(Report::Halted { error, on });
+                self.reporter.report(Report::Halted { code, error, on });
             }
         }
         self.left.notify_all();

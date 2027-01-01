@@ -417,6 +417,7 @@ mod tests {
         let status = screen("status-running");
         let halted = status.clone().reported(
             Report::Halted {
+                code: tender_fw_ui::DiagnosticCode::HaltOther,
                 error: "stopped".to_owned(),
                 on: Halt::Other,
             },

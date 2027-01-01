@@ -30,6 +30,7 @@ impl Model {
                     | Restart::Idle
                     | Restart::Recovering { .. }
                     | Restart::Setup(_)
+                    | Restart::Support { .. }
                     | Restart::Update(_),
                 ..
             } => Permission::Open,
@@ -117,7 +118,19 @@ impl Model {
                 Permission::Open => Target::at(self, point).map_or(Permission::Open, onboarding),
                 Permission::Withheld => Permission::Withheld,
             },
-            Phase::Halted { .. } | Phase::Starting { .. } => Permission::Withheld,
+            Phase::Halted { restart, .. } => match on_network(self.network) {
+                Permission::Open => match (restart, Target::at(self, point)) {
+                    (Restart::Support { .. }, Some(Target::Button(Button::Back))) => {
+                        Permission::Open
+                    }
+                    (restart, Some(Target::Button(Button::Support))) if restart.shows_support() => {
+                        Permission::Open
+                    }
+                    _ => Permission::Withheld,
+                },
+                Permission::Withheld => Permission::Withheld,
+            },
+            Phase::Starting { .. } => Permission::Withheld,
         }
     }
 }
@@ -168,6 +181,10 @@ const fn capture_running(network: Option<Network>, screen: &Screen) -> Permissio
         }
         | Screen::Settings(_)
         | Screen::Status(_)
+        | Screen::Support {
+            kept: _,
+            snapshot: _,
+        }
         | Screen::TimeZone {
             offset: _,
             now: _,
@@ -311,7 +328,11 @@ const fn act_running(network: Option<Network>, screen: &Screen) -> Permission {
             activity: _,
             kept: _,
         }
-        | Screen::Bump { bump: _, kept: _ } => on_network(network),
+        | Screen::Bump { bump: _, kept: _ }
+        | Screen::Support {
+            kept: _,
+            snapshot: _,
+        } => on_network(network),
         Screen::Amount {
             entry: _,
             local: _,
@@ -668,6 +689,7 @@ const fn onboarding(target: Target) -> Permission {
             | Button::Speeds
             | Button::StartFresh
             | Button::StartFreshStore
+            | Button::Support
             | Button::SweepNow
             | Button::TakeOver
             | Button::TimeZone
@@ -678,6 +700,7 @@ const fn onboarding(target: Target) -> Permission {
         )
         | Target::Fee
         | Target::FeeTier(_)
+        | Target::RoutingSupport
         | Target::TimeFormat
         | Target::Unit => Permission::Withheld,
     }
@@ -774,7 +797,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             | Target::Key(Key::Backspace | Key::Char(_)),
         )
         | (Screen::Settings(_), Target::Button(Button::Activity | Button::Pin | Button::Send))
-        | (Screen::Status(_), Target::Button(Button::Send))
+        | (Screen::Status(_), Target::Button(Button::Send) | Target::RoutingSupport)
         | (
             Screen::TimeZone { .. },
             Target::Button(Button::Earlier | Button::Later | Button::Save),
@@ -849,6 +872,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
                 | Button::Speeds
                 | Button::StartFresh
                 | Button::StartFreshStore
+                | Button::Support
                 | Button::SweepNow
                 | Button::TakeOver
                 | Button::TimeZone
@@ -865,6 +889,7 @@ const fn on(network: Option<Network>, screen: &Screen, target: Target) -> Permis
             | Target::Letter(_)
             | Target::Offered(_)
             | Target::Other
+            | Target::RoutingSupport
             | Target::Row(_)
             | Target::TimeFormat
             | Target::Unit
@@ -1178,6 +1203,17 @@ mod tests {
             ("halted-takeover-confirm", Open, ""),
             ("halted-store-not-found", Open, ""),
             ("halted-start-fresh-confirm", Open, ""),
+            ("halted-support", Open, "Support"),
+            ("halted-lease-held-support", Open, "Support"),
+            ("halted-takeover-confirm-support", Open, "Support"),
+            ("halted-start-fresh-confirm-support", Open, "Support"),
+            (
+                "status-routing-paused-support",
+                Open,
+                "Receive RoutingSupport Settings blank",
+            ),
+            ("support-halted-qr", Open, "Back"),
+            ("support-routing-qr", Open, "Back blank"),
         ]
         .map(|(name, capture, open)| (name, capture, open.to_owned()));
         assert_eq!(found, expected);
@@ -1498,6 +1534,21 @@ mod tests {
             }
         ));
         assert!(points().all(|point| model.act(point) == Withheld));
+    }
+
+    #[test]
+    fn halted_support_act_is_withheld_on_unknown_network_and_every_non_support_target() {
+        let mut config_halt = sample("halted-config");
+        config_halt.set_device_info(true, "support@example.com".parse().ok());
+        assert_eq!(config_halt.network, None);
+        assert_eq!(config_halt.capture(), Open);
+        assert!(points().all(|point| config_halt.act(point) == Withheld));
+
+        let lease_support = sample("halted-lease-held-support");
+        assert_eq!(lease_support.act(crate::layout::TOGGLE.center()), Open);
+        assert_eq!(lease_support.act(Point::new(10, 10)), Withheld);
+        assert_eq!(lease_support.act(crate::button::AREA.center()), Withheld);
+        assert_eq!(lease_support.act(crate::button::UPPER.center()), Withheld);
     }
 
     /// Every onboarding screen: welcome, a shop till's steps, seed setup, setup at boot and

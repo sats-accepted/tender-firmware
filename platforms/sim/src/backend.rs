@@ -1153,7 +1153,11 @@ impl Backend {
         if let Node::Live(node) = &mut self.node {
             node.halted_on = Some(on);
         }
-        out.push(Output::Report(Report::Halted { error, on }));
+        out.push(Output::Report(Report::Halted {
+            code: on.into(),
+            error,
+            on,
+        }));
     }
 
     fn open(&mut self, clock: Clock, out: &mut Vec<Output>) {

@@ -111,6 +111,7 @@ fn ui_hot_paths_stay_within_allocation_ceilings() -> Result<(), Box<dyn Error>> 
 
     let (receive_cold, receive_warm) = cold_and_warm(find("receive")?);
     let (invoice_cold, invoice_warm) = cold_and_warm(find("invoice-jit")?);
+    let (support_cold, support_warm) = cold_and_warm(find("support-halted-qr")?);
     let (_, running) = cold_and_warm(find("status-running")?);
     let (_, merchant) = cold_and_warm(find("status-merchant-ready")?);
     let (_, activity) = cold_and_warm(find("activity-list")?);
@@ -123,6 +124,8 @@ fn ui_hot_paths_stay_within_allocation_ceilings() -> Result<(), Box<dyn Error>> 
         ("draw-warm/receive", receive_warm, 5),
         ("draw-cold/invoice-jit", invoice_cold, 62),
         ("draw-warm/invoice-jit", invoice_warm, 6),
+        ("draw-cold/support-halted-qr", support_cold, 44),
+        ("draw-warm/support-halted-qr", support_warm, 6),
         ("draw/status-running", running, 12),
         ("draw/status-merchant-ready", merchant, 12),
         ("draw/activity-list", activity, 17),

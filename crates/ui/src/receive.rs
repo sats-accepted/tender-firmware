@@ -39,9 +39,9 @@ const AMOUNT_GAP: i32 = 8;
 /// From the amount's top to the line under it.
 const AMOUNT_HEIGHT: i32 = 23;
 /// The diameter of the mark after a fee's sentence.
-const MARK: u32 = 16;
+pub(crate) const MARK: u32 = 16;
 /// Pixels between the sentence and its mark.
-const MARK_GAP: u32 = 5;
+pub(crate) const MARK_GAP: u32 = 5;
 /// The waiting spinner's centre: the middle of the widest square a code is drawn in.
 pub(crate) const SPINNER: Point =
     Point::new(WIDTH.cast_signed() / 2, TOP + WIDTH.cast_signed() / 2);
@@ -398,7 +398,7 @@ fn marked_width(sentence: &str) -> u32 {
 }
 
 /// An `i` in a circle, in the buttons' colour as a tap on it acts, its box's top left at `at`.
-fn mark(at: Point, frame: &mut Frame) {
+pub(crate) fn mark(at: Point, frame: &mut Frame) {
     let Ok(()) = Circle::new(at, MARK)
         .into_styled(PrimitiveStyle::with_stroke(ACCENT, 1))
         .draw(frame);
@@ -528,6 +528,57 @@ fn draw_invoice_code(
             Ok(below)
         }
     }
+}
+
+/// Draws a single byte-mode ECC-M QR for `text` fitting inside `max_side`, using `frame`'s
+/// single-entry QR cache; returns `(bottom_y, scale)`.
+#[inline(never)]
+pub(crate) fn draw_byte_qr(text: &str, max_side: u32, frame: &mut Frame) -> Option<(i32, u32)> {
+    let max_side = max_side.min(WIDTH);
+    let cached = frame.take_qr_cache();
+    if let Some(cache) = cached.as_ref()
+        && cache.matches("", text, None)
+    {
+        let result = cache.code.modules.checked_add(2 * QUIET).and_then(|total| {
+            let scale = max_side / total;
+            (scale >= 1).then(|| (code_drawn(&cache.code, scale, frame), scale))
+        });
+        frame.put_qr_cache(cached);
+        return result;
+    }
+    let Ok(qr) = QrCode::encode_binary(text.as_bytes(), QrCodeEcc::Medium) else {
+        frame.put_qr_cache(cached);
+        return None;
+    };
+    let side = qr.size();
+    let Ok(modules) = u32::try_from(side) else {
+        frame.put_qr_cache(cached);
+        return None;
+    };
+    let code = Code {
+        colors: (0..side)
+            .flat_map(|y| (0..side).map(move |x| (x, y)))
+            .map(|(x, y)| qr.get_module(x, y))
+            .collect(),
+        modules,
+    };
+    let Some(total) = code.modules.checked_add(2 * QUIET) else {
+        frame.put_qr_cache(cached);
+        return None;
+    };
+    let scale = max_side / total;
+    if scale == 0 {
+        frame.put_qr_cache(cached);
+        return None;
+    }
+    let below = code_drawn(&code, scale, frame);
+    frame.put_qr_cache(Some(Box::new(QrCache {
+        code,
+        payload: text.into(),
+        prefix: Box::from(""),
+        query: None,
+    })));
+    Some((below, scale))
 }
 
 /// The address as the lines of text under its code.

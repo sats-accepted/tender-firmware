@@ -21,6 +21,7 @@ use crate::boundary::{
 };
 use crate::bump::{BumpInfo, BumpScreen, NoBump};
 use crate::button::Button;
+use crate::diagnostic::{DiagnosticCode, DiagnosticsContext, HeapStats, SupportEmail};
 use crate::fake::{Route, made, paid, sample_rates};
 use crate::invoice::PaymentHash;
 use crate::keyboard::Key;
@@ -66,21 +67,29 @@ pub fn samples() -> Vec<Sample> {
     let model = |phase| Model {
         backup_needed: false,
         battery: None,
+        fused: false,
+        fw: crate::model::workspace_version(),
+        last_peers: None,
+        last_synced_at: None,
         network: Some(NETWORK),
         phase,
         preferences: Preferences::default(),
         rates: std::sync::Arc::default(),
+        support_email: None,
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
         sweep_configured: false,
     };
     let running_on = |readings: Readings, screen| {
-        model(Phase::Running {
+        let mut built = model(Phase::Running {
             age: Synced::at(readings.synced, NOW),
-            readings,
+            readings: readings.clone(),
             screen,
-        })
+        });
+        built.last_peers = Some(u8::try_from(readings.peers).unwrap_or(u8::MAX));
+        built.last_synced_at = readings.synced;
+        built
     };
     let status = |readings| running_on(readings, Screen::Status(Kept::Nothing));
     let receive = |receive| {
@@ -1606,6 +1615,7 @@ pub fn samples() -> Vec<Sample> {
     push(
         "seed-halted",
         model(Phase::Halted {
+            code: DiagnosticCode::HaltSeed,
             error: "reading the seed: the seed in NVS key \"tender\"/\"seed0\" does not \
                     parse: the stored seed is format version 2, 18 bytes, not version 1"
                 .to_owned(),
@@ -1618,6 +1628,7 @@ pub fn samples() -> Vec<Sample> {
         Model {
             network: None,
             ..model(Phase::Halted {
+                code: DiagnosticCode::HaltConfig,
                 error: "reading the config partition: no configuration flashed".to_owned(),
                 on: Halt::Config,
                 restart: Restart::Idle,
@@ -1639,6 +1650,72 @@ pub fn samples() -> Vec<Sample> {
             .tapped(Button::StartFreshStore, NOW)
             .0
             .ticked(Time(NOW.0 + CONFIRM_GUARD)),
+    );
+    let support_email = "support@example.com".parse::<SupportEmail>().ok();
+    let with_support = |mut m: Model| {
+        m.set_device_info(true, support_email.clone());
+        m
+    };
+    push("halted-support", with_support(halted()));
+    push("halted-lease-held-support", with_support(lease_held()));
+    push(
+        "halted-takeover-confirm-support",
+        with_support(
+            lease_held()
+                .tapped(Button::ForceTakeover, NOW)
+                .0
+                .ticked(Time(NOW.0 + CONFIRM_GUARD)),
+        ),
+    );
+    push(
+        "halted-start-fresh-confirm-support",
+        with_support(
+            store_not_found()
+                .tapped(Button::StartFreshStore, NOW)
+                .0
+                .ticked(Time(NOW.0 + CONFIRM_GUARD)),
+        ),
+    );
+    let routing_paused_support = with_support(till_status(
+        Readings {
+            routing_paused: true,
+            ..running()
+        },
+        BalanceDisplay::Shown,
+    ));
+    push(
+        "status-routing-paused-support",
+        routing_paused_support.clone(),
+    );
+    let sample_diag = || DiagnosticsContext {
+        heap: Some(HeapStats {
+            psram_free_kib: 14_200,
+            psram_largest_kib: 12_000,
+        }),
+        uptime_secs: 420,
+    };
+    let mut freshness_halted = with_support(halted_on(
+        Halt::Freshness,
+        "freshness record does not match remote store",
+    ));
+    freshness_halted.last_peers = Some(1);
+    freshness_halted.last_synced_at = Some(ago(5));
+    push(
+        "support-halted-qr",
+        freshness_halted
+            .tapped_with(Button::Support, NOW, sample_diag)
+            .0,
+    );
+    let long_email = "support-desk-012345678901234567890123456789012345678@example.com"
+        .parse::<SupportEmail>()
+        .ok();
+    let mut long_routing = routing_paused_support;
+    long_routing.set_device_info(true, long_email);
+    push(
+        "support-routing-qr",
+        long_routing
+            .tapped_with(Target::RoutingSupport, NOW, sample_diag)
+            .0,
     );
     list
 }
@@ -1674,8 +1751,13 @@ fn tapped_on_status(status: PinStatus, buttons: &[Button]) -> Model {
     let mut start = Model {
         backup_needed: false,
         battery: None,
+        fused: false,
+        fw: crate::model::workspace_version(),
+        last_peers: None,
+        last_synced_at: None,
         preferences: Preferences::default(),
         rates: std::sync::Arc::default(),
+        support_email: None,
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::default(),
@@ -1772,8 +1854,13 @@ fn restoring(buttons: &[Button], then: &[Vec<Target>]) -> Model {
     let start = Model {
         backup_needed: false,
         battery: None,
+        fused: false,
+        fw: crate::model::workspace_version(),
+        last_peers: None,
+        last_synced_at: None,
         preferences: Preferences::default(),
         rates: std::sync::Arc::default(),
+        support_email: None,
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
@@ -1829,14 +1916,20 @@ fn halted_on(on: Halt, cause: &str) -> Model {
     Model {
         backup_needed: false,
         battery: None,
+        fused: false,
+        fw: crate::model::workspace_version(),
+        last_peers: None,
+        last_synced_at: None,
         preferences: Preferences::default(),
         rates: std::sync::Arc::default(),
+        support_email: None,
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),
         sweep_configured: false,
         network: Some(NETWORK),
         phase: Phase::Halted {
+            code: on.into(),
             error: format!(
                 "building the node with its state in VSS at http://192.0.2.1:8080: {cause}"
             ),
@@ -1858,8 +1951,13 @@ fn by_hand() -> Model {
     let status = Model {
         backup_needed: false,
         battery: None,
+        fused: false,
+        fw: crate::model::workspace_version(),
+        last_peers: None,
+        last_synced_at: None,
         preferences: Preferences::default(),
         rates: std::sync::Arc::default(),
+        support_email: None,
         tickets: Ticket::default(),
         time_zone: TzOffset::default(),
         session: Box::new(PinSession::unset()),

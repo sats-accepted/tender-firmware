@@ -322,9 +322,10 @@ impl LiveNode {
                         halted: || false,
                         halting: |error| {
                             let on = node::halted_on(&error);
+                            let code = on.into();
                             let error = chain(&error);
                             log::error!("halted: {error}");
-                            ui.report(Report::Halted { error, on });
+                            ui.report(Report::Halted { code, error, on });
                         },
                         started: || true,
                         sweep: sweep_input,
@@ -534,6 +535,7 @@ mod tests {
         let entropy = Entropy::Twelve([0; 16]);
         let (mut backend, state, ui) = board(&scratch, Some(&entropy));
         ui.report(Report::Halted {
+            code: Halt::StoreNotFound.into(),
             error: "no store".to_owned(),
             on: Halt::StoreNotFound,
         });
@@ -583,6 +585,7 @@ mod tests {
             let ui = node.ui.clone();
             let (mut backend, _) = boot(&state, node);
             ui.report(Report::Halted {
+                code: Halt::StoreNotFound.into(),
                 error: "no store".to_owned(),
                 on: Halt::StoreNotFound,
             });
@@ -608,6 +611,7 @@ mod tests {
         let (mut backend, state, ui) = board(&scratch, Some(&Entropy::Twelve([0; 16])));
         let held = NonZeroU64::new(7).unwrap();
         ui.report(Report::Halted {
+            code: Halt::LeaseHeld { epoch: held }.into(),
             error: "lease held".to_owned(),
             on: Halt::LeaseHeld { epoch: held },
         });
@@ -728,6 +732,7 @@ mod tests {
                 Output::Report(Report::Halted {
                     error,
                     on: Halt::Other,
+                    ..
                 }) if error.contains("timed out starting the node after 60 s")
             )),
             "{respawned:?}"
@@ -745,6 +750,7 @@ mod tests {
         let timed_out = Arc::clone(&node.timed_out);
         let (mut backend, _) = boot(&state, node);
         ui.report(Report::Halted {
+            code: Halt::Other.into(),
             error: "fail-stop".to_owned(),
             on: Halt::Other,
         });
@@ -753,7 +759,7 @@ mod tests {
         assert!(
             matches!(
                 out.as_slice(),
-                [Output::Report(Report::Halted { error, on: Halt::Other })] if error == "fail-stop"
+                [Output::Report(Report::Halted { error, on: Halt::Other, .. })] if error == "fail-stop"
             ),
             "{out:?}"
         );
@@ -771,7 +777,7 @@ mod tests {
         assert!(
             matches!(
                 out2.as_slice(),
-                [Output::Report(Report::Halted { error, on: Halt::Other })] if error.contains("fail-stopped")
+                [Output::Report(Report::Halted { error, on: Halt::Other, .. })] if error.contains("fail-stopped")
             ),
             "{out2:?}"
         );
@@ -791,7 +797,7 @@ mod tests {
         assert!(
             matches!(
                 out.as_slice(),
-                [Output::Report(Report::Halted { error, on: Halt::Other })]
+                [Output::Report(Report::Halted { error, on: Halt::Other, .. })]
                     if error.contains("timed out starting the node after 60 s")
             ),
             "{out:?}"

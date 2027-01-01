@@ -11,6 +11,7 @@ mod bump;
 mod button;
 mod camera;
 mod causes;
+mod diagnostic;
 pub mod dump;
 mod fake;
 mod frame;
@@ -39,6 +40,7 @@ mod sleep;
 mod spinner;
 mod status;
 mod style;
+mod support_email_validate;
 mod sweep;
 mod target;
 mod text;
@@ -75,6 +77,10 @@ pub use camera::{
     downscale_preview_y,
 };
 pub use causes::chain;
+pub use diagnostic::{
+    DiagnosticCode, DiagnosticSnapshot, DiagnosticsContext, HeapStats, SupportEmail,
+    SupportEmailError,
+};
 pub use embedded_graphics::prelude::Point;
 pub use fake::{Fake, Scenario, same};
 pub use frame::{BePacker, Frame, HEIGHT, PIXELS, Region, WIDTH};
@@ -138,9 +144,21 @@ pub fn draw(model: &Model, frame: &mut Frame) {
     }
     match &model.phase {
         Phase::Halted {
+            restart: Restart::Support { snapshot, .. },
+            ..
+        }
+        | Phase::Running {
+            screen: Screen::Support { snapshot, .. },
+            ..
+        } => {
+            if let Some(email) = &model.support_email {
+                let _ = diagnostic::draw_support(snapshot, email, frame);
+            }
+        }
+        Phase::Halted {
             restart: Restart::Confirming { recovery, .. },
             ..
-        } => recovery.draw_warning(body, frame),
+        } => recovery.draw_warning(model.support_email.is_some(), body, frame),
         Phase::Halted {
             restart: Restart::PinUnlock { unlock, .. },
             ..
@@ -173,7 +191,8 @@ pub fn draw(model: &Model, frame: &mut Frame) {
                 Restart::Confirming { .. }
                 | Restart::Idle
                 | Restart::PinUnlock { .. }
-                | Restart::Setup(Joining::Asking { .. }) => None,
+                | Restart::Setup(Joining::Asking { .. })
+                | Restart::Support { .. } => None,
                 Restart::Recovering { state, .. } => {
                     state.why().map(|why| format!("asking to recover: {why}"))
                 }
@@ -188,11 +207,12 @@ pub fn draw(model: &Model, frame: &mut Frame) {
                     .why()
                     .map(|why| format!("asking for the updater: {why}")),
             };
+            let support = model.support_email.is_some() && restart.shows_support();
             if on.recovery().is_some() {
-                recovery::draw_halted(*on, why.as_deref(), body, frame);
+                recovery::draw_halted(*on, why.as_deref(), support, body, frame);
             } else {
                 let shown = why.map_or_else(|| error.clone(), |why| format!("{error}; {why}"));
-                status::halted(&shown, body, frame);
+                status::halted(&shown, support, body, frame);
             }
         }
         Phase::Running {
@@ -287,7 +307,13 @@ pub fn draw(model: &Model, frame: &mut Frame) {
             age,
             readings,
             screen: Screen::Status(_),
-        } => status::running(readings, *age, model.preferences, frame),
+        } => status::running(
+            readings,
+            *age,
+            model.preferences,
+            model.support_email.is_some(),
+            frame,
+        ),
         Phase::Starting { spinner, step } => status::starting(*step, *spinner, frame),
         Phase::Welcome(error) => welcome::draw(error.as_ref(), body, frame),
     }

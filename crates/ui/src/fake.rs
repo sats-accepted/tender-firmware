@@ -999,6 +999,7 @@ impl Fake {
                 Report::Starting(Step::Node)
             } else {
                 Report::Halted {
+                    code: crate::DiagnosticCode::HaltOther,
                     error: BUILD_FAILED.to_owned(),
                     on: Halt::Other,
                 }
@@ -1372,6 +1373,7 @@ mod tests {
         assert_eq!(
             report(Scenario::Halted, building + VSS_DOWN),
             Report::Halted {
+                code: crate::DiagnosticCode::HaltOther,
                 error: BUILD_FAILED.to_owned(),
                 on: Halt::Other,
             }

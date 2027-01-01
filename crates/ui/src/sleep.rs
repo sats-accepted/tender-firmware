@@ -4,7 +4,7 @@ use core::time::Duration;
 
 use embedded_graphics::prelude::Point;
 
-use crate::model::{Invoicing, Model, Phase, Receive, Screen};
+use crate::model::{Invoicing, Model, Phase, Receive, Restart, Screen};
 use crate::onchain::OnchainStage;
 use crate::pay::PayScreen;
 use crate::pin::SEED_BACKUP_TIMEOUT;
@@ -201,7 +201,9 @@ const fn timeout(model: &Model) -> Duration {
 /// Whether nothing on the model's screen is waited for or shown to be scanned or read.
 fn allows_sleep(model: &Model) -> bool {
     match &model.phase {
-        Phase::Halted { restart, .. } => !restart.asking() && !restart.checking(),
+        Phase::Halted { restart, .. } => {
+            !restart.asking() && !restart.checking() && !matches!(restart, Restart::Support { .. })
+        }
         Phase::Running { screen, .. } => match screen {
             Screen::Activity { .. }
             | Screen::Amount { .. }
@@ -248,7 +250,7 @@ fn allows_sleep(model: &Model) -> bool {
                 Receive::Failed { .. } | Receive::Unanswered => true,
             },
             Screen::SeedBackup { reveal, .. } => !reveal.waiting(),
-            Screen::Setup { .. } | Screen::Why { .. } => false,
+            Screen::Setup { .. } | Screen::Support { .. } | Screen::Why { .. } => false,
             Screen::Update { update, .. } => match update {
                 Updating::Asking { .. } => false,
                 Updating::Failed { .. } | Updating::Unanswered => true,
@@ -577,11 +579,17 @@ mod tests {
         let halted = |restart| Model {
             backup_needed: false,
             battery: None,
+            fused: false,
+            fw: crate::model::workspace_version(),
+            last_peers: None,
+            last_synced_at: None,
             preferences: crate::mode::Preferences::default(),
             rates: std::sync::Arc::default(),
             network: status().network,
+            support_email: None,
             time_zone: crate::time_zone::TzOffset::default(),
             phase: Phase::Halted {
+                code: crate::DiagnosticCode::HaltOther,
                 error: "halted".to_owned(),
                 on: Halt::Other,
                 restart,
@@ -615,6 +623,8 @@ mod tests {
                 ..
             }
         ));
+        assert!(!allows_sleep(&named("support-halted-qr")));
+        assert!(!allows_sleep(&named("support-routing-qr")));
         assert!(!allows_sleep(&saving));
     }
 
@@ -707,6 +717,8 @@ mod tests {
         "seed-not-stored",
         "seed-backup",
         "seed-backup-more",
+        "support-halted-qr",
+        "support-routing-qr",
     ];
 
     #[derive(Clone, Copy, Debug)]

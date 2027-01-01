@@ -12,6 +12,7 @@ use crate::address::{Address, ParseAddressError};
 use crate::amount::{Msat, PositiveSats, Sats};
 use crate::amount_entry::Typed;
 use crate::bump::{BumpAnswer, BumpReadAnswer};
+use crate::diagnostic::DiagnosticCode;
 use crate::invoice::{INVOICE_MAX, Invoice, PaymentHash, QR_PREFIX_MAX};
 use crate::mode::{BalanceDisplay, Currency, DeviceMode, Preference, QrOrientation};
 use crate::model::{Network, Step, Time};
@@ -31,6 +32,7 @@ use crate::time_zone::TzOffset;
 pub enum Report {
     /// The node returned this error and stopped.
     Halted {
+        code: DiagnosticCode,
         error: String,
         on: Halt,
     },

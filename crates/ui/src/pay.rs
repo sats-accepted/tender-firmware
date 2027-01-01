@@ -1433,9 +1433,14 @@ mod tests {
         Model {
             backup_needed: false,
             battery: None,
+            fused: false,
+            fw: crate::model::workspace_version(),
+            last_peers: None,
+            last_synced_at: None,
             preferences: crate::mode::Preferences::default(),
             rates: std::sync::Arc::default(),
             network: Some(Network::Mutinynet),
+            support_email: None,
             time_zone: crate::time_zone::TzOffset::default(),
             phase: Phase::Running {
                 age: crate::model::Synced::at(None, T0),

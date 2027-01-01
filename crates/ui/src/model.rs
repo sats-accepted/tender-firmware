@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use bech32::{Hrp, hrp};
 use embedded_graphics::prelude::Point;
+use tender_fw_update::Version;
 
 use crate::activity::{ActivityScreen, ActivityTap};
 use crate::address::Address;
@@ -18,6 +19,7 @@ use crate::boundary::{
 };
 use crate::bump::{BumpScreen, BumpTap};
 use crate::button::Button;
+use crate::diagnostic::{DiagnosticCode, DiagnosticSnapshot, DiagnosticsContext, SupportEmail};
 use crate::invoice::{Invoice, PaymentHash};
 use crate::mode::{DeviceMode, Preferences};
 use crate::onboarding::Onboarding;
@@ -53,6 +55,14 @@ pub struct Model {
     /// Whether the seed's backup is still owed, as the boot found it or until it is confirmed.
     pub backup_needed: bool,
     pub battery: Option<Battery>,
+    /// Whether this image was built under `--features fused` (telemetry only).
+    pub(crate) fused: bool,
+    /// Firmware version baked into this binary (telemetry only).
+    pub(crate) fw: Version,
+    /// Last peer count seen while running, preserved across `Running -> Halted`.
+    pub(crate) last_peers: Option<u8>,
+    /// Last chain sync timestamp seen while running, preserved across `Running -> Halted`.
+    pub(crate) last_synced_at: Option<Time>,
     /// `None` if the boot never learned it.
     pub network: Option<Network>,
     pub phase: Phase,
@@ -61,6 +71,8 @@ pub struct Model {
     /// The local currencies' rates as last heard, shared so that the model stays small and a
     /// clone allocates nothing for them.
     pub(crate) rates: Arc<RateTable>,
+    /// Optional build-time support email (`None` on DIY builds; hides all Support chrome).
+    pub(crate) support_email: Option<SupportEmail>,
     /// Whether an auto-sweep record exists in NVS (ungated boolean for `More` visibility only).
     pub sweep_configured: bool,
     /// The ticket the next invoice request takes, beside the phase so reports keep it.
@@ -71,22 +83,209 @@ pub struct Model {
     pub(crate) session: Box<PinSession>,
 }
 
+const fn parse_u16_opt(mut bytes: &[u8]) -> Option<u16> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut value = 0_u16;
+    while let Some((&byte, rest)) = bytes.split_first() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let Some(mul) = value.checked_mul(10) else {
+            return None;
+        };
+        let Some(next) = mul.checked_add(u16::from_le_bytes([byte - b'0', 0])) else {
+            return None;
+        };
+        value = next;
+        bytes = rest;
+    }
+    Some(value)
+}
+
+const WORKSPACE_VERSION: Version = match (
+    parse_u16_opt(env!("CARGO_PKG_VERSION_MAJOR").as_bytes()),
+    parse_u16_opt(env!("CARGO_PKG_VERSION_MINOR").as_bytes()),
+    parse_u16_opt(env!("CARGO_PKG_VERSION_PATCH").as_bytes()),
+) {
+    (Some(major), Some(minor), Some(patch)) => Version::new(major, minor, patch),
+    _ => panic!("CARGO_PKG_VERSION must be three u16 numbers"),
+};
+
+pub(crate) const fn workspace_version() -> Version {
+    WORKSPACE_VERSION
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles a Support modal transition from disjoint Model fields"
+)]
+fn open_support(
+    phase: &Phase,
+    target: Target,
+    has_support: bool,
+    fused: bool,
+    fw: Version,
+    mode: DeviceMode,
+    network: Option<Network>,
+    last_peers: Option<u8>,
+    last_synced_at: Option<Time>,
+    now: Time,
+    sample_diag: impl FnOnce() -> DiagnosticsContext,
+) -> Option<Phase> {
+    if !has_support {
+        return None;
+    }
+    match (target, phase) {
+        (
+            Target::Button(Button::Support),
+            Phase::Halted {
+                code,
+                error,
+                on,
+                restart,
+            },
+        ) if restart.shows_support() => {
+            let diag = sample_diag();
+            let snapshot = build_snapshot(
+                *code,
+                fused,
+                fw,
+                mode,
+                network,
+                last_peers,
+                last_synced_at,
+                now,
+                diag,
+            );
+            Some(Phase::Halted {
+                code: *code,
+                error: error.clone(),
+                on: *on,
+                restart: Restart::Support {
+                    snapshot: Box::new(snapshot),
+                    back_to: Box::new(restart.clone().into_return()),
+                },
+            })
+        }
+        (
+            Target::RoutingSupport,
+            Phase::Running {
+                age,
+                readings,
+                screen: Screen::Status(kept),
+            },
+        ) if readings.routing_paused => {
+            let diag = sample_diag();
+            let peers = Some(u8::try_from(readings.peers).unwrap_or(u8::MAX));
+            let snapshot = build_snapshot(
+                DiagnosticCode::RgsRejected,
+                fused,
+                fw,
+                mode,
+                network,
+                peers,
+                readings.synced,
+                now,
+                diag,
+            );
+            Some(Phase::Running {
+                age: *age,
+                readings: readings.clone(),
+                screen: Screen::Support {
+                    snapshot: Box::new(snapshot),
+                    kept: kept.clone(),
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles a DiagnosticSnapshot from disjoint Model fields"
+)]
+fn build_snapshot(
+    code: DiagnosticCode,
+    fused: bool,
+    fw: Version,
+    mode: DeviceMode,
+    network: Option<Network>,
+    peers: Option<u8>,
+    last_synced_at: Option<Time>,
+    now: Time,
+    diag: DiagnosticsContext,
+) -> DiagnosticSnapshot {
+    let sync_mins = match Synced::at(last_synced_at, now) {
+        Synced::Ago { minutes, .. } => Some(u32::try_from(minutes).unwrap_or(u32::MAX)),
+        Synced::Never => None,
+    };
+    DiagnosticSnapshot {
+        code,
+        fused,
+        fw,
+        heap: diag.heap,
+        mode,
+        network,
+        peers,
+        sync_mins,
+        uptime_secs: diag.uptime_secs,
+    }
+}
+
 impl Model {
     /// The model from the backer's first report, on `network`.
     #[must_use]
     pub fn new(network: Option<Network>, report: Report, now: Time) -> Self {
         let session = Box::<PinSession>::default();
+        let (last_peers, last_synced_at) = match &report {
+            Report::Running(readings) => (
+                Some(u8::try_from(readings.peers).unwrap_or(u8::MAX)),
+                readings.synced,
+            ),
+            _ => (None, None),
+        };
         Self {
             backup_needed: false,
             battery: None,
+            fused: false,
+            fw: workspace_version(),
+            last_peers,
+            last_synced_at,
             network,
             phase: Phase::after(report, now, None, &session),
             preferences: Preferences::default(),
             rates: Arc::default(),
+            support_email: None,
             sweep_configured: false,
             tickets: Ticket::default(),
             time_zone: TzOffset::default(),
             session,
+        }
+    }
+
+    pub fn set_device_info(&mut self, fused: bool, support_email: Option<SupportEmail>) {
+        self.fused = fused;
+        self.support_email = support_email;
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn support_snapshot(&self) -> Option<&DiagnosticSnapshot> {
+        match &self.phase {
+            Phase::Halted {
+                restart: Restart::Support { snapshot, .. },
+                ..
+            }
+            | Phase::Running {
+                screen: Screen::Support { snapshot, .. },
+                ..
+            } => Some(snapshot),
+            _ => None,
         }
     }
 
@@ -201,11 +400,17 @@ impl Model {
         }
         self.session.relock();
         match &mut self.phase {
-            Phase::Halted { restart, .. } => {
-                if restart.gated() {
+            Phase::Halted { restart, .. } => match restart {
+                Restart::Support { back_to, .. }
+                    if matches!(**back_to, HaltedReturn::Confirming { .. }) =>
+                {
+                    **back_to = HaltedReturn::Idle;
+                }
+                restart if restart.gated() => {
                     *restart = Restart::Idle;
                 }
-            }
+                _ => {}
+            },
             Phase::Running { screen, .. } => match opened {
                 Opened::Gated | Opened::Words => screen.show_status(),
                 Opened::Open => {}
@@ -266,31 +471,65 @@ impl Model {
     // Out of line so the whole tap path does not sit on the UI loop's frame (`just frames`).
     #[inline(never)]
     pub fn tapped(self, target: impl Into<Target>, now: Time) -> (Self, Option<Request>) {
+        self.tapped_with(target, now, DiagnosticsContext::default)
+    }
+
+    /// As [`Self::tapped`], invoking `sample_diag` only when a tap opens the Support QR modal.
+    #[must_use]
+    #[inline(never)]
+    pub fn tapped_with(
+        self,
+        target: impl Into<Target>,
+        now: Time,
+        sample_diag: impl FnOnce() -> DiagnosticsContext,
+    ) -> (Self, Option<Request>) {
         let Self {
             backup_needed,
             battery,
+            fused,
+            fw,
+            last_peers,
+            last_synced_at,
             network,
             phase,
             preferences,
             rates,
+            support_email,
             sweep_configured,
             tickets,
             time_zone,
             mut session,
         } = self;
+        let target = target.into();
         let showed_status = phase.shows_status();
         let mut time_zone = time_zone;
         let local = LocalRate::opened(preferences, &rates, now);
-        let (phase, mut request) = phase.tapped(
-            target.into(),
-            now,
-            tickets,
-            &mut time_zone,
-            &mut session,
-            local,
+        let (phase, mut request) = if let Some(opened) = open_support(
+            &phase,
+            target,
+            support_email.is_some(),
+            fused,
+            fw,
             preferences.mode,
-            sweep_configured,
-        );
+            network,
+            last_peers,
+            last_synced_at,
+            now,
+            sample_diag,
+        ) {
+            (opened, None)
+        } else {
+            phase.tapped(
+                target,
+                now,
+                tickets,
+                &mut time_zone,
+                &mut session,
+                local,
+                preferences.mode,
+                sweep_configured,
+            )
+        };
         if !showed_status && phase.shows_status() {
             session.relock();
         }
@@ -304,10 +543,15 @@ impl Model {
         let model = Self {
             backup_needed,
             battery,
+            fused,
+            fw,
+            last_peers,
+            last_synced_at,
             network,
             phase,
             preferences,
             rates,
+            support_email,
             sweep_configured,
             tickets,
             time_zone,
@@ -327,10 +571,15 @@ impl Model {
         let Self {
             backup_needed,
             battery,
+            fused,
+            fw,
+            last_peers,
+            last_synced_at,
             network,
             phase,
             preferences,
             rates,
+            support_email,
             sweep_configured,
             tickets,
             time_zone,
@@ -368,10 +617,15 @@ impl Model {
                     Self {
                         backup_needed,
                         battery,
+                        fused,
+                        fw,
+                        last_peers,
+                        last_synced_at,
                         network,
                         phase,
                         preferences,
                         rates,
+                        support_email,
                         sweep_configured,
                         tickets: tickets.next(),
                         time_zone,
@@ -395,10 +649,15 @@ impl Model {
                     Self {
                         backup_needed,
                         battery,
+                        fused,
+                        fw,
+                        last_peers,
+                        last_synced_at,
                         network,
                         phase,
                         preferences,
                         rates,
+                        support_email,
                         sweep_configured,
                         tickets,
                         time_zone,
@@ -432,10 +691,15 @@ impl Model {
                     Self {
                         backup_needed,
                         battery,
+                        fused,
+                        fw,
+                        last_peers,
+                        last_synced_at,
                         network,
                         phase,
                         preferences,
                         rates,
+                        support_email,
                         sweep_configured,
                         tickets,
                         time_zone,
@@ -450,10 +714,15 @@ impl Model {
                     Self {
                         backup_needed,
                         battery,
+                        fused,
+                        fw,
+                        last_peers,
+                        last_synced_at,
                         network,
                         phase: Phase::Setup(setup),
                         preferences,
                         rates,
+                        support_email,
                         sweep_configured,
                         tickets,
                         time_zone,
@@ -466,10 +735,15 @@ impl Model {
                 Self {
                     backup_needed,
                     battery,
+                    fused,
+                    fw,
+                    last_peers,
+                    last_synced_at,
                     network,
                     phase,
                     preferences,
                     rates,
+                    support_email,
                     sweep_configured,
                     tickets,
                     time_zone,
@@ -486,10 +760,15 @@ impl Model {
         let Self {
             backup_needed,
             battery,
+            fused,
+            fw,
+            last_peers,
+            last_synced_at,
             network,
             phase,
             preferences,
             rates,
+            support_email,
             sweep_configured,
             tickets,
             time_zone,
@@ -547,10 +826,15 @@ impl Model {
         Self {
             backup_needed,
             battery,
+            fused,
+            fw,
+            last_peers,
+            last_synced_at,
             network,
             phase,
             preferences,
             rates,
+            support_email,
             sweep_configured,
             tickets,
             time_zone,
@@ -570,10 +854,15 @@ impl Model {
         let Self {
             backup_needed,
             battery,
+            fused,
+            fw,
+            last_peers,
+            last_synced_at,
             network,
             phase,
             preferences,
             rates,
+            support_email,
             sweep_configured,
             tickets,
             time_zone,
@@ -606,6 +895,7 @@ impl Model {
             (
                 Answer::PinVerified { outcome, ticket },
                 Phase::Halted {
+                    code,
                     error: halt,
                     on,
                     restart: Restart::PinUnlock { behind, mut unlock },
@@ -619,6 +909,7 @@ impl Model {
                     Restart::PinUnlock { behind, unlock }
                 };
                 Phase::Halted {
+                    code,
                     error: halt,
                     on,
                     restart,
@@ -636,11 +927,13 @@ impl Model {
             (
                 Answer::Recovery(error),
                 Phase::Halted {
+                    code,
                     error: halt,
                     on,
                     restart: Restart::Recovering { recovery, state },
                 },
             ) => Phase::Halted {
+                code,
                 error: halt,
                 on,
                 restart: Restart::Recovering {
@@ -651,11 +944,13 @@ impl Model {
             (
                 Answer::Setup(error),
                 Phase::Halted {
+                    code,
                     error: halt,
                     on,
                     restart: Restart::Setup(Joining::Asking { since, .. }),
                 },
             ) if waiting(since, now) => Phase::Halted {
+                code,
                 error: halt,
                 on,
                 restart: Restart::Setup(Joining::Failed { error }),
@@ -669,11 +964,13 @@ impl Model {
             (
                 Answer::Update(error),
                 Phase::Halted {
+                    code,
                     error: halt,
                     on,
                     restart: Restart::Update(update),
                 },
             ) => Phase::Halted {
+                code,
                 error: halt,
                 on,
                 restart: Restart::Update(update.answered(error, now)),
@@ -713,10 +1010,15 @@ impl Model {
         let model = Self {
             backup_needed,
             battery,
+            fused,
+            fw,
+            last_peers,
+            last_synced_at,
             network,
             phase,
             preferences,
             rates,
+            support_email,
             sweep_configured,
             tickets,
             time_zone,
@@ -731,9 +1033,27 @@ impl Model {
     #[must_use]
     pub fn reported(mut self, report: Report, now: Time) -> Self {
         let (was_prompting, was) = (self.phase.prompts(), self.phase.locks_on_entry());
+        match &report {
+            Report::Running(readings) => {
+                self.last_peers = Some(u8::try_from(readings.peers).unwrap_or(u8::MAX));
+                self.last_synced_at = readings.synced;
+            }
+            Report::Starting(_) => {
+                self.last_peers = None;
+                self.last_synced_at = None;
+            }
+            Report::Halted { .. }
+            | Report::Onboarding(_)
+            | Report::Seed { .. }
+            | Report::SeedLocked
+            | Report::Setup { .. }
+            | Report::SetupLocked
+            | Report::Welcome => {}
+        }
         let session = &self.session;
         let phase = match (self.phase, report) {
-            (Phase::Halted { restart, .. }, Report::Halted { error, on }) => Phase::Halted {
+            (Phase::Halted { restart, .. }, Report::Halted { code, error, on }) => Phase::Halted {
+                code,
                 error,
                 on,
                 restart: restart.after(on),
@@ -780,7 +1100,13 @@ impl Model {
     pub fn ticked(mut self, now: Time) -> Self {
         let session = &mut self.session;
         let phase = match self.phase {
-            Phase::Halted { error, on, restart } => Phase::Halted {
+            Phase::Halted {
+                code,
+                error,
+                on,
+                restart,
+            } => Phase::Halted {
+                code,
                 error,
                 on,
                 restart: restart.ticked(now, session),
@@ -842,6 +1168,7 @@ impl Model {
             || (self.phase.shows_speed_up() && self.session.gated() != other.session.gated())
             || self.network != other.network
             || self.preferences != other.preferences
+            || self.support_email != other.support_email
             || self.sweep_configured != other.sweep_configured
             || self.time_zone != other.time_zone
         {
@@ -943,7 +1270,8 @@ impl Model {
             Phase::Halted { restart, .. } => match restart {
                 Restart::Confirming { .. }
                 | Restart::Idle
-                | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered) => None,
+                | Restart::Setup(Joining::Failed { .. } | Joining::Unanswered)
+                | Restart::Support { .. } => None,
                 Restart::PinUnlock { unlock, .. } => unlock.spinner_mut(),
                 Restart::Recovering { state, .. } => state.spinner_mut(),
                 Restart::Setup(Joining::Asking { spinner, .. }) => Some((status::SPINNER, spinner)),
@@ -956,6 +1284,7 @@ impl Model {
                 | Screen::More(_)
                 | Screen::Settings(_)
                 | Screen::Status(_)
+                | Screen::Support { .. }
                 | Screen::TimeZone { .. }
                 | Screen::Why { .. } => None,
                 Screen::Bump { bump, .. } => bump.spinner_mut(),
@@ -1033,8 +1362,9 @@ impl fmt::Display for Network {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Phase {
     /// The node returned this error and stopped: what it halted on, which decides the halted
-    /// screen's buttons, and the screen's last request and how it went.
+    /// screen's buttons, the closed diagnostic code, and the screen's last request and how it went.
     Halted {
+        code: DiagnosticCode,
         error: String,
         on: Halt,
         restart: Restart,
@@ -1063,6 +1393,55 @@ pub enum Phase {
     Welcome(Option<NoSave>),
 }
 
+/// Non-asking, non-unlocking halted state preserved while the Support QR modal is open.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HaltedReturn {
+    Confirming {
+        recovery: Recovery,
+    },
+    Idle,
+    Recovering {
+        recovery: Recovery,
+        state: Recovering,
+    },
+    Setup(Joining),
+    Update(Updating),
+}
+
+fn behind_offered(behind: Behind, on: Halt) -> bool {
+    match behind {
+        Behind::Recovery(recovery) => on.recovery() == Some(recovery),
+        Behind::Wifi => Wifi::from(on) == Wifi::Offered,
+    }
+}
+
+impl HaltedReturn {
+    fn after(self, on: Halt) -> Self {
+        let kept = match &self {
+            Self::Confirming { recovery } | Self::Recovering { recovery, .. } => {
+                behind_offered(Behind::Recovery(*recovery), on)
+            }
+            Self::Idle | Self::Update(_) => true,
+            Self::Setup(_) => behind_offered(Behind::Wifi, on),
+        };
+        if kept { self } else { Self::Idle }
+    }
+
+    fn restore(self, now: Time) -> Restart {
+        match self {
+            Self::Confirming { recovery } => Restart::Confirming {
+                recovery,
+                entered_at: now,
+                ready: false,
+            },
+            Self::Idle => Restart::Idle,
+            Self::Recovering { recovery, state } => Restart::Recovering { recovery, state },
+            Self::Setup(joining) => Restart::Setup(joining),
+            Self::Update(update) => Restart::Update(update),
+        }
+    }
+}
+
 /// What the halted screen is doing: its last request, for setup at the next boot, a recovery or
 /// the updater, and how it went.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1087,27 +1466,34 @@ pub enum Restart {
     },
     /// Setup asked for from a screen that showed Wi-Fi (spec 02).
     Setup(Joining),
+    /// Offline diagnostic Support QR modal (spec 01).
+    Support {
+        back_to: Box<HaltedReturn>,
+        snapshot: Box<DiagnosticSnapshot>,
+    },
     /// The updater asked for (spec 04).
     Update(Updating),
 }
 
 impl Restart {
-    /// After another halt report: a request for the updater is kept, and any other only where
-    /// that halt still offers it.
+    /// After another halt report: a request for the updater is kept, `Support` filters its
+    /// return target against the new halt, and any other state is kept only where `on` still
+    /// offers it.
     fn after(self, on: Halt) -> Self {
-        let offered = |behind| match behind {
-            Behind::Recovery(recovery) => on.recovery() == Some(recovery),
-            Behind::Wifi => Wifi::from(on) == Wifi::Offered,
-        };
-        let kept = match &self {
-            Self::Confirming { recovery, .. } | Self::Recovering { recovery, .. } => {
-                offered(Behind::Recovery(*recovery))
+        match self {
+            Self::Confirming { recovery, .. } | Self::Recovering { recovery, .. }
+                if !behind_offered(Behind::Recovery(recovery), on) =>
+            {
+                Self::Idle
             }
-            Self::Idle | Self::Update(_) => true,
-            Self::PinUnlock { behind, .. } => offered(*behind),
-            Self::Setup(_) => offered(Behind::Wifi),
-        };
-        if kept { self } else { Self::Idle }
+            Self::PinUnlock { behind, .. } if !behind_offered(behind, on) => Self::Idle,
+            Self::Setup(_) if !behind_offered(Behind::Wifi, on) => Self::Idle,
+            Self::Support { back_to, snapshot } => Self::Support {
+                back_to: Box::new(back_to.after(on)),
+                snapshot,
+            },
+            kept => kept,
+        }
     }
 
     /// The halted screen after a tap on `target`, and the request it makes, if any.
@@ -1121,6 +1507,9 @@ impl Restart {
         session: &mut PinSession,
     ) -> (Self, Option<Request>) {
         match (target, self) {
+            (Target::Button(Button::Back), Self::Support { back_to, .. }) => {
+                (back_to.restore(now), None)
+            }
             (Target::Button(Button::Update), restart) if restart.resting() => {
                 let request = Request::Update {
                     epoch: PinEpoch::default(),
@@ -1200,6 +1589,7 @@ impl Restart {
             Self::Setup(joining @ (Joining::Failed { .. } | Joining::Unanswered)) => {
                 Self::Setup(joining)
             }
+            support @ Self::Support { .. } => support,
             Self::Update(update) => Self::Update(update.ticked(now)),
         }
     }
@@ -1207,7 +1597,10 @@ impl Restart {
     /// Whether a request waits for its answer, which hides the screen's buttons.
     pub(crate) const fn asking(&self) -> bool {
         match self {
-            Self::Confirming { .. } | Self::Idle | Self::PinUnlock { .. } => false,
+            Self::Confirming { .. }
+            | Self::Idle
+            | Self::PinUnlock { .. }
+            | Self::Support { .. } => false,
             Self::Recovering { state, .. } => state.asking(),
             Self::Setup(joining) => matches!(joining, Joining::Asking { .. }),
             Self::Update(update) => update.asking(),
@@ -1221,7 +1614,29 @@ impl Restart {
 
     /// Whether the halt's own buttons show, which take a new request.
     const fn resting(&self) -> bool {
-        !self.asking() && !self.gated()
+        match self {
+            Self::Confirming { .. } | Self::PinUnlock { .. } | Self::Support { .. } => false,
+            Self::Idle => true,
+            Self::Recovering { state, .. } => !state.asking(),
+            Self::Setup(joining) => !matches!(joining, Joining::Asking { .. }),
+            Self::Update(update) => !update.asking(),
+        }
+    }
+
+    /// Whether the top-right `Support` pill shows on this halted state when a support email is set.
+    pub(crate) const fn shows_support(&self) -> bool {
+        self.resting() || matches!(self, Self::Confirming { .. })
+    }
+
+    /// Captures the prior state for `Back` when opening `Support` from a `shows_support()` state.
+    fn into_return(self) -> HaltedReturn {
+        match self {
+            Self::Confirming { recovery, .. } => HaltedReturn::Confirming { recovery },
+            Self::Idle | Self::PinUnlock { .. } | Self::Support { .. } => HaltedReturn::Idle,
+            Self::Recovering { recovery, state } => HaltedReturn::Recovering { recovery, state },
+            Self::Setup(joining) => HaltedReturn::Setup(joining),
+            Self::Update(update) => HaltedReturn::Update(update),
+        }
     }
 
     /// Whether a PIN prompt shows in place of the halted screen's buttons.
@@ -1300,13 +1715,15 @@ enum Opened {
 impl Phase {
     const fn opened(&self) -> Opened {
         match self {
-            Self::Halted { restart, .. } => {
-                if restart.gated() {
+            Self::Halted { restart, .. } => match restart {
+                Restart::Support { back_to, .. }
+                    if matches!(**back_to, HaltedReturn::Confirming { .. }) =>
+                {
                     Opened::Gated
-                } else {
-                    Opened::Open
                 }
-            }
+                restart if restart.gated() => Opened::Gated,
+                _ => Opened::Open,
+            },
             Self::Running { screen, .. } => match screen {
                 Screen::Activity { .. }
                 | Screen::Amount { .. }
@@ -1315,6 +1732,7 @@ impl Phase {
                 | Screen::Receive { .. }
                 | Screen::Settings(_)
                 | Screen::Status(_)
+                | Screen::Support { .. }
                 | Screen::TimeZone { .. }
                 | Screen::Why { .. } => Opened::Open,
                 Screen::Bump { .. }
@@ -1387,7 +1805,8 @@ impl Phase {
     /// The phase `report` at `now` gives, a running one on `screen` if one was showing.
     fn after(report: Report, now: Time, screen: Option<Screen>, session: &PinSession) -> Self {
         match report {
-            Report::Halted { error, on } => Self::Halted {
+            Report::Halted { code, error, on } => Self::Halted {
+                code,
                 error,
                 on,
                 restart: Restart::Idle,
@@ -1434,9 +1853,22 @@ impl Phase {
         sweep_configured: bool,
     ) -> (Self, Option<Request>) {
         match self {
-            Self::Halted { error, on, restart } => {
+            Self::Halted {
+                code,
+                error,
+                on,
+                restart,
+            } => {
                 let (restart, request) = restart.tapped(on, target, now, tickets, session);
-                (Self::Halted { error, on, restart }, request)
+                (
+                    Self::Halted {
+                        code,
+                        error,
+                        on,
+                        restart,
+                    },
+                    request,
+                )
             }
             Self::Onboarding(onboarding) => {
                 let (onboarding, request) =
@@ -1571,6 +2003,11 @@ pub enum Screen {
     Setup { setup: Setup, kept: Kept },
     /// The status screen, and what it keeps of the receive screen for the next visit.
     Status(Kept),
+    /// Offline diagnostic Support QR modal opened from degraded-routing status, preserving `Kept`.
+    Support {
+        kept: Kept,
+        snapshot: Box<DiagnosticSnapshot>,
+    },
     /// The PIN-gated Auto-sweep flow, boxed to keep the model small, and what status kept.
     Sweep { kept: Kept, sweep: Box<SweepScreen> },
     /// The time zone screen, the offset it shows before Save, the clock at the last tick, and what
@@ -1649,6 +2086,12 @@ impl Screen {
             }
             (Self::More(_), Self::More(_)) | (Self::Settings(_), Self::Settings(_)) => true,
             (Self::Setup { setup: left, .. }, Self::Setup { setup: right, .. }) => left == right,
+            (
+                Self::Support { snapshot: left, .. },
+                Self::Support {
+                    snapshot: right, ..
+                },
+            ) => left == right,
             (Self::Sweep { sweep: left, .. }, Self::Sweep { sweep: right, .. }) => left == right,
             (
                 Self::TimeZone {
@@ -1884,6 +2327,13 @@ impl Screen {
             Self::Status(Kept::Asking { since }) if waiting(since, now) => {
                 Self::Status(address.map_or(Kept::Nothing, Kept::Address))
             }
+            Self::Support {
+                kept: Kept::Asking { since },
+                snapshot,
+            } if waiting(since, now) => Self::Support {
+                kept: address.map_or(Kept::Nothing, Kept::Address),
+                snapshot,
+            },
             Self::Sweep {
                 sweep,
                 kept: Kept::Asking { since },
@@ -2058,7 +2508,10 @@ impl Screen {
             }
             (
                 Target::Button(Button::Back),
-                Self::Amount { kept, .. } | Self::Invoice { kept, .. } | Self::Settings(kept),
+                Self::Amount { kept, .. }
+                | Self::Invoice { kept, .. }
+                | Self::Settings(kept)
+                | Self::Support { kept, .. },
             ) => (Self::Status(kept), None),
             (
                 Target::Button(button @ (Button::Earlier | Button::Later)),
@@ -2411,6 +2864,7 @@ impl Screen {
             | Self::More(_)
             | Self::Settings(_)
             | Self::Status(_)
+            | Self::Support { .. }
             | Self::TimeZone { .. }
             | Self::Why { .. } => false,
         }
@@ -2432,6 +2886,7 @@ impl Screen {
             | Self::Settings(kept)
             | Self::Setup { kept, .. }
             | Self::Status(kept)
+            | Self::Support { kept, .. }
             | Self::Sweep { kept, .. }
             | Self::TimeZone { kept, .. }
             | Self::Update { kept, .. }
@@ -2494,6 +2949,10 @@ impl Screen {
                 kept: kept.ticked(now),
             },
             Self::Status(kept) => Self::Status(kept.ticked(now)),
+            Self::Support { kept, snapshot } => Self::Support {
+                kept: kept.ticked(now),
+                snapshot,
+            },
             Self::Sweep { kept, sweep } => Self::Sweep {
                 kept: kept.ticked(now),
                 sweep: Box::new((*sweep).ticked(now)),
@@ -3445,6 +3904,7 @@ mod tests {
             Halt::StoreNotFound,
         ] {
             let report = Report::Halted {
+                code: halt.into(),
                 error: String::new(),
                 on: halt,
             };
@@ -3464,6 +3924,7 @@ mod tests {
     fn a_halt_on_the_config_seed_version_or_freshness_cell_offers_only_update() {
         for on in [Halt::Config, Halt::Floor, Halt::Freshness, Halt::Seed] {
             let report = Report::Halted {
+                code: on.into(),
                 error: "halted".to_owned(),
                 on,
             };
@@ -3491,10 +3952,11 @@ mod tests {
     fn a_repeated_halt_report_keeps_a_request_for_setup_unless_on_the_seed() {
         let halted = sample("status-halted").unwrap();
         let (asking, _) = halted.tapped(Button::Wifi, NOW);
-        let restart = |on| match asking
+        let restart = |on: Halt| match asking
             .clone()
             .reported(
                 Report::Halted {
+                    code: on.into(),
                     error: String::new(),
                     on,
                 },
@@ -3585,8 +4047,10 @@ mod tests {
 
     #[test]
     fn a_halt_leaves_the_receive_screen_for_the_halted_one() {
-        let halted = sample("status-halted").unwrap();
+        let mut halted = sample("status-halted").unwrap();
         let receive = sample("receive").unwrap();
+        halted.last_peers = receive.last_peers;
+        halted.last_synced_at = receive.last_synced_at;
         let error = match &halted.phase {
             Phase::Halted { error, .. } => Some(error.clone()),
             Phase::Onboarding(_)
@@ -3601,8 +4065,9 @@ mod tests {
         assert_eq!(
             error.map(|error| receive.reported(
                 Report::Halted {
+                    code: DiagnosticCode::HaltOther,
                     error,
-                    on: Halt::Other
+                    on: Halt::Other,
                 },
                 NOW
             )),
@@ -3687,6 +4152,7 @@ mod tests {
                     | Screen::More(_)
                     | Screen::Settings(_)
                     | Screen::Status(_)
+                    | Screen::Support { .. }
                     | Screen::Why { .. },
                 ..
             }
@@ -4146,6 +4612,7 @@ mod tests {
     fn the_ticket_counter_survives_reports() {
         let (asked, _) = ask(status(), "20000", NOW);
         let halted = Report::Halted {
+            code: DiagnosticCode::HaltOther,
             error: "stopped".to_owned(),
             on: Halt::Other,
         };

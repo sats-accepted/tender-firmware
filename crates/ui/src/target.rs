@@ -6,6 +6,7 @@ use tender_fw_seed::words::Letter;
 use crate::amount_entry;
 use crate::button::{Bar, Button};
 use crate::keyboard::Key;
+use crate::layout;
 use crate::model::{Invoicing, Model, Phase, Restart, Screen};
 use crate::onchain::FeeTier;
 use crate::pay::PayScreen;
@@ -33,6 +34,8 @@ pub enum Target {
     Offered(usize),
     /// The networks screen's row for a hidden network.
     Other,
+    /// The degraded-routing warning strip on the running status screen: opens Support QR.
+    RoutingSupport,
     /// A network on the networks screen, by its index among all the scan's rows.
     Row(usize),
     /// The activity list's toggle between ages and dates.
@@ -51,6 +54,7 @@ impl From<Button> for Target {
 
 impl Target {
     /// What `point` lands on in the model's screen, if anything that takes a tap.
+    #[expect(clippy::too_many_lines, reason = "one arm per screen")]
     pub(crate) fn at(model: &Model, point: Point) -> Option<Self> {
         Bar::on(model)
             .at(point)
@@ -103,6 +107,13 @@ impl Target {
                     ..
                 }
                 | Phase::SeedLocked(unlock) => unlock.at(point),
+                Phase::Halted { restart, .. }
+                    if model.support_email.is_some()
+                        && restart.shows_support()
+                        && layout::TOGGLE.contains(point) =>
+                {
+                    Some(Self::Button(Button::Support))
+                }
                 Phase::Running {
                     screen: Screen::Pin { pin, .. },
                     ..
@@ -139,9 +150,16 @@ impl Target {
                     ..
                 } => time_zone::at(*offset, point).map(Self::Button),
                 Phase::Running {
+                    age,
+                    readings,
                     screen: Screen::Status(_),
-                    ..
-                } => status::at(point).map(Self::Button),
+                } => status::at(
+                    readings,
+                    *age,
+                    model.preferences,
+                    model.support_email.is_some(),
+                    point,
+                ),
                 Phase::Onboarding(onboarding) => onboarding.at(point, model.session.mandatory),
                 Phase::Seed(seed) => seed.at(point),
                 Phase::SetupLocked(gate) => gate.at(point),

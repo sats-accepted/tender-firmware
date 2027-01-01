@@ -87,9 +87,14 @@ The boot also asks for it before it shows the words of a seed whose backup is
 owed and not put off, and halts without showing them where PIN storage is
 damaged (spec 03).
 
-Status, receiving, past activity, an update from a halted screen, seed setup
-and a shop till's onboarding (spec 03) otherwise do not need it. With no PIN set, nothing
-does, and anyone at the screen can set one.
+Status, receiving, past activity, an update from a halted screen, opening the
+offline diagnostic Support QR modal (from a halted screen, recovery warning, or
+degraded-routing status, since it exposes no secrets or balances and mutates no
+state), seed setup and a shop till's onboarding (spec 03) otherwise do not need
+it. If a lock fires while the Support QR modal was opened from a gated recovery
+warning, its return target downgrades to the halted screen so the warning never
+survives screen lock. With no PIN set, nothing does, and anyone at the screen
+can set one.
 
 A shop till's onboarding offers a PIN before its seed is set up, typed twice,
 with `Skip for now` beside it on unfused builds. On fused builds

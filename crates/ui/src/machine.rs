@@ -514,7 +514,11 @@ fn report() -> BoxedStrategy<Report> {
                 Just(Halt::StoreNotFound)
             ]
         )
-            .prop_map(|(error, on)| Report::Halted { error, on }),
+            .prop_map(|(error, on)| Report::Halted {
+                code: on.into(),
+                error,
+                on,
+            }),
         readings.prop_map(Report::Running),
         prop::option::of(entropy()).prop_map(|backup| Report::Seed { backup }),
         (

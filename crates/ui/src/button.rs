@@ -131,6 +131,8 @@ pub enum Button {
     StartFresh,
     /// Opens the warning before starting a fresh store, on the halted screen (spec 01).
     StartFreshStore,
+    /// Opens the offline diagnostic Support QR modal (spec 01).
+    Support,
     /// Triggers an immediate sweep of available funds.
     SweepNow,
     /// Confirms taking a held lease over (spec 00).
@@ -264,7 +266,8 @@ impl Bar {
                     Screen::Invoice { .. }
                     | Screen::More(_)
                     | Screen::Receive { .. }
-                    | Screen::Settings(_),
+                    | Screen::Settings(_)
+                    | Screen::Support { .. },
                 ..
             } => Self::one(Button::Back),
             Phase::Running {
@@ -358,7 +361,7 @@ impl Bar {
                     ),
                 }
             }
-            Restart::PinUnlock { .. } => Self::one(Button::Back),
+            Restart::PinUnlock { .. } | Restart::Support { .. } => Self::one(Button::Back),
         }
     }
 
@@ -574,6 +577,7 @@ impl Button {
             Self::Speeds => "Speeds",
             Self::StartFresh => "Start fresh",
             Self::StartFreshStore => "Start fresh store",
+            Self::Support => "Support",
             Self::SweepNow => "Sweep now",
             Self::TakeOver => "Take over",
             Self::TimeZone => "Time zone",
@@ -941,6 +945,22 @@ mod tests {
                         Shown::Danger(Button::StartFresh)
                     )
                 ),
+                ("halted-support", halted),
+                ("halted-lease-held-support", lease_held),
+                (
+                    "halted-takeover-confirm-support",
+                    Bar::Two(Shown::Live(Button::Cancel), Shown::Danger(Button::TakeOver))
+                ),
+                (
+                    "halted-start-fresh-confirm-support",
+                    Bar::Two(
+                        Shown::Live(Button::Cancel),
+                        Shown::Danger(Button::StartFresh)
+                    )
+                ),
+                ("status-routing-paused-support", Bar::one(Button::Receive)),
+                ("support-halted-qr", back),
+                ("support-routing-qr", back),
             ]
         );
     }

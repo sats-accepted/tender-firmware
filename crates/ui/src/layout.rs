@@ -27,6 +27,8 @@ pub const BODY: i32 = 56;
 pub const LINE_HEIGHT: i32 = 18;
 /// The row under the body's title.
 pub const SUBTITLE: i32 = BODY + 24;
+/// The row under the body's title when the top-right `Support` pill (`y = 48..88`) is drawn.
+pub const SUBTITLE_SUPPORT: i32 = 96;
 /// The bottom margin's top row, which text ends above.
 pub const BOTTOM: i32 = HEIGHT.cast_signed() - MARGIN;
 
@@ -163,10 +165,15 @@ pub fn draw_battery(battery: Battery, right: &str, frame: &mut Frame) {
 }
 
 impl Body {
-    /// `heading` in red over `error`.
+    /// `heading` in red over `error`, starting at `SUBTITLE`.
     pub fn failure(self, heading: &str, error: &str, frame: &mut Frame) {
+        self.failure_at(heading, error, SUBTITLE, frame);
+    }
+
+    /// `heading` in red over `error`, starting at `top`.
+    pub fn failure_at(self, heading: &str, error: &str, top: i32, frame: &mut Frame) {
         title(heading, BAD, frame);
-        self.paragraph(error, TEXT, SUBTITLE, frame);
+        self.paragraph(error, TEXT, top, frame);
     }
 
     /// `text` wrapped from row `top`, returning the number of lines drawn.
