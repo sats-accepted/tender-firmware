@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use esp_idf_svc::hal::delay::FreeRtos;
 use tender_fw_board::dma;
 use tender_fw_board::partition::{self, Flash, Otadata};
 use tender_fw_ui::{Installing, Stage};
@@ -15,6 +16,17 @@ use crate::update::{self, CHUNK, CardRead, Chunks, Update};
 
 /// Erased at a time.
 const BLOCK: usize = 64 * 1024;
+/// Written per flash call, yielding between sub-writes so encrypted flash writes do not starve the
+/// task watchdog (ESP-IDF v5.5.6 `components/spi_flash/esp_flash_api.c:1425-1500`).
+const WRITE_CHUNK: usize = 8 * 1024;
+
+fn write_chunked(slot: &mut Slot, at: usize, bytes: &[u8]) -> Result<(), Flash> {
+    for (index, piece) in bytes.chunks(WRITE_CHUNK).enumerate() {
+        slot.write(at + index * WRITE_CHUNK, piece)?;
+        FreeRtos::delay_ms(1);
+    }
+    Ok(())
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -95,7 +107,7 @@ impl Install {
                 &bytes,
                 chunks.buffer(),
                 &mut kept,
-                |to, rest| slot.write(to, rest).map_err(Error::Flash),
+                |to, rest| write_chunked(slot, to, rest).map_err(Error::Flash),
                 |done| show(Stage::Writing, done, self.image),
             )?;
             "RAM"
@@ -104,7 +116,7 @@ impl Install {
             chunks.read(&mut file, HEADER, self.image, |at, piece| {
                 let (to, rest) = keep(&mut kept, at, piece);
                 if !rest.is_empty() {
-                    slot.write(to, rest)?;
+                    write_chunked(slot, to, rest)?;
                 }
                 show(Stage::Writing, at + piece.len(), self.image);
                 Ok::<_, Error>(())
@@ -134,7 +146,8 @@ impl Install {
                 Ok::<_, Error>(())
             })?;
         let digest = hash.finish().map_err(Error::Hash)?;
-        rechecked(&kept, digest, self.signed, may_install).map_err(Error::Miswritten)?;
+        rechecked(&kept, digest, self.signed, update::PROFILE, may_install)
+            .map_err(Error::Miswritten)?;
         log::info!(
             "read back and hashed {} B in {:?}; the slot holds the signed image but for its first sector",
             self.image,
@@ -142,7 +155,7 @@ impl Install {
         );
 
         let first_began = Instant::now();
-        slot.write(0, first)?;
+        write_chunked(slot, 0, first)?;
         log::info!(
             "the first sector written in {:?}; install took {:?}",
             first_began.elapsed(),

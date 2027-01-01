@@ -2,6 +2,9 @@
 
 use crate::image::HEAD;
 
+/// Encrypted flash writes require 16-byte aligned lengths and offsets (ESP-IDF v5.5.6
+/// `components/spi_flash/esp_flash_api.c:1361-1374`).
+pub const IMAGE_ALIGN: usize = 16;
 /// The header is the prefix and then the signature.
 pub const PREFIX: usize = 16;
 pub const SIGNATURE: usize = 7_856;
@@ -22,6 +25,8 @@ pub enum FileError {
     Reserved { found: [u8; 7] },
     #[error("the file is {file} B, too short for an update")]
     Short { file: u64 },
+    #[error("the update's image is {image} B, not a multiple of {IMAGE_ALIGN} B")]
+    Unaligned { image: usize },
 }
 
 /// The length of the image in an update file of `file` bytes, for a slot of `slot`.
@@ -30,10 +35,14 @@ pub fn image_length(file: u64, slot: usize) -> Result<usize, FileError> {
         .checked_sub(HEADER as u64)
         .filter(|&image| image >= HEAD as u64)
         .ok_or(FileError::Short { file })?;
-    usize::try_from(image)
+    let image = usize::try_from(image)
         .ok()
         .filter(|&image| image <= slot)
-        .ok_or(FileError::Long { image, slot })
+        .ok_or(FileError::Long { image, slot })?;
+    if !image.is_multiple_of(IMAGE_ALIGN) {
+        return Err(FileError::Unaligned { image });
+    }
+    Ok(image)
 }
 
 /// Checks the start of the header, which the signature follows.
@@ -119,6 +128,17 @@ mod tests {
             [0, 1, HEADER as u64, shortest - 1]
                 .into_iter()
                 .all(|file| { image_length(file, slot) == Err(FileError::Short { file }) })
+        );
+        for bad in 1..IMAGE_ALIGN {
+            let image = HEAD + bad;
+            assert_eq!(
+                image_length(file(image), slot),
+                Err(FileError::Unaligned { image })
+            );
+        }
+        assert_eq!(
+            image_length(file(HEAD + IMAGE_ALIGN), slot),
+            Ok(HEAD + IMAGE_ALIGN)
         );
     }
 }

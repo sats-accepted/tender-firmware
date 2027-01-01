@@ -8,7 +8,7 @@ use esp_idf_svc::handle::RawHandle;
 use esp_idf_svc::partition::{
     EspAppPartitionSubtype, EspDataPartitionSubtype, EspPartition, EspPartitionType,
 };
-use esp_idf_svc::sys::esp_partition_t;
+use esp_idf_svc::sys::{esp, esp_partition_read_raw, esp_partition_t};
 
 /// A partition could not be had.
 #[derive(Debug, thiserror::Error)]
@@ -165,6 +165,23 @@ impl Partition {
         })
     }
 
+    /// Reads physical flash bytes without decrypting, so erased `0xFF` bytes stay `0xFF` under
+    /// hardware Flash Encryption (ESP-IDF v5.5.6 `components/esp_partition/partition_target.c:91`).
+    pub fn read_raw(&mut self, at: usize, into: &mut [u8]) -> Result<(), Flash> {
+        let length = into.len();
+        #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
+        // SAFETY: `self.handle()` points into ESP-IDF's partition table, and `into` is valid for
+        // `length` writable bytes for the duration of the call.
+        let read =
+            unsafe { esp_partition_read_raw(self.handle(), at, into.as_mut_ptr().cast(), length) };
+        esp!(read).map_err(|source| Flash::Read {
+            partition: self.name,
+            at,
+            length,
+            source,
+        })
+    }
+
     pub fn write(&mut self, at: usize, bytes: &[u8]) -> Result<(), Flash> {
         self.flash.write(at, bytes).map_err(|source| Flash::Write {
             partition: self.name,
@@ -188,11 +205,11 @@ impl Otadata {
         .map(Self)
     }
 
-    /// Erases it, unless every byte of it reads erased.
+    /// Erases it, unless every physical byte of it reads erased.
     pub fn erase(&mut self) -> Result<(), Flash> {
         let size = self.0.size();
         let mut bytes = vec![0; size];
-        self.0.read(0, &mut bytes)?;
+        self.0.read_raw(0, &mut bytes)?;
         if bytes.iter().all(|&byte| byte == 0xFF) {
             return Ok(());
         }

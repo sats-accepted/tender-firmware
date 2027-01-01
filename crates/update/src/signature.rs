@@ -13,9 +13,32 @@ const DER: [u8; 18] = [
 ];
 const CONTEXT: &[u8] = b"tender update v1";
 
+/// Maximum SLH-DSA-SHA2-128s public keys embedded in an updater (primary plus cold backups).
+pub const MAX_KEYS: usize = 3;
+
 /// An SLH-DSA-SHA2-128s public key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Key([u8; 32]);
+
+/// Why a set of SLH-DSA-SHA2-128s public keys is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum KeySetError {
+    #[error("the update key set contains duplicate keys")]
+    Duplicate,
+    #[error("the update key set is empty")]
+    Empty,
+    #[error("update key {index} is not an SLH-DSA-SHA2-128s public key in DER")]
+    InvalidDer { index: usize },
+    #[error("the update key set has {count} keys, more than {MAX_KEYS}")]
+    TooMany { count: usize },
+}
+
+/// One to [`MAX_KEYS`] distinct SLH-DSA-SHA2-128s public keys; an update passes if any verifies it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeySet {
+    keys: [Key; MAX_KEYS],
+    len: usize,
+}
 
 /// The SHA-256 of an image that a [`Key`] signed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -65,6 +88,77 @@ impl Key {
         key.verify(&[CONTEXT, &sha256].concat(), signature, &[])
             .then_some(Signed(sha256))
             .ok_or(Untrusted::Signature)
+    }
+
+    const fn same(&self, other: &Self) -> bool {
+        let mut at = 0;
+        while at < 32 {
+            #[expect(clippy::indexing_slicing, reason = "at < 32, the key's length")]
+            if self.0[at] != other.0[at] {
+                return false;
+            }
+            at += 1;
+        }
+        true
+    }
+}
+
+impl KeySet {
+    /// Parses 1 to [`MAX_KEYS`] distinct OpenSSL SPKI DER keys, rejecting empty, duplicate, or
+    /// oversized sets.
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indices are bounded by ders.len() <= MAX_KEYS"
+    )]
+    pub const fn from_ders(ders: &[&[u8]]) -> Result<Self, KeySetError> {
+        if ders.is_empty() {
+            return Err(KeySetError::Empty);
+        }
+        if ders.len() > MAX_KEYS {
+            return Err(KeySetError::TooMany { count: ders.len() });
+        }
+        let mut keys = [Key([0; 32]); MAX_KEYS];
+        let mut i = 0;
+        while i < ders.len() {
+            let Some(key) = Key::from_der(ders[i]) else {
+                return Err(KeySetError::InvalidDer { index: i });
+            };
+            let mut prev = 0;
+            while prev < i {
+                if keys[prev].same(&key) {
+                    return Err(KeySetError::Duplicate);
+                }
+                prev += 1;
+            }
+            keys[i] = key;
+            i += 1;
+        }
+        Ok(Self {
+            keys,
+            len: ders.len(),
+        })
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[Key] {
+        #[expect(clippy::indexing_slicing, reason = "len <= MAX_KEYS by construction")]
+        &self.keys[..self.len]
+    }
+
+    /// Whether `signature` verifies under any embedded key.
+    pub fn check(
+        &self,
+        sha256: [u8; 32],
+        signature: &[u8; SIGNATURE],
+    ) -> Result<Signed, Untrusted> {
+        for key in self.as_slice() {
+            match key.check(sha256, signature) {
+                Ok(signed) => return Ok(signed),
+                Err(Untrusted::Signature) => {}
+                Err(error @ Untrusted::Key(_)) => return Err(error),
+            }
+        }
+        Err(Untrusted::Signature)
     }
 }
 
@@ -142,5 +236,53 @@ pub(crate) mod tests {
         let mut fast = KEY.to_vec();
         fast[14] = 0x15;
         assert_eq!(Key::from_der(&fast), None);
+    }
+
+    fn distinct_der(delta: u8) -> Vec<u8> {
+        let mut der = KEY.to_vec();
+        der[49] ^= delta;
+        der
+    }
+
+    #[test]
+    fn key_set_accepts_one_to_three_distinct_keys_and_matches_any() {
+        let other1 = distinct_der(1);
+        let other2 = distinct_der(2);
+        let single = KeySet::from_ders(&[KEY]).unwrap();
+        assert_eq!(single.as_slice().len(), 1);
+        assert_eq!(single.check(SHA256, SIGNED), Ok(Signed(SHA256)));
+
+        let second_matches = KeySet::from_ders(&[other1.as_slice(), KEY]).unwrap();
+        assert_eq!(second_matches.as_slice().len(), 2);
+        assert_eq!(second_matches.check(SHA256, SIGNED), Ok(Signed(SHA256)));
+
+        let third_matches =
+            KeySet::from_ders(&[other1.as_slice(), other2.as_slice(), KEY]).unwrap();
+        assert_eq!(third_matches.as_slice().len(), 3);
+        assert_eq!(third_matches.check(SHA256, SIGNED), Ok(Signed(SHA256)));
+
+        let none_match = KeySet::from_ders(&[other1.as_slice(), other2.as_slice()]).unwrap();
+        assert_eq!(none_match.check(SHA256, SIGNED), Err(Untrusted::Signature));
+    }
+
+    #[test]
+    fn key_set_rejects_empty_duplicate_oversized_and_invalid_ders() {
+        let other1 = distinct_der(1);
+        let other2 = distinct_der(2);
+        let other3 = distinct_der(3);
+        assert_eq!(KeySet::from_ders(&[]), Err(KeySetError::Empty));
+        assert_eq!(KeySet::from_ders(&[KEY, KEY]), Err(KeySetError::Duplicate));
+        assert_eq!(
+            KeySet::from_ders(&[other1.as_slice(), KEY, other1.as_slice()]),
+            Err(KeySetError::Duplicate)
+        );
+        assert_eq!(
+            KeySet::from_ders(&[KEY, &other1, &other2, &other3]),
+            Err(KeySetError::TooMany { count: 4 })
+        );
+        assert_eq!(
+            KeySet::from_ders(&[KEY, &[]]),
+            Err(KeySetError::InvalidDer { index: 1 })
+        );
     }
 }

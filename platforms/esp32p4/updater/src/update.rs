@@ -7,8 +7,8 @@ use std::time::Instant;
 use tender_fw_board::card;
 use tender_fw_board::dma::{self, DmaBuf};
 use tender_fw_update::{
-    FileError, HEAD, HEADER, ImageBuffer, ImageError, Key, PREFIX, Refused, SIGNATURE, Signed,
-    Untrusted, Version, check_prefix, image_length, node,
+    FileError, HEAD, HEADER, ImageBuffer, ImageError, ImageProfile, KeySet, KeySetError, PREFIX,
+    Refused, SIGNATURE, Signed, Untrusted, Version, check_prefix, image_length, node,
 };
 
 use crate::sha256::{self, Sha256};
@@ -19,11 +19,31 @@ pub const CHUNK: usize = 64 * 1024;
 /// The card's sector, which FAT reads fast only from the start of.
 const CARD_SECTOR: usize = 512;
 
-const DER: &[u8] = include_bytes!(env!("TENDER_FW_UPDATE_KEY_FILE"));
-const KEY: Option<Key> = match (DER, Key::from_der(DER)) {
-    ([], _) => None,
-    (_, None) => panic!("TENDER_FW_UPDATE_KEY names no SLH-DSA-SHA2-128s public key in DER"),
-    (_, key) => key,
+/// Which node build profile this updater verifies and installs.
+pub const PROFILE: ImageProfile = if cfg!(feature = "fused") {
+    ImageProfile::Fused
+} else {
+    ImageProfile::Unfused
+};
+
+include!(concat!(env!("OUT_DIR"), "/update_keys.rs"));
+
+const KEYS: Option<KeySet> = match KeySet::from_ders(KEY_DERS) {
+    Ok(_) if cfg!(feature = "fused") && KEY_DERS.len() < 2 => {
+        panic!("fused updater requires 2 to 3 distinct SLH-DSA-SHA2-128s public keys")
+    }
+    Ok(keys) => Some(keys),
+    Err(KeySetError::Empty) if !cfg!(feature = "fused") => None,
+    Err(KeySetError::Empty) => {
+        panic!("fused updater requires 2 to 3 distinct SLH-DSA-SHA2-128s public keys")
+    }
+    Err(KeySetError::Duplicate) => panic!("update key set contains duplicate keys"),
+    Err(KeySetError::InvalidDer { .. }) => {
+        panic!("update key file is not an SLH-DSA-SHA2-128s public key in DER")
+    }
+    Err(KeySetError::TooMany { .. }) => {
+        panic!("update key set exceeds the maximum of 3 keys")
+    }
 };
 
 /// A failed read of `length` bytes of the update at `at` in the file.
@@ -86,7 +106,7 @@ pub fn check(
 
     let mut head = [0; HEAD];
     file.read_exact(&mut head).map_err(Error::Read)?;
-    let version = node(&head).map_err(Error::Image)?;
+    let version = node(&head, PROFILE).map_err(Error::Image)?;
     may_install(version)?;
 
     let read_began = Instant::now();
@@ -109,7 +129,7 @@ pub fn check(
         buffered.is_some()
     );
     let began = Instant::now();
-    let signed = KEY.ok_or(Error::Keyless)?.check(sha256, &signature)?;
+    let signed = KEYS.ok_or(Error::Keyless)?.check(sha256, &signature)?;
     log::info!("the signature checked in {:?}", began.elapsed());
     Ok(Update {
         buffered,

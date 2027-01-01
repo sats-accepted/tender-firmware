@@ -15,7 +15,26 @@ const ESP32_P4: u16 = 0x0012;
 const REVISION: u16 = 103;
 const SEGMENTS_MAX: u8 = 16;
 const DESCRIPTION_MAGIC: u32 = 0xABCD_5432;
-const NODE: &str = "tender-fw-node";
+const NODE_FUSED: &str = "tender-fw-node-fused";
+const NODE_UNFUSED: &str = "tender-fw-node";
+
+/// Which firmware build profile the updater accepts and installs (spec 04, Images).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ImageProfile {
+    Fused,
+    #[default]
+    Unfused,
+}
+
+impl ImageProfile {
+    #[must_use]
+    pub const fn project_name(self) -> &'static str {
+        match self {
+            Self::Fused => NODE_FUSED,
+            Self::Unfused => NODE_UNFUSED,
+        }
+    }
+}
 
 /// Why an image is not a node this board runs.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
@@ -28,8 +47,11 @@ pub enum ImageError {
     Description { found: u32 },
     #[error("not an app image: its magic is {found:#04x}, not {MAGIC:#04x}")]
     Magic { found: u8 },
-    #[error("the image is {found:?}, not {NODE:?}")]
-    Project { found: String },
+    #[error("the image is {found:?}, not {expected:?}")]
+    Project {
+        expected: &'static str,
+        found: String,
+    },
     #[error("the image runs on chip revisions {min} to {max}, and the board is {REVISION}")]
     Revision { min: u16, max: u16 },
     #[error("the image's first segment is {found} B, too short for a description")]
@@ -42,8 +64,8 @@ pub enum ImageError {
     Version(#[source] ParseVersionError),
 }
 
-/// The version of the node whose image starts with `head`.
-pub fn node(head: &[u8; HEAD]) -> Result<Version, ImageError> {
+/// The version of the node whose image starts with `head`, matching `profile`'s project name.
+pub fn node(head: &[u8; HEAD], profile: ImageProfile) -> Result<Version, ImageError> {
     #[expect(
         clippy::indexing_slicing,
         reason = "every caller passes a constant offset below HEAD - 1"
@@ -74,9 +96,13 @@ pub fn node(head: &[u8; HEAD]) -> Result<Version, ImageError> {
     if found != DESCRIPTION_MAGIC {
         return Err(ImageError::Description { found });
     }
+    let expected = profile.project_name();
     let project = text(&head[DESCRIPTION + 48..DESCRIPTION + 80]);
-    if project != NODE {
-        return Err(ImageError::Project { found: project });
+    if project != expected {
+        return Err(ImageError::Project {
+            expected,
+            found: project,
+        });
     }
     text(&head[DESCRIPTION + 16..DESCRIPTION + 48])
         .parse()
@@ -93,8 +119,8 @@ fn text(field: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
 
-    /// A node's image as `espflash` heads it, at version 1.2.3.
-    pub(crate) fn head() -> [u8; HEAD] {
+    /// A node's image for `profile`, at version 1.2.3.
+    pub(crate) fn head_for(profile: ImageProfile) -> [u8; HEAD] {
         let mut head = [0; HEAD];
         head[0] = 0xE9;
         head[1] = 7;
@@ -105,24 +131,58 @@ pub(crate) mod tests {
         head[29] = 1;
         head[32..36].copy_from_slice(&[0x32, 0x54, 0xCD, 0xAB]);
         head[48..53].copy_from_slice(b"1.2.3");
-        head[80..94].copy_from_slice(b"tender-fw-node");
+        let name = profile.project_name().as_bytes();
+        head[80..80 + name.len()].copy_from_slice(name);
         head
+    }
+
+    /// A node's image as `espflash` heads it, at version 1.2.3.
+    pub(crate) fn head() -> [u8; HEAD] {
+        head_for(ImageProfile::Unfused)
     }
 
     fn altered(at: usize, bytes: &[u8]) -> Result<Version, ImageError> {
         let mut head = head();
         head[at..at + bytes.len()].copy_from_slice(bytes);
-        node(&head)
+        node(&head, ImageProfile::Unfused)
     }
 
     #[test]
     fn a_node_gives_its_version() {
-        assert_eq!(node(&head()).map(|v| v.to_string()), Ok("1.2.3".to_owned()));
+        assert_eq!(
+            node(&head(), ImageProfile::Unfused).map(|v| v.to_string()),
+            Ok("1.2.3".to_owned())
+        );
+        assert_eq!(
+            node(&head_for(ImageProfile::Fused), ImageProfile::Fused).map(|v| v.to_string()),
+            Ok("1.2.3".to_owned())
+        );
+    }
+
+    #[test]
+    fn cross_profile_images_are_refused() {
+        assert_eq!(
+            node(&head_for(ImageProfile::Fused), ImageProfile::Unfused),
+            Err(ImageError::Project {
+                expected: NODE_UNFUSED,
+                found: NODE_FUSED.to_owned(),
+            })
+        );
+        assert_eq!(
+            node(&head_for(ImageProfile::Unfused), ImageProfile::Fused),
+            Err(ImageError::Project {
+                expected: NODE_FUSED,
+                found: NODE_UNFUSED.to_owned(),
+            })
+        );
     }
 
     #[test]
     fn a_blank_slot_is_no_image() {
-        assert_eq!(node(&[0xFF; HEAD]), Err(ImageError::Magic { found: 0xFF }));
+        assert_eq!(
+            node(&[0xFF; HEAD], ImageProfile::Unfused),
+            Err(ImageError::Magic { found: 0xFF })
+        );
     }
 
     #[test]
@@ -178,7 +238,10 @@ pub(crate) mod tests {
             let found = project.trim_end_matches('\0').to_owned();
             assert_eq!(
                 altered(80, project.as_bytes()),
-                Err(ImageError::Project { found })
+                Err(ImageError::Project {
+                    expected: NODE_UNFUSED,
+                    found,
+                })
             );
         }
     }
@@ -188,6 +251,7 @@ pub(crate) mod tests {
         assert_eq!(
             altered(80, &[b'x'; 32]),
             Err(ImageError::Project {
+                expected: NODE_UNFUSED,
                 found: "x".repeat(32)
             })
         );
@@ -205,7 +269,11 @@ pub(crate) mod tests {
     fn a_byte_no_check_reads_changes_nothing() {
         let read = |at| matches!(at, 0 | 1 | 12 | 13 | 15..=18 | 23 | 28..=35 | 48..=111);
         for (at, byte) in (0..HEAD).zip(head()).filter(|&(at, _)| !read(at)) {
-            assert_eq!(altered(at, &[!byte]), node(&head()), "byte {at}");
+            assert_eq!(
+                altered(at, &[!byte]),
+                node(&head(), ImageProfile::Unfused),
+                "byte {at}"
+            );
         }
     }
 }

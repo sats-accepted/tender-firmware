@@ -30,6 +30,9 @@ use tender_fw_update::{Version, may_install};
 use install::Install;
 use slot::Slot;
 
+#[cfg(feature = "fused")]
+tender_fw_board::describe!("tender-fw-updater-fused");
+#[cfg(not(feature = "fused"))]
 tender_fw_board::describe!("tender-fw-updater");
 
 /// How long a person has to read why nothing is installed (spec 04, The update).

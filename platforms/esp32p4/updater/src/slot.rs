@@ -84,7 +84,7 @@ impl Slot {
         }
         let mut head = [0; HEAD];
         self.0.read(0, &mut head).map_err(Unread::Read)?;
-        Ok(node(&head)
+        Ok(node(&head, crate::update::PROFILE)
             .inspect_err(|error| log::info!("not a node in its slot: {}", chain(error)))
             .ok())
     }

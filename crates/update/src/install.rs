@@ -1,6 +1,6 @@
 //! Spec 04, The update: the slot's write, its first sector last, and the check of what it holds.
 
-use crate::image::{HEAD, ImageError, node};
+use crate::image::{HEAD, ImageError, ImageProfile, node};
 use crate::signature::Signed;
 use crate::version::{Refused, Version};
 
@@ -127,6 +127,7 @@ pub fn rechecked(
     kept: &[u8; SECTOR],
     sha256: [u8; 32],
     signed: Signed,
+    profile: ImageProfile,
     may_install: impl FnOnce(Version) -> Result<(), Refused>,
 ) -> Result<Version, Miswritten> {
     if sha256 != signed.sha256() {
@@ -140,7 +141,7 @@ pub fn rechecked(
         reason = "at < HEAD <= SECTOR, by the assert above"
     )]
     let head: [u8; HEAD] = core::array::from_fn(|at| kept[at]);
-    let version = node(&head).map_err(Miswritten::Image)?;
+    let version = node(&head, profile).map_err(Miswritten::Image)?;
     may_install(version).map_err(Miswritten::Refused)?;
     Ok(version)
 }
@@ -197,7 +198,13 @@ mod tests {
 
     #[test]
     fn a_slot_that_holds_the_signed_image_passes() {
-        let version = rechecked(&sector(&head()), SHA256, signed(SHA256), installs);
+        let version = rechecked(
+            &sector(&head()),
+            SHA256,
+            signed(SHA256),
+            ImageProfile::Unfused,
+            installs,
+        );
         assert_eq!(
             version.map(|version| version.to_string()),
             Ok("1.2.3".to_owned())
@@ -209,7 +216,13 @@ mod tests {
         let mut read = SHA256;
         read[0] ^= 1;
         assert_eq!(
-            rechecked(&sector(&head()), read, signed(SHA256), installs),
+            rechecked(
+                &sector(&head()),
+                read,
+                signed(SHA256),
+                ImageProfile::Unfused,
+                installs
+            ),
             Err(Miswritten::Changed {
                 read,
                 signed: SHA256
@@ -222,7 +235,13 @@ mod tests {
         let mut other = head();
         other[0] = 0xFF;
         assert_eq!(
-            rechecked(&sector(&other), SHA256, signed(SHA256), installs),
+            rechecked(
+                &sector(&other),
+                SHA256,
+                signed(SHA256),
+                ImageProfile::Unfused,
+                installs
+            ),
             Err(Miswritten::Image(ImageError::Magic { found: 0xFF }))
         );
         let refused = Refused::NotNewer {
@@ -230,7 +249,13 @@ mod tests {
             offered: Version::new(1, 2, 3),
         };
         assert_eq!(
-            rechecked(&sector(&head()), SHA256, signed(SHA256), |_| Err(refused)),
+            rechecked(
+                &sector(&head()),
+                SHA256,
+                signed(SHA256),
+                ImageProfile::Unfused,
+                |_| Err(refused)
+            ),
             Err(Miswritten::Refused(refused))
         );
     }
@@ -304,7 +329,84 @@ mod tests {
                 .map(|i| (i * 8_192).min(size))
                 .collect();
             assert_eq!(ticks, expected_ticks);
-            assert!(rechecked(&kept, SHA256, signed(SHA256), installs).is_ok());
+            assert!(
+                rechecked(
+                    &kept,
+                    SHA256,
+                    signed(SHA256),
+                    ImageProfile::Unfused,
+                    installs
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn aligned_images_keep_every_buffered_and_streamed_write_16_byte_aligned() {
+        use crate::file::{HEADER, IMAGE_ALIGN};
+        const CARD_SECTOR: usize = 512;
+        const CHUNK: usize = 64 * 1024;
+        const SUB_WRITE: usize = 8 * 1024;
+
+        let first_card_piece = CARD_SECTOR - HEADER % CARD_SECTOR;
+        for size in [
+            HEAD,
+            SECTOR,
+            SECTOR + IMAGE_ALIGN,
+            CHUNK,
+            CHUNK + 4_096 + 3 * IMAGE_ALIGN,
+            2 * CHUNK + 11 * IMAGE_ALIGN,
+        ] {
+            let full = image(0..size);
+
+            let mut kept = [0xFF; SECTOR];
+            let mut scratch = vec![0_u8; CHUNK];
+            stage_buffered::<()>(
+                &full,
+                &mut scratch,
+                &mut kept,
+                |to, rest| {
+                    assert_eq!(to % IMAGE_ALIGN, 0, "buffered offset {to} for {size}");
+                    assert_eq!(
+                        rest.len() % IMAGE_ALIGN,
+                        0,
+                        "buffered len {} for {size}",
+                        rest.len()
+                    );
+                    for (idx, sub) in rest.chunks(SUB_WRITE).enumerate() {
+                        assert_eq!((to + idx * SUB_WRITE) % IMAGE_ALIGN, 0);
+                        assert_eq!(sub.len() % IMAGE_ALIGN, 0);
+                    }
+                    Ok(())
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(size.min(SECTOR) % IMAGE_ALIGN, 0);
+
+            let mut kept = [0xFF; SECTOR];
+            let mut at = 0;
+            let mut next_step = first_card_piece;
+            while at < size {
+                let len = next_step.min(size - at);
+                next_step = CHUNK;
+                let (to, rest) = keep(&mut kept, at, &full[at..at + len]);
+                if !rest.is_empty() {
+                    assert_eq!(to % IMAGE_ALIGN, 0, "streamed offset {to} for {size}");
+                    assert_eq!(
+                        rest.len() % IMAGE_ALIGN,
+                        0,
+                        "streamed len {} for {size}",
+                        rest.len()
+                    );
+                    for (idx, sub) in rest.chunks(SUB_WRITE).enumerate() {
+                        assert_eq!((to + idx * SUB_WRITE) % IMAGE_ALIGN, 0);
+                        assert_eq!(sub.len() % IMAGE_ALIGN, 0);
+                    }
+                }
+                at += len;
+            }
         }
     }
 }
