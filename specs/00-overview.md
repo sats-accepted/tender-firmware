@@ -128,6 +128,16 @@ would save nothing and make desktop and device measurements incomparable.
   state written before it, and is durable once the server acknowledges it; until
   then LDK keeps the channel frozen and sends nothing that depends on the
   update.
+- The hardware till (and `platforms/sim --live`, which shares `crates/runtime`)
+  sets Tender's `max_activity_entries` to 1,000, leaving desktop Tender's
+  10,000 default untouched. Once older entries fold into checkpoints, rows
+  beyond the 1,000-entry window are permanently deleted from VSS
+  `tender/activity` across every surface sharing that store, while on-chain and
+  channel balances stay exact (and auto-sweep reconciliation reads
+  `Wallet::payment` independently of the feed). `max_activity_entries` is a
+  pruning trigger on persisted foldable rows rather than a hard RAM cap:
+  pending, unfinalised, or unpriced rows do not fold until settled, and
+  restoring a larger store scans its existing rows before pruning runs.
 - The node sets every channel peer a `to_self_delay` of 1,440 blocks (about ten
   days; LDK's default is 144). After a revoked commitment confirms, the node
   has 1,440 blocks to come online and claim the peer's output (Boundaries &
@@ -1399,7 +1409,8 @@ bounded only by the socket timeouts.
   `zero_fee_commitments_policy = RequiredForInbound` (requiring zero-fee
   commitments for inbound channels and stopping keyed-anchor offers on
   outbound opens), `inbound_channel_peer_allowlist = Some(lsp)`,
-  `ToSelfDelay::default() = 1,440`, `max_activity_entries = 10,000`, and fee
+  `ToSelfDelay::default() = 1,440`, `MaxActivityEntries::default() = 10,000`
+  (overridden to `1,000` by `crates/runtime`), and fee
   defaults (`MaxLiquidityFee` 2% / `total: None`, `MaxSpliceInFeeRate` 25
   sat/vB, `MaxOnchainSendFeeRate` 15 sat/vB, `MaxCloseFeeRate` 25 sat/vB with
   `allow_close_fee_above_limit` true, `MaxSpliceInFeeShare` 30%,
@@ -1669,9 +1680,10 @@ bounded only by the socket timeouts.
   after payment history is unmeasured. Settled by measuring after a run of
   payments.
 - **Activity feed & concurrent Esplora memory:** the PSRAM and VSS-call cost of
-  Tender's activity feed (up to 10,000 entries, indexed at startup) and
-  worst-case concurrent Esplora responses beside a mainnet graph are
-  unmeasured. Settled by measuring both on the board.
+  Tender's activity feed (pruning trigger 1,000 entries on the till, indexed at
+  startup; pending or unpriced rows and restored larger stores can still exceed
+  1,000 entries until folded) and worst-case concurrent Esplora responses beside
+  a mainnet graph are unmeasured. Settled by measuring both on the board.
 - **Blocking-pool sizing & `bitreq` header wrap:** the pool's allowance for the
   send path, the activity-page read and the shared quote lane is untested on device;
   `bitreq` 0.3.8's bare-LF header-budget wrap remains unmitigated for LDK sync,

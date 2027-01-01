@@ -106,6 +106,12 @@ const MAX_SEND_FEE_RATE: MaxOnchainSendFeeRate = MaxOnchainSendFeeRate(match Sat
     Err(_) => panic!("25 sat/vB is a valid fee rate"),
 });
 
+/// Activity-feed pruning trigger for the hardware till; below Tender's 10,000 default (spec 00).
+const MAX_ACTIVITY_ENTRIES: MaxActivityEntries = match MaxActivityEntries::new(1_000) {
+    Ok(cap) => cap,
+    Err(_) => panic!("1,000 is a valid MaxActivityEntries cap"),
+};
+
 const WORKERS: usize = 1;
 /// Fewer lets stopped followers' lookups, send work, a page read, a fee estimate, the
 /// single-flight LNURL lane (1 live + 1 DNS cooldown margin), and unresolved-sweep reconcile
@@ -409,7 +415,7 @@ impl Provision {
             // Tender's default: a force-close and its claims still confirm in a fee spike.
             allow_close_fee_above_limit: true,
             stuck_send_after: StuckSendAfter::default(),
-            max_activity_entries: MaxActivityEntries::default(),
+            max_activity_entries: MAX_ACTIVITY_ENTRIES,
         };
         Ok(Self {
             lease,
@@ -6801,6 +6807,52 @@ mod tests {
             assert!(GRAPH_NODES > 8_192 * 7 / 8);
             assert!((RGS_MAX_NODES as usize + 1) * 2 <= 16_384 * 7 / 8);
         }
+    }
+
+    #[test]
+    fn provision_sets_till_activity_cap_to_1000() {
+        struct NullCell;
+        impl FreshnessCell for NullCell {
+            fn read(
+                &self,
+                _store: &StoreIdentity,
+            ) -> Result<Option<tender_node::FreshnessCellState>, tender_node::FreshnessCellError>
+            {
+                Ok(None)
+            }
+            fn write(
+                &self,
+                _store: &StoreIdentity,
+                _state: &tender_node::FreshnessCellState,
+            ) -> Result<(), tender_node::FreshnessCellError> {
+                Ok(())
+            }
+        }
+
+        let entropy = Entropy::Twelve([0x22; 16]);
+        let config = LoadedConfig {
+            network: tender_fw_config::Network::Regtest,
+            vss_url: "http://127.0.0.1:8080/vss".parse().unwrap(),
+            esplora_url: "http://127.0.0.1:3002".parse().unwrap(),
+            rgs_url: "http://127.0.0.1:8011/snapshot".parse().unwrap(),
+            lsp: tender_node::Lsp {
+                node_id: "020000000000000000000000000000000000000000000000000000000000000001"
+                    .parse()
+                    .unwrap(),
+                address: "127.0.0.1:9735".parse().unwrap(),
+            },
+        };
+        let lease = Lease {
+            cell: Arc::new(NullCell),
+            device_id: PersistentDeviceId([0x33; 32]),
+        };
+        let provision = Provision::new(&entropy, &config, lease).unwrap();
+        assert_eq!(
+            provision.settings.max_activity_entries,
+            MAX_ACTIVITY_ENTRIES
+        );
+        assert_eq!(provision.settings.max_activity_entries.get(), 1_000);
+        assert_eq!(MaxActivityEntries::default().get(), 10_000);
     }
 
     #[test]
