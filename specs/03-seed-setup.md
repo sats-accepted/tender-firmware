@@ -106,8 +106,12 @@ to the typed path and cannot replace it.
   that is not that byte, or cannot be read, does not count as the marker.
 - The firmware initialises NVS without ever erasing it. If ESP-IDF finds a
   partition with no free page, or of a newer format, the boot halts as a halt
-  on the seed and names ESP-IDF's code. `esp-idf-svc`'s default would instead
-  erase the whole partition and the seed with it (External evidence).
+  on the seed and names ESP-IDF's code. Both `esp-idf-svc`'s default and
+  ESP-IDF's `nvs_flash_init()` under NVS encryption would instead erase the
+  partition or `nvs_keys` and lose the seed (External evidence), so the
+  firmware calls `nvs_flash_init_partition` (unfused) or
+  `nvs_flash_secure_init_partition` (fused) directly and wraps the initialised
+  partition via `EspNvsPartition::<NvsCustom>::take`.
 - A value NVS returns halts the boot with why if it does not parse, has a
   format version the firmware does not know, has a length other than 18 or 34
   bytes, or has a backup byte other than the two defined. The message names
@@ -142,15 +146,22 @@ boot halts, as a halt on the seed, without showing the words.
 
 ### Where setup sits in the boot
 
-- The boot reads the PIN, the seed and its marker after opening the namespace
-  and before starting Wi-Fi, and goes as What a boot opens says. A stored seed
-  never leads to the welcome screen, so a board set up before there was a mode
-  is not asked for one.
+- The boot reads the seed before classifying the PIN (so fused builds verify
+  the v2 seed-binding tag before publishing `PinStatus`, spec 07), after
+  opening the namespace and before starting Wi-Fi, and goes as What a boot
+  opens says. A stored seed never leads to the welcome screen, so a board set
+  up before there was a mode is not asked for one.
 - The welcome screen (spec 01) picks Shop Till or Personal Wallet. Main stores
-  the mode and goes on with no restart. A personal wallet shows the seed
-  screen. A shop till takes four steps instead: Wi-Fi (spec 02), so that a
-  café connects once at the start; the local currency (spec 01); the owner
-  PIN (spec 07), which can be skipped; and its wallet (A shop till's wallet).
+  the mode and goes on with no restart. On unfused builds, a personal wallet
+  opens the seed screen directly; a shop till takes four steps: Wi-Fi
+  (spec 02), the local currency (spec 01), the owner PIN (spec 07, skippable),
+  and its wallet (A shop till's wallet). On fused builds (`--features fused`),
+  setting an owner PIN is mandatory in both modes (no `Skip for now`): a
+  personal wallet sets its PIN before opening the seed screen, and the chosen
+  PIN stays in RAM until seed creation or import commits `(a) bound v2 pin ->
+  (b) pin_on = 1 -> (c) seed0` in strict order so a reset before `seed0` never
+  leaves an orphaned or unbound PIN. Acknowledging a shown seed preserves any
+  existing bound PIN.
 - Each of those steps is skipped once NVS holds it: credentials that have
   joined, a currency that reads, a PIN that is set. A skipped PIN is offered
   again after a reset. A Wi-Fi Join restarts the board, and the next boot
@@ -415,15 +426,17 @@ constraints), in one blob write and commit, never on the UI's thread.
 Assumes: a person who creates a seed saves its words before the tap, and
 a person who restores types the words of a phrase they hold.
 
-Exposure: with flash encryption off, the seed's entropy is plain text in NVS,
-as spec 02's Wi-Fi password is (spec 00, Open questions). Anyone holding the
-board can read it over USB with `espflash` (inferred, as for spec 02's
-credentials). Anyone who sees the screen during the backup or a restore sees
-the words, and until the tap a reset shows the backup again. A put-off backup
-can be shown again, behind the owner PIN, until it is confirmed. Words saved
-in a password manager are exposed to whatever can read that manager, including
-its sync service and synced devices; words photographed from the screen are
-exposed in the camera roll. eFuses and flash encryption are the maintainer's.
+Exposure: on unfused builds (flash encryption off), the seed's entropy is plain
+text in NVS, as spec 02's Wi-Fi password is. Anyone holding the board can read
+it over USB with `espflash` (inferred, as for spec 02's credentials). On fused
+builds (`--features fused`), hardware Flash Encryption and encrypted NVS
+(`nvs_keys`) protect `seed0` against USB/JTAG readout (spec 04, spec 07).
+Anyone who sees the screen during the backup or a restore sees the words, and
+until the tap a reset shows the backup again. A put-off backup can be shown
+again, behind the owner PIN, until it is confirmed. Words saved in a password
+manager are exposed to whatever can read that manager, including its sync
+service and synced devices; words photographed from the screen are exposed in
+the camera roll. eFuses are burned only by the maintainer.
 
 Constraints:
 
@@ -592,13 +605,20 @@ Constraints:
   `:954-960`, `nvs_types.cpp:46`,
   `components/nvs_flash/nvs_partition_tool/README.rst`.
 
-### esp-idf-svc 0.53.0
+### esp-idf-svc 0.53.0 & ESP-IDF v5.5.6 NVS encryption
 
-- **NVS init erase default:** `EspDefaultNvsPartition::take` calls
+- **NVS init erase defaults:** `EspDefaultNvsPartition::take` calls
   `take_with(true)`, which logs a warning and calls `nvs_flash_erase` on
   `ESP_ERR_NVS_NO_FREE_PAGES` or `ESP_ERR_NVS_NEW_VERSION_FOUND`;
-  `take_with(false)` returns the error without erasing. Checked 2026-12-04:
-  `esp-idf-svc` 0.53.0 `src/nvs.rs:88-103`, `:268`.
+  `take_with(false)` still calls `nvs_flash_init()`, which under
+  `CONFIG_NVS_ENCRYPTION` calls `nvs_flash_generate_keys_v2()` (erasing
+  `nvs_keys`) on any non-`ESP_OK` return from `nvs_flash_read_security_cfg_v2()`.
+  `EspNvsPartition::<NvsCustom>::take` calls `nvs_flash_init_partition()`,
+  which returns `ESP_OK` immediately without erasing when the partition is
+  already registered in `NVSPartitionManager`. Checked 2027-01-01:
+  `esp-idf-svc` 0.53.0 `src/nvs.rs:88-103`, `:138-156`, `:268`; ESP-IDF v5.5.6
+  `components/nvs_flash/src/nvs_api.cpp:139-178`, `:595-735`,
+  `nvs_partition_manager.cpp:41-44`, `:107-122`.
 
 ### Coinkite advisory (2026-07-30)
 

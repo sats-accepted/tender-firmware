@@ -249,16 +249,38 @@ Version 1 is the whole 8 KiB partition, with little-endian integers:
 - There is no mainnet code, and any code but 1 or 2 is refused. Enabling
   mainnet requires `https://` endpoints (TLS) for VSS, Esplora, and RGS in
   `crates/config` and `tender-node`.
-- A regtest image (spec 05) refuses a configuration for any other network.
-- A node image reads every earlier version of the format, so that a card update
-  which brings a newer one does not stop a board until it is flashed over USB.
+- A regtest image (spec 05) refuses a configuration for any other network. A
+  fused release image (`--features fused`) forbids `remote` and `regtest` at
+  compile time and refuses `Network::Regtest` in the config partition at
+  runtime.
+- Version 2 is the authenticated config partition required by fused release
+  images (`--features fused`). Its layout matches version 1 with version byte
+  `2`, maximum payload 8,108 bytes, and a 64-byte Ed25519 signature appended
+  immediately after the payload (covered by the CRC-32). The signature covers
+  ASCII `tender config v2` followed by header bytes `0..16` and the payload. A
+  fused node embeds 1 to 3 distinct RFC 8410 Ed25519 SPKI DER public keys via
+  `TENDER_FW_CONFIG_KEY` or `TENDER_FW_CONFIG_KEYS` and rejects unsigned
+  version 1 images (`Unauthenticated`) and invalid signatures
+  (`InvalidSignature`). `tender-fw-config-host --sign-key <pkcs8-der>` writes
+  version 2 and refuses `--network regtest`.
+- An unfused node image reads every earlier unfused config version; a fused
+  node image requires authenticated version 2 (and any later authenticated
+  version), so card updates never strand a fused board whose `config` cannot
+  be reflashed over USB.
 
 The boot reads the partition once, before the screen starts, so the screen
-names the configured network, or none if the configuration did not load. It
-acts on a failure only after checking the version floor and marking the image
-valid (spec 04), so that flashing a configuration afterwards boots the same
-image, and before reading the seed or the count of boot restarts. The halt
-takes no restart, and its screen has the Update button and no Wi-Fi button.
+names the configured network, or none if the configuration did not load. Under
+`--features fused`, startup first reads the ESP32-P4 security eFuses
+(read-only, zero eFuse writes) and refuses to boot or touch `nvs_keys` unless
+Secure Boot v2 and Release-mode Flash Encryption are active in hardware (on
+unfused builds it logs those eFuses and halts only if the eFuse read itself
+fails). It acts on a config failure only after checking the version floor and
+marking the image valid (spec 04), so that on unfused boards flashing a
+configuration over USB boots the same image, and on fused boards an update
+missing the board's config signing key can still be recovered via a subsequent
+card update from the config halt's Update button, before reading the seed or
+the count of boot restarts. The halt takes no restart, and its screen has the
+Update button and no Wi-Fi button.
 
 ### Freshness partition
 
@@ -281,7 +303,11 @@ A store is named by its 32-byte identity.
   neither marker nor record. Else it starts normally, creating no store.
 - The partition is initialised without erasing it: one that ESP-IDF finds full
   or of a newer format halts the boot, after the image is marked valid (spec
-  04), with ESP-IDF's error.
+  04), with ESP-IDF's error. Under `--features fused`, both `nvs` and
+  `freshness` bypass `nvs_flash_init()`, read XTS keys from an `nvs_keys`
+  partition marked `encrypted`, generate keys once only if every physical byte
+  of `nvs_keys` reads `0xFF`, fail closed without erasing on any other error,
+  and zeroize `nvs_sec_cfg_t` before returning.
 - The record is written before the marker.
 - One thread, its 8 KiB stack in internal RAM, reads and writes the records and
   markers, as LDK Node asks for them from threads whose stacks are in PSRAM
@@ -1677,8 +1703,9 @@ bounded only by the socket timeouts.
   headers).
 - **Backups and recovery:** whether a watchtower watches channels while the
   board is offline, given VSS holds the only state copy.
-- **Flash encryption:** enabling it, so the NVS seed and Wi-Fi credentials are
-  no longer plaintext in flash.
+- **Fused hardware qualification:** hardware end-to-end verification of the
+  fused release profile (spec 04, spec 07) waits on a dedicated sacrificial
+  ESP32-P4 board so developer boards are never fused.
 - **Changing the VSS URL:** whether a tool that lets users write the config
   partition may change the VSS URL of a seeded board, and what warns or stops
   them. Settled before such a tool offers it.

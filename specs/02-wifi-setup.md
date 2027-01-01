@@ -311,13 +311,19 @@ Assumes: the C6 scans and joins as ESP-Hosted forwards the calls, and a person
 who opens setup can read and type the password. With an owner PIN set, only
 someone who knows it gets that far (spec 07).
 
-Exposure: with flash encryption off, the NVS entry is plain text in the
-board's flash. Anyone holding the board can read it over USB with `espflash`,
-without opening the case (inferred), as they can read the seed (spec 03,
-Boundaries & constraints). Setup at boot fills in the stored password, which
-Show draws. The C6's own flash may also hold the password from boots whose
-Wi-Fi driver stored its configuration (External evidence, inferred; Open
-questions).
+Exposure: on unfused builds (flash encryption off), the NVS entry is plain text
+in the board's flash. Anyone holding the board can read it over USB with
+`espflash`, without opening the case (inferred), as they can read the seed
+(spec 03, Boundaries & constraints). On fused builds (`--features fused`), the
+P4's `nvs` partition is encrypted with XTS-AES-256 keys protected by hardware
+Flash Encryption, blocking USB/JTAG readout from the P4. However, the ESP32-C6
+radio co-processor has its own flash outside the P4's Flash Encryption boundary:
+while the P4 disables driver flash storage (`WIFI_STORAGE_RAM`), fused builds
+rely on the factory C6 slave respecting `nvs_enable = false` and do not provide
+hardware-encrypted storage on the C6 itself. Setup at boot fills in the stored
+password, which Show draws. The C6's own flash may also hold the password from
+boots whose Wi-Fi driver stored its configuration (External evidence, inferred;
+Open questions).
 
 Constraints:
 

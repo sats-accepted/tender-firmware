@@ -76,9 +76,13 @@ stateful path whose signatures are small. An update has no use for a small
 signature, and the stateful path brings back the signer's state. Its authors
 have yet to publish an optimised implementation (External evidence).
 
-**Rejected: secure boot and flash encryption.** Both burn eFuses, which only
-the maintainer does (spec 00). The signature check is the app's own, and
-secure boot can be added beneath it later without changing it.
+**Dual profiles: Unfused DIY and Fused Release.** Sovereign DIY builders keep
+unfused builds with zero eFuse writes so boards stay freely reflashable over
+USB. Pre-flashed merchant hardware uses a separate `--features fused` release
+profile under ESP32-P4 Secure Boot v2, Release-mode Flash Encryption, and
+encrypted NVS (`nvs_keys`), layered beneath the updater's own SLH-DSA-SHA2-128s
+signature check. Only the maintainer ever burns eFuses; default builds, dev
+recipes, and agent tooling never enable eFuse-burning options.
 
 **Rejected: the anti-rollback eFuse for versions.** ESP-IDF's anti-rollback
 burns `secure_version` into eFuses as it rises, at most 16 times by default.
@@ -147,12 +151,16 @@ leave only USB. The updater changes only by `just flash-updater`.
   the first segment (External evidence).
 - Every image names itself in its description, each with the workspace's
   version:
-  - the node is `tender-fw-node`,
+  - the unfused node is `tender-fw-node`,
+  - the fused node is `tender-fw-node-fused`,
   - the UI-only image is `tender-fw-ui`,
-  - the updater is `tender-fw-updater`,
+  - the unfused updater is `tender-fw-updater`,
+  - the fused updater is `tender-fw-updater-fused`,
   - the mutinynet image built for remote control is `tender-fw-remote`,
   - the regtest image built for remote control is `tender-fw-regtest-remote`
     (spec 05).
+  An unfused updater accepts only `tender-fw-node`; a fused updater accepts
+  only `tender-fw-node-fused`, preventing cross-profile installs.
 - An update file is a 7,872-byte header followed by the image. The header is
   the ASCII magic `TENDERUP`, a format byte of 1, seven zero bytes, and a
   7,856-byte SLH-DSA-SHA2-128s signature (FIPS 205, the pure variant with an
@@ -173,22 +181,29 @@ leave only USB. The updater changes only by `just flash-updater`.
   anyone can rebuild the commit that the release is tagged at, with the build
   inputs that the release publishes, and compare the image's SHA-256 with the
   one on the confirm screen (Open questions, Reproducible builds).
-- An updater built with `TENDER_FW_UPDATE_KEY` naming another public key's file
-  takes that key instead, so someone building their own images signs them with
-  their own key after one `just flash-updater`. The build fails on any file
-  that is not an SLH-DSA-SHA2-128s public key.
+- An unfused updater built with `TENDER_FW_UPDATE_KEY` (one DER file) or
+  `TENDER_FW_UPDATE_KEYS` (1 to 3 comma-separated DER files) trusts any key in
+  that set; a fused updater (`--features fused`) requires
+  `TENDER_FW_UPDATE_KEYS` with 2 to 3 distinct SLH-DSA-SHA2-128s DER public
+  keys (primary plus cold backup, never falling back to `release-key.der`),
+  allowing key rotation without reflashing the immutable `factory` updater. The
+  build fails at compile time on duplicate, invalid, > 3 keys, or fewer than 2
+  keys under `--features fused`.
 - The updater accepts an update file only if these checks pass, in order,
   before anything on flash changes:
   1. the image's length: at least the image header, one segment header, and
-     the description, and at most the node's slot;
+     the description, at most the node's slot, and a multiple of 16 bytes
+     (the AES-XTS flash encryption block size);
   2. the header's magic, format, and zero bytes;
   3. the image's header: magic `0xE9`, chip id `0x0012` (ESP32-P4), a
      revision range that includes the board's v1.3, at most 16 segments, and
      an appended digest, without which the bootloader checks no SHA-256;
-  4. the description: magic `0xABCD5432`, project `tender-fw-node`, and a version
-     that parses;
+  4. the description: magic `0xABCD5432`, the matching profile project
+     (`tender-fw-node` on unfused or `tender-fw-node-fused` on fused), and a
+     version that parses;
   5. the version (Versions);
-  6. the signature, over the SHA-256 of the image as read from the card.
+  6. the signature, over the SHA-256 of the image as read from the card,
+     verifying under any trusted SLH-DSA-SHA2-128s key.
 
   A failed check names itself and the values it read, and changes nothing.
 - The updater makes a slot bootable only with bytes whose SHA-256 it has
@@ -311,12 +326,15 @@ leave only USB. The updater changes only by `just flash-updater`.
      - Without a screen or a touch controller, or once every touch read has
        failed for 1 s, it says why, on the screen for 30 s if it has a screen,
        and goes back as if cancelled;
-  5. erases `otadata`, unless it reads as erased;
+  5. erases `otadata`, unless every physical byte reads `0xFF` via
+     `esp_partition_read_raw` (raw read avoids decrypting erased flash under
+     Flash Encryption);
   6. erases the node's slot as far as the image reaches;
   7. writes every sector after the first 4 KiB sector (which holds the image's
-     header) from the copy buffered in PSRAM during step 2, keeping that first
-     sector in RAM; if RAM could not hold the image, reads it from the card
-     again;
+     header) in 8 KiB sub-chunks with a 1 ms FreeRTOS scheduler yield between
+     sub-chunks (keeping encrypted writes below the idle task watchdog) from
+     the copy buffered in PSRAM during step 2, keeping that first sector in
+     RAM; if RAM could not hold the image, reads it from the card again;
   8. hashes the kept sector followed by the rest of the image read back from
      flash, up to the image's length. It compares that hash with the signed
      SHA-256, and runs checks 3 to 5 again on the kept sector, which holds
@@ -531,19 +549,35 @@ Interfaces and isolation:
 
 Threat model and assumptions:
 - The card's file may be anything, written by anyone with the card in hand.
-  Anyone with the board's USB port can flash any image and read NVS, the seed
-  included (spec 03, Boundaries & constraints).
-- The signature protects the node's slot from any image that the key did not
-  sign and from corruption on or en route to the card. With the floor, it
-  protects against a signed image older than one that ran. It does not protect
-  against USB flashing, a broken signed image, or a stolen key (which signs
-  anything until the updater is reflashed with another public key).
+  On unfused hardware, anyone with the board's USB port can flash any image and
+  read NVS, the seed included (spec 03, Boundaries & constraints). On fused
+  hardware (`--features fused`), Secure Boot v2, Release-mode Flash Encryption,
+  and disabled JTAG/ROM download mode block USB/JTAG flashing and flash readout;
+  the updater and node check Secure Boot v2 and Release-mode Flash Encryption
+  read-only at startup (logging JTAG and ROM download eFuses) and refuse to
+  boot on unfused silicon (and halt on unfused builds too if reading eFuses
+  fails).
+- The signature protects the node's slot from any image that none of the
+  embedded SLH-DSA-SHA2-128s keys signed and from corruption on or en route to
+  the card. With the NVS floor, it protects against installing a signed image
+  older than one that ran. Because the `factory` updater is immutable across
+  microSD updates, `CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK` stays off: because NVS
+  page headers and entry bitmaps are plaintext and unauthenticated, an attacker
+  with an external SPI-flash clip needs only a single dump of current flash to
+  mark `ver_floor` erased (though downgrading the node also requires clearing
+  or corrupting the installed-version check in `ota_0`). It also does not
+  protect against a broken signed image or a stolen signing key.
 
 Constraints:
-- Flash is 16 MiB. NVS is at `0x9000`, `0x6000` long, and never moved.
-- No sdkconfig may enable secure boot, flash encryption, anti-rollback, the
-  bootloader's factory-reset pin (whose default list erases `nvs`), or
-  skipping image validation at boot (External evidence).
+- Flash is 16 MiB. On the unfused partition table, `nvs` is at `0x9000`,
+  `0x6000` long, and never moved; the fused release profile uses a separate
+  partition table that places `nvs_keys` and encrypted `nvs` at higher offsets
+  after the larger signed bootloader.
+- Default/unfused sdkconfig files must never enable secure boot, flash
+  encryption, NVS encryption, anti-rollback, the bootloader's factory-reset pin
+  (whose default list erases `nvs`), or skipping image validation at boot
+  (External evidence). Fused eFuse options belong exclusively to the dedicated
+  opt-in fused release profile and never enter default builds or flash recipes.
 - The updater builds from the node's sdkconfig defaults, so the bootloader
   built with either has the same rollback, chip-revision (v1.x), and
   flash-execution (`CONFIG_SPIRAM_XIP_FROM_PSRAM=n`, spec 00) settings. It
@@ -654,6 +688,18 @@ Constraints:
   to external PSRAM. Checked 2026-12-29: ESP-IDF v5.5.6
   `components/esp_psram/Kconfig.spiram.common:62-107`,
   `components/esp_psram/system_layer/esp_psram.c:140-141`.
+- **Flash encryption, raw partition reads, and eFuse mode detection:** under
+  hardware Flash Encryption, `esp_partition_read` decrypts erased `0xFF` bytes
+  into pseudorandom ciphertext, whereas `esp_partition_read_raw` reads physical
+  flash bytes directly (`components/esp_partition/partition_target.c:91`).
+  Encrypted flash writes require 16-byte offset and length alignment (AES-XTS
+  block size). On ESP32-P4 (`SOC_EFUSE_DIS_DOWNLOAD_MSPI=1`),
+  `esp_get_flash_encryption_mode` reports `ESP_FLASH_ENC_MODE_RELEASE` iff
+  `SPI_BOOT_CRYPT_CNT` has an odd popcount, is write-protected or saturated
+  (3 bits set), and both `DIS_DOWNLOAD_MANUAL_ENCRYPT` and
+  `SPI_DOWNLOAD_MSPI_DIS` are burned (`components/bootloader_support/src/flash_encrypt.c:114-168`,
+  `components/soc/esp32p4/include/soc/soc_caps.h:693`). Checked 2027-01-01:
+  ESP-IDF v5.5.6.
 - **NVS, FAT, and SDMMC:** NVS page load erases entries left half-written by a
   reset, so a reader of NVS may still write it
   (`components/nvs_flash/src/nvs_page.cpp:566`, `:660-740`). FAT long names
