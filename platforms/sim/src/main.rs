@@ -11,10 +11,11 @@ use tender_fw_sim::child::{self, ChildError};
 #[cfg(feature = "live")]
 use tender_fw_sim::live::{self, LiveError};
 use tender_fw_sim::{Config, Error, supervisor, web};
-use tender_fw_ui::{Network, chain};
+use tender_fw_ui::{Network, SupportEmailError, chain};
 
 const USAGE: &str = "usage: tender-fw-sim [--state-dir <dir>] [--network <mutinynet|regtest>] \
-                     [--port <port>] [--headless] [--fresh] [--fused] [--no-sleep] [--supervise] [--live]";
+                     [--port <port>] [--support-email <email>] [--headless] [--fresh] [--fused] \
+                     [--no-sleep] [--supervise] [--live]";
 
 /// Not for a person: what the supervisor starts its board child with.
 const CHILD_FLAG: &str = "--supervised-child";
@@ -44,6 +45,12 @@ enum Usage {
         #[source]
         source: ParseIntError,
     },
+    #[error("--support-email takes a valid ASCII email address, not {given:?}")]
+    SupportEmail {
+        given: String,
+        #[source]
+        source: SupportEmailError,
+    },
     #[error("unknown argument {given:?}")]
     Unknown { given: String },
 }
@@ -65,6 +72,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Usage> {
         fresh: false,
         no_sleep: false,
         http: None,
+        support_email: None,
     };
     let mut port = web::DEFAULT_PORT;
     let mut headless = false;
@@ -97,6 +105,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Cli, Usage> {
             }
             "--state-dir" => config.state_dir = value("--state-dir")?.into(),
             "--supervise" => mode = Mode::Supervisor,
+            "--support-email" => {
+                let given = value("--support-email")?;
+                let email = given
+                    .parse()
+                    .map_err(|source| Usage::SupportEmail { given, source })?;
+                config.support_email = Some(email);
+            }
             _ => return Err(Usage::Unknown { given: arg }),
         }
     }
@@ -123,6 +138,12 @@ fn child_args(config: &Config) -> Vec<OsString> {
         .chain((config.pin_policy == PinPolicy::MandatoryBound).then(|| OsString::from("--fused")))
         .chain(config.no_sleep.then(|| OsString::from("--no-sleep")))
         .chain(config.live.then(|| OsString::from("--live")))
+        .chain(config.support_email.iter().flat_map(|email| {
+            [
+                OsString::from("--support-email"),
+                OsString::from(email.as_str()),
+            ]
+        }))
         .collect()
 }
 
@@ -231,6 +252,7 @@ mod tests {
                 fresh: false,
                 no_sleep: false,
                 http: Some(8090),
+                support_email: None,
             })
         );
     }
@@ -258,6 +280,8 @@ mod tests {
                 "--fresh",
                 "--fused",
                 "--no-sleep",
+                "--support-email",
+                "support@example.com",
                 "--headless"
             ]),
             Ok(Config {
@@ -268,6 +292,7 @@ mod tests {
                 fresh: true,
                 no_sleep: true,
                 http: None,
+                support_email: Some("support@example.com".parse().unwrap()),
             })
         );
     }
@@ -287,6 +312,7 @@ mod tests {
                 fresh: true,
                 no_sleep: true,
                 http: Some(1),
+                support_email: live.then(|| "support@example.com".parse().unwrap()),
             };
             let args = child_args(&config)
                 .into_iter()

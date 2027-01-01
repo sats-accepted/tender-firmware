@@ -203,6 +203,7 @@ pub(crate) fn serve(
             settle_after: SETTLE_AFTER,
         },
         no_sleep: config.no_sleep,
+        support_email: config.support_email.clone(),
         desk: Desk {
             asks,
             answers,

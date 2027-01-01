@@ -11,17 +11,17 @@ use tender_fw_board::display::{self, Panel};
 use tender_fw_board::i2c::Bus;
 use tender_fw_board::pmic::Pmic;
 use tender_fw_board::touch::Controller;
-#[cfg(not(feature = "remote"))]
-use tender_fw_ui::Touch;
 #[cfg(feature = "remote")]
 use tender_fw_ui::draw;
 use tender_fw_ui::{
     Answer, FeeEstimate, Frame, Frames, Model, Network, NoActivity, NoAddress, NoBackup, NoCreate,
     NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoSweep,
     NoUpdate, PinOutcome, PinStatus, PollFailure, PowerPoll, PowerTransition, Preferences, ROOM,
-    RateTable, Region, Rendered, Report, Request, ScreenPower, Time, TzOffset, Unsent,
-    battery_asleep, chain, render,
+    RateTable, Region, Rendered, Report, Request, ScreenPower, SupportEmail, Time, TzOffset,
+    Unsent, battery_asleep, chain, render,
 };
+#[cfg(not(feature = "remote"))]
+use tender_fw_ui::{DiagnosticsContext, Touch};
 
 use crate::camera::{self, CameraHandle};
 #[cfg(feature = "remote")]
@@ -425,7 +425,10 @@ impl Finger {
                 self.touch = touch;
                 let (model, request) = match tapped {
                     None => (model, None),
-                    Some(target) => model.tapped(target, now),
+                    Some(target) => model.tapped_with(target, now, || DiagnosticsContext {
+                        heap: Some(crate::heap::snapshot()),
+                        uptime_secs: u32::try_from(at.as_secs()).unwrap_or(u32::MAX),
+                    }),
                 };
                 (model, request, wake.then(step.transition))
             }
@@ -629,13 +632,18 @@ impl CameraState {
 fn take_report(
     ui: &Ui,
     network: Option<Network>,
+    support_email: Option<&SupportEmail>,
     model: Option<Model>,
     now: Time,
     at: Duration,
 ) -> Option<Model> {
     let mut model = match (model, ui.slots.report.take()) {
         (None, None) => None,
-        (None, Some(report)) => Some(Model::new(network, report, now)),
+        (None, Some(report)) => {
+            let mut created = Model::new(network, report, now);
+            created.set_device_info(cfg!(feature = "fused"), support_email.cloned());
+            Some(created)
+        }
         (Some(model), None) => Some(model),
         (Some(model), Some(report)) => Some(model.reported(report, now)),
     };
@@ -798,11 +806,16 @@ fn tick_model(model: &mut Option<Model>, now: Time, at: Duration) {
 
 /// Nothing shows before the first report. Calls `first_shown` once, after the first frame, and
 /// `on_redraw` after each redraw.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows the board peripherals, channels, and static boot identity"
+)]
 pub fn run_observed(
     mut panel: Panel,
     devices: I2cDevices,
     ui: &Ui,
     network: Option<Network>,
+    support_email: Option<&SupportEmail>,
     flags: ScreenFlags,
     first_shown: impl FnOnce(),
     mut on_redraw: impl FnMut(Redraw),
@@ -825,7 +838,7 @@ pub fn run_observed(
         std::thread::sleep(if power.is_asleep() { SLEEP_POLL } else { POLL });
         let now = now();
         let at = started.elapsed();
-        model = take_report(ui, network, model.take(), now, at);
+        model = take_report(ui, network, support_email, model.take(), now, at);
         if model.is_none() {
             #[cfg(feature = "remote")]
             hands.unshown();

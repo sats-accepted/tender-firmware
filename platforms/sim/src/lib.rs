@@ -25,7 +25,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 use tender_fw_pin::{Iterations, PinPolicy};
-use tender_fw_ui::Network;
+use tender_fw_ui::{Network, SupportEmail};
 
 use crate::backend::Options;
 use crate::nvs::{LockError, NvsError, ShareError, StateDir};
@@ -48,6 +48,8 @@ pub struct Config {
     pub no_sleep: bool,
     /// The browser viewer's loopback port, any free one for 0; `None` serves no viewer.
     pub http: Option<u16>,
+    /// Support contact email baked into the diagnostic Support QR, `None` when omitted.
+    pub support_email: Option<SupportEmail>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -139,6 +141,7 @@ pub fn run(config: &Config) -> Result<Infallible, Error> {
             settle_after: SETTLE_AFTER,
         },
         no_sleep: config.no_sleep,
+        support_email: config.support_email.clone(),
         desk,
         output,
         controls,

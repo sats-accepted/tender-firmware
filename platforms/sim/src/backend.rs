@@ -24,12 +24,12 @@ use tender_fw_seed::slot::{self, Create, Refusal, Store, Storing, Unowed};
 use tender_fw_seed::words::Count;
 use tender_fw_seed::{Backup, Entropy, Stored as Seed, Unreadable as SeedUnreadable};
 use tender_fw_ui::{
-    ActivityCursor, Answer, Currency, CurrencyQuote, DeviceMode, Elsewhere, FeeEstimate, Filled,
-    Halt, Msat, Network, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin, NoParse,
-    NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoSweep, NoUpdate, OnboardingStep,
-    OnchainOrder, Pin, PinEpoch, PinOutcome, PinStatus, Preference, Preferences, RateTable, Report,
-    Request, Sats, ScanText, SweepChanged, SweepConfig, SweepPreview, SweepTargetText, Ticket,
-    Time, Typed, TzOffset, UnknownCode, Unlocked, chain,
+    ActivityCursor, Answer, Currency, CurrencyQuote, DeviceMode, DiagnosticCode, Elsewhere,
+    FeeEstimate, Filled, Halt, Msat, Network, NoActivity, NoAddress, NoBackup, NoCreate, NoInvoice,
+    NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore, NoSweep, NoUpdate,
+    OnboardingStep, OnchainOrder, Pin, PinEpoch, PinOutcome, PinStatus, Preference, Preferences,
+    RateTable, Report, Request, Sats, ScanText, SweepChanged, SweepConfig, SweepPreview,
+    SweepTargetText, Ticket, Time, Typed, TzOffset, UnknownCode, Unlocked, chain,
 };
 #[cfg(feature = "live")]
 use tender_fw_ui::{Recovery, Step};
@@ -1109,6 +1109,7 @@ impl Backend {
             if node.is_fail_stopped() {
                 let mut out = Vec::new();
                 self.halt(
+                    DiagnosticCode::HaltFailStop,
                     "the node fail-stopped after a start timeout".to_owned(),
                     Halt::Other,
                     &mut out,
@@ -1118,7 +1119,12 @@ impl Backend {
             if let Err(error) = self.state.write(START_TIMEOUT_KEY, &PENDING) {
                 log::warn!("recording {START_TIMEOUT_KEY:?}: {}", chain(&error));
                 let mut out = Vec::new();
-                self.halt(node::start_timeout_message(), Halt::Other, &mut out);
+                self.halt(
+                    DiagnosticCode::HaltStartTimeout,
+                    node::start_timeout_message(),
+                    Halt::Other,
+                    &mut out,
+                );
                 return out;
             }
             log::warn!("node start timed out; restarting to halt cleanly");
@@ -1146,24 +1152,22 @@ impl Backend {
         }
     }
 
-    fn halt(&mut self, error: String, on: Halt, out: &mut Vec<Output>) {
+    fn halt(&mut self, code: DiagnosticCode, error: String, on: Halt, out: &mut Vec<Output>) {
         log::error!("halted: {error}");
         self.stage = Stage::Halted;
         #[cfg(feature = "live")]
         if let Node::Live(node) = &mut self.node {
             node.halted_on = Some(on);
         }
-        out.push(Output::Report(Report::Halted {
-            code: on.into(),
-            error,
-            on,
-        }));
+        out.push(Output::Report(Report::Halted { code, error, on }));
     }
 
     fn open(&mut self, clock: Clock, out: &mut Vec<Output>) {
         let seed = match self.seed() {
             Ok(seed) => seed,
-            Err(error) => return self.halt(chain(&error), Halt::Seed, out),
+            Err(error) => {
+                return self.halt(DiagnosticCode::HaltSeed, chain(&error), Halt::Seed, out);
+            }
         };
         out.push(Output::BackupNeeded(slot::owed(seed.as_ref()).is_ok()));
         #[cfg(feature = "live")]
@@ -1178,13 +1182,25 @@ impl Backend {
                 }
                 #[cfg(feature = "live")]
                 if start_timed_out && matches!(self.node, Node::Live(_)) {
-                    return self.halt(node::start_timeout_message(), Halt::Other, out);
+                    return self.halt(
+                        DiagnosticCode::HaltStartTimeout,
+                        node::start_timeout_message(),
+                        Halt::Other,
+                        out,
+                    );
                 }
                 let wallet_id = match &self.node {
                     #[cfg(feature = "live")]
                     Node::Live(node) => match node.wallet_id(&entropy) {
                         Ok(id) => id,
-                        Err(error) => return self.halt(chain(&error), Halt::Seed, out),
+                        Err(error) => {
+                            return self.halt(
+                                DiagnosticCode::HaltSeed,
+                                chain(&error),
+                                Halt::Seed,
+                                out,
+                            );
+                        }
                     },
                     Node::Simulated(_) => SweepWalletId(
                         bitcoin_hashes::sha256::Hash::hash(entropy.reveal()).to_byte_array(),
@@ -1220,6 +1236,7 @@ impl Backend {
                 }
             }
             Opening::Withheld => self.halt(
+                DiagnosticCode::HaltPinDamaged,
                 "not showing the seed's words: the owner PIN's storage is damaged".to_owned(),
                 Halt::Seed,
                 out,
@@ -1251,7 +1268,9 @@ impl Backend {
     fn join(&mut self, entropy: &Entropy, clock: Clock, out: &mut Vec<Output>) {
         let stored = match self.wifi() {
             Ok(stored) => stored,
-            Err(error) => return self.halt(chain(&error), Halt::Other, out),
+            Err(error) => {
+                return self.halt(DiagnosticCode::HaltWifi, chain(&error), Halt::Other, out);
+            }
         };
         match Station::from(stored.as_ref()) {
             Station::Join(joining) => {
@@ -1279,7 +1298,7 @@ impl Backend {
                 out.push(Output::Report(Report::Starting(Step::Node)));
                 if let Err(error) = node.start(&self.state, entropy, initial_sweep) {
                     let on = error.halted_on();
-                    self.halt(chain(&error), on, out);
+                    self.halt(error.diagnostic_code(), chain(&error), on, out);
                 }
             }
             Node::Simulated(wallet) => {
@@ -1292,7 +1311,9 @@ impl Backend {
     fn onboard(&mut self, clock: Clock, out: &mut Vec<Output>) {
         let stored = match self.wifi() {
             Ok(stored) => stored,
-            Err(error) => return self.halt(chain(&error), Halt::Other, out),
+            Err(error) => {
+                return self.halt(DiagnosticCode::HaltWifi, chain(&error), Halt::Other, out);
+            }
         };
         match Station::from(stored.as_ref()) {
             Station::Join(joining) => {
@@ -1315,6 +1336,7 @@ impl Backend {
     fn after_currency(&mut self, clock: Clock, out: &mut Vec<Output>) {
         match self.gate.status(clock.mono) {
             PinStatus::Damaged => self.halt(
+                DiagnosticCode::HaltPinDamaged,
                 "onboarding cannot go on: the owner PIN's storage is damaged".to_owned(),
                 Halt::Other,
                 out,

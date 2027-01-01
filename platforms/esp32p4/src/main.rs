@@ -49,10 +49,11 @@ use tender_fw_runtime::node;
 use tender_fw_runtime::sweep::{PendingSweep, SweepInput};
 use tender_fw_seed::slot;
 use tender_fw_ui::{
-    Answer, DeviceMode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity, NoAddress, NoBackup,
-    NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan, NoSend, NoStore,
-    NoSweep, NoUpdate, OnchainOrder, PinOutcome, PinStatus, Preference, Preferences, Recovery,
-    Report, Request, Step, SweepChanged, SweepConfig, Ticket, chain,
+    Answer, DeviceMode, DiagnosticCode, Elsewhere, FeeEstimate, Filled, Halt, NoActivity,
+    NoAddress, NoBackup, NoCreate, NoInvoice, NoJoin, NoParse, NoPin, NoRecovery, NoSave, NoScan,
+    NoSend, NoStore, NoSweep, NoUpdate, OnchainOrder, PinOutcome, PinStatus, Preference,
+    Preferences, Recovery, Report, Request, Step, SupportEmail, SweepChanged, SweepConfig, Ticket,
+    chain,
 };
 use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
 use tender_node::PersistentDeviceId;
@@ -620,6 +621,7 @@ fn main() -> Result<Infallible, Error> {
         first_shown,
         boot.screen.clone(),
         screen_network,
+        config::support_email(),
     );
     heap::log();
     let mut outboxes = Outboxes::default();
@@ -758,7 +760,7 @@ impl Boot {
             HaltAction::LogAfter => log::error!("after the halt: {}", chain(error)),
             HaltAction::Report => {
                 let on = halted_on(error);
-                let code = on.into();
+                let code = diagnostic_code(error);
                 self.halted_on.set(on).ok();
                 let error = chain(error);
                 log::error!("halted: {error}");
@@ -877,6 +879,10 @@ enum Taps {
 }
 
 /// `first_shown` hears of the first frame, or is dropped if there will be none.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hands board peripherals and boot context to the UI thread"
+)]
 fn start_ui(
     spi: SPI2<'static>,
     i2c: I2C0<'static>,
@@ -885,6 +891,7 @@ fn start_ui(
     first_shown: SyncSender<()>,
     screen: ui::ScreenFlags,
     network: Option<tender_fw_ui::Network>,
+    support_email: Option<SupportEmail>,
 ) -> Taps {
     let pins = tender_fw_board::Pins::from(pins);
     let (panel, controller, bus) =
@@ -915,8 +922,16 @@ fn start_ui(
             let measured = |_| {
                 stacks::measure_periodic(Thread::Ui);
             };
-            let Err(error) =
-                ui::run_observed(panel, devices, &ui, network, screen, first_shown, measured);
+            let Err(error) = ui::run_observed(
+                panel,
+                devices,
+                &ui,
+                network,
+                support_email.as_ref(),
+                screen,
+                first_shown,
+                measured,
+            );
             log::warn!("the screen stopped: {}", chain(&error));
         });
     match spawned {
@@ -950,6 +965,61 @@ fn halted_on(error: &Error) -> Halt {
         | Error::SeedStopped(_)
         | Error::SeedUntappable => Halt::Seed,
         _ => Halt::Other,
+    }
+}
+
+fn diagnostic_code(error: &Error) -> DiagnosticCode {
+    match error {
+        Error::BackupWithheld | Error::PinDamaged => DiagnosticCode::HaltPinDamaged,
+        Error::BootLate { .. } => DiagnosticCode::HaltBootTimeout,
+        Error::ClockUnset { .. } | Error::Sntp(_) => DiagnosticCode::HaltClock,
+        Error::Config(_) => DiagnosticCode::HaltConfig,
+        Error::DeadlineSpawn(_)
+        | Error::Halted
+        | Error::NamespaceOpen(_)
+        | Error::Peripherals(_)
+        | Error::Reported(_)
+        | Error::RestartsRead(_)
+        | Error::Security(_)
+        | Error::SetupLeft
+        | Error::SetupStopped(_)
+        | Error::SetupUntappable
+        | Error::Spawn(_)
+        | Error::StackConfig(_)
+        | Error::StackDefault(_) => DiagnosticCode::HaltOther,
+        Error::DeviceId(_) | Error::Freshness(_) | Error::StartMode(_) => {
+            DiagnosticCode::HaltFreshness
+        }
+        Error::EventLoop(_)
+        | Error::IpInfo(_)
+        | Error::PasswordTooLong
+        | Error::RadioLost
+        | Error::SsidTooLong { .. }
+        | Error::WifiAssociated(_)
+        | Error::WifiConfigure(_)
+        | Error::WifiConnect(_)
+        | Error::WifiDriver(_)
+        | Error::WifiNetif(_)
+        | Error::WifiRead(_)
+        | Error::WifiReasons(_)
+        | Error::WifiStart(_)
+        | Error::WifiStarted(_)
+        | Error::WifiUnaddressed { .. }
+        | Error::WifiUnassociated { .. }
+        | Error::WifiUnstarted { .. } => DiagnosticCode::HaltWifi,
+        Error::Floor(_) => DiagnosticCode::HaltFloor,
+        Error::Node(error) => node::diagnostic_code(error),
+        Error::Nvs(_)
+        | Error::Provision(_)
+        | Error::Seed(_)
+        | Error::SeedStopped(_)
+        | Error::SeedUntappable => DiagnosticCode::HaltSeed,
+        #[cfg(feature = "remote")]
+        Error::Remote(_) => DiagnosticCode::HaltOther,
+        Error::RestartsSpent(inner) | Error::RestartsWrite { failure: inner, .. } => {
+            diagnostic_code(inner)
+        }
+        Error::StartTimeout | Error::StartTimeoutWrite(_) => DiagnosticCode::HaltStartTimeout,
     }
 }
 

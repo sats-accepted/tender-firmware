@@ -33,9 +33,9 @@ use tender_fw_boot::send::{
 use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{
-    Answer, BumpAnswer, BumpReadAnswer, BumpedPayment, CustomQuote, FeeEstimate, Halt, InvoiceText,
-    Msat, NoActivity, NoAddress, NoBump, NoInvoice, NoParse, NoPayment, NoPreflight, NoSend,
-    OnchainAmount, OnchainDuplicate, OnchainFailReason, OnchainOrder,
+    Answer, BumpAnswer, BumpReadAnswer, BumpedPayment, CustomQuote, DiagnosticCode, FeeEstimate,
+    Halt, InvoiceText, Msat, NoActivity, NoAddress, NoBump, NoInvoice, NoParse, NoPayment,
+    NoPreflight, NoSend, OnchainAmount, OnchainDuplicate, OnchainFailReason, OnchainOrder,
     OnchainSendId as UiOnchainSendId, Paid, ParsedDestination, ParsedInvoice, ParsedOnchain,
     QuotedRate, Reason, Report, SatPerKvb as UiSatPerKvb, Sats, ScanText, SendFee, SentPayment,
     Ticket, TierOutcome, TierQuote, TiersQuote, Time, Txid as UiTxid, Typed, UnsupportedMethod,
@@ -324,6 +324,33 @@ pub fn halted_on<E: std::error::Error>(error: &Error<E>) -> Halt {
         }
         VssStoreBuildError::RemoteStoreNotFound { .. } => Halt::StoreNotFound,
         _ => Halt::Other,
+    }
+}
+
+/// The closed diagnostic code for `error` (spec 01, Diagnostic Support QR).
+pub fn diagnostic_code<E: std::error::Error>(error: &Error<E>) -> DiagnosticCode {
+    match error {
+        Error::Eventfd(_) | Error::Halted | Error::Runtime(_) | Error::StackConfig(_) => {
+            DiagnosticCode::HaltOther
+        }
+        Error::EventsEnded(_) => DiagnosticCode::HaltEventsEnded,
+        Error::FailStopped(_) | Error::FailStoppedUnrecorded => DiagnosticCode::HaltFailStop,
+        Error::InitialBalance { .. } => DiagnosticCode::HaltInitialBalance,
+        Error::Start {
+            source: StartError::OpenVssStore { source, .. },
+            ..
+        } => match source.as_ref() {
+            VssStoreBuildError::FreshnessCellFailed { .. }
+            | VssStoreBuildError::FreshnessMismatch { .. } => DiagnosticCode::HaltFreshness,
+            VssStoreBuildError::KVStoreAlreadyInUse { lease_epoch, .. } => {
+                Halt::lease_refused(*lease_epoch).into()
+            }
+            VssStoreBuildError::RemoteStoreNotFound { .. } => DiagnosticCode::HaltStoreNotFound,
+            _ => DiagnosticCode::HaltNodeStart,
+        },
+        Error::Start { .. } => DiagnosticCode::HaltNodeStart,
+        Error::StartTimeout { .. } => DiagnosticCode::HaltStartTimeout,
+        Error::Status(_) => DiagnosticCode::HaltStatus,
     }
 }
 
@@ -6877,5 +6904,81 @@ mod tests {
             paused,
             RgsSyncStatus::Synced { timestamp: 2 }
         ));
+    }
+
+    #[test]
+    fn diagnostic_code_maps_node_faults_to_closed_codes() {
+        let mnemonic = Mnemonic::from_entropy(&[0x11; 16]).unwrap();
+        let store_id = mnemonic.vss_store_id(Network::Regtest).unwrap();
+        let vss_url: VssUrl = "http://127.0.0.1:8080/vss".parse().unwrap();
+        let open_vss = |source: VssStoreBuildError| Error::<std::io::Error>::Start {
+            source: StartError::OpenVssStore {
+                url: vss_url.clone(),
+                source: Box::new(source),
+            },
+            store_id: store_id.clone(),
+            vss_url: vss_url.clone(),
+        };
+        assert_eq!(
+            diagnostic_code(&Error::<std::io::Error>::FailStoppedUnrecorded),
+            DiagnosticCode::HaltFailStop
+        );
+        assert_eq!(
+            diagnostic_code(&Error::<std::io::Error>::Halted),
+            DiagnosticCode::HaltOther
+        );
+        assert_eq!(
+            diagnostic_code(&Error::<std::io::Error>::StartTimeout {
+                after: START_TIMEOUT,
+                store_id: store_id.clone(),
+                vss_url: vss_url.clone(),
+            }),
+            DiagnosticCode::HaltStartTimeout
+        );
+        assert_eq!(
+            diagnostic_code(&Error::<std::io::Error>::Runtime(std::io::Error::other(
+                "boom"
+            ))),
+            DiagnosticCode::HaltOther
+        );
+        assert_eq!(
+            diagnostic_code(&open_vss(VssStoreBuildError::FreshnessCellFailed {
+                operation: "read",
+                error: tender_node::FreshnessCellError::InvalidLength { found: 3 },
+            })),
+            DiagnosticCode::HaltFreshness
+        );
+        assert_eq!(
+            diagnostic_code(&open_vss(VssStoreBuildError::FreshnessMismatch {
+                cell: None,
+                mismatch: tender_node::FreshnessMismatch::HandedOff,
+            })),
+            DiagnosticCode::HaltFreshness
+        );
+        assert_eq!(
+            diagnostic_code(&open_vss(VssStoreBuildError::KVStoreAlreadyInUse {
+                lease_epoch: Some(7),
+                last_heartbeat_secs: None,
+            })),
+            DiagnosticCode::HaltLeaseHeld { epoch: 7 }
+        );
+        assert_eq!(
+            diagnostic_code(&open_vss(VssStoreBuildError::KVStoreAlreadyInUse {
+                lease_epoch: None,
+                last_heartbeat_secs: None,
+            })),
+            DiagnosticCode::HaltOther
+        );
+        assert_eq!(
+            diagnostic_code(&open_vss(VssStoreBuildError::RemoteStoreNotFound {
+                endpoint: vss_url.to_string(),
+                store_id: store_id.to_string(),
+            })),
+            DiagnosticCode::HaltStoreNotFound
+        );
+        assert_eq!(
+            diagnostic_code(&open_vss(VssStoreBuildError::StoreSetupFailed)),
+            DiagnosticCode::HaltNodeStart
+        );
     }
 }

@@ -49,6 +49,18 @@ mod tests {
     }
 
     #[test]
+    fn invalid_or_missing_support_email_is_refused() {
+        let state = state("support-email");
+        let output = run(&state, &["--support-email"], &[]);
+        refused(&state, &output, "--support-email takes a value");
+        let output = run(&state, &["--support-email", "not-an-email"], &[]);
+        refused(&state, &output, "valid ASCII email address");
+        let long = format!("{}@example.com", "a".repeat(60));
+        let output = run(&state, &["--support-email", &long], &[]);
+        refused(&state, &output, "valid ASCII email address");
+    }
+
+    #[test]
     fn live_without_an_explicit_network_or_on_mainnet_is_refused() {
         let state = state("network");
         let output = run(&state, &["--live"], &ENDPOINTS);

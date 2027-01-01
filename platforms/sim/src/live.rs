@@ -170,6 +170,14 @@ pub(crate) enum StartError {
 }
 
 impl StartError {
+    pub(crate) const fn diagnostic_code(&self) -> tender_fw_ui::DiagnosticCode {
+        match self {
+            Self::DeviceId(_) | Self::StartMode(_) => tender_fw_ui::DiagnosticCode::HaltFreshness,
+            Self::Provision(_) => tender_fw_ui::DiagnosticCode::HaltSeed,
+            Self::Spawn(_) => tender_fw_ui::DiagnosticCode::HaltNodeStart,
+        }
+    }
+
     pub(crate) const fn halted_on(&self) -> Halt {
         match self {
             Self::DeviceId(_) | Self::StartMode(_) => Halt::Freshness,
@@ -322,7 +330,7 @@ impl LiveNode {
                         halted: || false,
                         halting: |error| {
                             let on = node::halted_on(&error);
-                            let code = on.into();
+                            let code = node::diagnostic_code(&error);
                             let error = chain(&error);
                             log::error!("halted: {error}");
                             ui.report(Report::Halted { code, error, on });

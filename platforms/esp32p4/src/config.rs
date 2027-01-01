@@ -14,6 +14,19 @@ use tender_fw_runtime::config::{LoadedConfig, ParseError};
 #[cfg(feature = "fused")]
 include!(concat!(env!("OUT_DIR"), "/config_keys.rs"));
 
+include!(concat!(env!("OUT_DIR"), "/support_email.rs"));
+
+/// The build-time support email baked into this node image, or `None` when unset.
+pub fn support_email() -> Option<tender_fw_ui::SupportEmail> {
+    SUPPORT_EMAIL.and_then(|email| match email.parse() {
+        Ok(parsed) => Some(parsed),
+        Err(error) => {
+            log::error!("ignoring baked support email: {error}");
+            None
+        }
+    })
+}
+
 #[cfg(feature = "fused")]
 const CONFIG_KEYS: ConfigKeySet = match ConfigKeySet::from_ders(CONFIG_KEY_DERS) {
     Ok(keys) => keys,

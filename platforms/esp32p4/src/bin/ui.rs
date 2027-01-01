@@ -104,6 +104,7 @@ fn main() -> Result<(), Error> {
                         devices,
                         &ui,
                         Some(Network::Mutinynet),
+                        None,
                         ui::ScreenFlags::default(),
                         trial::pass,
                         log_redraw,

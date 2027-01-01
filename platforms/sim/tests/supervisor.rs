@@ -42,6 +42,7 @@ mod tests {
             fresh: std::env::var_os(FRESH).is_some(),
             no_sleep: true,
             http: Some(0),
+            support_email: None,
         }
     }
 

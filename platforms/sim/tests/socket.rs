@@ -33,8 +33,13 @@ mod tests {
 
     impl Sim {
         fn start(name: &str, flags: &[&str]) -> Self {
+            Self::start_seeded(name, flags, |_| {})
+        }
+
+        fn start_seeded(name: &str, flags: &[&str], prepare: impl FnOnce(&Path)) -> Self {
             let state = std::env::temp_dir().join(format!("sim-{name}-{}", std::process::id()));
             fs::remove_dir_all(&state).ok();
+            prepare(&state);
             let mut child = simulator(&state)
                 .args(flags)
                 .stdout(Stdio::piped())
@@ -158,5 +163,42 @@ mod tests {
         let said = String::from_utf8_lossy(&second.stderr);
         assert!(said.contains("sim.lock"), "{said}");
         assert_eq!(Client::connect(&sim).line(), "SIM-HELLO");
+    }
+
+    #[test]
+    fn halted_support_modal_opens_only_when_support_email_is_configured() {
+        let corrupt_seed = |state: &Path| {
+            let nvs = state.join("nvs");
+            fs::create_dir_all(&nvs).unwrap();
+            fs::write(nvs.join("seed0.bin"), [0x02, 0x00, 0x00]).unwrap();
+        };
+
+        // Configured build: Support pill and Back work on Halted, Update stays withheld.
+        let configured = Sim::start_seeded(
+            "halted-support",
+            &["--support-email", "support@example.com"],
+            corrupt_seed,
+        );
+        let mut client = Client::connect(&configured);
+        assert_eq!(client.line(), "SIM-HELLO");
+        client.shot(1);
+        client.command(2, Verb::Tap(Point::new(268, 68)));
+        assert_eq!(client.answer(), "TENDER-FW-REMOTE 2 ok");
+        client.shot(3);
+        client.command(4, Verb::Tap(Point::new(160, 444)));
+        assert_eq!(client.answer(), "TENDER-FW-REMOTE 4 ok");
+        // Back on the halted screen, the bottom Update button stays withheld.
+        client.command(5, Verb::Tap(Point::new(160, 444)));
+        assert_eq!(client.answer(), "TENDER-FW-REMOTE 5 withheld");
+        drop(client);
+        drop(configured);
+
+        // Unconfigured (DIY) build: top-right Support position is blank and withheld.
+        let diy = Sim::start_seeded("halted-diy", &[], corrupt_seed);
+        let mut client = Client::connect(&diy);
+        assert_eq!(client.line(), "SIM-HELLO");
+        client.shot(1);
+        client.command(2, Verb::Tap(Point::new(268, 68)));
+        assert_eq!(client.answer(), "TENDER-FW-REMOTE 2 withheld");
     }
 }

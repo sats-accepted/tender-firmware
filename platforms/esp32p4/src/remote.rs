@@ -11,7 +11,10 @@ use tender_fw_board::touch::Controller;
 use tender_fw_remote::{
     Act, Answer, Ask, Id, Inbox, Order, PanelState, Reply, Script, Status, Unread,
 };
-use tender_fw_ui::{Frame, Model, Point, PowerTransition, Request, ScreenPower, Time, chain, dump};
+use tender_fw_ui::{
+    DiagnosticsContext, Frame, Model, Point, PowerTransition, Request, ScreenPower, Time, chain,
+    dump,
+};
 
 /// In PSRAM, so this thread may not call the flash API (spec 00, Boundaries & constraints).
 const STACK: usize = 16 * 1024;
@@ -198,7 +201,10 @@ impl<'a> Hands<'a> {
         let (model, request) = match sampled.act {
             None => (model, None),
             Some(Act::Scanned(text)) => model.scanned(text, now),
-            Some(Act::Tapped(target)) => model.tapped(target, now),
+            Some(Act::Tapped(target)) => model.tapped_with(target, now, || DiagnosticsContext {
+                heap: Some(crate::heap::snapshot()),
+                uptime_secs: u32::try_from(at.as_secs()).unwrap_or(u32::MAX),
+            }),
         };
         (model, request, transition)
     }

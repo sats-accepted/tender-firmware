@@ -77,3 +77,11 @@ pub fn log() {
         );
     }
 }
+
+/// Live PSRAM free and largest contiguous block in KiB for the diagnostic Support QR.
+pub fn snapshot() -> tender_fw_ui::HeapStats {
+    tender_fw_ui::HeapStats {
+        psram_free_kib: u32::try_from(Region::Psram.free() / 1024).unwrap_or(u32::MAX),
+        psram_largest_kib: u32::try_from(Region::Psram.largest_block() / 1024).unwrap_or(u32::MAX),
+    }
+}

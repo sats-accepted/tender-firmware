@@ -11,8 +11,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tender_fw_remote::{Act, Ask, PanelState, Script};
 use tender_fw_ui::{
-    Answer, Battery, Frames, Model, Point, PowerTransition, Preferences, RateTable, Rendered,
-    Report, Request, ScanText, ScreenPower, Step, Time, TzOffset, chain, draw, render,
+    Answer, Battery, DiagnosticsContext, Frames, Model, Point, PowerTransition, Preferences,
+    RateTable, Rendered, Report, Request, ScanText, ScreenPower, Step, SupportEmail, Time,
+    TzOffset, chain, draw, render,
 };
 
 use crate::backend::{Backend, Clock, Node, Options, Output as Effect};
@@ -186,6 +187,7 @@ pub struct UiLoop {
     pub state: Arc<StateDir>,
     pub options: Options,
     pub no_sleep: bool,
+    pub support_email: Option<SupportEmail>,
     pub desk: Desk,
     pub output: Output,
     pub controls: Receiver<Control>,
@@ -233,14 +235,16 @@ impl Boot {
             wall: wall(),
         };
         let (backend, effects) = Backend::boot(Arc::clone(&ui.state), ui.options, node, clock);
+        let mut model = Model::new(
+            Some(ui.options.network),
+            Report::Starting(Step::Wifi),
+            clock.wall,
+        );
+        model.set_device_info(ui.options.fused, ui.support_email.clone());
         let mut boot = Self {
             began,
             backend,
-            model: Model::new(
-                Some(ui.options.network),
-                Report::Starting(Step::Wifi),
-                clock.wall,
-            ),
+            model,
             shown: None,
             published: Published::default(),
             frames: Frames::default(),
@@ -438,7 +442,14 @@ impl Boot {
         let (model, request) = match sampled.act {
             None => return transition,
             Some(Act::Scanned(text)) => self.model.clone().scanned(text, clock.wall),
-            Some(Act::Tapped(target)) => self.model.clone().tapped(target, clock.wall),
+            Some(Act::Tapped(target)) => {
+                self.model
+                    .clone()
+                    .tapped_with(target, clock.wall, || DiagnosticsContext {
+                        heap: None,
+                        uptime_secs: u32::try_from(clock.mono.as_secs()).unwrap_or(u32::MAX),
+                    })
+            }
         };
         self.model = model;
         self.ask_backend(request, clock);
@@ -748,6 +759,7 @@ mod tests {
                 settle_after: Duration::from_secs(3),
             },
             no_sleep: false,
+            support_email: None,
             desk: Desk {
                 asks: mpsc::sync_channel(1).1,
                 answers: mpsc::sync_channel(1).0,
