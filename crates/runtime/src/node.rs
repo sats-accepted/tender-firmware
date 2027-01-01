@@ -26,20 +26,20 @@ use tender_fw_boot::send::{
     RawOnchainNodeError, RawOnchainPayment, RawOnchainReadError, RawOnchainSendReason,
     RawParseError, RawPayError, RawSendEnd, RawSendNodeError, RawSendState, SendHalt, SendSlot,
     classify_bump_read, classify_estimate, classify_follow, classify_onchain_preflight,
-    classify_onchain_send, classify_parse, classify_pay, fail_reason_tag, fee_error_tag,
-    parse_refusal_tag, preflight_refusal, reject_zero_amount, send_fail_reason, send_refusal_tag,
-    ui_sat_per_kvb,
+    classify_onchain_send, classify_parse, classify_pay, classify_send_all_error, fail_reason_tag,
+    fee_error_tag, lnurl_display_target, parse_refusal_tag, preflight_refusal, prepare_refusal_tag,
+    reject_zero_amount, send_fail_reason, send_refusal_tag, ui_sat_per_kvb,
 };
 use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
 use tender_fw_seed::Entropy;
 use tender_fw_ui::{
     Answer, BumpAnswer, BumpReadAnswer, BumpedPayment, CustomQuote, DiagnosticCode, FeeEstimate,
-    Halt, InvoiceText, Msat, NoActivity, NoAddress, NoBump, NoInvoice, NoParse, NoPayment,
-    NoPreflight, NoSend, OnchainAmount, OnchainDuplicate, OnchainFailReason, OnchainOrder,
-    OnchainSendId as UiOnchainSendId, Paid, ParsedDestination, ParsedInvoice, ParsedOnchain,
-    QuotedRate, Reason, Report, SatPerKvb as UiSatPerKvb, Sats, ScanText, SendFee, SentPayment,
-    Ticket, TierOutcome, TierQuote, TiersQuote, Time, Txid as UiTxid, Typed, UnsupportedMethod,
-    chain,
+    Halt, InvoiceText, LightningSendAmount, Msat, NoActivity, NoAddress, NoBump, NoInvoice,
+    NoParse, NoPayment, NoPreflight, NoPrepare, NoSend, OnchainAmount, OnchainDuplicate,
+    OnchainFailReason, OnchainOrder, OnchainSendId as UiOnchainSendId, Paid, ParsedDestination,
+    ParsedInvoice, ParsedLnurl, ParsedOnchain, PreparedLightningQuote, QuotedRate, Reason, Report,
+    SatPerKvb as UiSatPerKvb, Sats, ScanText, SendFee, SentPayment, Ticket, TierOutcome, TierQuote,
+    TiersQuote, Time, Txid as UiTxid, Typed, chain,
 };
 
 use tender_node::bitcoin::Address;
@@ -47,22 +47,22 @@ use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::bitcoin::hashes::Hash;
 use tender_node::{
     ActivityCursor, ActivityPage, ActivityPageEntry, ActivityPageError, Attempt, BalanceError,
-    BumpEnd, BumpOnchainError, BumpOnchainReason, DEFAULT_EXPIRY_SECS, Destination, DuplicateSend,
-    EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop,
-    FailStopCause, FailedBack, FeeSelection, FollowBumpError, FollowError, FollowOnchainError,
-    FreshnessCell, FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy, LnurlTarget,
-    LockReportError, LogSink, MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee,
-    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Mnemonic,
-    NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainAmount as SendAmount,
-    OnchainPayment, OnchainPreflight, OnchainSendEnd, OnchainSendError, OnchainSendFailure,
-    OnchainSendId, OnchainSendReason, OnchainSendState, OnchainTierPreflight, OnchainTierQuote,
-    ParseInvoiceError, PayError, Payable, PaymentHash, PersistentDeviceId, Receivable,
-    ReceiveError, RgsLimits, RgsSyncStatus, RoutingFeeError, RoutingFeeEstimate, SatPerKvb,
-    SatPerVb, SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend, SignedState,
-    StartError, StatusError, StopError, StoreIdentity, StuckSendAfter, Subscription,
-    TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, VssConfig, VssLeaseLost, VssStartMode,
-    VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus,
-    receive_qr,
+    Bolt11SendAllError, BumpEnd, BumpOnchainError, BumpOnchainReason, DEFAULT_EXPIRY_SECS,
+    Destination, DuplicateSend, EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded,
+    ExactAmount, FailStop, FailStopCause, FailedBack, FeeSelection, FollowBumpError, FollowError,
+    FollowOnchainError, FreshnessCell, FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy,
+    LnurlError, LnurlSendError, LnurlTarget, LockReportError, LogSink, MaxActivityEntries,
+    MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate,
+    MaxSpliceInFeeShare, Mnemonic, NamedRate, Network, NetworkGraphCapacity, Next, NodeError,
+    OnchainAmount as SendAmount, OnchainPayment, OnchainPreflight, OnchainSendEnd,
+    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
+    OnchainTierPreflight, OnchainTierQuote, ParseInvoiceError, PayError, Payable, PaymentHash,
+    PersistentDeviceId, Receivable, ReceiveError, RgsLimits, RgsSyncStatus, RoutingFeeError,
+    RoutingFeeEstimate, SatPerKvb, SatPerVb, SendAllPlan, SendEnd, SendState, Settings,
+    SettingsError, SettleError, SignedSend, SignedState, StartError, StatusError, StopError,
+    StoreIdentity, StuckSendAfter, Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget,
+    VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl,
+    Wallet, WalletEvent, WalletStatus, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -72,8 +72,9 @@ use crate::asks::Asks;
 use crate::config::{LoadedConfig, node_network, screen_network};
 use crate::host::{RuntimeHost, UiBridge};
 use crate::sweep::{
-    LnurlPoll, LnurlTask, ReconcileHandle, SweepInput, SweepLoopSnapshot, SweepRuntime,
-    SweepSignals, classify_sweep_pay_error,
+    LnurlPoll, LnurlTask, ReconcileHandle, RedactedLnurlParams, RedactedPreparedSend, SweepInput,
+    SweepLoopSnapshot, SweepRuntime, SweepSignals, classify_pay_prepare_send_error,
+    classify_pay_resolve_lnurl_error, classify_sweep_pay_error,
 };
 use tender_fw_boot::sweep::SweepTarget;
 use tender_fw_boot::sweep_loop::{
@@ -197,6 +198,15 @@ pub enum NodeAsk {
         parse_ticket: Ticket,
         ticket: Ticket,
     },
+    PrepareBolt11SendAll {
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
+    PrepareLnurl {
+        amount: LightningSendAmount,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     ReadBump {
         id: UiOnchainSendId,
         ticket: Ticket,
@@ -231,6 +241,8 @@ impl NodeAsk {
             Self::ParseInvoice { .. } => "parse",
             Self::PreflightOnchainCustom { .. } => "preflight-onchain-custom",
             Self::PreflightOnchainTiers { .. } => "preflight-onchain-tiers",
+            Self::PrepareBolt11SendAll { .. } => "prepare-bolt11-send-all",
+            Self::PrepareLnurl { .. } => "prepare-lnurl",
             Self::ReadBump { .. } => "read-bump",
             Self::ResolveSweep { .. } => "resolve-sweep",
             Self::Send { .. } => "send",
@@ -784,8 +796,13 @@ struct Listing {
     ticket: Ticket,
 }
 
-/// Output of the shared quote lane: fee-bump read, Lightning estimate, or on-chain preflight.
+/// Output of the shared quote lane: BOLT 11 Send-All, fee-bump read, Lightning estimate, or
+/// on-chain preflight.
 enum QuoteOutput {
+    Bolt11SendAll {
+        parse_ticket: Ticket,
+        result: Result<SendAllPlan, Bolt11SendAllError>,
+    },
     BumpRead {
         id: UiOnchainSendId,
         read: OnchainRead,
@@ -800,6 +817,7 @@ enum QuoteOutput {
 
 #[derive(Clone, Copy)]
 enum QuoteKind {
+    Bolt11SendAll,
     BumpRead,
     Lightning,
     OnchainCustom,
@@ -940,9 +958,19 @@ enum SendOutput {
     },
 }
 
-/// What the send slot holds for the parsed QR.
+struct PreparedLnurlSlot {
+    prepare_ticket: Ticket,
+    send: Box<RedactedPreparedSend>,
+}
+
+/// What the send slot holds for the parsed QR or typed address.
 enum PendingDestination {
     Bolt11(Box<Payable>),
+    Lnurl {
+        params: Box<RedactedLnurlParams>,
+        prepared: Option<PreparedLnurlSlot>,
+        target: LnurlTarget,
+    },
     OnChain {
         address: Address<NetworkUnchecked>,
         id: IntentId<OnchainSendId>,
@@ -962,7 +990,6 @@ struct OnchainAttempt {
 enum ParseFailure {
     Destination(ParseInvoiceError),
     Preflight(Box<PayError>),
-    Unsupported(UnsupportedMethod),
     ZeroAmount,
 }
 
@@ -973,7 +1000,6 @@ impl ParseFailure {
             Self::Preflight(error) => RawParseError::Preflight {
                 source: raw_pay_error(error),
             },
-            Self::Unsupported(method) => RawParseError::UnsupportedMethod(*method),
             Self::ZeroAmount => RawParseError::ZeroAmount,
         }
     }
@@ -981,7 +1007,7 @@ impl ParseFailure {
     fn pay_source(&self) -> Option<&PayError> {
         match self {
             Self::Destination(ParseInvoiceError::Unchecked { source, .. }) => Some(source.as_ref()),
-            Self::Destination(_) | Self::Unsupported(_) | Self::ZeroAmount => None,
+            Self::Destination(_) | Self::ZeroAmount => None,
             Self::Preflight(source) => Some(source),
         }
     }
@@ -1006,6 +1032,10 @@ struct ActivityLoop {
 
 #[derive(Clone, Copy)]
 enum PendingEstimate {
+    Bolt11SendAll {
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
     BumpRead {
         id: OnchainSendId,
         ticket: Ticket,
@@ -1034,7 +1064,8 @@ enum PendingEstimate {
 impl PendingEstimate {
     const fn ticket(&self) -> Ticket {
         match *self {
-            Self::BumpRead { ticket, .. }
+            Self::Bolt11SendAll { ticket, .. }
+            | Self::BumpRead { ticket, .. }
             | Self::Lightning { ticket, .. }
             | Self::OnchainCustom { ticket, .. }
             | Self::OnchainTiers { ticket, .. } => ticket,
@@ -1047,6 +1078,8 @@ struct SendLoop {
     estimate_flight: SingleFlight<PendingEstimate>,
     estimates: Outbox<Answer>,
     latest: Option<Ticket>,
+    latest_parse_ticket: Option<Ticket>,
+    latest_prepare_ticket: Option<Ticket>,
     outbox: Outbox<Answer>,
     slot: SendSlot<PendingDestination>,
 }
@@ -1416,6 +1449,19 @@ fn drain_estimate(
             ticket.0
         ),
         (
+            Ok(QuoteOutput::Bolt11SendAll {
+                result: Err(Bolt11SendAllError::Refused(PayError::FailStopped { stop, .. })),
+                ..
+            }),
+            _,
+        ) => {
+            let _ = fail_stop.publish(BoundedFailStop::from_stop(&stop));
+            log::warn!(
+                "bolt11 send-all for ticket {} hit fail-stop while stopping",
+                ticket.0
+            );
+        }
+        (
             Ok(QuoteOutput::BumpRead {
                 read: (read, stop), ..
             }),
@@ -1553,6 +1599,12 @@ fn stop_wallet(
     fail_stop: &FailStopCell,
 ) -> Drained {
     match lnurl {
+        Some(LnurlTask::PayPrepare { handle, .. }) => {
+            unfollow(runtime, Some(handle), |handle| handle);
+        }
+        Some(LnurlTask::PayResolve { handle, .. }) => {
+            unfollow(runtime, Some(handle), |handle| handle);
+        }
         Some(LnurlTask::Resolve { handle, .. }) => {
             unfollow(runtime, Some(handle), |handle| handle);
         }
@@ -2280,7 +2332,7 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
     let mut clock = RunningClock::since(running_since);
     let mut outbox = Outbox::default();
     let mut activity = ActivityLoop::default();
-    let mut send_loop = SendLoop::default();
+    let mut send_loop = Box::new(SendLoop::default());
     let mut abandoned = AbandonedClock::since(running_since);
     let mut sweep_rt = SweepRuntime::new(sweep, sweep_signals);
     let waker = asks.waker();
@@ -2321,6 +2373,7 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
             ui,
             &waker,
             fail_stop,
+            network,
         ) {
             return LoopEnd::Halt(match halt {
                 FollowHalt::EventsEnded(ended) => running.on_events_ended(ended),
@@ -2407,6 +2460,56 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
+    reason = "polls and dispatches all single-flight LNURL task completions"
+)]
+fn poll_and_handle_lnurl<U: UiBridge>(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
+    ui: &U,
+    waker: &Waker,
+    fail_stop: &FailStopCell,
+    network: tender_fw_config::Network,
+) -> Result<(), FailStopReason> {
+    let can_send = tasks.parse.is_none() && tasks.send.is_none();
+    match sweep_rt.poll_lnurl(runtime, now, &mut tasks.lnurl, waker, can_send, fail_stop)? {
+        LnurlPoll::Admit((generation, prepared)) => {
+            tasks.send = Some(spawn_sweep_send(runtime, wallet, generation, *prepared));
+        }
+        LnurlPoll::None => {}
+        LnurlPoll::PayPrepared {
+            parse_ticket,
+            result,
+            ticket,
+        } => {
+            finish_pay_prepare(
+                send_loop,
+                sweep_rt,
+                now,
+                parse_ticket,
+                ticket,
+                result,
+                fail_stop,
+            )?;
+        }
+        LnurlPoll::PayResolved { result, ticket } => {
+            finish_pay_resolve(
+                send_loop, sweep_rt, now, ui, ticket, result, fail_stop, network,
+            )?;
+        }
+        LnurlPoll::Resolved { answer, ticket } => {
+            offer_send(&mut send_loop.estimates, ticket, answer);
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
     reason = "the platform, the loop's task slots, send and sweep state, UI and fail-stop cell"
 )]
 fn poll_send_tasks<R: RuntimeHost, U: UiBridge>(
@@ -2420,21 +2523,23 @@ fn poll_send_tasks<R: RuntimeHost, U: UiBridge>(
     ui: &U,
     waker: &Waker,
     fail_stop: &FailStopCell,
+    network: tender_fw_config::Network,
 ) -> Result<(), FollowHalt> {
-    let can_send = tasks.parse.is_none() && tasks.send.is_none();
-    match sweep_rt
-        .poll_lnurl(runtime, now, &mut tasks.lnurl, waker, can_send, fail_stop)
-        .map_err(FollowHalt::FailStopped)?
-    {
-        LnurlPoll::Admit((generation, prepared)) => {
-            tasks.send = Some(spawn_sweep_send(runtime, wallet, generation, *prepared));
-        }
-        LnurlPoll::None => {}
-        LnurlPoll::Resolved { answer, ticket } => {
-            offer_send(&mut send_loop.estimates, ticket, answer);
-        }
+    poll_and_handle_lnurl(
+        runtime, wallet, tasks, send_loop, sweep_rt, now, ui, waker, fail_stop, network,
+    )
+    .map_err(FollowHalt::FailStopped)?;
+    let spawned_lnurl = finish_parse(
+        host, runtime, wallet, tasks, send_loop, sweep_rt, now, ui, waker, fail_stop, network,
+    )
+    .map_err(FollowHalt::FailStopped)?;
+    // Register the waker on a newly spawned `PayResolve` immediately instead of stalling 1 s.
+    if spawned_lnurl {
+        poll_and_handle_lnurl(
+            runtime, wallet, tasks, send_loop, sweep_rt, now, ui, waker, fail_stop, network,
+        )
+        .map_err(FollowHalt::FailStopped)?;
     }
-    finish_parse(host, tasks, send_loop, ui, waker, fail_stop).map_err(FollowHalt::FailStopped)?;
     finish_estimate(runtime, wallet, tasks, send_loop, waker, fail_stop)
         .map_err(FollowHalt::FailStopped)?;
     // Before `follow_send`, so a follower spawned here registers its waker on this round.
@@ -2555,7 +2660,7 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
         NodeAsk::ParseInvoice { raw, ticket } => {
             sweep_rt.abort_prepare(runtime, now, &mut tasks.lnurl, fail_stop)?;
             ask_parse(
-                runtime, wallet, tasks, sweep_rt, ui, fail_stop, ticket, &raw,
+                runtime, wallet, tasks, send_loop, sweep_rt, ui, fail_stop, ticket, &raw,
             )?;
         }
         NodeAsk::PreflightOnchainCustom {
@@ -2587,6 +2692,35 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
                 ticket,
             };
             ask_estimate(runtime, wallet, tasks, send_loop, fail_stop, request)?;
+        }
+        NodeAsk::PrepareBolt11SendAll {
+            parse_ticket,
+            ticket,
+        } => {
+            send_loop.latest_prepare_ticket = Some(ticket);
+            let request = PendingEstimate::Bolt11SendAll {
+                parse_ticket,
+                ticket,
+            };
+            ask_estimate(runtime, wallet, tasks, send_loop, fail_stop, request)?;
+        }
+        NodeAsk::PrepareLnurl {
+            amount,
+            parse_ticket,
+            ticket,
+        } => {
+            ask_prepare_lnurl(
+                runtime,
+                wallet,
+                tasks,
+                send_loop,
+                sweep_rt,
+                now,
+                fail_stop,
+                parse_ticket,
+                ticket,
+                amount,
+            )?;
         }
         NodeAsk::ReadBump { id, ticket } => {
             let request = PendingEstimate::BumpRead {
@@ -2774,6 +2908,7 @@ fn ask_parse<U: UiBridge>(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
     sweep_rt: &SweepRuntime,
     ui: &U,
     fail_stop: &FailStopCell,
@@ -2794,9 +2929,172 @@ fn ask_parse<U: UiBridge>(
             log::warn!("answering the UI: {error}");
         }
     } else {
+        send_loop.latest_parse_ticket = Some(ticket);
+        send_loop.latest_prepare_ticket = None;
         tasks.parse = Some(spawn_parse(runtime, wallet, ticket, raw));
     }
     Ok(())
+}
+
+/// Admits an interactive `PayResolve` onto the single-flight LNURL lane after preempting any
+/// background `SweepPrepare`.
+fn admit_pay_resolve(
+    runtime: &Runtime,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
+    lnurl: &mut Option<LnurlTask>,
+    fail_stop: &FailStopCell,
+    ticket: Ticket,
+    spawn: impl FnOnce() -> JoinHandle<Result<(LnurlTarget, RedactedLnurlParams), LnurlError>>,
+) -> Result<Result<(), NoParse>, FailStopReason> {
+    sweep_rt.abort_prepare(runtime, now, lnurl, fail_stop)?;
+    if lnurl.is_some() || sweep_rt.in_timeout_cooldown(now) {
+        return Ok(Err(NoParse::LnurlBusy));
+    }
+    *lnurl = Some(LnurlTask::PayResolve {
+        handle: spawn(),
+        ticket,
+    });
+    Ok(Ok(()))
+}
+
+/// Admits an interactive `PayPrepare` onto the single-flight LNURL lane after preempting any
+/// background `SweepPrepare`, checking the active LNURL slot and timeout cooldown.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks fail-stop, active LNURL slot, cooldown, and lane occupancy before spawning"
+)]
+fn admit_pay_prepare(
+    runtime: &Runtime,
+    send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
+    lnurl: &mut Option<LnurlTask>,
+    fail_stop: &FailStopCell,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+    spawn: impl FnOnce(
+        tender_node::LnurlPayParams,
+        LnurlTarget,
+    ) -> JoinHandle<Result<RedactedPreparedSend, LnurlSendError>>,
+) -> Result<(), FailStopReason> {
+    if let Some(cause) = fail_stop.check() {
+        return Err(cause);
+    }
+    send_loop.latest_prepare_ticket = Some(ticket);
+    send_loop.estimates.supersede(ticket);
+    sweep_rt.abort_prepare(runtime, now, lnurl, fail_stop)?;
+    let Some(PendingDestination::Lnurl { params, target, .. }) =
+        send_loop.slot.payable(parse_ticket)
+    else {
+        log::warn!(
+            "send prepare refused: {} for ticket {}",
+            prepare_refusal_tag(NoPrepare::Stale),
+            ticket.0
+        );
+        offer_send(
+            &mut send_loop.estimates,
+            ticket,
+            Answer::LightningPrepared {
+                outcome: Err(NoPrepare::Stale),
+                ticket,
+            },
+        );
+        return Ok(());
+    };
+    if lnurl.is_some() || sweep_rt.in_timeout_cooldown(now) {
+        log::warn!(
+            "send prepare refused: {} for ticket {}",
+            prepare_refusal_tag(NoPrepare::Busy),
+            ticket.0
+        );
+        offer_send(
+            &mut send_loop.estimates,
+            ticket,
+            Answer::LightningPrepared {
+                outcome: Err(NoPrepare::Busy),
+                ticket,
+            },
+        );
+        return Ok(());
+    }
+    let handle = spawn(params.0.clone(), target.clone());
+    *lnurl = Some(LnurlTask::PayPrepare {
+        handle,
+        parse_ticket,
+        ticket,
+    });
+    Ok(())
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches LNURL invoice preparation across runtime, tasks, send loop, and sweep"
+)]
+fn ask_prepare_lnurl(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    tasks: &mut WalletTasks,
+    send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
+    fail_stop: &FailStopCell,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+    amount: LightningSendAmount,
+) -> Result<(), FailStopReason> {
+    admit_pay_prepare(
+        runtime,
+        send_loop,
+        sweep_rt,
+        now,
+        &mut tasks.lnurl,
+        fail_stop,
+        parse_ticket,
+        ticket,
+        |params, target| {
+            let wallet = Arc::clone(wallet);
+            runtime.spawn(async move {
+                match amount {
+                    LightningSendAmount::All => {
+                        let work: Pin<
+                            Box<
+                                dyn Future<
+                                        Output = Result<
+                                            tender_node::PreparedLightningSend,
+                                            LnurlSendError,
+                                        >,
+                                    > + Send
+                                    + '_,
+                            >,
+                        > = Box::pin(wallet.prepare_lnurl_send_all(&target, None));
+                        work.await.map(RedactedPreparedSend)
+                    }
+                    LightningSendAmount::Exact(msat) => {
+                        let work: Pin<
+                            Box<
+                                dyn Future<
+                                        Output = Result<
+                                            tender_node::PreparedLightningSend,
+                                            LnurlError,
+                                        >,
+                                    > + Send
+                                    + '_,
+                            >,
+                        > = Box::pin(wallet.prepare_lnurl_send(
+                            &params,
+                            tender_node::Msat(msat.0),
+                            None,
+                        ));
+                        work.await
+                            .map(RedactedPreparedSend)
+                            .map_err(LnurlSendError::Lnurl)
+                    }
+                }
+            })
+        },
+    )
 }
 
 #[inline(never)]
@@ -2844,6 +3142,44 @@ fn start_estimate(
     request: PendingEstimate,
 ) -> Option<Estimating> {
     match request {
+        PendingEstimate::Bolt11SendAll {
+            parse_ticket,
+            ticket,
+        } => {
+            let held = slot.payable(parse_ticket).and_then(|held| match held {
+                PendingDestination::Bolt11(payable)
+                    if payable.invoice().amount_milli_satoshis().is_none() =>
+                {
+                    Some(Payable::clone(payable))
+                }
+                PendingDestination::Bolt11(_)
+                | PendingDestination::Lnurl { .. }
+                | PendingDestination::OnChain { .. } => None,
+            });
+            let Some(payable) = held else {
+                log::warn!(
+                    "bolt11 send-all refused: {} for ticket {}",
+                    prepare_refusal_tag(NoPrepare::Stale),
+                    ticket.0
+                );
+                offer_send(
+                    estimates,
+                    ticket,
+                    Answer::LightningPrepared {
+                        outcome: Err(NoPrepare::Stale),
+                        ticket,
+                    },
+                );
+                return None;
+            };
+            Some(spawn_bolt11_send_all(
+                runtime,
+                wallet,
+                payable,
+                parse_ticket,
+                ticket,
+            ))
+        }
         PendingEstimate::BumpRead { id, ticket } => {
             Some(spawn_read_bump(runtime, wallet, id, ticket))
         }
@@ -2857,7 +3193,16 @@ fn start_estimate(
                 (
                     Some(PendingDestination::Bolt11(payable)),
                     tender_fw_ui::EstimateTarget::Bolt11 { amount },
-                ) => Some((payable, amount)),
+                ) => Some((Payable::clone(payable), amount)),
+                (
+                    Some(PendingDestination::Lnurl {
+                        prepared: Some(prepared),
+                        ..
+                    }),
+                    tender_fw_ui::EstimateTarget::Lnurl { prepare_ticket },
+                ) if prepared.prepare_ticket == prepare_ticket => {
+                    Some((Payable::clone(&prepared.send.0.payable), None))
+                }
                 _ => None,
             };
             let Some((payable, amount)) = held else {
@@ -2869,12 +3214,7 @@ fn start_estimate(
                 return None;
             };
             Some(spawn_estimate(
-                runtime,
-                wallet,
-                Payable::clone(payable),
-                amount,
-                max_fee,
-                ticket,
+                runtime, wallet, payable, amount, max_fee, ticket,
             ))
         }
         PendingEstimate::OnchainCustom {
@@ -2885,7 +3225,7 @@ fn start_estimate(
             ticket,
         } => {
             let Some(address) = slot.payable(parse_ticket).and_then(|held| match held {
-                PendingDestination::Bolt11(_) => None,
+                PendingDestination::Bolt11(_) | PendingDestination::Lnurl { .. } => None,
                 PendingDestination::OnChain { address, .. } => Some(address.clone()),
             }) else {
                 log::warn!("onchain preflight refused: Stale for ticket {}", ticket.0);
@@ -2946,7 +3286,7 @@ fn start_estimate(
             ticket,
         } => {
             let Some(address) = slot.payable(parse_ticket).and_then(|held| match held {
-                PendingDestination::Bolt11(_) => None,
+                PendingDestination::Bolt11(_) | PendingDestination::Lnurl { .. } => None,
                 PendingDestination::OnChain { address, .. } => Some(address.clone()),
             }) else {
                 log::warn!("onchain preflight refused: Stale for ticket {}", ticket.0);
@@ -3015,7 +3355,12 @@ fn ask_send(
         .prepare(tasks.send.is_some(), parse_ticket, consent, max_fee)
         .and_then(|prepared| match prepared.payable {
             PendingDestination::Bolt11(payable) => Ok((Payable::clone(payable), prepared)),
-            PendingDestination::OnChain { .. } => Err(NoSend::Stale),
+            PendingDestination::Lnurl {
+                prepared: Some(slot),
+                ..
+            } => Ok((Payable::clone(&slot.send.0.payable), prepared)),
+            PendingDestination::Lnurl { prepared: None, .. }
+            | PendingDestination::OnChain { .. } => Err(NoSend::Stale),
         });
     match prepared {
         Err(refusal) => {
@@ -3304,21 +3649,34 @@ fn log_onchain_end(end: &Result<SentPayment, NoSend>) {
 }
 
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "completes QR/text parse and hands LNURL targets to the single-flight LNURL lane"
+)]
 fn finish_parse<R: RuntimeHost, U: UiBridge>(
     host: &R,
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
     ui: &U,
     waker: &Waker,
     fail_stop: &FailStopCell,
-) -> Result<(), FailStopReason> {
+    network: tender_fw_config::Network,
+) -> Result<bool, FailStopReason> {
     let Some((Parsing { ticket, .. }, joined)) =
         take_ended(&mut tasks.parse, |parsing| &mut parsing.handle, waker)
     else {
-        return Ok(());
+        return Ok(false);
     };
     if let Some(cause) = fail_stop.check() {
         return Err(cause);
+    }
+    if send_loop.latest_parse_ticket != Some(ticket) {
+        log::info!("send parse for superseded ticket {} discarded", ticket.0);
+        return Ok(false);
     }
     let parsed = match joined {
         Err(_) => match classify_parse(RawParseError::Shutdown, fail_stop.is_set()) {
@@ -3331,9 +3689,52 @@ fn finish_parse<R: RuntimeHost, U: UiBridge>(
             }
             ParseOutcome::Refused(refusal) => Err(refusal),
         },
+        Ok(Ok(Destination::Lnurl(target))) => {
+            if let Err(refusal) = lnurl_display_target(&target, node_network(network)) {
+                Err(refusal)
+            } else {
+                match admit_pay_resolve(
+                    runtime,
+                    sweep_rt,
+                    now,
+                    &mut tasks.lnurl,
+                    fail_stop,
+                    ticket,
+                    || {
+                        let wallet = Arc::clone(wallet);
+                        runtime.spawn(async move {
+                            let work: Pin<
+                                Box<
+                                    dyn Future<
+                                            Output = Result<
+                                                tender_node::LnurlPayParams,
+                                                LnurlError,
+                                            >,
+                                        > + Send
+                                        + '_,
+                                >,
+                            > = Box::pin(wallet.resolve_lnurl(&target));
+                            work.await
+                                .map(|params| (target, RedactedLnurlParams(params)))
+                        })
+                    },
+                )? {
+                    Ok(()) => return Ok(true),
+                    Err(refusal) => Err(refusal),
+                }
+            }
+        }
         Ok(Ok(found)) => hold(host, &mut send_loop.slot, ticket, found),
     };
-    match &parsed {
+    log_parsed(&parsed);
+    if let Err(error) = ui.answer(Answer::Parsed { parsed, ticket }) {
+        log::warn!("answering the UI: {error}");
+    }
+    Ok(false)
+}
+
+fn log_parsed(parsed: &Result<ParsedDestination, NoParse>) {
+    match parsed {
         Ok(ParsedDestination::Bolt11(invoice)) => match invoice.amount {
             Some(amount) => log::info!("send parse ok: amount={} msat", amount.0),
             None => log::info!("send parse ok: amount=none msat"),
@@ -3349,9 +3750,175 @@ fn finish_parse<R: RuntimeHost, U: UiBridge>(
         },
         Err(refusal) => log::warn!("send parse refused: {}", parse_refusal_tag(*refusal)),
     }
+}
+
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "completes interactive LNURL resolution with cooldown, superseding, and slot binding"
+)]
+fn finish_pay_resolve<U: UiBridge>(
+    send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
+    ui: &U,
+    ticket: Ticket,
+    joined: Result<Result<(LnurlTarget, RedactedLnurlParams), LnurlError>, JoinError>,
+    fail_stop: &FailStopCell,
+    network: tender_fw_config::Network,
+) -> Result<(), FailStopReason> {
+    let resolved = match joined {
+        Err(_) => {
+            sweep_rt.note_timeout_cooldown(now);
+            log::warn!("send lnurl resolve task ended without result");
+            Err(NoParse::LnurlUnavailable)
+        }
+        Ok(Err(error)) => {
+            let (refusal, tag, timed_out) = classify_pay_resolve_lnurl_error(&error);
+            if timed_out {
+                sweep_rt.note_timeout_cooldown(now);
+            }
+            log::warn!("send lnurl resolve refused ({tag}) for ticket {}", ticket.0);
+            Err(refusal)
+        }
+        Ok(Ok(pair)) => Ok(pair),
+    };
+    if let Some(cause) = fail_stop.check() {
+        return Err(cause);
+    }
+    if send_loop.latest_parse_ticket != Some(ticket) {
+        log::info!(
+            "send lnurl resolve for superseded ticket {} discarded",
+            ticket.0
+        );
+        return Ok(());
+    }
+    let parsed = match resolved {
+        Err(refusal) => Err(refusal),
+        Ok((target, params)) => {
+            if params.0.probe_amount().is_none() {
+                Err(NoParse::InvalidRange)
+            } else {
+                lnurl_display_target(&target, node_network(network)).map(|display_target| {
+                    let info = ParsedLnurl::new(
+                        display_target,
+                        Msat(params.0.min_sendable().0),
+                        Msat(params.0.max_sendable().0),
+                        Some(params.0.description()),
+                    );
+                    send_loop.slot.store_lnurl(
+                        ticket,
+                        PendingDestination::Lnurl {
+                            params: Box::new(params),
+                            prepared: None,
+                            target,
+                        },
+                    );
+                    ParsedDestination::Lnurl(info)
+                })
+            }
+        }
+    };
+    log_parsed(&parsed);
     if let Err(error) = ui.answer(Answer::Parsed { parsed, ticket }) {
         log::warn!("answering the UI: {error}");
     }
+    Ok(())
+}
+
+#[inline(never)]
+fn finish_pay_prepare(
+    send_loop: &mut SendLoop,
+    sweep_rt: &mut SweepRuntime,
+    now: Duration,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+    joined: Result<Result<RedactedPreparedSend, LnurlSendError>, JoinError>,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    let prepared = match joined {
+        Err(_) => {
+            sweep_rt.note_timeout_cooldown(now);
+            log::warn!("send lnurl prepare task ended without result");
+            Err(NoPrepare::Unavailable)
+        }
+        Ok(Err(error)) => {
+            let (refusal, tag, timed_out) = classify_pay_prepare_send_error(&error);
+            if timed_out {
+                sweep_rt.note_timeout_cooldown(now);
+            }
+            log::warn!("send lnurl prepare refused ({tag}) for ticket {}", ticket.0);
+            Err(refusal)
+        }
+        Ok(Ok(prepared)) => Ok(prepared),
+    };
+    if let Some(cause) = fail_stop.check() {
+        return Err(cause);
+    }
+    if send_loop.latest_parse_ticket != Some(parse_ticket)
+        || send_loop.latest_prepare_ticket != Some(ticket)
+    {
+        log::info!(
+            "send lnurl prepare for superseded ticket {} discarded",
+            ticket.0
+        );
+        return Ok(());
+    }
+    let outcome = match prepared {
+        Err(refusal) => Err(refusal),
+        Ok(prepared) => {
+            let amount = Msat(prepared.0.amount.0);
+            let max_fee = Msat(prepared.0.max_fee.0.0);
+            let clamped = prepared.0.clamped;
+            let expires = Time(
+                prepared
+                    .0
+                    .payable
+                    .invoice()
+                    .expires_at()
+                    .unwrap_or(Duration::MAX),
+            );
+            let description =
+                (!prepared.0.description.is_empty()).then_some(prepared.0.description.as_str());
+            let quote =
+                PreparedLightningQuote::new(amount, max_fee, clamped, Some(expires), description);
+            let stored = send_loop.slot.record_prepared_lnurl(
+                parse_ticket,
+                ticket,
+                amount,
+                max_fee,
+                |dest| {
+                    if let PendingDestination::Lnurl { prepared: slot, .. } = dest {
+                        *slot = Some(PreparedLnurlSlot {
+                            prepare_ticket: ticket,
+                            send: Box::new(prepared),
+                        });
+                    }
+                },
+            );
+            if stored {
+                log::info!(
+                    "send lnurl prepare ok: amount={} msat max_fee={} msat clamped={}",
+                    amount.0,
+                    max_fee.0,
+                    clamped
+                );
+                Ok(quote)
+            } else {
+                log::warn!(
+                    "send prepare refused: {} for ticket {}",
+                    prepare_refusal_tag(NoPrepare::Stale),
+                    ticket.0
+                );
+                Err(NoPrepare::Stale)
+            }
+        }
+    };
+    offer_send(
+        &mut send_loop.estimates,
+        ticket,
+        Answer::LightningPrepared { outcome, ticket },
+    );
     Ok(())
 }
 
@@ -3370,16 +3937,14 @@ fn hold<R: RuntimeHost>(
             slot.store(ticket, invoice.amount, held)?;
             Ok(ParsedDestination::Bolt11(invoice))
         }
-        Destination::Lnurl(target) => Err(NoParse::UnsupportedMethod(lnurl_method(&target))),
+        Destination::Lnurl(_) => Err(NoParse::Malformed),
         Destination::OnChain(payee) => {
             let asked = payee.asked().map(|sat| Sats(sat.0));
             let held = PendingDestination::OnChain {
                 address: payee.address().as_unchecked().clone(),
                 id: IntentId::new(mint_onchain_send_id(host)),
             };
-            // `store` refuses the zero an on-chain QR may ask for, as it does an invoice's.
-            let asked_msat = asked.map(|sats| Msat(sats.0.saturating_mul(1_000)));
-            slot.store(ticket, asked_msat, held)?;
+            slot.store_onchain(ticket, asked, held)?;
             Ok(ParsedDestination::OnChain(ParsedOnchain {
                 address: payee.address().to_string(),
                 asked,
@@ -3402,6 +3967,23 @@ fn quote_output_fail_stop(
         return Some(FailStopReason::Recorded(cause));
     }
     match joined {
+        Ok(QuoteOutput::Bolt11SendAll {
+            result: Err(Bolt11SendAllError::Refused(error)),
+            ..
+        }) => match error {
+            PayError::FailStopped { stop, .. } => {
+                return Some(FailStopReason::Recorded(
+                    fail_stop.publish(BoundedFailStop::from_stop(stop)),
+                ));
+            }
+            PayError::Send {
+                source: NodeError::FailStopped,
+                ..
+            } => {
+                return Some(fail_stop_cause(fail_stop, Some(error)));
+            }
+            _ => {}
+        },
         Ok(QuoteOutput::BumpRead {
             read: (read, stop), ..
         }) => {
@@ -3450,9 +4032,13 @@ fn finish_estimate(
     let SendLoop {
         estimate_flight,
         estimates,
+        latest_parse_ticket,
+        latest_prepare_ticket,
         slot,
         ..
     } = send_loop;
+    let latest_parse = *latest_parse_ticket;
+    let latest_prepare = *latest_prepare_ticket;
     collect_latest(
         estimate_flight,
         &mut (&mut tasks.estimate, estimates),
@@ -3463,13 +4049,32 @@ fn finish_estimate(
             **task = start_estimate(runtime, wallet, slot, estimates, next);
         },
         |(_, estimates), (Estimating { kind, ticket, .. }, joined)| {
-            finish_quote_output(estimates, kind, ticket, joined, fail_stop)
+            finish_quote_output(
+                estimates,
+                slot,
+                latest_parse,
+                latest_prepare,
+                kind,
+                ticket,
+                joined,
+                fail_stop,
+            )
         },
     )
 }
 
 fn offer_aborted_quote(estimates: &mut Outbox<Answer>, kind: QuoteKind, ticket: Ticket) {
     match kind {
+        QuoteKind::Bolt11SendAll => {
+            offer_send(
+                estimates,
+                ticket,
+                Answer::LightningPrepared {
+                    outcome: Err(NoPrepare::Unavailable),
+                    ticket,
+                },
+            );
+        }
         QuoteKind::BumpRead => {
             offer(
                 estimates,
@@ -3541,9 +4146,122 @@ fn finish_preflight_err(
     }
 }
 
+fn classify_bolt11_send_all_error(
+    error: &Bolt11SendAllError,
+    fail_stop: &FailStopCell,
+) -> Result<NoPrepare, FailStopReason> {
+    if let Some(cause) = fail_stop.check() {
+        return Err(cause);
+    }
+    let refusal = match error {
+        Bolt11SendAllError::AmountGiven { .. } => NoPrepare::Stale,
+        Bolt11SendAllError::NoUsableChannel { .. } => NoPrepare::NoChannel,
+        Bolt11SendAllError::Refused(pay_err) => match pay_err {
+            PayError::FailStopped { .. }
+            | PayError::Send {
+                source: NodeError::FailStopped,
+                ..
+            } => return Err(fail_stop_cause(fail_stop, Some(pay_err))),
+            PayError::Expired { .. } => NoPrepare::Expired,
+            PayError::NoChannel { .. } | PayError::Unusable { .. } => NoPrepare::NoChannel,
+            PayError::NotRunning { .. } => NoPrepare::NotServing,
+            PayError::OtherNetwork { .. } => NoPrepare::WrongNetwork,
+            PayError::ReadShutdown { .. } | PayError::Shutdown { .. } => NoPrepare::Stopping,
+            PayError::AmountGiven { .. }
+            | PayError::AmountMissing { .. }
+            | PayError::AmountOverLimit { .. }
+            | PayError::AmountZero { .. }
+            | PayError::Duplicate { .. }
+            | PayError::DuplicateRaced { .. }
+            | PayError::OwnInvoice { .. }
+            | PayError::SendOverLimit { .. }
+            | PayError::SentToAnother { .. } => NoPrepare::Refused,
+            PayError::Kv(_)
+            | PayError::NoSnapshot { .. }
+            | PayError::Payment { .. }
+            | PayError::RecordFailed { .. }
+            | PayError::Send { .. } => NoPrepare::Unavailable,
+        },
+        Bolt11SendAllError::SendAll { source, .. } => classify_send_all_error(source),
+    };
+    Ok(refusal)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "completes BOLT 11 Send-All quote with superseding, slot, and fail-stop checks"
+)]
+fn finish_bolt11_send_all(
+    estimates: &mut Outbox<Answer>,
+    slot: &SendSlot<PendingDestination>,
+    latest_parse_ticket: Option<Ticket>,
+    latest_prepare_ticket: Option<Ticket>,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+    result: Result<SendAllPlan, Bolt11SendAllError>,
+    fail_stop: &FailStopCell,
+) -> Result<(), FailStopReason> {
+    if latest_parse_ticket != Some(parse_ticket) || latest_prepare_ticket != Some(ticket) {
+        log::info!(
+            "bolt11 send-all for superseded ticket {} discarded",
+            ticket.0
+        );
+        return Ok(());
+    }
+    let outcome = match result {
+        Err(error) => {
+            let refusal = classify_bolt11_send_all_error(&error, fail_stop)?;
+            log::warn!(
+                "bolt11 send-all refused: {} for ticket {}",
+                prepare_refusal_tag(refusal),
+                ticket.0
+            );
+            Err(refusal)
+        }
+        Ok(plan) => {
+            let still_bolt11 = matches!(
+                slot.payable(parse_ticket),
+                Some(PendingDestination::Bolt11(_))
+            );
+            if still_bolt11 {
+                let amount = Msat(plan.amount.0);
+                let max_fee = Msat(plan.max_fee.0.0);
+                log::info!(
+                    "bolt11 send-all ok: amount={} msat max_fee={} msat for ticket {}",
+                    amount.0,
+                    max_fee.0,
+                    ticket.0
+                );
+                Ok(PreparedLightningQuote::new(
+                    amount,
+                    max_fee,
+                    plan.clamped,
+                    None,
+                    None,
+                ))
+            } else {
+                Err(NoPrepare::Stale)
+            }
+        }
+    };
+    offer_send(
+        estimates,
+        ticket,
+        Answer::LightningPrepared { outcome, ticket },
+    );
+    Ok(())
+}
+
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "quote completion checks fail-stop, latest tickets, and active send slot"
+)]
 fn finish_quote_output(
     estimates: &mut Outbox<Answer>,
+    slot: &SendSlot<PendingDestination>,
+    latest_parse_ticket: Option<Ticket>,
+    latest_prepare_ticket: Option<Ticket>,
     kind: QuoteKind,
     ticket: Ticket,
     joined: Result<QuoteOutput, JoinError>,
@@ -3558,6 +4276,19 @@ fn finish_quote_output(
             offer_aborted_quote(estimates, kind, ticket);
             Ok(())
         }
+        Ok(QuoteOutput::Bolt11SendAll {
+            parse_ticket,
+            result,
+        }) => finish_bolt11_send_all(
+            estimates,
+            slot,
+            latest_parse_ticket,
+            latest_prepare_ticket,
+            parse_ticket,
+            ticket,
+            result,
+            fail_stop,
+        ),
         Ok(QuoteOutput::BumpRead {
             id,
             read: (read, stop),
@@ -4456,10 +5187,7 @@ fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &Sc
             .map_err(ParseFailure::Destination)?;
         let payable = match found {
             Destination::Bolt11(payable) => payable,
-            Destination::Lnurl(target) => {
-                return Err(ParseFailure::Unsupported(lnurl_method(&target)));
-            }
-            found @ Destination::OnChain(_) => return Ok(found),
+            found @ (Destination::Lnurl(_) | Destination::OnChain(_)) => return Ok(found),
         };
         // Before preflight, which refuses a channelless node first.
         if reject_zero_amount(payable.invoice().amount_milli_satoshis().map(Msat)).is_err() {
@@ -4473,6 +5201,31 @@ fn spawn_parse(runtime: &Runtime, wallet: &Arc<Wallet>, ticket: Ticket, raw: &Sc
         Ok(Destination::Bolt11(payable))
     });
     Parsing { handle, ticket }
+}
+
+#[inline(never)]
+fn spawn_bolt11_send_all(
+    runtime: &Runtime,
+    wallet: &Arc<Wallet>,
+    payable: Payable,
+    parse_ticket: Ticket,
+    ticket: Ticket,
+) -> Estimating {
+    let wallet = Arc::clone(wallet);
+    let handle = runtime.spawn(async move {
+        let work: Pin<
+            Box<dyn Future<Output = Result<SendAllPlan, Bolt11SendAllError>> + Send + '_>,
+        > = Box::pin(wallet.prepare_bolt11_send_all(&payable, None));
+        QuoteOutput::Bolt11SendAll {
+            parse_ticket,
+            result: work.await,
+        }
+    });
+    Estimating {
+        handle,
+        kind: QuoteKind::Bolt11SendAll,
+        ticket,
+    }
 }
 
 fn spawn_estimate(
@@ -5494,13 +6247,6 @@ const fn raw_send_state(state: SendState) -> RawSendState {
     }
 }
 
-const fn lnurl_method(target: &LnurlTarget) -> UnsupportedMethod {
-    match target {
-        LnurlTarget::Address(_) => UnsupportedMethod::HumanReadableName,
-        LnurlTarget::Url(_) => UnsupportedMethod::Lnurl,
-    }
-}
-
 const fn raw_onchain_node_error(error: NodeError) -> RawOnchainNodeError {
     match error {
         NodeError::FailStopped => RawOnchainNodeError::FailStopped,
@@ -5914,7 +6660,7 @@ fn address(
 mod tests {
     use std::sync::mpsc::{self, SyncSender, TrySendError};
 
-    use tender_fw_ui::Unsent;
+    use tender_fw_ui::{Unsent, UnsupportedMethod};
     use tender_node::{FeeRate, destination};
 
     use super::*;
@@ -5967,7 +6713,7 @@ mod tests {
     }
 
     #[test]
-    fn bip353_and_lnurl_refuse_as_unsupported_methods() {
+    fn bip353_refuses_while_lightning_address_and_lnurl_parse_as_targets() {
         assert_eq!(
             tender_fw_boot::send::unsupported_method(tender_node::Method::Bip353),
             UnsupportedMethod::HumanReadableName
@@ -5977,13 +6723,10 @@ mod tests {
             panic!("expected lightning address to parse as LnurlTarget::Address");
         };
         assert_eq!(
-            classify_parse(
-                ParseFailure::Unsupported(lnurl_method(&target)).raw(),
-                false
-            ),
-            ParseOutcome::Refused(NoParse::UnsupportedMethod(
-                UnsupportedMethod::HumanReadableName
-            ))
+            lnurl_display_target(&target, Network::Regtest)
+                .unwrap()
+                .as_str(),
+            "alice@example.com"
         );
         let lnurl = "LNURL1DP68GURN8GHJ7UM9WFMXJCM99E3K7MF0V9CXJ0M385EKVCENXC6R2C35XVUKXEFCV5MKVV34X5EKZD3EV56NYD3HXQURZEPEXEJXXEPNXSCRVWFNV9NXZCN9XQ6XYEFHVGCXXCMYXYMNSERXFQ5FNS";
         let url = destination(lnurl, Network::Regtest, Duration::ZERO).unwrap();
@@ -5991,11 +6734,10 @@ mod tests {
             panic!("expected LUD-01 string to parse as LnurlTarget::Url");
         };
         assert_eq!(
-            classify_parse(
-                ParseFailure::Unsupported(lnurl_method(&url_target)).raw(),
-                false
-            ),
-            ParseOutcome::Refused(NoParse::UnsupportedMethod(UnsupportedMethod::Lnurl))
+            lnurl_display_target(&url_target, Network::Regtest)
+                .unwrap()
+                .as_str(),
+            "service.com"
         );
     }
 
@@ -6120,6 +6862,17 @@ mod tests {
 
         let mut outbox = Outbox::default();
         outbox.supersede(ticket);
+        offer_aborted_quote(&mut outbox, QuoteKind::Bolt11SendAll, ticket);
+        assert_eq!(
+            outbox.head(),
+            Some(&Answer::LightningPrepared {
+                outcome: Err(NoPrepare::Unavailable),
+                ticket,
+            })
+        );
+
+        let mut outbox = Outbox::default();
+        outbox.supersede(ticket);
         offer_aborted_quote(&mut outbox, QuoteKind::OnchainCustom, ticket);
         assert_eq!(
             outbox.head(),
@@ -6160,6 +6913,39 @@ mod tests {
             read: (Err(RawOnchainReadError::FailStopped), None),
         });
         assert!(quote_output_fail_stop(&bump_read, &bump_read_stop).is_some());
+
+        let bolt11_all_stop =
+            FailStopCell::new(Arc::new(Condvar::new()), Arc::new(AtomicBool::new(false)));
+        let bolt11_all = Ok(QuoteOutput::Bolt11SendAll {
+            parse_ticket: Ticket(1),
+            result: Err(Bolt11SendAllError::Refused(PayError::FailStopped {
+                payment_hash: PaymentHash([0x55; 32]),
+                stop: Box::new(FailStop {
+                    cause: FailStopCause::Cancelled,
+                    operation: tender_node::FailStopOperation::ReserveWrite,
+                    record: tender_node::FailStopRecord::Wallet,
+                }),
+            })),
+        });
+        assert!(quote_output_fail_stop(&bolt11_all, &bolt11_all_stop).is_some());
+
+        let mut estimates = Outbox::default();
+        estimates.supersede(Ticket(2));
+        let slot = SendSlot::default();
+        assert!(
+            finish_quote_output(
+                &mut estimates,
+                &slot,
+                Some(Ticket(1)),
+                Some(Ticket(2)),
+                QuoteKind::Bolt11SendAll,
+                Ticket(2),
+                bolt11_all,
+                &bolt11_all_stop,
+            )
+            .is_err()
+        );
+        assert!(estimates.head().is_none());
     }
 
     #[test]
@@ -6987,6 +7773,494 @@ mod tests {
         assert_eq!(
             diagnostic_code(&open_vss(VssStoreBuildError::StoreSetupFailed)),
             DiagnosticCode::HaltNodeStart
+        );
+    }
+
+    fn test_sweep_rt() -> Box<SweepRuntime> {
+        SweepRuntime::new(
+            SweepInput {
+                control: Arc::new(tender_fw_boot::sweep_loop::SweepControl::new(None)),
+                holds_sweeps: Arc::new(AtomicBool::new(false)),
+                pending: Arc::default(),
+            },
+            Arc::new(Mutex::new(SweepSignals::default())),
+        )
+    }
+
+    fn test_lnurl_params() -> tender_node::LnurlPayParams {
+        tender_node::LnurlPayParams::new(
+            tender_node::core::lnurl::PayRequest {
+                callback: "https://example.com/cb",
+                description: Some("Coffee".to_owned()),
+                mandatory_payer_data: false,
+                max_sendable: tender_node::Msat(100_000),
+                metadata: "[[\"text/plain\",\"Coffee\"]]",
+                min_sendable: tender_node::Msat(1_000),
+                tag: "payRequest",
+            },
+            Network::Signet,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn superseded_lnurl_resolve_discards_without_overwriting_slot_and_keeps_timeout_cooldown() {
+        let fail_stop = FailStopCell::new(Arc::default(), Arc::default());
+        let (sender, answers) = mpsc::sync_channel(4);
+        let ui = OneSlot(sender);
+        let mut send_loop = SendLoop {
+            latest_parse_ticket: Some(Ticket(2)),
+            ..SendLoop::default()
+        };
+        let mut sweep_rt = test_sweep_rt();
+        let params = test_lnurl_params();
+        let target: LnurlTarget = "alice@example.com".parse().unwrap();
+
+        let t0 = Duration::from_secs(10);
+        finish_pay_resolve(
+            &mut send_loop,
+            &mut sweep_rt,
+            t0,
+            &ui,
+            Ticket(1),
+            Ok(Ok((target.clone(), RedactedLnurlParams(params.clone())))),
+            &fail_stop,
+            tender_fw_config::Network::Mutinynet,
+        )
+        .unwrap();
+        assert!(answers.try_recv().is_err());
+        assert!(send_loop.slot.payable(Ticket(1)).is_none());
+
+        finish_pay_resolve(
+            &mut send_loop,
+            &mut sweep_rt,
+            t0,
+            &ui,
+            Ticket(1),
+            Ok(Err(LnurlError::TimedOut {
+                waited: Duration::from_secs(15),
+            })),
+            &fail_stop,
+            tender_fw_config::Network::Mutinynet,
+        )
+        .unwrap();
+        assert!(answers.try_recv().is_err());
+        assert!(sweep_rt.in_timeout_cooldown(t0 + Duration::from_secs(1)));
+
+        finish_pay_resolve(
+            &mut send_loop,
+            &mut sweep_rt,
+            Duration::from_secs(100),
+            &ui,
+            Ticket(2),
+            Ok(Ok((target, RedactedLnurlParams(params)))),
+            &fail_stop,
+            tender_fw_config::Network::Mutinynet,
+        )
+        .unwrap();
+        assert!(send_loop.slot.payable(Ticket(2)).is_some());
+        assert!(matches!(
+            answers.try_recv(),
+            Ok(Answer::Parsed {
+                parsed: Ok(ParsedDestination::Lnurl(_)),
+                ticket: Ticket(2),
+            })
+        ));
+    }
+
+    #[test]
+    fn pay_prepare_panic_records_timeout_cooldown_and_offers_via_estimates_outbox() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let fail_stop = FailStopCell::new(Arc::default(), Arc::default());
+        let mut send_loop = SendLoop {
+            latest_parse_ticket: Some(Ticket(2)),
+            latest_prepare_ticket: Some(Ticket(4)),
+            ..SendLoop::default()
+        };
+        let mut sweep_rt = test_sweep_rt();
+        let join_err = rt
+            .block_on(async { tokio::spawn(async move { panic!("simulated panic") }).await })
+            .unwrap_err();
+        let t1 = Duration::from_secs(100);
+        send_loop.estimates.supersede(Ticket(4));
+        finish_pay_prepare(
+            &mut send_loop,
+            &mut sweep_rt,
+            t1,
+            Ticket(2),
+            Ticket(4),
+            Err(join_err),
+            &fail_stop,
+        )
+        .unwrap();
+        assert!(sweep_rt.in_timeout_cooldown(t1 + Duration::from_secs(1)));
+        assert_eq!(
+            send_loop.estimates.head(),
+            Some(&Answer::LightningPrepared {
+                outcome: Err(NoPrepare::Unavailable),
+                ticket: Ticket(4),
+            })
+        );
+    }
+
+    fn test_bolt11_payable() -> Payable {
+        use bitcoin::secp256k1::{Secp256k1, SecretKey};
+        use lightning::types::payment::{PaymentHash as LdkPaymentHash, PaymentSecret};
+        use lightning_invoice::{Currency, InvoiceBuilder};
+
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).unwrap();
+        let invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description("Stale".to_owned())
+            .payment_hash(LdkPaymentHash([0x22; 32]))
+            .payment_secret(PaymentSecret([0x33; 32]))
+            .duration_since_epoch(Duration::from_secs(1_000))
+            .expiry_time(Duration::from_secs(3_600))
+            .min_final_cltv_expiry_delta(144)
+            .amount_milli_satoshis(25_000)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+            .unwrap();
+        let Destination::Bolt11(payable) = tender_node::core::scan::destination(
+            &invoice.to_string(),
+            Network::Regtest,
+            Duration::from_secs(1_000),
+        )
+        .unwrap() else {
+            panic!("expected regtest BOLT 11 invoice");
+        };
+        payable
+    }
+
+    fn test_sweep_prepare_task(rt: &Runtime) -> LnurlTask {
+        let handle = rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(LnurlSendError::NoUsableChannel)
+        });
+        LnurlTask::SweepPrepare {
+            generation: 1,
+            handle,
+            snap: tender_fw_boot::sweep_loop::SweepTriggerSnapshot {
+                fresh_funding: true,
+                funding_seq: 1,
+                lagged: false,
+                manual_gen: 0,
+                policy_gen: 1,
+                resets_retries: true,
+            },
+        }
+    }
+
+    fn assert_lnurl_lane_refuses_both(
+        rt: &Runtime,
+        send_loop: &mut SendLoop,
+        sweep_rt: &mut SweepRuntime,
+        lnurl: &mut Option<LnurlTask>,
+        fail_stop: &FailStopCell,
+        now: Duration,
+        (resolve_ticket, prepare_ticket): (Ticket, Ticket),
+    ) {
+        assert_eq!(
+            admit_pay_resolve(rt, sweep_rt, now, lnurl, fail_stop, resolve_ticket, || {
+                unreachable!("must refuse before spawning")
+            })
+            .unwrap(),
+            Err(NoParse::LnurlBusy)
+        );
+        admit_pay_prepare(
+            rt,
+            send_loop,
+            sweep_rt,
+            now,
+            lnurl,
+            fail_stop,
+            Ticket(10),
+            prepare_ticket,
+            |_, _| unreachable!("must refuse before spawning"),
+        )
+        .unwrap();
+        assert_eq!(
+            send_loop.estimates.head(),
+            Some(&Answer::LightningPrepared {
+                outcome: Err(NoPrepare::Busy),
+                ticket: prepare_ticket,
+            })
+        );
+    }
+
+    #[test]
+    fn preempting_sweep_prepare_admits_pay_resolve_and_pay_prepare_while_timeout_blocks_both() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let fail_stop = FailStopCell::new(Arc::default(), Arc::default());
+        let mut sweep_rt = test_sweep_rt();
+        let mut send_loop = SendLoop::default();
+        send_loop.slot.store_lnurl(
+            Ticket(10),
+            PendingDestination::Lnurl {
+                params: Box::new(RedactedLnurlParams(test_lnurl_params())),
+                prepared: None,
+                target: "alice@example.com".parse().unwrap(),
+            },
+        );
+        let mut lnurl = Some(test_sweep_prepare_task(&rt));
+
+        let t0 = Duration::from_secs(10);
+        let admitted = admit_pay_resolve(
+            &rt,
+            &mut sweep_rt,
+            t0,
+            &mut lnurl,
+            &fail_stop,
+            Ticket(10),
+            || {
+                rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Err(LnurlError::TimedOut {
+                        waited: Duration::from_secs(15),
+                    })
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(admitted, Ok(()));
+        assert!(matches!(
+            lnurl,
+            Some(LnurlTask::PayResolve {
+                ticket: Ticket(10),
+                ..
+            })
+        ));
+        assert_lnurl_lane_refuses_both(
+            &rt,
+            &mut send_loop,
+            &mut sweep_rt,
+            &mut lnurl,
+            &fail_stop,
+            t0 + Duration::from_secs(1),
+            (Ticket(11), Ticket(12)),
+        );
+
+        if let Some(LnurlTask::PayResolve { handle, .. }) = lnurl.take() {
+            handle.abort();
+        }
+        admit_pay_prepare(
+            &rt,
+            &mut send_loop,
+            &mut sweep_rt,
+            t0 + Duration::from_secs(2),
+            &mut lnurl,
+            &fail_stop,
+            Ticket(10),
+            Ticket(13),
+            |_, _| {
+                rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Err(LnurlSendError::NoUsableChannel)
+                })
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            lnurl,
+            Some(LnurlTask::PayPrepare {
+                parse_ticket: Ticket(10),
+                ticket: Ticket(13),
+                ..
+            })
+        ));
+        if let Some(LnurlTask::PayPrepare { handle, .. }) = lnurl.take() {
+            handle.abort();
+        }
+
+        sweep_rt.note_timeout_cooldown(t0 + Duration::from_secs(5));
+        assert_lnurl_lane_refuses_both(
+            &rt,
+            &mut send_loop,
+            &mut sweep_rt,
+            &mut lnurl,
+            &fail_stop,
+            t0 + Duration::from_secs(10),
+            (Ticket(14), Ticket(15)),
+        );
+    }
+
+    #[test]
+    fn superseded_pay_prepare_and_bolt11_send_all_discard_silently_and_keep_timeout_cooldown() {
+        let fail_stop = FailStopCell::new(Arc::default(), Arc::default());
+        let mut sweep_rt = test_sweep_rt();
+        let target: LnurlTarget = "alice@example.com".parse().unwrap();
+        let params = test_lnurl_params();
+        let mut send_loop = SendLoop {
+            latest_parse_ticket: Some(Ticket(2)),
+            latest_prepare_ticket: Some(Ticket(5)),
+            ..SendLoop::default()
+        };
+        send_loop.slot.store_lnurl(
+            Ticket(2),
+            PendingDestination::Lnurl {
+                params: Box::new(RedactedLnurlParams(params)),
+                prepared: None,
+                target,
+            },
+        );
+        send_loop.estimates.supersede(Ticket(5));
+
+        let amount = Msat(10_000);
+        let max_fee = tender_fw_ui::default_routing_fee(amount);
+        let prepared = RedactedPreparedSend(tender_node::PreparedLightningSend {
+            payable: test_bolt11_payable(),
+            amount: tender_node::Msat(amount.0),
+            max_fee: MaxRoutingFee(tender_node::Msat(max_fee.0)),
+            clamped: false,
+            description: "Stale invoice".to_owned(),
+        });
+
+        let t0 = Duration::from_secs(20);
+        finish_pay_prepare(
+            &mut send_loop,
+            &mut sweep_rt,
+            t0,
+            Ticket(2),
+            Ticket(4),
+            Ok(Ok(prepared)),
+            &fail_stop,
+        )
+        .unwrap();
+        assert!(send_loop.estimates.head().is_none());
+        assert!(matches!(
+            send_loop.slot.payable(Ticket(2)),
+            Some(PendingDestination::Lnurl { prepared: None, .. })
+        ));
+
+        finish_pay_prepare(
+            &mut send_loop,
+            &mut sweep_rt,
+            t0,
+            Ticket(2),
+            Ticket(4),
+            Ok(Err(LnurlSendError::Lnurl(LnurlError::TimedOut {
+                waited: Duration::from_secs(15),
+            }))),
+            &fail_stop,
+        )
+        .unwrap();
+        assert!(send_loop.estimates.head().is_none());
+        assert!(sweep_rt.in_timeout_cooldown(t0 + Duration::from_secs(1)));
+
+        finish_quote_output(
+            &mut send_loop.estimates,
+            &send_loop.slot,
+            send_loop.latest_parse_ticket,
+            send_loop.latest_prepare_ticket,
+            QuoteKind::Bolt11SendAll,
+            Ticket(4),
+            Ok(QuoteOutput::Bolt11SendAll {
+                parse_ticket: Ticket(2),
+                result: Ok(SendAllPlan {
+                    amount: tender_node::Msat(50_000),
+                    max_fee: MaxRoutingFee(tender_node::Msat(50_500)),
+                    clamped: false,
+                }),
+            }),
+            &fail_stop,
+        )
+        .unwrap();
+        assert!(send_loop.estimates.head().is_none());
+    }
+
+    #[test]
+    fn finish_pay_prepare_populates_slot_and_returns_fresh_description() {
+        let fail_stop = FailStopCell::new(Arc::default(), Arc::default());
+        let mut sweep_rt = test_sweep_rt();
+        let target: LnurlTarget = "alice@example.com".parse().unwrap();
+        let params = test_lnurl_params();
+        let mut send_loop = SendLoop {
+            latest_parse_ticket: Some(Ticket(2)),
+            latest_prepare_ticket: Some(Ticket(6)),
+            ..SendLoop::default()
+        };
+        send_loop.slot.store_lnurl(
+            Ticket(2),
+            PendingDestination::Lnurl {
+                params: Box::new(RedactedLnurlParams(params)),
+                prepared: None,
+                target,
+            },
+        );
+        send_loop.estimates.supersede(Ticket(6));
+
+        let amount = Msat(25_000);
+        let max_fee = tender_fw_ui::default_routing_fee(amount);
+        let prepared = RedactedPreparedSend(tender_node::PreparedLightningSend {
+            payable: test_bolt11_payable(),
+            amount: tender_node::Msat(amount.0),
+            max_fee: MaxRoutingFee(tender_node::Msat(max_fee.0)),
+            clamped: true,
+            description: "Fresh invoice memo".to_owned(),
+        });
+
+        finish_pay_prepare(
+            &mut send_loop,
+            &mut sweep_rt,
+            Duration::from_secs(50),
+            Ticket(2),
+            Ticket(6),
+            Ok(Ok(prepared)),
+            &fail_stop,
+        )
+        .unwrap();
+
+        let Some(Answer::LightningPrepared {
+            outcome: Ok(quote),
+            ticket: Ticket(6),
+        }) = send_loop.estimates.head()
+        else {
+            panic!("expected Ok(quote) in estimates outbox");
+        };
+        assert_eq!(quote.amount, amount);
+        assert_eq!(quote.max_fee, max_fee);
+        assert!(quote.clamped);
+        assert!(quote.expires.is_some());
+        assert_eq!(quote.description(), Some("Fresh invoice memo"));
+        assert!(matches!(
+            send_loop.slot.payable(Ticket(2)),
+            Some(PendingDestination::Lnurl {
+                prepared: Some(slot),
+                ..
+            }) if slot.prepare_ticket == Ticket(6)
+        ));
+        assert!(
+            send_loop
+                .slot
+                .prepare(
+                    false,
+                    Ticket(2),
+                    tender_fw_ui::SendConsent::PreparedLnurl {
+                        amount,
+                        prepare_ticket: Ticket(6),
+                    },
+                    max_fee,
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            send_loop
+                .slot
+                .prepare(
+                    false,
+                    Ticket(2),
+                    tender_fw_ui::SendConsent::PreparedLnurl {
+                        amount,
+                        prepare_ticket: Ticket(999),
+                    },
+                    max_fee,
+                )
+                .err(),
+            Some(NoSend::Stale)
         );
     }
 }

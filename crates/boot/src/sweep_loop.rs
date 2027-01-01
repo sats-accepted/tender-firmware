@@ -266,6 +266,20 @@ pub enum SweepSendOutcome {
     Succeeded,
 }
 
+/// Why an LNURL cooldown started: preempted background prepares block only further background
+/// prepares, whereas a timeout or panicked task blocks every LNURL call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LnurlCooldownReason {
+    Preempted,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LnurlCooldown {
+    reason: LnurlCooldownReason,
+    until: Duration,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SweepScheduler {
     consumed_funding_seq: u64,
@@ -274,19 +288,41 @@ pub struct SweepScheduler {
     holding_recheck_at: Option<Duration>,
     holding_recheck_used: bool,
     last_lsp_connected: bool,
-    lnurl_cooldown_until: Option<Duration>,
+    lnurl_cooldown: Option<LnurlCooldown>,
     retry_at: Option<Duration>,
     retry_index: u8,
 }
 
 impl SweepScheduler {
+    /// True during any LNURL cooldown (`Preempted` or `TimedOut`), blocking background `SweepPrepare`.
     #[must_use]
     pub fn in_cooldown(&self, now: Duration) -> bool {
-        self.lnurl_cooldown_until.is_some_and(|until| now < until)
+        self.lnurl_cooldown.is_some_and(|cd| now < cd.until)
     }
 
-    pub fn note_lnurl_cooldown(&mut self, now: Duration) {
-        self.lnurl_cooldown_until = Some(now.saturating_add(LNURL_COOLDOWN));
+    /// True only during a `TimedOut` cooldown, blocking interactive LNURL resolution and prepare.
+    #[must_use]
+    pub fn in_timeout_cooldown(&self, now: Duration) -> bool {
+        self.lnurl_cooldown
+            .is_some_and(|cd| cd.reason == LnurlCooldownReason::TimedOut && now < cd.until)
+    }
+
+    /// Starts or refreshes the 45 s LNURL cooldown without downgrading an active `TimedOut` window.
+    pub fn note_lnurl_cooldown(&mut self, now: Duration, reason: LnurlCooldownReason) {
+        let until = now.saturating_add(LNURL_COOLDOWN);
+        self.lnurl_cooldown = match self.lnurl_cooldown {
+            Some(active)
+                if now < active.until
+                    && active.reason == LnurlCooldownReason::TimedOut
+                    && reason == LnurlCooldownReason::Preempted =>
+            {
+                Some(LnurlCooldown {
+                    reason: LnurlCooldownReason::TimedOut,
+                    until: active.until.max(until),
+                })
+            }
+            _ => Some(LnurlCooldown { reason, until }),
+        };
     }
 
     pub fn should_prepare(
@@ -336,10 +372,10 @@ impl SweepScheduler {
         now: Duration,
         snap: SweepTriggerSnapshot,
         outcome: SweepPrepareOutcome,
-        cooldown: bool,
+        cooldown: Option<LnurlCooldownReason>,
     ) {
-        if cooldown {
-            self.note_lnurl_cooldown(now);
+        if let Some(reason) = cooldown {
+            self.note_lnurl_cooldown(now, reason);
         }
         if outcome == SweepPrepareOutcome::Aborted {
             return;
@@ -541,8 +577,14 @@ mod tests {
         let snap = sched.should_prepare(now, ready_tick(1)).unwrap();
         assert!(snap.fresh_funding);
 
-        sched.on_prepare_finished(now, snap, SweepPrepareOutcome::Aborted, true);
+        sched.on_prepare_finished(
+            now,
+            snap,
+            SweepPrepareOutcome::Aborted,
+            Some(LnurlCooldownReason::Preempted),
+        );
         assert!(sched.in_cooldown(now + Duration::from_secs(44)));
+        assert!(!sched.in_timeout_cooldown(now + Duration::from_secs(44)));
         assert!(
             sched
                 .should_prepare(now + Duration::from_secs(44), ready_tick(1))
@@ -557,11 +599,38 @@ mod tests {
     }
 
     #[test]
+    fn timeout_cooldown_upgrades_preempted_and_never_downgrades() {
+        let mut sched = SweepScheduler::default();
+        let t0 = Duration::from_secs(10);
+
+        sched.note_lnurl_cooldown(t0, LnurlCooldownReason::Preempted);
+        assert!(sched.in_cooldown(t0 + Duration::from_secs(5)));
+        assert!(!sched.in_timeout_cooldown(t0 + Duration::from_secs(5)));
+
+        let t1 = t0 + Duration::from_secs(10);
+        sched.note_lnurl_cooldown(t1, LnurlCooldownReason::TimedOut);
+        assert!(sched.in_cooldown(t1 + Duration::from_secs(44)));
+        assert!(sched.in_timeout_cooldown(t1 + Duration::from_secs(44)));
+
+        let t2 = t1 + Duration::from_secs(5);
+        sched.note_lnurl_cooldown(t2, LnurlCooldownReason::Preempted);
+        assert!(sched.in_timeout_cooldown(t1 + Duration::from_secs(44)));
+        assert!(sched.in_timeout_cooldown(t2 + Duration::from_secs(44)));
+
+        let after = t2 + LNURL_COOLDOWN;
+        assert!(!sched.in_cooldown(after));
+        assert!(!sched.in_timeout_cooldown(after));
+        sched.note_lnurl_cooldown(after, LnurlCooldownReason::Preempted);
+        assert!(sched.in_cooldown(after + Duration::from_secs(1)));
+        assert!(!sched.in_timeout_cooldown(after + Duration::from_secs(1)));
+    }
+
+    #[test]
     fn clamped_success_does_not_schedule_second_sweep() {
         let mut sched = SweepScheduler::default();
         let t0 = Duration::from_secs(10);
         let snap = sched.should_prepare(t0, ready_tick(1)).unwrap();
-        sched.on_prepare_finished(t0, snap, SweepPrepareOutcome::Ready, false);
+        sched.on_prepare_finished(t0, snap, SweepPrepareOutcome::Ready, None);
         sched.on_send_finished(t0 + Duration::from_secs(1), SweepSendOutcome::Succeeded);
 
         assert!(
@@ -581,7 +650,7 @@ mod tests {
         let mut sched = SweepScheduler::default();
         let t0 = Duration::from_secs(10);
         let snap = sched.should_prepare(t0, ready_tick(1)).unwrap();
-        sched.on_prepare_finished(t0, snap, SweepPrepareOutcome::BelowFloor, false);
+        sched.on_prepare_finished(t0, snap, SweepPrepareOutcome::BelowFloor, None);
 
         assert!(
             sched
@@ -596,7 +665,7 @@ mod tests {
             t0 + HOLDING_RECHECK_DELAY,
             recheck,
             SweepPrepareOutcome::BelowFloor,
-            false,
+            None,
         );
         assert!(
             sched
@@ -615,7 +684,7 @@ mod tests {
             now,
             snap,
             SweepPrepareOutcome::FailedTransient(SweepStatusReason::ServerUnreachable),
-            false,
+            None,
         );
 
         assert!(
@@ -629,7 +698,7 @@ mod tests {
             now,
             s1,
             SweepPrepareOutcome::FailedTransient(SweepStatusReason::ServerUnreachable),
-            false,
+            None,
         );
 
         assert!(
@@ -643,7 +712,7 @@ mod tests {
             now,
             s2,
             SweepPrepareOutcome::FailedTransient(SweepStatusReason::ServerUnreachable),
-            false,
+            None,
         );
 
         assert!(
@@ -657,7 +726,7 @@ mod tests {
             now,
             s3,
             SweepPrepareOutcome::FailedTransient(SweepStatusReason::ServerUnreachable),
-            false,
+            None,
         );
 
         assert!(
@@ -676,7 +745,7 @@ mod tests {
             now + Duration::from_secs(5),
             s_lag,
             SweepPrepareOutcome::FailedTransient(SweepStatusReason::ServerUnreachable),
-            false,
+            None,
         );
         assert!(
             sched
@@ -700,7 +769,7 @@ mod tests {
             t0,
             snap,
             SweepPrepareOutcome::FailedTransient(SweepStatusReason::WaitingForChannel),
-            false,
+            None,
         );
 
         let mut offline = ready_tick(1);
@@ -732,7 +801,7 @@ mod tests {
         let mut sched = SweepScheduler::default();
         let t0 = Duration::from_secs(10);
         let snap = sched.should_prepare(t0, ready_tick(1)).unwrap();
-        sched.on_prepare_finished(t0, snap, SweepPrepareOutcome::Ready, false);
+        sched.on_prepare_finished(t0, snap, SweepPrepareOutcome::Ready, None);
         sched.on_send_finished(t0 + Duration::from_secs(2), SweepSendOutcome::Succeeded);
 
         let follow_up = sched
@@ -757,7 +826,7 @@ mod tests {
                 now,
                 snap,
                 SweepPrepareOutcome::FailedTransient(SweepStatusReason::CouldNotRoute),
-                false,
+                None,
             );
         }
         assert!(
@@ -777,7 +846,7 @@ mod tests {
             now + Duration::from_secs(1),
             snap,
             SweepPrepareOutcome::FailedTransient(SweepStatusReason::CouldNotRoute),
-            false,
+            None,
         );
         assert_eq!(sched.retry_index, 1);
 

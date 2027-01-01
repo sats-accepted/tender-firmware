@@ -3057,7 +3057,11 @@ dependencies = [
 name = "tender-fw-runtime"
 version = "0.0.2"
 dependencies = [
+ "bitcoin",
+ "lightning",
+ "lightning-invoice",
  "log",
+ "serde_json",
  "tender-fw-boot",
  "tender-fw-config",
  "tender-fw-seed",

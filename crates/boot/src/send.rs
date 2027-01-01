@@ -4,18 +4,100 @@ use core::fmt;
 
 use tender_core::activity::SendFailure;
 use tender_core::fee_rate::SatPerKvb as CoreSatPerKvb;
+use tender_core::lnurl::LnurlTarget;
+use tender_core::network::Network as CoreNetwork;
 use tender_core::onchain_send::{RateRefused, Refused as OnchainRefused, SignedState};
 use tender_core::scan::{Method, ScanError};
+use tender_core::send::SendAllError;
 use tender_fw_ui::{
     BumpInfo, BumpReadAnswer, BumpedPayment, FeeEstimate, Msat, NoBump, NoParse, NoPreflight,
-    NoSend, OnchainAmount, OnchainSendId, QuotedRate, SatPerKvb, Sats, SendConsent, SendFailReason,
-    SendFee, SentPayment, Ticket, Txid, UnsupportedMethod, default_routing_fee,
+    NoPrepare, NoSend, OnchainAmount, OnchainSendId, PayTargetText, QuotedRate, SatPerKvb, Sats,
+    SendConsent, SendFailReason, SendFee, SentPayment, Ticket, Txid, UnsupportedMethod,
+    default_routing_fee,
 };
 
 /// Projects Tender's validated `SatPerKvb` into the UI's zero-`bitcoin`-dep newtype.
 #[must_use]
 pub fn ui_sat_per_kvb(rate: CoreSatPerKvb) -> SatPerKvb {
     SatPerKvb::new(rate.get()).unwrap_or(SatPerKvb::MIN)
+}
+
+/// Maps Tender's `SendAllError` directly to the UI's `NoPrepare`, surfacing `required_balance`
+/// (including routing fee) when present so the user sees the spendable balance needed.
+#[must_use]
+pub const fn classify_send_all_error(error: &SendAllError) -> NoPrepare {
+    match error {
+        SendAllError::BelowMinimum {
+            min,
+            required_balance,
+            ..
+        } => NoPrepare::BelowMinimum {
+            needed: Msat(match required_balance {
+                Some(required) => required.0,
+                None => min.0,
+            }),
+        },
+        SendAllError::InsufficientForFee { .. } => NoPrepare::InsufficientForFee,
+        SendAllError::NoWholeSatInRange { .. } => NoPrepare::InvalidRange,
+        SendAllError::NothingToSend => NoPrepare::NothingToSend,
+    }
+}
+
+/// Redacted static label for `send prepare refused: <tag>`.
+#[must_use]
+pub const fn prepare_refusal_tag(error: NoPrepare) -> &'static str {
+    match error {
+        NoPrepare::BelowMinimum { .. } => "BelowMinimum",
+        NoPrepare::Busy => "Busy",
+        NoPrepare::Clock => "Clock",
+        NoPrepare::Expired => "Expired",
+        NoPrepare::InsufficientForFee => "InsufficientForFee",
+        NoPrepare::InvalidRange => "InvalidRange",
+        NoPrepare::Locked => "Locked",
+        NoPrepare::NoChannel => "NoChannel",
+        NoPrepare::NotServing => "NotServing",
+        NoPrepare::NothingToSend => "NothingToSend",
+        NoPrepare::PinDamaged => "PinDamaged",
+        NoPrepare::Refused => "Refused",
+        NoPrepare::Service => "Service",
+        NoPrepare::Stale => "Stale",
+        NoPrepare::Stopping => "Stopping",
+        NoPrepare::TimedOut => "TimedOut",
+        NoPrepare::Unavailable => "Unavailable",
+        NoPrepare::Unsent(_) => "Unsent",
+        NoPrepare::Unsupported => "Unsupported",
+        NoPrepare::WrongNetwork => "WrongNetwork",
+    }
+}
+
+/// Extracts the lowercase LUD-06 display label for an LNURL target: `user@domain` for an address,
+/// or lowercase host (with non-default `:port`) for a bech32 LNURL.
+pub fn lnurl_display_target(
+    target: &LnurlTarget,
+    network: CoreNetwork,
+) -> Result<PayTargetText, NoParse> {
+    match target {
+        LnurlTarget::Address(address) => PayTargetText::new(&address.to_string()),
+        LnurlTarget::Url(_) => {
+            let url = target
+                .request_url(network)
+                .map_err(|_| NoParse::Malformed)?;
+            let (scheme, rest) = url.split_once("://").ok_or(NoParse::Malformed)?;
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let host_port = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            let display = match (
+                scheme,
+                host_port.strip_suffix(":443"),
+                host_port.strip_suffix(":80"),
+            ) {
+                ("https", Some(host), _) | ("http", _, Some(host)) => host,
+                _ => host_port,
+            };
+            PayTargetText::new(&display.to_ascii_lowercase())
+        }
+    }
 }
 
 /// Projects Tender's unsupported payment `Method` into the UI's label enum.
@@ -83,7 +165,6 @@ pub enum RawParseError<'a> {
     SentToAnother { state: RawSendState },
     Shutdown,
     Unchecked { source: RawPayError },
-    UnsupportedMethod(UnsupportedMethod),
     ZeroAmount,
 }
 
@@ -383,9 +464,6 @@ pub const fn classify_parse(error: RawParseError<'_>, fail_stopped: bool) -> Par
             } else {
                 ParseOutcome::Refused(NoParse::Unchecked)
             }
-        }
-        RawParseError::UnsupportedMethod(method) => {
-            ParseOutcome::Refused(NoParse::UnsupportedMethod(method))
         }
         RawParseError::ZeroAmount => ParseOutcome::Refused(NoParse::ZeroAmount),
     }
@@ -845,9 +923,27 @@ impl<I: Copy> IntentId<I> {
     }
 }
 
-/// Parsed invoice held while the user confirms or retries a send.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PreparedLnurlConsent {
+    amount: Msat,
+    max_fee: Msat,
+    prepare_ticket: Ticket,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingKind {
+    Bolt11 {
+        invoice_amount: Option<Msat>,
+    },
+    Lnurl {
+        prepared: Option<PreparedLnurlConsent>,
+    },
+    OnChain,
+}
+
+/// Parsed destination held while the user confirms or retries a send.
 struct PendingPayable<P> {
-    invoice_amount: Option<Msat>,
+    kind: PendingKind,
     parse_ticket: Ticket,
     payable: P,
 }
@@ -855,7 +951,7 @@ struct PendingPayable<P> {
 impl<P> fmt::Debug for PendingPayable<P> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingPayable")
-            .field("invoice_amount", &self.invoice_amount)
+            .field("kind", &self.kind)
             .field("parse_ticket", &self.parse_ticket)
             .field("payable", &"<redacted>")
             .finish()
@@ -902,7 +998,7 @@ impl<P> Default for SendSlot<P> {
 }
 
 impl<P> SendSlot<P> {
-    /// Stores a parsed invoice unless its fixed amount is zero millisatoshis.
+    /// Stores a parsed BOLT 11 invoice unless its fixed amount is zero millisatoshis.
     pub fn store(
         &mut self,
         parse_ticket: Ticket,
@@ -913,14 +1009,72 @@ impl<P> SendSlot<P> {
             return Err(NoParse::ZeroAmount);
         }
         self.pending = Some(PendingPayable {
-            invoice_amount,
+            kind: PendingKind::Bolt11 { invoice_amount },
             parse_ticket,
             payable,
         });
         Ok(())
     }
 
-    /// The parsed invoice still bound to `parse_ticket`, if any.
+    /// Stores a parsed on-chain address unless its asked amount is zero satoshis.
+    pub fn store_onchain(
+        &mut self,
+        parse_ticket: Ticket,
+        asked: Option<Sats>,
+        payable: P,
+    ) -> Result<(), NoParse> {
+        if asked == Some(Sats(0)) {
+            return Err(NoParse::ZeroAmount);
+        }
+        self.pending = Some(PendingPayable {
+            kind: PendingKind::OnChain,
+            parse_ticket,
+            payable,
+        });
+        Ok(())
+    }
+
+    /// Stores a resolved LNURL-pay destination with no prepared invoice yet.
+    pub fn store_lnurl(&mut self, parse_ticket: Ticket, payable: P) {
+        self.pending = Some(PendingPayable {
+            kind: PendingKind::Lnurl { prepared: None },
+            parse_ticket,
+            payable,
+        });
+    }
+
+    /// Records prepared LNURL quote consent iff `parse_ticket` matches an active LNURL slot.
+    pub fn record_prepared_lnurl(
+        &mut self,
+        parse_ticket: Ticket,
+        prepare_ticket: Ticket,
+        amount: Msat,
+        max_fee: Msat,
+        update: impl FnOnce(&mut P),
+    ) -> bool {
+        if amount.0 == 0 || max_fee != default_routing_fee(amount) {
+            return false;
+        }
+        let Some(pending) = self
+            .pending
+            .as_mut()
+            .filter(|pending| pending.parse_ticket == parse_ticket)
+        else {
+            return false;
+        };
+        let PendingKind::Lnurl { prepared } = &mut pending.kind else {
+            return false;
+        };
+        *prepared = Some(PreparedLnurlConsent {
+            amount,
+            max_fee,
+            prepare_ticket,
+        });
+        update(&mut pending.payable);
+        true
+    }
+
+    /// The parsed destination still bound to `parse_ticket`, if any.
     #[must_use]
     pub fn payable(&self, parse_ticket: Ticket) -> Option<&P> {
         self.pending
@@ -941,7 +1095,7 @@ impl<P> SendSlot<P> {
             .ok_or(NoSend::Stale)
     }
 
-    /// Validates busy state, ticket binding, fixed/amountless consent, and exact default fee cap.
+    /// Validates busy state, ticket binding, destination consent, and exact default fee cap.
     pub fn prepare(
         &self,
         busy: bool,
@@ -958,11 +1112,34 @@ impl<P> SendSlot<P> {
         if pending.parse_ticket != parse_ticket {
             return Err(NoSend::Stale);
         }
-        let (resolved, override_amount) = match (pending.invoice_amount, consent) {
-            (Some(invoice_msat), SendConsent::FixedBolt11) if invoice_msat.0 > 0 => {
-                (invoice_msat, None)
+        let (resolved, override_amount) = match (pending.kind, consent) {
+            (
+                PendingKind::Bolt11 {
+                    invoice_amount: Some(invoice_msat),
+                },
+                SendConsent::FixedBolt11,
+            ) if invoice_msat.0 > 0 => (invoice_msat, None),
+            (
+                PendingKind::Bolt11 {
+                    invoice_amount: None,
+                },
+                SendConsent::AmountlessBolt11(msat),
+            ) if msat.0 > 0 => (msat, Some(msat)),
+            (
+                PendingKind::Lnurl {
+                    prepared: Some(slot),
+                },
+                SendConsent::PreparedLnurl {
+                    amount,
+                    prepare_ticket,
+                },
+            ) if slot.prepare_ticket == prepare_ticket
+                && slot.amount == amount
+                && slot.max_fee == max_fee
+                && amount.0 > 0 =>
+            {
+                (amount, None)
             }
-            (None, SendConsent::AmountlessBolt11(msat)) if msat.0 > 0 => (msat, Some(msat)),
             _ => return Err(NoSend::Stale),
         };
         if max_fee != default_routing_fee(resolved) {
@@ -1114,7 +1291,6 @@ mod tests {
         | RawParseError::SentToAnother { .. }
         | RawParseError::Shutdown
         | RawParseError::Unchecked { .. }
-        | RawParseError::UnsupportedMethod(_)
         | RawParseError::ZeroAmount => {}
     };
     const _: fn(RawPayError) = |value| match value {
@@ -1207,13 +1383,6 @@ mod tests {
         RawSendState::Failed,
         RawSendState::Pending,
         RawSendState::Succeeded,
-    ];
-
-    const ALL_METHODS: [UnsupportedMethod; 4] = [
-        UnsupportedMethod::Bark,
-        UnsupportedMethod::Cashu,
-        UnsupportedMethod::HumanReadableName,
-        UnsupportedMethod::Lnurl,
     ];
 
     const ALL_FAIL_REASONS: [SendFailReason; 10] = [
@@ -1492,16 +1661,6 @@ mod tests {
             );
             assert_eq!(
                 classify_parse(RawParseError::Scan(&scan), true),
-                ParseOutcome::Halt
-            );
-        }
-        for method in ALL_METHODS {
-            assert_eq!(
-                classify_parse(RawParseError::UnsupportedMethod(method), false),
-                ParseOutcome::Refused(NoParse::UnsupportedMethod(method))
-            );
-            assert_eq!(
-                classify_parse(RawParseError::UnsupportedMethod(method), true),
                 ParseOutcome::Halt
             );
         }
@@ -2333,7 +2492,9 @@ mod tests {
     fn slot_debug_redacts_payable_payload() {
         let secret = "lnbc1secretpayload";
         let pending = PendingPayable {
-            invoice_amount: Some(Msat(500_000)),
+            kind: PendingKind::Bolt11 {
+                invoice_amount: Some(Msat(500_000)),
+            },
             parse_ticket: Ticket(3),
             payable: secret,
         };
@@ -2515,15 +2676,6 @@ mod tests {
         ]
     }
 
-    fn arb_method() -> impl Strategy<Value = UnsupportedMethod> {
-        prop_oneof![
-            Just(ALL_METHODS[0]),
-            Just(ALL_METHODS[1]),
-            Just(ALL_METHODS[2]),
-            Just(ALL_METHODS[3]),
-        ]
-    }
-
     fn arb_send_node_error() -> impl Strategy<Value = RawSendNodeError> {
         prop_oneof![
             Just(RawSendNodeError::FailStopped),
@@ -2568,7 +2720,6 @@ mod tests {
         SentToAnother { state: RawSendState },
         Shutdown,
         Unchecked { source: RawPayError },
-        UnsupportedMethod(UnsupportedMethod),
         ZeroAmount,
     }
 
@@ -2582,7 +2733,6 @@ mod tests {
             arb_state().prop_map(|state| OwnedParseError::SentToAnother { state }),
             Just(OwnedParseError::Shutdown),
             arb_pay_error().prop_map(|source| OwnedParseError::Unchecked { source }),
-            arb_method().prop_map(OwnedParseError::UnsupportedMethod),
             Just(OwnedParseError::ZeroAmount),
         ]
     }
@@ -2631,9 +2781,6 @@ mod tests {
                 OwnedParseError::SentToAnother { state } => RawParseError::SentToAnother { state },
                 OwnedParseError::Shutdown => RawParseError::Shutdown,
                 OwnedParseError::Unchecked { source } => RawParseError::Unchecked { source },
-                OwnedParseError::UnsupportedMethod(method) => {
-                    RawParseError::UnsupportedMethod(method)
-                }
                 OwnedParseError::ZeroAmount => RawParseError::ZeroAmount,
             };
             prop_assert_eq!(classify_parse(raw, true), ParseOutcome::Halt);
@@ -2761,5 +2908,239 @@ mod tests {
                 prop_assert!(check.is_ok());
             }
         }
+    }
+
+    #[test]
+    fn send_slot_enforces_lnurl_prepared_consent() {
+        let mut slot: SendSlot<&str> = SendSlot::default();
+        let parse_ticket = Ticket(10);
+        let prep_ticket = Ticket(11);
+        let amount = Msat(50_000);
+        let fee = default_routing_fee(amount);
+        let valid = SendConsent::PreparedLnurl {
+            amount,
+            prepare_ticket: prep_ticket,
+        };
+
+        slot.store_lnurl(parse_ticket, "lnurl-initial");
+        assert_eq!(
+            slot.prepare(false, parse_ticket, valid, fee),
+            Err(NoSend::Stale)
+        );
+
+        assert!(
+            !slot.record_prepared_lnurl(Ticket(99), prep_ticket, amount, fee, |p| *p = "wrong")
+        );
+        assert!(!slot.record_prepared_lnurl(
+            parse_ticket,
+            prep_ticket,
+            Msat(0),
+            default_routing_fee(Msat(0)),
+            |p| *p = "zero"
+        ));
+        assert!(!slot.record_prepared_lnurl(
+            parse_ticket,
+            prep_ticket,
+            amount,
+            Msat(fee.0 + 1),
+            |p| *p = "bad-fee"
+        ));
+        assert!(
+            slot.record_prepared_lnurl(parse_ticket, prep_ticket, amount, fee, |p| *p =
+                "lnurl-prepared")
+        );
+
+        for (consent, check_fee) in [
+            (
+                SendConsent::PreparedLnurl {
+                    amount,
+                    prepare_ticket: Ticket(12),
+                },
+                fee,
+            ),
+            (
+                SendConsent::PreparedLnurl {
+                    amount: Msat(60_000),
+                    prepare_ticket: prep_ticket,
+                },
+                default_routing_fee(Msat(60_000)),
+            ),
+            (valid, Msat(fee.0 + 1)),
+        ] {
+            assert_eq!(
+                slot.prepare(false, parse_ticket, consent, check_fee),
+                Err(NoSend::Stale)
+            );
+        }
+
+        assert_eq!(
+            slot.prepare(false, parse_ticket, valid, fee),
+            Ok(PreparedSend {
+                amount,
+                max_fee: fee,
+                override_amount: None,
+                payable: &"lnurl-prepared",
+            })
+        );
+        slot.finish(parse_ticket, &Err(NoSend::NoRoute));
+        assert!(slot.prepare(false, parse_ticket, valid, fee).is_ok());
+        slot.finish(parse_ticket, &Err(NoSend::AlreadyPaid));
+        assert_eq!(
+            slot.prepare(false, parse_ticket, valid, fee),
+            Err(NoSend::Stale)
+        );
+    }
+
+    #[test]
+    fn send_slot_rejects_cross_kind_consent_and_zero_onchain() {
+        let mut slot: SendSlot<&str> = SendSlot::default();
+        let amount = Msat(50_000);
+        let fee = default_routing_fee(amount);
+
+        slot.store_lnurl(Ticket(10), "lnurl-initial");
+        for consent in [
+            SendConsent::AmountlessBolt11(amount),
+            SendConsent::FixedBolt11,
+        ] {
+            assert_eq!(
+                slot.prepare(false, Ticket(10), consent, fee),
+                Err(NoSend::Stale)
+            );
+        }
+        assert!(
+            slot.record_prepared_lnurl(Ticket(10), Ticket(11), amount, fee, |p| *p =
+                "lnurl-prepared")
+        );
+        assert_eq!(
+            slot.prepare(
+                false,
+                Ticket(10),
+                SendConsent::AmountlessBolt11(amount),
+                fee
+            ),
+            Err(NoSend::Stale)
+        );
+
+        assert_eq!(
+            slot.store_onchain(Ticket(20), Some(Sats(0)), "zero"),
+            Err(NoParse::ZeroAmount)
+        );
+        assert_eq!(slot.store_onchain(Ticket(20), None, "onchain"), Ok(()));
+        assert_eq!(
+            slot.prepare(
+                false,
+                Ticket(20),
+                SendConsent::AmountlessBolt11(amount),
+                fee
+            ),
+            Err(NoSend::Stale)
+        );
+    }
+
+    #[test]
+    fn send_all_error_surfaces_required_balance_or_falls_back_to_min() {
+        use tender_core::amount::Msat as CoreMsat;
+        use tender_core::fee_limit::MaxRoutingFee;
+
+        assert_eq!(
+            classify_send_all_error(&SendAllError::BelowMinimum {
+                available: CoreMsat(500_000),
+                min: CoreMsat(1_000_000),
+                required_balance: Some(CoreMsat(1_060_000)),
+            }),
+            NoPrepare::BelowMinimum {
+                needed: Msat(1_060_000),
+            }
+        );
+        assert_eq!(
+            classify_send_all_error(&SendAllError::BelowMinimum {
+                available: CoreMsat(500_000),
+                min: CoreMsat(1_000_000),
+                required_balance: None,
+            }),
+            NoPrepare::BelowMinimum {
+                needed: Msat(1_000_000),
+            }
+        );
+        assert_eq!(
+            classify_send_all_error(&SendAllError::InsufficientForFee {
+                limit: CoreMsat(10_000),
+                required_fee: MaxRoutingFee(CoreMsat(50_000)),
+            }),
+            NoPrepare::InsufficientForFee
+        );
+        assert_eq!(
+            classify_send_all_error(&SendAllError::NoWholeSatInRange {
+                min: CoreMsat(500),
+                max: CoreMsat(900),
+            }),
+            NoPrepare::InvalidRange
+        );
+        assert_eq!(
+            classify_send_all_error(&SendAllError::NothingToSend),
+            NoPrepare::NothingToSend
+        );
+    }
+
+    #[test]
+    fn lnurl_display_target_formats_lowercases_hosts_and_enforces_length() {
+        use bitcoin::bech32::{self, Bech32, Checksum, Hrp};
+
+        enum TestLud01 {}
+        impl Checksum for TestLud01 {
+            type MidstateRepr = <Bech32 as Checksum>::MidstateRepr;
+            const CODE_LENGTH: usize = 2_000;
+            const CHECKSUM_LENGTH: usize = Bech32::CHECKSUM_LENGTH;
+            const GENERATOR_SH: [Self::MidstateRepr; 5] = Bech32::GENERATOR_SH;
+            const TARGET_RESIDUE: Self::MidstateRepr = Bech32::TARGET_RESIDUE;
+        }
+        let lnurl_of = |url: &str| -> LnurlTarget {
+            let encoded =
+                bech32::encode::<TestLud01>(Hrp::parse_unchecked("lnurl"), url.as_bytes()).unwrap();
+            encoded.parse().unwrap()
+        };
+
+        let addr: LnurlTarget = "Alice@Wallet.Example".parse().unwrap();
+        assert_eq!(
+            lnurl_display_target(&addr, CoreNetwork::Signet)
+                .unwrap()
+                .as_str(),
+            "alice@wallet.example"
+        );
+
+        let mixed_url = lnurl_of("https://waIlet.COM:443/.well-known/lnurlp/alice?secret=1");
+        assert_eq!(
+            lnurl_display_target(&mixed_url, CoreNetwork::Signet)
+                .unwrap()
+                .as_str(),
+            "wailet.com"
+        );
+
+        let mixed_port = lnurl_of("https://Pay.Example.COM:8443/pay?x=1");
+        assert_eq!(
+            lnurl_display_target(&mixed_port, CoreNetwork::Signet)
+                .unwrap()
+                .as_str(),
+            "pay.example.com:8443"
+        );
+
+        let regtest_url = lnurl_of("http://127.0.0.1:18080/lnurlp/alice?foo=bar");
+        assert_eq!(
+            lnurl_display_target(&regtest_url, CoreNetwork::Regtest)
+                .unwrap()
+                .as_str(),
+            "127.0.0.1:18080"
+        );
+        assert_eq!(
+            lnurl_display_target(&regtest_url, CoreNetwork::Signet),
+            Err(NoParse::Malformed)
+        );
+
+        let long_user = format!("{}@example.com", "a".repeat(250));
+        let long_addr: LnurlTarget = long_user.parse().unwrap();
+        assert_eq!(
+            lnurl_display_target(&long_addr, CoreNetwork::Signet),
+            Err(NoParse::TooLong)
+        );
     }
 }

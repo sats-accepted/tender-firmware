@@ -381,6 +381,75 @@ impl Node {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "live"),
+        expect(
+            unused_variables,
+            reason = "the simulated wallet refuses BOLT 11 send-all preparation"
+        )
+    )]
+    fn prepare_bolt11_send_all(&self, parse_ticket: Ticket, ticket: Ticket) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::PrepareBolt11SendAll {
+                    parse_ticket,
+                    ticket,
+                },
+                |error| {
+                    log::warn!(
+                        "forwarding bolt11 send-all prepare for ticket {}: {error}",
+                        ticket.0
+                    );
+                    Answer::LightningPrepared {
+                        outcome: Err(tender_fw_ui::NoPrepare::Unsent(error)),
+                        ticket,
+                    }
+                },
+            ),
+            Self::Simulated(_) => Some(Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                ticket,
+            }),
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "live"),
+        expect(
+            unused_variables,
+            reason = "the simulated wallet refuses LNURL send preparation"
+        )
+    )]
+    fn prepare_lnurl(
+        &self,
+        amount: tender_fw_ui::LightningSendAmount,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    ) -> Option<Answer> {
+        match self {
+            #[cfg(feature = "live")]
+            Self::Live(node) => node.ask(
+                NodeAsk::PrepareLnurl {
+                    amount,
+                    parse_ticket,
+                    ticket,
+                },
+                |error| {
+                    log::warn!("forwarding lnurl prepare for ticket {}: {error}", ticket.0);
+                    Answer::LightningPrepared {
+                        outcome: Err(tender_fw_ui::NoPrepare::Unsent(error)),
+                        ticket,
+                    }
+                },
+            ),
+            Self::Simulated(_) => Some(Answer::LightningPrepared {
+                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+                ticket,
+            }),
+        }
+    }
+
     fn invoice(
         &mut self,
         ticket: Ticket,
@@ -1703,12 +1772,17 @@ impl Backend {
             } => self
                 .node
                 .preflight_onchain_tiers(amount, duplicate, parse_ticket, ticket),
-            Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
-                Some(Answer::LightningPrepared {
-                    outcome: Err(tender_fw_ui::NoPrepare::NotServing),
-                    ticket,
-                })
-            }
+            Request::PrepareBolt11SendAll {
+                parse_ticket,
+                ticket,
+                ..
+            } => self.node.prepare_bolt11_send_all(parse_ticket, ticket),
+            Request::PrepareLnurl {
+                amount,
+                parse_ticket,
+                ticket,
+                ..
+            } => self.node.prepare_lnurl(amount, parse_ticket, ticket),
             Request::ReadBump { id, ticket } => self.node.read_bump(id, ticket),
             Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(self.owed(clock, out))),
             Request::ReadSweep { ticket, .. } => {

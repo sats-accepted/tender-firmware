@@ -10,16 +10,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tender_fw_boot::asks::take_ended;
+use tender_fw_boot::send::classify_send_all_error;
 use tender_fw_boot::sweep::SweepTarget;
 use tender_fw_boot::sweep_loop::{
-    MIN_SWEEP_FLOOR_MSAT, PreparedAdmission, RECONCILE_INTERVAL, SweepControl, SweepPrepareOutcome,
-    SweepScheduler, SweepSendOutcome, SweepStatus, SweepStatusReason, SweepTick,
-    SweepTriggerSnapshot, decide_prepared_admission,
+    LnurlCooldownReason, MIN_SWEEP_FLOOR_MSAT, PreparedAdmission, RECONCILE_INTERVAL, SweepControl,
+    SweepPrepareOutcome, SweepScheduler, SweepSendOutcome, SweepStatus, SweepStatusReason,
+    SweepTick, SweepTriggerSnapshot, decide_prepared_admission,
 };
-use tender_fw_ui::{Answer, Msat, NoSweep, PinEpoch, Sats, SweepPreview, SweepTargetText, Ticket};
+use tender_fw_ui::{
+    Answer, Msat, NoParse, NoPrepare, NoSweep, PinEpoch, Sats, SweepPreview, SweepTargetText,
+    Ticket, UnsupportedMethod,
+};
 use tender_node::{
-    LnurlError, LnurlSendError, LnurlTarget, LnurlVerifyError, NameHint, PayError, Payment,
-    PaymentHash, PreparedLightningSend, ScanError, SendAllError, SendState, Wallet, WalletEvent,
+    LnurlError, LnurlPayParams, LnurlSendError, LnurlTarget, LnurlVerifyError, NameHint, PayError,
+    Payment, PaymentHash, PreparedLightningSend, ScanError, SendAllError, SendState, Wallet,
+    WalletEvent,
 };
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -139,12 +144,30 @@ impl fmt::Debug for RedactedPreparedSend {
     }
 }
 
+/// Redacts LNURL callback URL and untrusted service metadata from `Debug` output.
+pub(crate) struct RedactedLnurlParams(pub(crate) LnurlPayParams);
+
+impl fmt::Debug for RedactedLnurlParams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactedLnurlParams(<redacted>)")
+    }
+}
+
 pub(crate) enum ResolveFail {
     Lnurl(LnurlError),
     NoSweep(NoSweep),
 }
 
 pub(crate) enum LnurlTask {
+    PayPrepare {
+        handle: JoinHandle<Result<RedactedPreparedSend, LnurlSendError>>,
+        parse_ticket: Ticket,
+        ticket: Ticket,
+    },
+    PayResolve {
+        handle: JoinHandle<Result<(LnurlTarget, RedactedLnurlParams), LnurlError>>,
+        ticket: Ticket,
+    },
     Resolve {
         cancelled: bool,
         epoch: PinEpoch,
@@ -164,7 +187,20 @@ pub(crate) enum LnurlTask {
 pub(crate) enum LnurlPoll {
     Admit(AdmittedSweep),
     None,
-    Resolved { answer: Answer, ticket: Ticket },
+    PayPrepared {
+        parse_ticket: Ticket,
+        result: Result<Result<RedactedPreparedSend, LnurlSendError>, tokio::task::JoinError>,
+        ticket: Ticket,
+    },
+    PayResolved {
+        result:
+            Result<Result<(LnurlTarget, RedactedLnurlParams), LnurlError>, tokio::task::JoinError>,
+        ticket: Ticket,
+    },
+    Resolved {
+        answer: Answer,
+        ticket: Ticket,
+    },
 }
 
 /// Event signals from `BalanceReader::spawn` to the sweep loop, protected by a short mutex
@@ -267,6 +303,15 @@ impl SweepRuntime {
         self.holds_sweeps.load(Ordering::Acquire)
     }
 
+    pub(crate) fn in_timeout_cooldown(&self, now: Duration) -> bool {
+        self.scheduler.in_timeout_cooldown(now)
+    }
+
+    pub(crate) fn note_timeout_cooldown(&mut self, now: Duration) {
+        self.scheduler
+            .note_lnurl_cooldown(now, LnurlCooldownReason::TimedOut);
+    }
+
     /// Leaves `lnurl` filled on fail-stop so `stop_wallet` still joins it before `Arc::try_unwrap`.
     #[inline(never)]
     pub(crate) fn abort_prepare(
@@ -283,13 +328,19 @@ impl SweepRuntime {
             runtime,
             lnurl,
             |task| match task {
-                LnurlTask::Resolve { .. } => unreachable!("checked SweepPrepare"),
+                LnurlTask::PayPrepare { .. }
+                | LnurlTask::PayResolve { .. }
+                | LnurlTask::Resolve { .. } => unreachable!("checked SweepPrepare"),
                 LnurlTask::SweepPrepare { handle, .. } => handle,
             },
             fail_stop,
         )?;
-        self.scheduler
-            .on_prepare_finished(now, snap, SweepPrepareOutcome::Aborted, true);
+        self.scheduler.on_prepare_finished(
+            now,
+            snap,
+            SweepPrepareOutcome::Aborted,
+            Some(LnurlCooldownReason::Preempted),
+        );
         log::info!("auto-sweep: aborted prepare");
         Ok(())
     }
@@ -313,11 +364,8 @@ impl SweepRuntime {
         target: SweepTarget,
         ticket: Ticket,
     ) -> Result<Option<Answer>, FailStopReason> {
-        let preempted = matches!(lnurl.as_ref(), Some(LnurlTask::SweepPrepare { .. }));
-        if preempted {
-            self.abort_prepare(runtime, now, lnurl, fail_stop)?;
-        }
-        if lnurl.is_some() || (!preempted && self.scheduler.in_cooldown(now)) {
+        self.abort_prepare(runtime, now, lnurl, fail_stop)?;
+        if lnurl.is_some() || self.scheduler.in_timeout_cooldown(now) {
             return Ok(Some(Answer::SweepResolved {
                 outcome: Err(NoSweep::Busy),
                 ticket,
@@ -412,8 +460,8 @@ impl SweepRuntime {
         }
     }
 
-    /// Polls the single-flight `tasks.lnurl` slot for either interactive `Resolve` or background
-    /// `SweepPrepare`.
+    /// Polls the single-flight `tasks.lnurl` slot for interactive send, auto-sweep validation, or
+    /// background `SweepPrepare`.
     #[inline(never)]
     pub(crate) fn poll_lnurl(
         &mut self,
@@ -426,6 +474,9 @@ impl SweepRuntime {
     ) -> Result<LnurlPoll, FailStopReason> {
         match lnurl.as_mut() {
             None => return Ok(LnurlPoll::None),
+            Some(LnurlTask::PayPrepare { .. } | LnurlTask::PayResolve { .. }) => {
+                return Ok(poll_pay_lnurl(lnurl, waker));
+            }
             Some(LnurlTask::Resolve { cancelled, .. }) => {
                 if self.pending.take_cancel_requested() {
                     *cancelled = true;
@@ -434,7 +485,9 @@ impl SweepRuntime {
                     lnurl,
                     |task| match task {
                         LnurlTask::Resolve { handle, .. } => handle,
-                        LnurlTask::SweepPrepare { .. } => unreachable!("checked Resolve"),
+                        LnurlTask::PayPrepare { .. }
+                        | LnurlTask::PayResolve { .. }
+                        | LnurlTask::SweepPrepare { .. } => unreachable!("checked Resolve"),
                     },
                     waker,
                 ) else {
@@ -475,7 +528,9 @@ impl SweepRuntime {
         let Some((task, joined)) = take_ended(
             lnurl,
             |task| match task {
-                LnurlTask::Resolve { .. } => unreachable!("checked SweepPrepare"),
+                LnurlTask::PayPrepare { .. }
+                | LnurlTask::PayResolve { .. }
+                | LnurlTask::Resolve { .. } => unreachable!("checked SweepPrepare"),
                 LnurlTask::SweepPrepare { handle, .. } => handle,
             },
             waker,
@@ -510,7 +565,7 @@ impl SweepRuntime {
     ) -> LnurlPoll {
         let outcome = match joined {
             Err(_) => {
-                self.scheduler.note_lnurl_cooldown(now);
+                self.note_timeout_cooldown(now);
                 log::warn!("auto-sweep: resolve task ended without result");
                 Err(NoSweep::ServerUnreachable)
             }
@@ -518,7 +573,7 @@ impl SweepRuntime {
             Ok(Err(ResolveFail::Lnurl(error))) => {
                 let (mapped, tag, cooldown) = classify_resolve_error(&error);
                 if cooldown {
-                    self.scheduler.note_lnurl_cooldown(now);
+                    self.note_timeout_cooldown(now);
                 }
                 log::info!("auto-sweep: resolve refused ({tag})");
                 Err(mapped)
@@ -564,19 +619,24 @@ impl SweepRuntime {
         match joined {
             Err(_) => {
                 log::warn!("auto-sweep: prepare task ended without result");
-                self.scheduler
-                    .on_prepare_finished(now, snap, SweepPrepareOutcome::Aborted, true);
+                self.scheduler.on_prepare_finished(
+                    now,
+                    snap,
+                    SweepPrepareOutcome::Aborted,
+                    Some(LnurlCooldownReason::TimedOut),
+                );
                 None
             }
             Ok(Err(error)) => {
                 let (outcome, tag, cooldown) = classify_lnurl_send_error(&error);
+                let cooldown_reason = cooldown.then_some(LnurlCooldownReason::TimedOut);
                 log::info!("auto-sweep: prepare refused ({tag})");
                 if snap.lagged {
                     self.lagged_pending = false;
                 }
                 if current {
                     self.scheduler
-                        .on_prepare_finished(now, snap, outcome, cooldown);
+                        .on_prepare_finished(now, snap, outcome, cooldown_reason);
                     if let SweepPrepareOutcome::FailedPermanent(reason)
                     | SweepPrepareOutcome::FailedTransient(reason) = outcome
                     {
@@ -584,7 +644,7 @@ impl SweepRuntime {
                             .record_status(generation, SweepStatus::Refused(reason));
                     }
                 } else if cooldown {
-                    self.scheduler.note_lnurl_cooldown(now);
+                    self.note_timeout_cooldown(now);
                 }
                 None
             }
@@ -601,7 +661,7 @@ impl SweepRuntime {
                         now,
                         snap,
                         SweepPrepareOutcome::Aborted,
-                        false,
+                        None,
                     );
                     None
                 }
@@ -609,12 +669,8 @@ impl SweepRuntime {
                     if snap.lagged {
                         self.lagged_pending = false;
                     }
-                    self.scheduler.on_prepare_finished(
-                        now,
-                        snap,
-                        SweepPrepareOutcome::Ready,
-                        false,
-                    );
+                    self.scheduler
+                        .on_prepare_finished(now, snap, SweepPrepareOutcome::Ready, None);
                     Some((generation, Box::new(prepared)))
                 }
                 PreparedAdmission::BelowFloor => {
@@ -630,7 +686,7 @@ impl SweepRuntime {
                             now,
                             snap,
                             SweepPrepareOutcome::BelowFloor,
-                            false,
+                            None,
                         );
                     }
                     None
@@ -691,7 +747,7 @@ impl SweepRuntime {
                     now,
                     snap,
                     SweepPrepareOutcome::FailedPermanent(SweepStatusReason::AddressRejected),
-                    false,
+                    None,
                 );
                 self.control.record_status(
                     generation,
@@ -784,6 +840,60 @@ impl SweepRuntime {
     }
 }
 
+fn poll_pay_lnurl(lnurl: &mut Option<LnurlTask>, waker: &Waker) -> LnurlPoll {
+    match lnurl.as_ref() {
+        Some(LnurlTask::PayPrepare { .. }) => {
+            let Some((task, joined)) = take_ended(
+                lnurl,
+                |task| match task {
+                    LnurlTask::PayPrepare { handle, .. } => handle,
+                    LnurlTask::PayResolve { .. }
+                    | LnurlTask::Resolve { .. }
+                    | LnurlTask::SweepPrepare { .. } => unreachable!("checked PayPrepare"),
+                },
+                waker,
+            ) else {
+                return LnurlPoll::None;
+            };
+            let LnurlTask::PayPrepare {
+                parse_ticket,
+                ticket,
+                ..
+            } = task
+            else {
+                unreachable!("checked PayPrepare")
+            };
+            LnurlPoll::PayPrepared {
+                parse_ticket,
+                result: joined,
+                ticket,
+            }
+        }
+        Some(LnurlTask::PayResolve { .. }) => {
+            let Some((task, joined)) = take_ended(
+                lnurl,
+                |task| match task {
+                    LnurlTask::PayResolve { handle, .. } => handle,
+                    LnurlTask::PayPrepare { .. }
+                    | LnurlTask::Resolve { .. }
+                    | LnurlTask::SweepPrepare { .. } => unreachable!("checked PayResolve"),
+                },
+                waker,
+            ) else {
+                return LnurlPoll::None;
+            };
+            let LnurlTask::PayResolve { ticket, .. } = task else {
+                unreachable!("checked PayResolve")
+            };
+            LnurlPoll::PayResolved {
+                result: joined,
+                ticket,
+            }
+        }
+        _ => LnurlPoll::None,
+    }
+}
+
 #[inline(never)]
 fn spawn_prepare(
     runtime: &Runtime,
@@ -815,6 +925,96 @@ pub(crate) fn sweep_probe_amount(
         return Err(NoSweep::MaxTooLow);
     }
     params.probe_amount().ok_or(NoSweep::InvalidRange)
+}
+
+/// Maps `LnurlError` during interactive Send LNURL resolution to a redacted `NoParse`, log tag,
+/// and whether to start the 45 s timeout cooldown.
+pub(crate) fn classify_pay_resolve_lnurl_error(
+    error: &LnurlError,
+) -> (NoParse, &'static str, bool) {
+    match error {
+        LnurlError::Amount(_) => (NoParse::InvalidRange, "Amount", false),
+        LnurlError::BodyTooLarge { .. } => (NoParse::LnurlRejected, "BodyTooLarge", false),
+        LnurlError::Clock { .. } => (NoParse::Clock, "Clock", false),
+        LnurlError::Http { .. } => (NoParse::LnurlUnavailable, "Http", false),
+        LnurlError::HttpStatus {
+            status: 404,
+            hint: NameHint::Bip353,
+            ..
+        } => (
+            NoParse::UnsupportedMethod(UnsupportedMethod::HumanReadableName),
+            "HttpStatus404Bip353",
+            false,
+        ),
+        LnurlError::HttpStatus { .. } => (NoParse::LnurlService, "HttpStatus", false),
+        LnurlError::InvalidResponse { .. } => (NoParse::LnurlRejected, "InvalidResponse", false),
+        LnurlError::Invoice { source, .. } => match &**source {
+            LnurlVerifyError::Network { .. }
+            | LnurlVerifyError::Unpayable(ScanError::WrongNetwork { .. }) => {
+                (NoParse::WrongNetwork, "InvoiceWrongNetwork", false)
+            }
+            _ => (NoParse::LnurlRejected, "Invoice", false),
+        },
+        LnurlError::Params { .. } => (NoParse::LnurlRejected, "Params", false),
+        LnurlError::RedirectRefused { .. } => (NoParse::LnurlRejected, "RedirectRefused", false),
+        LnurlError::ServiceRefused { .. } => (NoParse::LnurlService, "ServiceRefused", false),
+        LnurlError::Shutdown(_) => (NoParse::Stopping, "Shutdown", false),
+        LnurlError::TimedOut { .. } => (NoParse::LnurlTimedOut, "TimedOut", true),
+        LnurlError::Url { .. } => (NoParse::Malformed, "Url", false),
+    }
+}
+
+/// Maps `LnurlError` during interactive Send LNURL invoice preparation to a redacted `NoPrepare`,
+/// log tag, and whether to start the 45 s timeout cooldown.
+pub(crate) fn classify_pay_prepare_lnurl_error(
+    error: &LnurlError,
+) -> (NoPrepare, &'static str, bool) {
+    match error {
+        LnurlError::Amount(_) => (NoPrepare::InvalidRange, "Amount", false),
+        LnurlError::BodyTooLarge { .. } => (NoPrepare::Refused, "BodyTooLarge", false),
+        LnurlError::Clock { .. } => (NoPrepare::Clock, "Clock", false),
+        LnurlError::Http { .. } => (NoPrepare::Unavailable, "Http", false),
+        LnurlError::HttpStatus {
+            status: 404,
+            hint: NameHint::Bip353,
+            ..
+        } => (NoPrepare::Unsupported, "HttpStatus404Bip353", false),
+        LnurlError::HttpStatus { .. } => (NoPrepare::Service, "HttpStatus", false),
+        LnurlError::InvalidResponse { .. } => (NoPrepare::Refused, "InvalidResponse", false),
+        LnurlError::Invoice { source, .. } => match &**source {
+            LnurlVerifyError::Network { .. }
+            | LnurlVerifyError::Unpayable(ScanError::WrongNetwork { .. }) => {
+                (NoPrepare::WrongNetwork, "InvoiceWrongNetwork", false)
+            }
+            _ => (NoPrepare::Refused, "Invoice", false),
+        },
+        LnurlError::Params { .. } => (NoPrepare::Refused, "Params", false),
+        LnurlError::RedirectRefused { .. } => (NoPrepare::Refused, "RedirectRefused", false),
+        LnurlError::ServiceRefused { .. } => (NoPrepare::Service, "ServiceRefused", false),
+        LnurlError::Shutdown(_) => (NoPrepare::Stopping, "Shutdown", false),
+        LnurlError::TimedOut { .. } => (NoPrepare::TimedOut, "TimedOut", true),
+        LnurlError::Url { .. } => (NoPrepare::Refused, "Url", false),
+    }
+}
+
+/// Maps `LnurlSendError` during interactive Send LNURL preparation to a redacted `NoPrepare`,
+/// log tag, and whether to start the 45 s timeout cooldown.
+pub(crate) fn classify_pay_prepare_send_error(
+    error: &LnurlSendError,
+) -> (NoPrepare, &'static str, bool) {
+    match error {
+        LnurlSendError::Lnurl(lnurl) => classify_pay_prepare_lnurl_error(lnurl),
+        LnurlSendError::NoUsableChannel => (NoPrepare::NoChannel, "NoUsableChannel", false),
+        LnurlSendError::SendAll(send_all) => {
+            let tag = match send_all {
+                SendAllError::BelowMinimum { .. } => "BelowMinimum",
+                SendAllError::InsufficientForFee { .. } => "InsufficientForFee",
+                SendAllError::NoWholeSatInRange { .. } => "NoWholeSatInRange",
+                SendAllError::NothingToSend => "NothingToSend",
+            };
+            (classify_send_all_error(send_all), tag, false)
+        }
+    }
 }
 
 /// Maps `LnurlError` during interactive setup validation to a redacted `NoSweep`, log tag, and
@@ -1360,5 +1560,262 @@ mod tests {
         assert_eq!(seq, 2);
         assert!(lagged);
         assert!(settlement);
+    }
+
+    fn pay_lnurl_invoice_cases(host: &str) -> Vec<(LnurlError, NoParse, NoPrepare, bool)> {
+        use tender_node::Network;
+        use tender_node::core::scan::{Found, InvoiceCurrency};
+
+        vec![
+            (
+                LnurlError::Invoice {
+                    host: host.to_owned(),
+                    source: Box::new(LnurlVerifyError::Network {
+                        expected: InvoiceCurrency::Regtest,
+                        got: InvoiceCurrency::Bitcoin,
+                    }),
+                },
+                NoParse::WrongNetwork,
+                NoPrepare::WrongNetwork,
+                false,
+            ),
+            (
+                LnurlError::Invoice {
+                    host: host.to_owned(),
+                    source: Box::new(LnurlVerifyError::Unpayable(ScanError::WrongNetwork {
+                        found: Found::Bolt11(InvoiceCurrency::Bitcoin),
+                        input: "lnbc1secret".to_owned(),
+                        network: Network::Regtest,
+                    })),
+                },
+                NoParse::WrongNetwork,
+                NoPrepare::WrongNetwork,
+                false,
+            ),
+            (
+                LnurlError::Invoice {
+                    host: host.to_owned(),
+                    source: Box::new(LnurlVerifyError::Amount {
+                        expected: tender_node::Msat(5_000),
+                        got: None,
+                    }),
+                },
+                NoParse::LnurlRejected,
+                NoPrepare::Refused,
+                false,
+            ),
+        ]
+    }
+
+    fn pay_lnurl_transient_cases(host: &str) -> Vec<(LnurlError, NoParse, NoPrepare, bool)> {
+        use std::time::SystemTime;
+
+        let clock_err = SystemTime::UNIX_EPOCH
+            .duration_since(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap_err();
+        let json_err = serde_json::from_str::<serde_json::Value>("{").unwrap_err();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let join_err = rt
+            .block_on(async { tokio::spawn(async { panic!("shutdown") }).await })
+            .unwrap_err();
+        vec![
+            (
+                LnurlError::Clock {
+                    host: host.to_owned(),
+                    source: clock_err,
+                },
+                NoParse::Clock,
+                NoPrepare::Clock,
+                false,
+            ),
+            (
+                LnurlError::InvalidResponse {
+                    host: host.to_owned(),
+                    source: json_err,
+                },
+                NoParse::LnurlRejected,
+                NoPrepare::Refused,
+                false,
+            ),
+            (
+                LnurlError::Shutdown(join_err),
+                NoParse::Stopping,
+                NoPrepare::Stopping,
+                false,
+            ),
+            (
+                LnurlError::TimedOut {
+                    waited: Duration::from_secs(15),
+                },
+                NoParse::LnurlTimedOut,
+                NoPrepare::TimedOut,
+                true,
+            ),
+        ]
+    }
+
+    fn pay_lnurl_error_cases() -> Vec<(LnurlError, NoParse, NoPrepare, bool)> {
+        use tender_node::core::lnurl::{LnurlParamsError, OutsideSendable, UrlError};
+
+        let host = "secret-host.example".to_owned();
+        let mut cases = pay_lnurl_invoice_cases(&host);
+        cases.extend(pay_lnurl_transient_cases(&host));
+        cases.extend([
+            (
+                LnurlError::Amount(OutsideSendable {
+                    amount: tender_node::Msat(500),
+                    max: tender_node::Msat(10_000),
+                    min: tender_node::Msat(1_000),
+                }),
+                NoParse::InvalidRange,
+                NoPrepare::InvalidRange,
+                false,
+            ),
+            (
+                LnurlError::BodyTooLarge { host: host.clone() },
+                NoParse::LnurlRejected,
+                NoPrepare::Refused,
+                false,
+            ),
+            (
+                LnurlError::HttpStatus {
+                    hint: NameHint::Bip353,
+                    host: host.clone(),
+                    status: 404,
+                },
+                NoParse::UnsupportedMethod(UnsupportedMethod::HumanReadableName),
+                NoPrepare::Unsupported,
+                false,
+            ),
+            (
+                LnurlError::HttpStatus {
+                    hint: NameHint::None,
+                    host: host.clone(),
+                    status: 502,
+                },
+                NoParse::LnurlService,
+                NoPrepare::Service,
+                false,
+            ),
+            (
+                LnurlError::Params {
+                    host: host.clone(),
+                    source: LnurlParamsError::NoDescription,
+                },
+                NoParse::LnurlRejected,
+                NoPrepare::Refused,
+                false,
+            ),
+            (
+                LnurlError::RedirectRefused { host: host.clone() },
+                NoParse::LnurlRejected,
+                NoPrepare::Refused,
+                false,
+            ),
+            (
+                LnurlError::ServiceRefused {
+                    host: host.clone(),
+                    reason: "secret service reason".to_owned(),
+                },
+                NoParse::LnurlService,
+                NoPrepare::Service,
+                false,
+            ),
+            (
+                LnurlError::Url {
+                    host,
+                    source: UrlError::Cleartext,
+                },
+                NoParse::Malformed,
+                NoPrepare::Refused,
+                false,
+            ),
+        ]);
+        cases
+    }
+
+    #[test]
+    fn pay_resolve_and_prepare_lnurl_errors_cover_variants_and_timeout_cooldown() {
+        for (error, expected_parse, expected_prepare, expected_cooldown) in pay_lnurl_error_cases()
+        {
+            let (parse_err, parse_tag, parse_cd) = classify_pay_resolve_lnurl_error(&error);
+            assert_eq!(parse_err, expected_parse, "{parse_tag}");
+            assert_eq!(parse_cd, expected_cooldown, "{parse_tag}");
+            assert!(!parse_tag.contains("secret"));
+
+            let (prep_err, prep_tag, prep_cd) = classify_pay_prepare_lnurl_error(&error);
+            assert_eq!(prep_err, expected_prepare, "{prep_tag}");
+            assert_eq!(prep_cd, expected_cooldown, "{prep_tag}");
+            assert!(!prep_tag.contains("secret"));
+        }
+
+        let (no_chan, tag, cd) = classify_pay_prepare_send_error(&LnurlSendError::NoUsableChannel);
+        assert_eq!(no_chan, NoPrepare::NoChannel);
+        assert_eq!(tag, "NoUsableChannel");
+        assert!(!cd);
+
+        let (below, tag, cd) =
+            classify_pay_prepare_send_error(&LnurlSendError::SendAll(SendAllError::BelowMinimum {
+                available: tender_node::Msat(1_000),
+                min: tender_node::Msat(5_000),
+                required_balance: Some(tender_node::Msat(55_050)),
+            }));
+        assert_eq!(
+            below,
+            NoPrepare::BelowMinimum {
+                needed: Msat(55_050),
+            }
+        );
+        assert_eq!(tag, "BelowMinimum");
+        assert!(!cd);
+    }
+
+    #[test]
+    fn sweep_preemption_allows_interactive_lnurl_while_timeout_blocks_it() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let target = SweepTarget::new("till@example.com".to_owned()).unwrap();
+        let control = Arc::new(SweepControl::new(Some(target)));
+        let mut sweep_rt = SweepRuntime::new(
+            SweepInput {
+                control,
+                holds_sweeps: Arc::new(AtomicBool::new(false)),
+                pending: Arc::default(),
+            },
+            Arc::new(Mutex::new(SweepSignals::default())),
+        );
+        let fail_stop = FailStopCell::new(Arc::default(), Arc::default());
+        let handle = rt.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(LnurlSendError::NoUsableChannel)
+        });
+        let snap = SweepTriggerSnapshot {
+            fresh_funding: true,
+            funding_seq: 1,
+            lagged: false,
+            manual_gen: 0,
+            policy_gen: 1,
+            resets_retries: true,
+        };
+        let mut lnurl = Some(LnurlTask::SweepPrepare {
+            generation: 1,
+            handle,
+            snap,
+        });
+
+        let t0 = Duration::from_secs(10);
+        sweep_rt
+            .abort_prepare(&rt, t0, &mut lnurl, &fail_stop)
+            .unwrap();
+        assert!(lnurl.is_none());
+        assert!(sweep_rt.scheduler.in_cooldown(t0 + Duration::from_secs(1)));
+        assert!(!sweep_rt.in_timeout_cooldown(t0 + Duration::from_secs(1)));
+
+        sweep_rt.note_timeout_cooldown(t0 + Duration::from_secs(5));
+        assert!(sweep_rt.in_timeout_cooldown(t0 + Duration::from_secs(10)));
     }
 }

@@ -1862,11 +1862,43 @@ fn serve(
                 None
             }
         }
-        Request::PrepareBolt11SendAll { ticket, .. } | Request::PrepareLnurl { ticket, .. } => {
-            Some(Answer::LightningPrepared {
-                outcome: Err(tender_fw_ui::NoPrepare::NotServing),
+        Request::PrepareBolt11SendAll {
+            parse_ticket,
+            ticket,
+            ..
+        } => {
+            if let Err(error) = forward.ask(node::NodeAsk::PrepareBolt11SendAll {
+                parse_ticket,
                 ticket,
-            })
+            }) {
+                log::warn!("forwarding bolt11 send-all prepare to the node: {error}");
+                Some(Answer::LightningPrepared {
+                    outcome: Err(tender_fw_ui::NoPrepare::Unsent(error)),
+                    ticket,
+                })
+            } else {
+                None
+            }
+        }
+        Request::PrepareLnurl {
+            amount,
+            parse_ticket,
+            ticket,
+            ..
+        } => {
+            if let Err(error) = forward.ask(node::NodeAsk::PrepareLnurl {
+                amount,
+                parse_ticket,
+                ticket,
+            }) {
+                log::warn!("forwarding lnurl prepare to the node: {error}");
+                Some(Answer::LightningPrepared {
+                    outcome: Err(tender_fw_ui::NoPrepare::Unsent(error)),
+                    ticket,
+                })
+            } else {
+                None
+            }
         }
         Request::ReadBump { id, ticket } => {
             if let Err(error) = forward.ask(node::NodeAsk::ReadBump { id, ticket }) {
