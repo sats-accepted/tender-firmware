@@ -128,9 +128,26 @@ would save nothing and make desktop and device measurements incomparable.
   `mode`, its local currency under `currency`, whether a till hides its
   balance under `hide_bal`, and whether a shop till flips its customer-facing
   receive QR under `flip_qr`, in the `tender` namespace, each one byte, chosen on
-  screen (spec 01). Main alone reads and writes them.
-  A key that is absent, unreadable or holds no known choice reads as Personal,
-  as sats, as a shown balance or as an unflipped receive QR, the console saying
+  screen (spec 01), and the shop till's auto-sweep record under `sweep` (35 to
+  290 bytes: version byte `0x01`, enabled flag byte, 32-byte `StoreIdentity`
+  binding the record to this seed, network and VSS URL, and 1 to 256 UTF-8 bytes
+  of target text, written in one `nvs::put` call). Main alone reads and writes
+  them.
+  A corrupt `sweep` value is treated as damaged rather than absent so it cannot
+  silently pass as unset; an I/O read failure latches a reload repair so
+  `SetPin`, `RemovePin`, and mode changes re-read and repair `sweep` first and
+  refuse while it stays unreadable. On boot, main erases `sweep` if its
+  32-byte identity differs from the current wallet's `StoreIdentity` (so a
+  replaced seed or network never inherits an old destination) and durably writes
+  `enabled = false` if the owner PIN is unset or damaged or the mode is Personal
+  Wallet. If that boot repair write fails, main refuses both setting a PIN and
+  switching to Shop Till mode until the repair write succeeds, so a subsequent
+  reboot can never silently reactivate an un-repaired record. Removing the owner
+  PIN or switching to Personal Wallet writes `enabled = false` to `sweep` first
+  (before erasing `pin_on` then `pin`, or writing `mode`) and aborts the
+  transition if that write fails.
+  Any of the one-byte keys that is absent, unreadable or holds no known choice
+  reads as Personal, as sats, as a shown balance or as an unflipped receive QR, the console saying
   why if it did not read, so a damaged setting never halts the boot. A board
   with a seed therefore runs as Personal until
   someone chooses otherwise, and is never asked. A board with neither a seed
@@ -273,6 +290,13 @@ partition does.
 
 Every mechanism inherits one rule: a reset can come at any instruction, and the
 node must come back without losing what it signed.
+
+- **Persistent unreadable `sweep` key in NVS:** if NVS I/O errors keep `sweep`
+  unreadable across boots, `SetPin`, `RemovePin`, and mode changes refuse
+  rather than risk reactivating an unreadable enabled record; the node still
+  boots and receives without sweeping. Recover by erasing NVS over USB
+  (`espflash erase-region 0x9000 0x6000`) and restoring the seed from its
+  backup words (spec 03).
 
 ### VSS connectivity and writes
 

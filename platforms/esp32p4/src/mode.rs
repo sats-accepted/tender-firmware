@@ -12,8 +12,9 @@ use tender_fw_ui::{
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_boot::sweep::SweepPersistence;
 
-use crate::seed;
+use crate::{seed, sweep};
 
 const BALANCE_KEY: &CStr = c"hide_bal";
 const CURRENCY_KEY: &CStr = c"currency";
@@ -117,6 +118,31 @@ pub fn save(namespace: &EspNvs<NvsDefault>, preference: Preference) -> Result<Pr
     Ok(preference)
 }
 
+/// Stores `mode`, first ensuring pending sweep repair (for Shop Till) or durably disabling any
+/// active auto-sweep record (for Personal Wallet).
+#[inline(never)]
+pub fn save_mode(
+    namespace: &EspNvs<NvsDefault>,
+    sweep_state: &mut SweepPersistence,
+    pin_set: bool,
+    mode: DeviceMode,
+) -> Result<Preference, NoSave> {
+    let kv = sweep::SweepNvs(namespace);
+    let step = match mode {
+        DeviceMode::Merchant => sweep_state.ensure_repaired(&kv, pin_set, false),
+        DeviceMode::Personal => sweep_state.disable_before_transition(&kv),
+    };
+    match step {
+        Ok(decode_err) => sweep::log_decode_error(decode_err),
+        Err(error) => {
+            return Err(NoSave::Write {
+                reason: sweep::io_reason(&error),
+            });
+        }
+    }
+    save(namespace, Preference::Mode(mode))
+}
+
 /// Shows the welcome screen until the mode picked on it is stored, which `reporter` then gives
 /// the UI.
 #[inline(never)]
@@ -124,19 +150,23 @@ pub fn welcome(
     backer: &Backer,
     reporter: &Reporter,
     namespace: &EspNvs<NvsDefault>,
+    sweep_state: &mut SweepPersistence,
+    pin_set: bool,
 ) -> Result<(), Stopped> {
     reporter.report(Report::Welcome);
     loop {
         let answer = match backer.request(crate::POLL)? {
             // `BackToWelcome` is a second tap of Back, already here.
             None | Some(Request::BackToWelcome) => continue,
-            Some(Request::ChooseMode(mode)) => match save(namespace, Preference::Mode(mode)) {
-                Ok(_) => {
-                    reporter.preferences(read(namespace));
-                    return Ok(());
+            Some(Request::ChooseMode(mode)) => {
+                match save_mode(namespace, sweep_state, pin_set, mode) {
+                    Ok(_) => {
+                        reporter.preferences(read(namespace));
+                        return Ok(());
+                    }
+                    Err(error) => Answer::Saved(Err(error)),
                 }
-                Err(error) => Answer::Saved(Err(error)),
-            },
+            }
             Some(other) => seed::elsewhere(&other),
         };
         if let Err(error) = backer.answer(answer) {

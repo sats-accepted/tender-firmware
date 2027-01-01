@@ -5,8 +5,12 @@ use std::num::NonZeroU128;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bitcoin_hashes::Hash as _;
 use tender_fw_boot::Station;
 use tender_fw_boot::opening::{self, Marker, Opening, Setup};
+use tender_fw_boot::sweep::{
+    RECORD_MAX_BYTES, SWEEP_KEY, SweepKv, SweepPersistence, SweepWalletId,
+};
 use tender_fw_pin::{
     FinishStep, GateCheck, GateRefusal, Iterations, MARKER, PinGate, STORED_LEN, Salt, StoredPin,
     Unreadable as PinUnreadable, VerifyStep,
@@ -463,6 +467,34 @@ impl Node {
     }
 }
 
+struct SimSweepKv<'a>(&'a StateDir);
+
+impl SweepKv for SimSweepKv<'_> {
+    type Error = NvsError;
+
+    fn read_sweep(
+        &self,
+        buf: &mut [u8; RECORD_MAX_BYTES],
+    ) -> Result<Option<Result<usize, usize>>, Self::Error> {
+        let Some(bytes) = self.0.read(SWEEP_KEY)? else {
+            return Ok(None);
+        };
+        let Some(dst) = buf.get_mut(..bytes.len()) else {
+            return Ok(Some(Err(bytes.len())));
+        };
+        dst.copy_from_slice(&bytes);
+        Ok(Some(Ok(bytes.len())))
+    }
+
+    fn write_sweep(&self, bytes: &[u8]) -> Result<(), Self::Error> {
+        self.0.write(SWEEP_KEY, bytes)
+    }
+
+    fn erase_sweep(&self) -> Result<(), Self::Error> {
+        self.0.remove(SWEEP_KEY)
+    }
+}
+
 #[derive(Debug)]
 pub struct Backend {
     state: Arc<StateDir>,
@@ -470,6 +502,7 @@ pub struct Backend {
     node: Node,
     gate: PinGate,
     stage: Stage,
+    sweep: SweepPersistence,
 }
 
 fn warned<T, E: std::error::Error + 'static>(read: Result<T, E>) -> Option<T> {
@@ -837,6 +870,21 @@ impl Backend {
         clock: Clock,
     ) -> (Self, Vec<Output>) {
         let gate = read_gate(&state, clock.mono);
+        let (sweep, sweep_err) = SweepPersistence::load_and_repair(
+            &SimSweepKv(&state),
+            None,
+            matches!(gate.status(clock.mono), PinStatus::Set { .. }),
+            warned(state.read(MODE_KEY))
+                .flatten()
+                .and_then(|bytes| match bytes.as_slice() {
+                    [code] => DeviceMode::try_from(*code).ok(),
+                    _ => None,
+                })
+                == Some(DeviceMode::Merchant),
+        );
+        if let Some(error) = sweep_err {
+            log::warn!("auto-sweep: {}", chain(&error));
+        }
         let mut backend = Self {
             node: node.unwrap_or_else(|| {
                 Node::Simulated(Box::new(Wallet::new(options.network, clock.wall)))
@@ -845,6 +893,7 @@ impl Backend {
             options,
             gate,
             stage: Stage::Halted,
+            sweep,
         };
         let mut out = vec![
             Output::Preferences(backend.preferences()),
@@ -1000,6 +1049,26 @@ impl Backend {
                 #[cfg(feature = "live")]
                 if start_timed_out && matches!(self.node, Node::Live(_)) {
                     return self.halt(node::start_timeout_message(), Halt::Other, out);
+                }
+                let wallet_id = match &self.node {
+                    #[cfg(feature = "live")]
+                    Node::Live(node) => match node.wallet_id(&entropy) {
+                        Ok(id) => id,
+                        Err(error) => return self.halt(chain(&error), Halt::Seed, out),
+                    },
+                    Node::Simulated(_) => SweepWalletId(
+                        bitcoin_hashes::sha256::Hash::hash(entropy.reveal()).to_byte_array(),
+                    ),
+                };
+                let pin_set = matches!(self.gate.status(clock.mono), PinStatus::Set { .. });
+                let merchant_mode = self.preferences().mode == DeviceMode::Merchant;
+                if let Some(error) = self.sweep.bind_wallet(
+                    &SimSweepKv(&self.state),
+                    wallet_id,
+                    pin_set,
+                    merchant_mode,
+                ) {
+                    log::warn!("auto-sweep: {}", chain(&error));
                 }
                 self.join(&entropy, clock, out);
             }
@@ -1494,7 +1563,24 @@ impl Backend {
         }
     }
 
-    fn save(&self, preference: Preference) -> Result<Preference, NoSave> {
+    fn save(&mut self, preference: Preference) -> Result<Preference, NoSave> {
+        if let Preference::Mode(mode) = preference {
+            let pin_set = matches!(self.gate.status(Duration::ZERO), PinStatus::Set { .. });
+            let kv = SimSweepKv(&self.state);
+            let step = match mode {
+                DeviceMode::Merchant => self.sweep.ensure_repaired(&kv, pin_set, false),
+                DeviceMode::Personal => self.sweep.disable_before_transition(&kv),
+            };
+            match step {
+                Ok(Some(err)) => log::warn!("auto-sweep: {}", chain(&err)),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(NoSave::Write {
+                        reason: chain(&error),
+                    });
+                }
+            }
+        }
         let (key, code) = match preference {
             Preference::Balance(balance) => (BALANCE_KEY, u8::from(balance)),
             Preference::Currency(currency) => (CURRENCY_KEY, u8::from(currency)),
@@ -1831,6 +1917,17 @@ impl Backend {
         self.gate
             .check_gated(GateCheck::SetPin, epoch)
             .map_err(no_pin)?;
+        let pin_set = matches!(self.gate.status(Duration::ZERO), PinStatus::Set { .. });
+        let merchant_mode = self.preferences().mode == DeviceMode::Merchant;
+        let decode_err = self
+            .sweep
+            .ensure_repaired(&SimSweepKv(&self.state), pin_set, merchant_mode)
+            .map_err(|error| NoPin::Write {
+                reason: chain(&error),
+            })?;
+        if let Some(error) = decode_err {
+            log::warn!("auto-sweep: {}", chain(&error));
+        }
         let salt = random::<16>().map_err(|error| NoPin::Entropy {
             reason: chain(&error),
         })?;
@@ -1845,7 +1942,8 @@ impl Backend {
         Ok(())
     }
 
-    /// Erases the PIN, marker first, so a kill in between leaves it set.
+    /// Disables any active auto-sweep record first, then erases the PIN, marker first, so a kill
+    /// in between leaves the PIN set and never leaves auto-sweep enabled without a PIN.
     fn remove_pin(
         &mut self,
         epoch: PinEpoch,
@@ -1861,6 +1959,15 @@ impl Backend {
         self.gate
             .check_gated(GateCheck::RunningAction, epoch)
             .map_err(no_pin)?;
+        let decode_err = self
+            .sweep
+            .disable_before_transition(&SimSweepKv(&self.state))
+            .map_err(|error| NoPin::Write {
+                reason: chain(&error),
+            })?;
+        if let Some(error) = decode_err {
+            log::warn!("auto-sweep: {}", chain(&error));
+        }
         self.erase_pin(PIN_MARKER_KEY)?;
         self.gate.apply_marker_erased();
         self.erase_pin(PIN_KEY)?;

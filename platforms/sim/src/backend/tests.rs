@@ -418,3 +418,299 @@ fn flip_qr_round_trips_through_sim_nvs_across_reboots() {
         tender_fw_ui::QrOrientation::Flipped
     );
 }
+
+fn onboard_pinned_till(state: &Arc<StateDir>, code: &Pin) -> SweepWalletId {
+    let (mut till, _) = boot(state);
+    till.request(Request::ChooseMode(DeviceMode::Merchant), CLOCK);
+    till.request(join_request(), CLOCK);
+    let (mut till, _) = boot(state);
+    till.request(Request::ChooseCurrency(Currency::Usd), CLOCK);
+    till.request(
+        Request::SetPin {
+            epoch: EPOCH,
+            pin: code.clone(),
+            ticket: Ticket(1),
+        },
+        CLOCK,
+    );
+    till.request(Request::CreateMerchantSeed, CLOCK);
+    till.request(Request::FinishOnboarding, CLOCK);
+    let seed = Seed::try_from(state.read(SEED_KEY).unwrap().unwrap().as_slice()).unwrap();
+    SweepWalletId(bitcoin_hashes::sha256::Hash::hash(seed.entropy.reveal()).to_byte_array())
+}
+
+fn encode_sweep(record: &tender_fw_boot::sweep::SweepRecord) -> Vec<u8> {
+    let mut buf = [0u8; RECORD_MAX_BYTES];
+    record.encode_into(&mut buf).to_vec()
+}
+
+fn unlock(till: &mut Backend, epoch: PinEpoch, code: &Pin, ticket: u32) {
+    till.request(
+        Request::VerifyPin {
+            epoch,
+            pin: code.clone(),
+            ticket: Ticket(ticket),
+        },
+        CLOCK,
+    );
+}
+
+#[test]
+fn sweep_record_disabled_on_personal_mode_and_pin_remove_but_not_stale_epoch() {
+    use tender_fw_boot::sweep::{SweepRecord, SweepTarget};
+
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    let code = pin(*b"123456");
+    let wallet_id = onboard_pinned_till(&state, &code);
+    let enabled = SweepRecord {
+        enabled: true,
+        target: SweepTarget::new("till@example.com".to_owned()).unwrap(),
+        wallet_id,
+    };
+    state.write(SWEEP_KEY, &encode_sweep(&enabled)).unwrap();
+
+    let (mut till, _) = boot(&state);
+    assert_eq!(
+        till.sweep
+            .active_target(true, true)
+            .map(SweepTarget::as_str),
+        Some("till@example.com")
+    );
+
+    unlock(&mut till, PinEpoch(1), &code, 2);
+    till.request(
+        Request::SetCurrency {
+            currency: Currency::Eur,
+            epoch: PinEpoch(2),
+        },
+        CLOCK,
+    );
+    let refused = till.request(
+        Request::RemovePin {
+            epoch: PinEpoch(1),
+            ticket: Ticket(3),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&refused),
+        Answer::PinRemoved {
+            outcome: Err(NoPin::Locked),
+            ticket: Ticket(3),
+        }
+    );
+    assert!(
+        SweepRecord::decode(&state.read(SWEEP_KEY).unwrap().unwrap())
+            .unwrap()
+            .enabled
+    );
+
+    unlock(&mut till, PinEpoch(2), &code, 4);
+    let saved = till.request(
+        Request::SetMode {
+            epoch: PinEpoch(2),
+            mode: DeviceMode::Personal,
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&saved),
+        Answer::Saved(Ok(Preference::Mode(DeviceMode::Personal)))
+    );
+    assert!(
+        !SweepRecord::decode(&state.read(SWEEP_KEY).unwrap().unwrap())
+            .unwrap()
+            .enabled
+    );
+
+    state
+        .write(MODE_KEY, &[u8::from(DeviceMode::Merchant)])
+        .unwrap();
+    state.write(SWEEP_KEY, &encode_sweep(&enabled)).unwrap();
+    let (mut till, _) = boot(&state);
+    unlock(&mut till, EPOCH, &code, 5);
+    let removed = till.request(
+        Request::RemovePin {
+            epoch: EPOCH,
+            ticket: Ticket(6),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&removed),
+        Answer::PinRemoved {
+            outcome: Ok(()),
+            ticket: Ticket(6),
+        }
+    );
+    assert!(
+        !SweepRecord::decode(&state.read(SWEEP_KEY).unwrap().unwrap())
+            .unwrap()
+            .enabled
+    );
+}
+
+#[test]
+fn sweep_record_erased_on_replacement_wallet_boot() {
+    use tender_fw_boot::sweep::{SweepRecord, SweepTarget};
+
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    let code = pin(*b"123456");
+    let _ = onboard_pinned_till(&state, &code);
+    let stale_wallet = SweepRecord {
+        enabled: true,
+        target: SweepTarget::new("old@example.com".to_owned()).unwrap(),
+        wallet_id: SweepWalletId([0xEE; 32]),
+    };
+    state
+        .write(SWEEP_KEY, &encode_sweep(&stale_wallet))
+        .unwrap();
+    let (rebooted, _) = boot(&state);
+    assert!(state.read(SWEEP_KEY).unwrap().is_none());
+    assert!(rebooted.sweep.active_target(true, true).is_none());
+}
+
+#[test]
+fn sweep_disable_write_failure_aborts_remove_pin_and_personal_mode() {
+    use tender_fw_boot::sweep::{SweepRecord, SweepTarget};
+
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    let code = pin(*b"123456");
+    let wallet_id = onboard_pinned_till(&state, &code);
+    let enabled = SweepRecord {
+        enabled: true,
+        target: SweepTarget::new("till@example.com".to_owned()).unwrap(),
+        wallet_id,
+    };
+    state.write(SWEEP_KEY, &encode_sweep(&enabled)).unwrap();
+
+    let (mut till, _) = boot(&state);
+    unlock(&mut till, EPOCH, &code, 2);
+
+    // Blocking sweep.bin.tmp with a directory forces StateDir::write("sweep", ...) to fail.
+    let blocker = state.path().join("nvs").join("sweep.bin.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+
+    let remove_out = till.request(
+        Request::RemovePin {
+            epoch: EPOCH,
+            ticket: Ticket(3),
+        },
+        CLOCK,
+    );
+    assert!(matches!(
+        answer(&remove_out),
+        Answer::PinRemoved {
+            outcome: Err(NoPin::Write { .. }),
+            ticket: Ticket(3),
+        }
+    ));
+    assert!(state.read(PIN_KEY).unwrap().is_some());
+    assert!(state.read(PIN_MARKER_KEY).unwrap().is_some());
+
+    let mode_out = till.request(
+        Request::SetMode {
+            epoch: EPOCH,
+            mode: DeviceMode::Personal,
+        },
+        CLOCK,
+    );
+    assert!(matches!(
+        answer(&mode_out),
+        Answer::Saved(Err(NoSave::Write { .. }))
+    ));
+    assert_eq!(till.preferences().mode, DeviceMode::Merchant);
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[test]
+fn failed_boot_repair_blocks_set_pin_and_merchant_mode_until_nvs_recovers() {
+    use tender_fw_boot::sweep::{SweepRecord, SweepTarget};
+
+    let scratch = Scratch::new();
+    let state = Arc::new(scratch.open());
+    let code = pin(*b"123456");
+    let wallet_id = onboard_pinned_till(&state, &code);
+    let enabled = SweepRecord {
+        enabled: true,
+        target: SweepTarget::new("till@example.com".to_owned()).unwrap(),
+        wallet_id,
+    };
+    state.write(SWEEP_KEY, &encode_sweep(&enabled)).unwrap();
+    state.remove(PIN_MARKER_KEY).unwrap();
+    state.remove(PIN_KEY).unwrap();
+    state
+        .write(MODE_KEY, &[u8::from(DeviceMode::Personal)])
+        .unwrap();
+
+    let blocker = state.path().join("nvs").join("sweep.bin.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let (mut unrepaired, _) = boot(&state);
+
+    let set_pin_out = unrepaired.request(
+        Request::SetPin {
+            epoch: EPOCH,
+            pin: code.clone(),
+            ticket: Ticket(4),
+        },
+        CLOCK,
+    );
+    assert!(matches!(
+        answer(&set_pin_out),
+        Answer::PinSet {
+            outcome: Err(NoPin::Write { .. }),
+            ticket: Ticket(4),
+        }
+    ));
+    assert!(state.read(PIN_KEY).unwrap().is_none());
+
+    let merchant_out = unrepaired.request(
+        Request::SetMode {
+            epoch: EPOCH,
+            mode: DeviceMode::Merchant,
+        },
+        CLOCK,
+    );
+    assert!(matches!(
+        answer(&merchant_out),
+        Answer::Saved(Err(NoSave::Write { .. }))
+    ));
+    assert_eq!(unrepaired.preferences().mode, DeviceMode::Personal);
+
+    std::fs::remove_dir(&blocker).unwrap();
+    let ok_pin = unrepaired.request(
+        Request::SetPin {
+            epoch: EPOCH,
+            pin: code,
+            ticket: Ticket(5),
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&ok_pin),
+        Answer::PinSet {
+            outcome: Ok(()),
+            ticket: Ticket(5),
+        }
+    );
+    assert!(
+        !SweepRecord::decode(&state.read(SWEEP_KEY).unwrap().unwrap())
+            .unwrap()
+            .enabled
+    );
+    let ok_merchant = unrepaired.request(
+        Request::SetMode {
+            epoch: EPOCH,
+            mode: DeviceMode::Merchant,
+        },
+        CLOCK,
+    );
+    assert_eq!(
+        *answer(&ok_merchant),
+        Answer::Saved(Ok(Preference::Mode(DeviceMode::Merchant)))
+    );
+    assert_eq!(unrepaired.preferences().mode, DeviceMode::Merchant);
+}

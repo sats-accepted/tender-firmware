@@ -133,9 +133,13 @@ can never open.
   iteration count is stored, 20,000 by default, and a value outside 1,000 to
   100,000 is refused, so a damaged or altered value cannot hold the board in
   one check.
-- Setting writes `pin`, then `pin_on`. Removing erases `pin_on`, then `pin`. A
-  reset between the two writes of either leaves the PIN set, and a missing
-  marker is written with the next attempt.
+- Setting writes `pin`, then `pin_on`. Removing disables any enabled auto-sweep
+  record (`sweep` in `tender`, spec 00) first, then erases `pin_on`, then `pin`.
+  A reset between the two PIN writes leaves the PIN set, and a reset after
+  disabling `sweep` leaves auto-sweep off. Both setting and removing a PIN
+  refuse while a failed auto-sweep boot repair or unreadable `sweep` reload is
+  pending, so a subsequent reboot cannot silently reactivate an un-repaired
+  record.
 - The PIN is damaged if either key cannot be read, if `pin` does not parse, or
   if the marker is there without `pin`.
 
@@ -167,6 +171,10 @@ count. Comparing a PIN or a hash takes the same time whatever it holds.
   lets whoever is at the screen set a PIN and then read the words. This follows
   from offering the PIN with `Skip for now`; a shop that keeps funds on such a
   till sets a PIN or confirms the backup.
+- **A passerby sets a PIN and configures auto-sweep on a shop till that has no
+  PIN:** requiring a PIN to enable auto-sweep does not stop someone at an
+  unprotected till from setting one first and pointing future takings at their
+  own address. Shop till onboarding offers a PIN by default to mitigate this.
 - **NVS loses both keys:** the board reads as having no PIN, and nothing is
   gated.
 - **NVS loses `pin` before its marker was written:** the same, in the window a

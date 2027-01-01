@@ -20,6 +20,7 @@ pub mod rate;
 pub mod send;
 pub mod single_flight;
 pub mod stacks;
+pub mod sweep;
 pub mod update;
 
 /// Restarts in a row that a failing boot may take before it halts instead.

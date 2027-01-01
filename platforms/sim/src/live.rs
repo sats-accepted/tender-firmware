@@ -214,6 +214,15 @@ impl LiveNode {
         }
     }
 
+    /// `StoreIdentity` for `entropy` under this node's config.
+    pub(crate) fn wallet_id(
+        &self,
+        entropy: &Entropy,
+    ) -> Result<tender_fw_boot::sweep::SweepWalletId, node::ProvisionError> {
+        node::store_identity(entropy, &self.config)
+            .map(|id| tender_fw_boot::sweep::SweepWalletId(id.to_bytes()))
+    }
+
     /// Runs the node of the seed of `entropy` on a thread of its own, using up a takeover request.
     pub(crate) fn start(&mut self, state: &StateDir, entropy: &Entropy) -> Result<(), StartError> {
         let device_id = start_mode::device_id(state, || {

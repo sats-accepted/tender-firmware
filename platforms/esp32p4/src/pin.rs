@@ -18,9 +18,10 @@ use tender_fw_ui::{
 };
 
 use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_boot::sweep::SweepPersistence;
 
 use crate::mode::Step;
-use crate::{Boot, entropy, seed};
+use crate::{Boot, entropy, seed, sweep};
 
 const KEY: &CStr = c"pin";
 const MARKER_KEY: &CStr = c"pin_on";
@@ -363,15 +364,25 @@ fn compare(
     }
 }
 
-/// Stores `pin` under a new salt, if the gate lets `epoch` set one.
+/// Stores `pin` under a new salt, if the gate lets `epoch` set one and any pending auto-sweep
+/// boot repair has persisted.
 #[inline(never)]
 pub fn set(
     namespace: &EspNvs<NvsDefault>,
     gate: &mut PinGate,
+    sweep_state: &mut SweepPersistence,
+    merchant_mode: bool,
     epoch: PinEpoch,
     pin: &Pin,
 ) -> Result<(), NoPin> {
     gate.check_gated(GateCheck::SetPin, epoch).map_err(no_pin)?;
+    let pin_set = matches!(gate.status(Duration::ZERO), PinStatus::Set { .. });
+    let decode_err = sweep_state
+        .ensure_repaired(&sweep::SweepNvs(namespace), pin_set, merchant_mode)
+        .map_err(|error| NoPin::Write {
+            reason: sweep::io_reason(&error),
+        })?;
+    sweep::log_decode_error(decode_err);
     entropy::check().map_err(|off| NoPin::Entropy {
         reason: off.to_string(),
     })?;
@@ -387,15 +398,23 @@ pub fn set(
     Ok(())
 }
 
-/// Erases the PIN, marker first, so a reset in between leaves it set.
+/// Disables any active auto-sweep record first, then erases the PIN, marker first, so a reset in
+/// between leaves the PIN set and never leaves auto-sweep enabled without a PIN.
 #[inline(never)]
 pub fn remove(
     namespace: &EspNvs<NvsDefault>,
     gate: &mut PinGate,
+    sweep_state: &mut SweepPersistence,
     epoch: PinEpoch,
 ) -> Result<(), NoPin> {
     gate.check_gated(GateCheck::RunningAction, epoch)
         .map_err(no_pin)?;
+    let decode_err = sweep_state
+        .disable_before_transition(&sweep::SweepNvs(namespace))
+        .map_err(|error| NoPin::Write {
+            reason: sweep::io_reason(&error),
+        })?;
+    sweep::log_decode_error(decode_err);
     erase(namespace, MARKER_NAME)?;
     gate.apply_marker_erased();
     erase(namespace, KEY_NAME)?;
@@ -411,6 +430,7 @@ pub(crate) fn offer(
     reporter: &Reporter,
     namespace: &EspNvs<NvsDefault>,
     gate: &mut PinGate,
+    sweep_state: &mut SweepPersistence,
     boot: &Boot,
 ) -> Result<Step, Stopped> {
     reporter.report(Report::Onboarding(OnboardingStep::Pin));
@@ -424,7 +444,7 @@ pub(crate) fn offer(
             // Second taps on the screens before this one.
             Request::ChooseCurrency(_) | Request::ChooseMode(_) => continue,
             Request::SetPin { epoch, pin, ticket } => {
-                let outcome = set(namespace, gate, epoch, &pin);
+                let outcome = set(namespace, gate, sweep_state, true, epoch, &pin);
                 boot.publish_pin(gate);
                 let ended = outcome.is_ok();
                 (Answer::PinSet { outcome, ticket }, ended)

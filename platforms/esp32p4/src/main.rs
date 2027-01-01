@@ -11,6 +11,7 @@ mod rate;
 mod seed;
 mod setup;
 mod stacks;
+mod sweep;
 mod time_zone;
 
 use core::convert::Infallible;
@@ -37,6 +38,7 @@ use tender_fw_boot::node::{LinkAction, LinkWatch};
 use tender_fw_boot::opening::{self, Opening, Setup};
 use tender_fw_boot::outbox::{Outbox, Sent};
 use tender_fw_boot::power::{WifiPower, WifiPowerSync, wifi_power};
+use tender_fw_boot::sweep::{SweepPersistence, SweepWalletId};
 use tender_fw_boot::update::{AfterJoin, Incoming, Prepared, STOP_LIMIT, StopCap, UpdateStop};
 use tender_fw_boot::{Deadline, HaltAction, HaltCause, Next, Phase, Reset, Station};
 use tender_fw_pin::PinGate;
@@ -395,7 +397,15 @@ fn set_up_board(
     loop {
         if welcoming {
             boot.wait()?;
-            mode::welcome(backer, &boot.reporter, &held.namespace).map_err(Error::SeedStopped)?;
+            let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
+            mode::welcome(
+                backer,
+                &boot.reporter,
+                &held.namespace,
+                &mut held.sweep,
+                pin_set,
+            )
+            .map_err(Error::SeedStopped)?;
         }
         if fresh && mode::read_stored(&held.namespace) == Some(DeviceMode::Merchant) {
             merchant_onboarding(boot, backer, held, &mut modem, link, taps)?;
@@ -493,6 +503,7 @@ fn merchant_onboarding(
                     &boot.reporter,
                     &held.namespace,
                     &mut held.gate,
+                    &mut held.sweep,
                     boot,
                 )
                 .map_err(Error::SeedStopped)?;
@@ -1017,6 +1028,7 @@ struct Held {
     gate: PinGate,
     namespace: EspNvs<NvsDefault>,
     stored: Option<Stored>,
+    sweep: SweepPersistence,
 }
 
 /// Must follow a report, as the screen shows nothing before one.
@@ -1151,6 +1163,19 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
             None
         }
     };
+    let wallet_id = match &start {
+        Start::Node(provision, _) => Some(SweepWalletId(provision.identity().to_bytes())),
+        Start::Setup(_) | Start::Withheld => None,
+    };
+    let (sweep_state, sweep_err) = SweepPersistence::load_and_repair(
+        &sweep::SweepNvs(&namespace),
+        wallet_id,
+        matches!(gate.status(boot.mono()), PinStatus::Set { .. }),
+        preferences.mode == DeviceMode::Merchant,
+    );
+    if let Some(error) = sweep_err {
+        sweep::log_load_error(&error);
+    }
     boot.step(Step::Wifi)?;
     let stored = stored(&namespace)?;
     let held = Held {
@@ -1158,6 +1183,7 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
         gate,
         namespace,
         stored,
+        sweep: sweep_state,
     };
     Ok((Box::new(held), start))
 }
@@ -1667,7 +1693,7 @@ fn serve(
         }
         Request::ReadSeedForBackup { .. } => Some(Answer::SeedForBackup(seed::owed(namespace))),
         Request::RemovePin { epoch, ticket } => {
-            let outcome = pin::remove(namespace, &mut held.gate, epoch);
+            let outcome = pin::remove(namespace, &mut held.gate, &mut held.sweep, epoch);
             boot.publish_pin(&held.gate);
             Some(Answer::PinRemoved { outcome, ticket })
         }
@@ -1731,10 +1757,19 @@ fn serve(
             Preference::Currency(currency),
         )),
         Request::SetMode { mode, .. } => {
-            Some(save_setting(boot, namespace, Preference::Mode(mode)))
+            let pin_set = matches!(held.gate.status(boot.mono()), PinStatus::Set { .. });
+            Some(save_mode(boot, namespace, &mut held.sweep, pin_set, mode))
         }
         Request::SetPin { epoch, pin, ticket } => {
-            let outcome = pin::set(namespace, &mut held.gate, epoch, &pin);
+            let merchant_mode = mode::read(namespace).mode == DeviceMode::Merchant;
+            let outcome = pin::set(
+                namespace,
+                &mut held.gate,
+                &mut held.sweep,
+                merchant_mode,
+                epoch,
+                &pin,
+            );
             boot.publish_pin(&held.gate);
             Some(Answer::PinSet { outcome, ticket })
         }
@@ -1758,6 +1793,23 @@ fn serve(
     if let Some(answer) = answer {
         outboxes.answer(backer, boot.fail_stop.is_set(), answer);
     }
+}
+
+/// Stores a mode change while the node runs, ensuring pending auto-sweep repair or durable
+/// disablement before writing `mode`, and tells the rate fetcher of it.
+#[inline(never)]
+fn save_mode(
+    boot: &Boot,
+    namespace: &EspNvs<NvsDefault>,
+    sweep_state: &mut SweepPersistence,
+    pin_set: bool,
+    mode: DeviceMode,
+) -> Answer {
+    let saved = mode::save_mode(namespace, sweep_state, pin_set, mode);
+    if saved.is_ok() {
+        boot.note_preferences(mode::read(namespace));
+    }
+    Answer::Saved(saved)
 }
 
 /// Stores a setting changed while the node runs, and tells the rate fetcher of it.
