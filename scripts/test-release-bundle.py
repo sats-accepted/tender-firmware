@@ -17,13 +17,25 @@ spec.loader.exec_module(rb)
 
 FIXTURES = ROOT / "crates/update/tests/openssl"
 PARTITIONS = ROOT / "platforms/esp32p4/partitions.csv"
+PARTITIONS_SECURE = ROOT / "platforms/esp32p4/partitions-secure.csv"
 OFFSETS = {
     "node": (0x10000, 0xE00000),
     "config": (0xEFC000, 0x2000),
     "otadata": (0xEFE000, 0x2000),
     "updater": (0xF00000, 0x100000),
 }
+FUSED_OFFSETS = {
+    "nvs_keys": (0x11000, 0x1000),
+    "node": (0x20000, 0xDE0000),
+    "config": (0xEFC000, 0x2000),
+    "otadata": (0xEFE000, 0x2000),
+    "updater": (0xF00000, 0x100000),
+}
 NODE = b"\xe9node image"
+FUSED_UNSIGNED_NODE = b"\xe9" + b"\x11" * (65536 - 1)
+FUSED_SIGNED_NODE = FUSED_UNSIGNED_NODE + b"\xaa" * 4096
+FUSED_SIGNED_BOOT = b"\xe9" + b"\x22" * (4096 - 1) + b"\xbb" * 4096
+FUSED_SIGNED_UPDATER = b"\xe9" + b"\x33" * (65536 - 1) + b"\xcc" * 4096
 REV = "0123456789abcdef" * 2 + "01234567"
 
 
@@ -210,6 +222,180 @@ class Assemble(unittest.TestCase):
         (self.tmp / "node").write_bytes(NODE + b"TENDER-FW-REMOTE")
         self.assertEqual(self.assemble(), 1)
         self.assertFalse((self.out / "manifest.json").exists())
+
+
+class Fused(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.dir = self.tmp / "fused-bundle"
+        self.dir.mkdir()
+        self.sbv2_pubs = []
+        for i in (1, 2, 3):
+            pub = self.tmp / f"sbv2-{i}.pub"
+            pub.write_text(f"FAKE-RSA-PUB-{i}\n")
+            self.sbv2_pubs.append(pub)
+
+    def openssl(self, *args):
+        subprocess.run(["openssl", *map(str, args)], check=True, capture_output=True)
+
+    def sample_fused_images(self, *, node=FUSED_SIGNED_NODE, boot=FUSED_SIGNED_BOOT, updater=FUSED_SIGNED_UPDATER):
+        return {
+            "bootloader": boot,
+            "partition-table": b"\xaa\x50" + b"\x00" * 3070,
+            "tender-fw-updater-fused": updater,
+            "tender-fw-node-fused": node,
+        }
+
+    def write_fused(self, images=None, update=None):
+        images = images or self.sample_fused_images()
+        for name, file in rb.FUSED_IMAGES:
+            (self.dir / file).write_bytes(images[name])
+        if update is not None:
+            (self.dir / "UPDATE.BIN").write_bytes(update)
+        manifest = rb.build_manifest(
+            version="0.0.1", git_rev=REV, partitions=FUSED_OFFSETS, images=images, update=update, fused=True
+        )
+        (self.dir / "manifest.json").write_text(json.dumps(manifest))
+        return manifest
+
+    def test_secure_partition_table_parses_fused(self):
+        self.assertEqual(rb.parse_partition_offsets(PARTITIONS_SECURE.read_text(), fused=True), FUSED_OFFSETS)
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.parse_partition_offsets(PARTITIONS.read_text(), fused=True)
+        self.assertIs(caught.exception.fault, rb.Fault.INPUT)
+
+    def test_fused_manifest_verifies_and_checks_each_sbv2_key_separately(self):
+        manifest = self.write_fused()
+        self.assertEqual(manifest["profile"], "fused")
+        self.assertEqual(manifest["partition_table_offset"], "0x10000")
+        self.assertEqual(manifest["config_partition"]["format_version"], 2)
+        self.assertEqual(
+            [entry["offset"] for entry in manifest["images"]],
+            ["0x2000", "0x10000", "0xF00000", "0x20000"],
+        )
+
+        # Unfused verifier must refuse a fused manifest.
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.verify_bundle(self.dir, None, fused=False)
+        self.assertIs(caught.exception.fault, rb.Fault.MANIFEST)
+
+        calls = []
+
+        def fake_runner(*cmd):
+            calls.append(tuple(str(c) for c in cmd))
+
+        rb.verify_bundle(self.dir, None, fused=True, sbv2_pub_keys=self.sbv2_pubs, runner=fake_runner)
+        # 3 separate checks for bootloader + 3 for updater + 1 for node = 7 calls.
+        self.assertEqual(len(calls), 7)
+        key_args = [call[call.index("--keyfile") + 1] for call in calls]
+        self.assertEqual(
+            key_args,
+            [*(str(p) for p in self.sbv2_pubs), *(str(p) for p in self.sbv2_pubs), str(self.sbv2_pubs[0])],
+        )
+
+    def test_fused_refuses_duplicate_or_missing_sbv2_keys(self):
+        self.write_fused()
+        dup = self.tmp / "dup.pub"
+        dup.write_bytes(self.sbv2_pubs[0].read_bytes())
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.verify_bundle(
+                self.dir, None, fused=True, sbv2_pub_keys=[self.sbv2_pubs[0], dup, self.sbv2_pubs[2]], runner=lambda *_: None
+            )
+        self.assertIs(caught.exception.fault, rb.Fault.INPUT)
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.verify_bundle(
+                self.dir, None, fused=True, sbv2_pub_keys=self.sbv2_pubs[:2], runner=lambda *_: None
+            )
+        self.assertIs(caught.exception.fault, rb.Fault.INPUT)
+
+    def test_fused_refuses_unaligned_binary_and_stale_otadata(self):
+        self.write_fused(self.sample_fused_images(node=b"\xe9" + b"\x00" * 5000))
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.verify_bundle(self.dir, None, fused=True)
+        self.assertIs(caught.exception.fault, rb.Fault.ALIGNMENT)
+
+        self.write_fused()
+        (self.dir / "otadata-node.bin").write_bytes(rb.otadata_select_ota0())
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.verify_bundle(self.dir, None, fused=True)
+        self.assertIs(caught.exception.fault, rb.Fault.OTADATA)
+
+    def test_strip_verify_and_multi_key_slh_dsa(self):
+        priv1, pub1 = self.tmp / "u1.pem", self.tmp / "u1.der"
+        priv2, pub2 = self.tmp / "u2.pem", self.tmp / "u2.der"
+        self.openssl("genpkey", "-algorithm", "SLH-DSA-SHA2-128s", "-out", priv1)
+        self.openssl("pkey", "-in", priv1, "-pubout", "-outform", "DER", "-out", pub1)
+        self.openssl("genpkey", "-algorithm", "SLH-DSA-SHA2-128s", "-out", priv2)
+        self.openssl("pkey", "-in", priv2, "-pubout", "-outform", "DER", "-out", pub2)
+
+        update_bytes = rb.sign(FUSED_SIGNED_NODE, priv2)
+        update_path = self.tmp / "UPDATE.BIN"
+        unsigned_path = self.tmp / "unsigned-node.bin"
+        update_path.write_bytes(update_bytes)
+        unsigned_path.write_bytes(FUSED_UNSIGNED_NODE)
+
+        # Signed by backup key pub2 -> accepted when [pub1, pub2] passed.
+        digest, matched = rb.strip_verify(
+            update_path, unsigned_path, [pub1, pub2], self.sbv2_pubs[0], runner=lambda *_: None
+        )
+        self.assertEqual(matched, pub2)
+        self.assertEqual(digest, rb.describe(FUSED_UNSIGNED_NODE)["sha256"])
+
+        # Fails when stripped body differs from unsigned binary.
+        unsigned_path.write_bytes(FUSED_UNSIGNED_NODE[:-1] + b"\x99")
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.strip_verify(update_path, unsigned_path, [pub1, pub2], self.sbv2_pubs[0], runner=lambda *_: None)
+        self.assertIs(caught.exception.fault, rb.Fault.SHA256)
+
+        # Fails when RSA-3072 verification fails.
+        unsigned_path.write_bytes(FUSED_UNSIGNED_NODE)
+
+        def fail_sbv2(*_cmd):
+            raise rb.BundleError(rb.Fault.TOOL, "espsecure.py", "invalid signature")
+
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.strip_verify(update_path, unsigned_path, [pub1, pub2], self.sbv2_pubs[0], runner=fail_sbv2)
+        self.assertIs(caught.exception.fault, rb.Fault.SBV2)
+
+        # Fails when only wrong SLH-DSA key is supplied.
+        with self.assertRaises(rb.BundleError) as caught:
+            rb.strip_verify(update_path, unsigned_path, [pub1], self.sbv2_pubs[0], runner=lambda *_: None)
+        self.assertIs(caught.exception.fault, rb.Fault.SIGNATURE)
+
+    def test_assemble_fused_round_trip_and_elf_refusal(self):
+        inputs = self.tmp / "inputs"
+        inputs.mkdir()
+        (inputs / "boot.bin").write_bytes(FUSED_SIGNED_BOOT)
+        (inputs / "node.bin").write_bytes(FUSED_SIGNED_NODE)
+        (inputs / "updater.bin").write_bytes(FUSED_SIGNED_UPDATER)
+        priv, pub = self.tmp / "upd.pem", self.tmp / "upd.der"
+        self.openssl("genpkey", "-algorithm", "SLH-DSA-SHA2-128s", "-out", priv)
+        self.openssl("pkey", "-in", priv, "-pubout", "-outform", "DER", "-out", pub)
+
+        out = self.tmp / "assembled-fused"
+        argv = [
+            "assemble", "--fused", "--out", str(out), "--partitions", str(PARTITIONS_SECURE),
+            "--bootloader", str(inputs / "boot.bin"), "--node-bin", str(inputs / "node.bin"),
+            "--updater-bin", str(inputs / "updater.bin"), "--sign-key", str(priv),
+            "--update-key", str(pub), "--git-rev", REV,
+        ]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rb.main(argv), 0)
+        self.assertFalse((out / "otadata-node.bin").exists())
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertEqual(manifest["profile"], "fused")
+        rb.verify_bundle(out, [pub], fused=True)
+
+        # --fused refuses --node-elf.
+        bad_argv = [
+            "assemble", "--fused", "--out", str(self.tmp / "bad-fused"), "--partitions", str(PARTITIONS_SECURE),
+            "--bootloader", str(inputs / "boot.bin"), "--node-elf", str(inputs / "node.bin"),
+            "--updater-bin", str(inputs / "updater.bin"), "--git-rev", REV,
+        ]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rb.main(bad_argv), 1)
 
 
 if __name__ == "__main__":
