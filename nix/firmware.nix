@@ -125,6 +125,22 @@ let
         || { echo "$1 enables an option that burns eFuses" >&2; return 1; }
     }
 
+    # Fused Release builds must satisfy every option in sdkconfig.fused and enable no insecure/dev flags.
+    check_fused_sdkconfig() {
+      scripts/sdkconfig-holds.sh "$1" platforms/esp32p4/sdkconfig.fused
+      absent -E -e '^CONFIG_SECURE_(BOOT_INSECURE|BOOT_ALLOW_[A-Z0-9_]+|BOOT_V2_ALLOW_[A-Z0-9_]+|INSECURE_ALLOW_[A-Z0-9_]+|FLASH_ENCRYPTION_MODE_DEVELOPMENT|FLASH_UART_BOOTLOADER_ALLOW_[A-Z0-9_]+)=y' -- "$1" \
+        || { echo "$1 enables an insecure or development security option" >&2; return 1; }
+    }
+
+    check_fused_size() {
+      local file=$1 align=$2 limit=$3 size
+      size=$(wc -c < "$file")
+      (( size > 0 && size % align == 0 )) \
+        || { echo "$file: size $size B is not a positive multiple of $align B" >&2; return 1; }
+      (( size + 4096 <= limit )) \
+        || { echo "$file: $size B + 4096 B signature exceeds $limit B limit" >&2; return 1; }
+    }
+
     # The sdkconfig of the ESP-IDF build cargo reported in $1.
     built_sdkconfig() {
       local out_dir
@@ -138,8 +154,31 @@ let
         --bootloader "$1" "$2" "$3"
     }
 
+    # IDF-equivalent --secure-pad-v2 pads the unsigned app image to the 64 KiB MMU boundary
+    # so the trailing 4 KiB Secure Boot v2 signature sector sits right after the last mapped page.
+    save_fused_image() {
+      local sdkconfig=$1 elf=$2 out_bin=$3 min_rev max_rev
+      min_rev=$(sed -nE 's/^CONFIG_ESP_REV_MIN_FULL=([0-9]+)$/\1/p' "$sdkconfig")
+      max_rev=$(sed -nE 's/^CONFIG_ESP_REV_MAX_FULL=([0-9]+)$/\1/p' "$sdkconfig")
+      [ -n "$min_rev" ] && [ -n "$max_rev" ] \
+        || { echo "$sdkconfig lacks CONFIG_ESP_REV_MIN_FULL or CONFIG_ESP_REV_MAX_FULL" >&2; return 1; }
+      esptool.py --chip esp32p4 elf2image \
+        --flash_mode qio --flash_freq 80m --flash_size 16MB \
+        --min-rev-full "$min_rev" --max-rev-full "$max_rev" \
+        --elf-sha256-offset 0xb0 --secure-pad-v2 \
+        -o "$out_bin" "$elf"
+    }
+
     partition_table() {
       espflash partition-table --to-binary -o "$1" platforms/esp32p4/partitions.csv
+    }
+
+    partition_table_secure() {
+      python3 "${espIdf}/components/partition_table/gen_esp32part.py" \
+        --secure v2 --offset 0x10000 --flash-size 16MB \
+        platforms/esp32p4/partitions-secure.csv "$1"
+      [ "$(wc -c < "$1")" -eq 3072 ] \
+        || { echo "$1: secure partition table is not 3072 B" >&2; return 1; }
     }
   '';
 
@@ -179,6 +218,7 @@ let
           jq
           # esp-idf-sys links through it
           ldproxy
+          python3
         ];
 
         env = {
@@ -315,6 +355,124 @@ let
     }
   ) { };
 
+  # Unsigned reproducible fused Release node (spec 04, Dual profiles).
+  mkFusedNode =
+    {
+      configKeys,
+      buildSubdir ? null,
+    }:
+    let
+      out = "target/${target}/firmware";
+      keyCount =
+        if builtins.isList configKeys then
+          builtins.length configKeys
+        else
+          throw "mkFusedNode: configKeys must be a list of 1 to 3 Ed25519 SPKI DER paths";
+      checkedKeys =
+        if keyCount < 1 || keyCount > 3 then
+          throw "mkFusedNode: configKeys must contain 1 to 3 Ed25519 SPKI DER paths (got ${toString keyCount})"
+        else
+          map (key: "${key}") configKeys;
+      copyKeys = lib.concatImapStringsSep "\n" (i: key: ''
+        [ -s ${lib.escapeShellArg key} ] || { echo "no config key in ${key}" >&2; exit 1; }
+        install -m 644 ${lib.escapeShellArg key} "config-key-${toString i}.der"
+      '') checkedKeys;
+      keyEnv = lib.concatImapStringsSep "," (i: _: "config-key-${toString i}.der") checkedKeys;
+    in
+    mkFirmware {
+      pname = "tender-fw-node-fused";
+      package = "tender-fw-esp32p4";
+      cargoArgs = "--features fused";
+      inherit buildSubdir;
+      preFirmware = ''
+        cp -r --no-preserve=mode ${espIdfComponents} "$TMPDIR/idf-cache"
+        export IDF_COMPONENT_CACHE_PATH="$TMPDIR/idf-cache"
+        export ESP_IDF_SDKCONFIG_DEFAULTS="platforms/esp32p4/sdkconfig.defaults;platforms/esp32p4/sdkconfig.fused"
+        ${copyKeys}
+        export TENDER_FW_CONFIG_KEYS=${lib.escapeShellArg keyEnv}
+      '';
+      buildFirmware = ''
+        cmp -s components_esp32p4.lock ${../components_esp32p4.lock} \
+          || { echo "the build re-solved components_esp32p4.lock" >&2; exit 1; }
+        sdkconfig=$(built_sdkconfig "$TMPDIR/cargo.json")
+        scripts/sdkconfig-holds.sh "$sdkconfig" platforms/esp32p4/sdkconfig.defaults
+        check_fused_sdkconfig "$sdkconfig"
+        check_frames ${out}/tender-fw-esp32p4
+
+        save_fused_image "$sdkconfig" ${out}/tender-fw-esp32p4 tender-fw-node-fused.bin
+        scripts/remote-mark.sh absent ${out}/tender-fw-esp32p4
+        scripts/remote-mark.sh absent tender-fw-node-fused.bin
+        partition_table_secure partition-table.bin
+
+        check_fused_size ${out}/build/bootloader.bin 4096 57344
+        check_fused_size tender-fw-node-fused.bin 65536 14548992
+        check_no_leaks ${out}/tender-fw-esp32p4 tender-fw-node-fused.bin ${out}/build/bootloader.bin
+        check_digest tender-fw-node-fused.bin
+      '';
+      installFirmware = ''
+        cp tender-fw-node-fused.bin partition-table.bin $out/
+        cp ${out}/build/bootloader.bin ${out}/tender-fw-esp32p4 $out/
+      '';
+    };
+
+  # Unsigned reproducible fused Release updater (spec 04, Dual profiles).
+  mkFusedUpdater =
+    {
+      updateKeys,
+      buildSubdir ? null,
+    }:
+    let
+      out = "target/updater/${target}/firmware";
+      keyCount =
+        if builtins.isList updateKeys then
+          builtins.length updateKeys
+        else
+          throw "mkFusedUpdater: updateKeys must be a list of 2 to 3 SLH-DSA DER paths";
+      checkedKeys =
+        if keyCount < 2 || keyCount > 3 then
+          throw "mkFusedUpdater: updateKeys must contain 2 to 3 SLH-DSA DER paths (got ${toString keyCount})"
+        else
+          map (key: "${key}") updateKeys;
+      copyKeys = lib.concatImapStringsSep "\n" (i: key: ''
+        [ -s ${lib.escapeShellArg key} ] || { echo "no update key in ${key}" >&2; exit 1; }
+        install -m 644 ${lib.escapeShellArg key} "update-key-${toString i}.der"
+      '') checkedKeys;
+      keyEnv = lib.concatImapStringsSep "," (i: _: "update-key-${toString i}.der") checkedKeys;
+    in
+    mkFirmware {
+      pname = "tender-fw-updater-fused";
+      package = "tender-fw-updater";
+      cargoArgs = "--target-dir target/updater --features fused";
+      inherit buildSubdir;
+      preFirmware = ''
+        export ESP_IDF_SYS_ROOT_CRATE=tender-fw-updater
+        export ESP_IDF_SDKCONFIG_DEFAULTS="platforms/esp32p4/sdkconfig.defaults;platforms/esp32p4/updater/sdkconfig.defaults;platforms/esp32p4/sdkconfig.fused"
+        ${copyKeys}
+        export TENDER_FW_UPDATE_KEYS=${lib.escapeShellArg keyEnv}
+      '';
+      buildFirmware = ''
+        sdkconfig=$(built_sdkconfig "$TMPDIR/cargo.json")
+        scripts/sdkconfig-holds.sh "$sdkconfig" platforms/esp32p4/updater/sdkconfig.defaults
+        for option in ESP32P4_SELECTS_REV_LESS_V3 ESP32P4_REV_MIN_1 BOOTLOADER_APP_ROLLBACK_ENABLE APP_REPRODUCIBLE_BUILD; do
+          grep -qx "CONFIG_$option=y" "$sdkconfig" \
+            || { echo "$sdkconfig lacks CONFIG_$option=y" >&2; exit 1; }
+        done
+        check_fused_sdkconfig "$sdkconfig"
+
+        save_fused_image "$sdkconfig" ${out}/tender-fw-updater tender-fw-updater-fused.bin
+        partition_table_secure partition-table.bin
+
+        check_fused_size ${out}/build/bootloader.bin 4096 57344
+        check_fused_size tender-fw-updater-fused.bin 65536 1048576
+        check_no_leaks ${out}/tender-fw-updater tender-fw-updater-fused.bin ${out}/build/bootloader.bin
+        check_digest tender-fw-updater-fused.bin
+      '';
+      installFirmware = ''
+        cp tender-fw-updater-fused.bin partition-table.bin $out/
+        cp ${out}/build/bootloader.bin ${out}/tender-fw-updater $out/
+      '';
+    };
+
   # Unsigned: the maintainer signs UPDATE.BIN offline.
   mkReleaseBundle =
     {
@@ -350,6 +508,8 @@ let
 in
 {
   inherit
+    mkFusedNode
+    mkFusedUpdater
     mkReleaseBundle
     tender-fw-frames
     tender-fw-node

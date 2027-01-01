@@ -122,7 +122,9 @@
           inherit (firmware) tender-fw-frames tender-fw-node tender-fw-updater;
         };
 
-        lib = { inherit (firmware) mkReleaseBundle; };
+        lib = {
+          inherit (firmware) mkFusedNode mkFusedUpdater mkReleaseBundle;
+        };
 
         devShells.default = pkgs.mkShell {
           packages = [
