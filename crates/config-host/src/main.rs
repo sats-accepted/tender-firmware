@@ -8,11 +8,14 @@ use std::iter::successors;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use tender_fw_config::{Config, ConfigError, Endpoints, UnknownNetwork, encode};
+use ring::signature::Ed25519KeyPair;
+use tender_fw_config::{
+    Config, ConfigError, Endpoints, Network, SIGNATURE_LEN, UnknownNetwork, encode, encode_signed,
+};
 
 const USAGE: &str = "usage: tender-fw-config-host --network <mutinynet|regtest> --out <path> \
-     [--vss-url <url>] [--esplora-url <url>] [--rgs-url <url>] [--lsp-node-id <hex>] \
-     [--lsp-address <host:port>]";
+     [--sign-key <pkcs8-der>] [--vss-url <url>] [--esplora-url <url>] [--rgs-url <url>] \
+     [--lsp-node-id <hex>] [--lsp-address <host:port>]";
 
 #[derive(Debug, thiserror::Error)]
 enum Error {
@@ -33,6 +36,16 @@ enum Error {
     Network(#[from] UnknownNetwork),
     #[error("the value of {name} is not UTF-8")]
     NotUtf8 { name: &'static str },
+    #[error("reading Ed25519 signing key {path}")]
+    ReadKey {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("refusing to sign a regtest config for fused hardware")]
+    RegtestSigned,
+    #[error("parsing Ed25519 PKCS#8 DER key {path}: {reason}")]
+    SigningKey { path: PathBuf, reason: String },
     #[error("unknown argument {arg:?}")]
     Unknown { arg: OsString },
     #[error("writing {path}")]
@@ -51,6 +64,7 @@ struct Flags {
     network: Option<OsString>,
     out: Option<OsString>,
     rgs_url: Option<OsString>,
+    sign_key: Option<OsString>,
     vss_url: Option<OsString>,
 }
 
@@ -64,6 +78,7 @@ fn flags(mut args: impl Iterator<Item = OsString>) -> Result<Flags, Error> {
             Some("--network") => ("--network", &mut flags.network),
             Some("--out") => ("--out", &mut flags.out),
             Some("--rgs-url") => ("--rgs-url", &mut flags.rgs_url),
+            Some("--sign-key") => ("--sign-key", &mut flags.sign_key),
             Some("--vss-url") => ("--vss-url", &mut flags.vss_url),
             _ => return Err(Error::Unknown { arg }),
         };
@@ -117,7 +132,31 @@ fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
             lsp_address: &lsp_address,
         },
     )?;
-    std::fs::write(&out, encode(&config)).map_err(|source| Error::Write { path: out, source })
+    let bytes = if let Some(sign_key) = flags.sign_key {
+        if network == Network::Regtest {
+            return Err(Error::RegtestSigned);
+        }
+        let path = PathBuf::from(sign_key);
+        let der = std::fs::read(&path).map_err(|source| Error::ReadKey {
+            path: path.clone(),
+            source,
+        })?;
+        let key_pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der).map_err(|error| {
+            Error::SigningKey {
+                path,
+                reason: error.to_string(),
+            }
+        })?;
+        encode_signed(&config, |message| {
+            let sig = key_pair.sign(message);
+            let mut out = [0_u8; SIGNATURE_LEN];
+            out.copy_from_slice(sig.as_ref());
+            out
+        })
+    } else {
+        encode(&config)
+    };
+    std::fs::write(&out, bytes).map_err(|source| Error::Write { path: out, source })
 }
 
 fn main() -> ExitCode {

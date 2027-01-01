@@ -28,7 +28,7 @@ use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::reset::{self, ResetReason};
 use esp_idf_svc::hal::spi::SPI2;
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, EspNvsPartition, NvsCustom, NvsDefault};
+use esp_idf_svc::nvs::EspNvs;
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys::{
     EspError, esp, esp_wifi_set_ps, wifi_ps_type_t_WIFI_PS_MIN_MODEM, wifi_ps_type_t_WIFI_PS_NONE,
@@ -57,10 +57,11 @@ use tender_fw_ui::{
 use tender_fw_wifi::{Credentials, Proof, Stored, Unreadable};
 use tender_node::PersistentDeviceId;
 
-use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE, Nvs, NvsPartition};
 use tender_fw_board::partition::Otadata;
 use tender_fw_board::pmic::Pmic;
 use tender_fw_board::psram;
+use tender_fw_board::security::{self, SecurityError};
 use tender_fw_boot::stacks::Thread;
 #[cfg(feature = "remote")]
 use tender_fw_esp32p4::remote;
@@ -71,11 +72,13 @@ use crate::config::LoadError;
 use crate::esp_host::{EspHost, EspUi};
 use crate::freshness::NvsFreshnessCell;
 
-#[cfg(not(feature = "remote"))]
+#[cfg(all(feature = "fused", not(feature = "remote"), not(feature = "regtest")))]
+tender_fw_board::describe!("tender-fw-node-fused");
+#[cfg(all(not(feature = "fused"), not(feature = "remote")))]
 tender_fw_board::describe!("tender-fw-node");
-#[cfg(all(feature = "remote", not(feature = "regtest")))]
+#[cfg(all(not(feature = "fused"), feature = "remote", not(feature = "regtest")))]
 tender_fw_board::describe!("tender-fw-remote");
-#[cfg(feature = "regtest")]
+#[cfg(all(not(feature = "fused"), feature = "regtest"))]
 tender_fw_board::describe!("tender-fw-regtest-remote");
 
 const NODE_STACK: usize = 160 * 1024;
@@ -143,7 +146,7 @@ enum Error {
     #[error("running the node")]
     Node(#[source] node::Error<EspError>),
     #[error("initialising the default NVS partition, which holds the seed, without erasing it")]
-    Nvs(#[source] EspError),
+    Nvs(#[source] nvs::OpenError),
     #[error("the Wi-Fi password is longer than ESP-IDF's 64 bytes")]
     PasswordTooLong,
     #[error("taking the peripherals")]
@@ -174,6 +177,8 @@ enum Error {
         #[source]
         cause: EspError,
     },
+    #[error("checking hardware security eFuses")]
+    Security(#[source] SecurityError),
     #[error("reading the seed")]
     Seed(#[source] seed::Unread),
     #[error("the screen stopped while seed setup waited for a seed")]
@@ -277,7 +282,7 @@ fn station(credentials: &Credentials) -> Result<ClientConfiguration, Error> {
 
 /// None if NVS holds none, or none that reads, the console saying why for the latter; an error
 /// if NVS cannot be read (spec 02).
-fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
+fn stored(nvs: &Nvs) -> Result<Option<Stored>, Error> {
     let mut buffer = [0; tender_fw_wifi::STORED_MAX];
     let read = nvs::blob(nvs, WIFI_KEY, &mut buffer)
         .map_err(Error::WifiRead)?
@@ -299,9 +304,12 @@ fn stored(nvs: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Error> {
 }
 
 /// What `main` loaded before the boot could halt on it.
-struct Loaded {
-    config: Result<Box<LoadedConfig>, LoadError>,
-    freshness: Result<EspNvsPartition<NvsCustom>, freshness::OpenError>,
+enum Loaded {
+    Ready {
+        config: Result<Box<LoadedConfig>, LoadError>,
+        freshness: Result<NvsPartition, freshness::OpenError>,
+    },
+    Refused(SecurityError),
 }
 
 /// Where the boot goes once it has read the seed, its node provisioned.
@@ -314,7 +322,7 @@ enum Start {
 /// Classifies what the already-read `seed`, its backup's marker and the PIN open (spec 03).
 #[inline(never)]
 fn found(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     config: &LoadedConfig,
     cell: NvsFreshnessCell,
     device_id: PersistentDeviceId,
@@ -353,7 +361,7 @@ fn found(
 }
 
 /// Marks `kept` as joined in NVS, and in memory once stored, if it was not (spec 02).
-fn prove(namespace: &EspNvs<NvsDefault>, kept: &mut Option<Stored>) {
+fn prove(namespace: &Nvs, kept: &mut Option<Stored>) {
     if let Some(proven) = kept.as_ref().and_then(Stored::proven) {
         match setup::put(namespace, &proven) {
             Ok(()) => *kept = Some(proven),
@@ -591,12 +599,19 @@ fn main() -> Result<Infallible, Error> {
     let (first_shown, shown) = mpsc::sync_channel(1);
     #[cfg(feature = "remote")]
     let ui = ui.commanded(remote::start().map_err(Error::Remote)?);
-    let loaded_config = config::load();
-    let freshness_partition = freshness::partition();
-    let screen_network = loaded_config
-        .as_ref()
-        .ok()
-        .map(|config| config.screen_network());
+    let loaded = match security::verify() {
+        Ok(_) => Loaded::Ready {
+            config: config::load(),
+            freshness: freshness::partition(),
+        },
+        Err(error) => Loaded::Refused(error),
+    };
+    let screen_network = match &loaded {
+        Loaded::Ready {
+            config: Ok(config), ..
+        } => Some(config.screen_network()),
+        Loaded::Ready { config: Err(_), .. } | Loaded::Refused(_) => None,
+    };
     let taps = start_ui(
         peripherals.spi2,
         peripherals.i2c0,
@@ -614,10 +629,7 @@ fn main() -> Result<Infallible, Error> {
         &backer,
         taps,
         &shown,
-        Loaded {
-            config: loaded_config,
-            freshness: freshness_partition,
-        },
+        loaded,
         &mut outboxes,
     );
     let mut held = match brought {
@@ -766,7 +778,7 @@ impl Boot {
     /// Holds the phase lock across the check, NVS write, and reset so a racing fail-stop halt
     /// shown by the deadline thread cannot be wiped by the restart (spec 00, Failure modes).
     #[inline(never)]
-    fn restart_after_start_timeout(&self, namespace: &EspNvs<NvsDefault>) -> Error {
+    fn restart_after_start_timeout(&self, namespace: &Nvs) -> Error {
         let phase = self.phase();
         if self.fail_stop.is_set() {
             return Error::Node(
@@ -954,7 +966,7 @@ struct Waiting<'a> {
     back: bool,
     boot: &'a Boot,
     backer: &'a Backer,
-    namespace: &'a EspNvs<NvsDefault>,
+    namespace: &'a Nvs,
     taps: Taps,
 }
 
@@ -1063,7 +1075,7 @@ fn begin(
 struct Held {
     config: Box<LoadedConfig>,
     gate: PinGate,
-    namespace: EspNvs<NvsDefault>,
+    namespace: Nvs,
     stored: Option<Stored>,
     sweep: SweepPersistence,
 }
@@ -1154,9 +1166,11 @@ fn bring_up(
 // Kept out of `bring_up`, which is near its 3072 B frame limit (`just frames`).
 #[inline(never)]
 fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>, Start), Error> {
-    // take() erases the partition, seed included, when ESP-IDF finds it full or of a newer
-    // format (esp-idf-svc 0.53.0 `src/nvs.rs:91`, `:98`, `:268`).
-    let nvs = EspDefaultNvsPartition::take_with(false).map_err(Error::Nvs)?;
+    let (loaded_config, loaded_freshness) = match loaded {
+        Loaded::Ready { config, freshness } => (config, freshness),
+        Loaded::Refused(error) => return Err(Error::Security(error)),
+    };
+    let nvs = nvs::open_default().map_err(Error::Nvs)?;
     let namespace = EspNvs::new(nvs.clone(), NAMESPACE, true).map_err(Error::NamespaceOpen)?;
     floor::raise(&namespace).map_err(Error::Floor)?;
     let preferences = mode::read(&namespace);
@@ -1165,8 +1179,8 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
     boot.step(Step::Wifi)?;
     pass_trial(shown);
     // After the trial mark, so a card-updated image is kept; before the seed and the restart count.
-    let config = loaded.config.map_err(Error::Config)?;
-    let partition = loaded.freshness.map_err(Error::Freshness)?;
+    let config = loaded_config.map_err(Error::Config)?;
+    let partition = loaded_freshness.map_err(Error::Freshness)?;
     log::info!(
         "config: network={} esplora={} rgs={} vss={} lsp={}",
         config.network,
@@ -1238,7 +1252,7 @@ fn read(boot: &Boot, shown: &Receiver<()>, loaded: Loaded) -> Result<(Box<Held>,
 // Kept out of `bring_up`, which is near its 3072 B frame limit (`just frames`).
 #[inline(never)]
 fn ready(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     provision: Box<node::Provision>,
     cell: &NvsFreshnessCell,
 ) -> Result<Box<node::Ready>, Error> {
@@ -1400,7 +1414,7 @@ fn run(
 /// Reads and erases the one-shot `start_to` marker; returns whether this boot should halt now.
 // Kept out of `bring_up`, which is near its 3072 B frame limit (`just frames`).
 #[inline(never)]
-fn check_start_timeout(namespace: &EspNvs<NvsDefault>, is_node: bool) -> bool {
+fn check_start_timeout(namespace: &Nvs, is_node: bool) -> bool {
     let marked = match namespace.get_u8(START_TIMEOUT_KEY) {
         Ok(Some(_)) => {
             if let Err(error) = namespace.remove(START_TIMEOUT_KEY) {
@@ -1491,7 +1505,7 @@ fn finish_node(
     node: std::thread::JoinHandle<node::RunEnd>,
     update_stop: UpdateStop,
     boot: &Boot,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
 ) -> Error {
     let ended = node
         .join()
@@ -1982,7 +1996,7 @@ fn serve(
 #[inline(never)]
 fn save_mode(
     boot: &Boot,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     sweep_state: &mut SweepPersistence,
     pin_set: bool,
     mode: DeviceMode,
@@ -1997,7 +2011,7 @@ fn save_mode(
 
 #[inline(never)]
 fn resolve_sweep(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     sweep_state: &SweepPersistence,
     handles: SweepHandles<'_>,
     forward: &Asker<node::NodeAsk>,
@@ -2055,7 +2069,7 @@ fn resolve_sweep(
 )]
 fn save_sweep(
     boot: &Boot,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     sweep_state: &mut SweepPersistence,
     handles: SweepHandles<'_>,
     forward: &Asker<node::NodeAsk>,
@@ -2123,7 +2137,7 @@ fn save_sweep(
 )]
 fn set_sweep_enabled(
     boot: &Boot,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     gate: &PinGate,
     sweep_state: &mut SweepPersistence,
     handles: SweepHandles<'_>,
@@ -2205,7 +2219,7 @@ fn set_sweep_enabled(
 #[inline(never)]
 fn remove_sweep(
     boot: &Boot,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     sweep_state: &mut SweepPersistence,
     handles: SweepHandles<'_>,
     forward: &Asker<node::NodeAsk>,
@@ -2234,7 +2248,7 @@ fn remove_sweep(
 
 #[inline(never)]
 fn trigger_sweep_now(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     sweep_state: &SweepPersistence,
     handles: SweepHandles<'_>,
     forward: &Asker<node::NodeAsk>,
@@ -2263,7 +2277,7 @@ fn trigger_sweep_now(
 
 /// Stores a setting changed while the node runs, and tells the rate fetcher of it.
 #[inline(never)]
-fn save_setting(boot: &Boot, namespace: &EspNvs<NvsDefault>, preference: Preference) -> Answer {
+fn save_setting(boot: &Boot, namespace: &Nvs, preference: Preference) -> Answer {
     let saved = mode::save(namespace, preference);
     if saved.is_ok() {
         boot.note_preferences(mode::read(namespace));
@@ -2568,14 +2582,14 @@ fn restart_into_updater() -> ! {
 }
 
 struct Count {
-    nvs: Mutex<EspNvs<NvsDefault>>,
+    nvs: Mutex<Nvs>,
     /// As this boot began.
     stored: u8,
 }
 
 impl Count {
     /// Zero if none is stored.
-    fn open(nvs: EspNvs<NvsDefault>) -> Result<Self, Error> {
+    fn open(nvs: Nvs) -> Result<Self, Error> {
         let stored = nvs
             .get_u8(RESTARTS_KEY)
             .map_err(Error::RestartsRead)?

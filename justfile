@@ -324,11 +324,19 @@ lint:
     set -euo pipefail
     tmp="$(mktemp -d)"
     trap 'kill ${updater_pid:-} 2>/dev/null || true; rm -rf "$tmp"' EXIT
-    ( {{updater_env}} cargo clippy {{updater}} -- --deny warnings ) >"$tmp/updater.log" 2>&1 &
+    # Ephemeral throwaway public keys for compile-only fused clippy checks (zero eFuse sdkconfig).
+    openssl genpkey -algorithm ED25519 2>/dev/null | openssl pkey -pubout -outform DER -out "$tmp/cfg1.der" 2>/dev/null
+    openssl genpkey -algorithm SLH-DSA-SHA2-128s 2>/dev/null | openssl pkey -pubout -outform DER -out "$tmp/upd2.der" 2>/dev/null
+    (
+        {{updater_env}} cargo clippy {{updater}} -- --deny warnings
+        {{updater_env}} TENDER_FW_UPDATE_KEYS="crates/update/tests/openssl/key.der,$tmp/upd2.der" \
+            cargo clippy {{updater}} --features fused -- --deny warnings
+    ) >"$tmp/updater.log" 2>&1 &
     updater_pid=$!
     status=0
-    # Clippy links no firmware image, so remote/regtest share target/ without writing tender-fw-esp32p4 (spec 05).
+    # Clippy links no firmware image, so remote/regtest/fused share target/ without writing tender-fw-esp32p4 (spec 05).
     cargo clippy {{firmware}} -- --deny warnings || status=$?
+    TENDER_FW_CONFIG_KEY="$tmp/cfg1.der" cargo clippy {{firmware}} --features fused -- --deny warnings || status=$?
     cargo clippy {{firmware}} --features remote -- --deny warnings || status=$?
     cargo clippy {{firmware}} --features regtest -- --deny warnings || status=$?
     just lint-host || status=$?

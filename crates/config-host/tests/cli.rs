@@ -8,7 +8,10 @@
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-use tender_fw_config::{Config, Endpoints, Network, PARTITION_SIZE, decode};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use tender_fw_config::{
+    Config, ConfigKeySet, Endpoints, Network, PARTITION_SIZE, decode, decode_authenticated,
+};
 
 const NODE_ID: &str = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const VARS: [(&str, &str); 5] = [
@@ -88,4 +91,63 @@ fn an_invalid_value_is_refused_without_echoing_it() {
     );
     assert!(!stderr.contains("secret"), "{stderr}");
     assert!(!path.exists());
+}
+
+#[test]
+fn sign_key_writes_authenticated_v2_and_refuses_regtest() {
+    // RFC 8410 §10.3 PKCS#8 v1 DER prefix (16 bytes) + 32-byte Ed25519 seed.
+    let mut pkcs8 = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04,
+        0x20,
+    ];
+    pkcs8.extend_from_slice(&[0x42; 32]);
+    let key_path = out("config-sign-key.der");
+    std::fs::write(&key_path, &pkcs8).expect("write test signing key");
+    let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&pkcs8).expect("parse test key");
+    let mut spki = [0_u8; 44];
+    spki[..12].copy_from_slice(&[
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ]);
+    spki[12..].copy_from_slice(pair.public_key().as_ref());
+    let keys = ConfigKeySet::from_ders(&[&spki]).expect("key set");
+
+    // Refuses signing a regtest config.
+    let regtest_out = out("signed-regtest.bin");
+    let refused = run(
+        &regtest_out,
+        &VARS,
+        &["--sign-key", key_path.to_str().expect("utf-8 path")],
+    );
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refusing to sign a regtest config"),
+        "{refused:?}"
+    );
+    assert!(!regtest_out.exists());
+
+    // Signs a mutinynet config that verifies with decode_authenticated.
+    let mutinynet_out = out("signed-mutinynet.bin");
+    let signed = Command::new(env!("CARGO_BIN_EXE_tender-fw-config-host"))
+        .env_clear()
+        .envs(VARS.iter().copied())
+        .args(["--network", "mutinynet", "--out"])
+        .arg(&mutinynet_out)
+        .args(["--sign-key", key_path.to_str().expect("utf-8 path")])
+        .output()
+        .expect("the program runs");
+    assert_eq!(signed.status.code(), Some(0), "{signed:?}");
+    let image = std::fs::read(&mutinynet_out).expect("the signed image");
+    assert_eq!(image.len(), PARTITION_SIZE);
+    let expected = Config::new(
+        Network::Mutinynet,
+        Endpoints {
+            vss_url: "http://v/vss",
+            esplora_url: "http://e",
+            rgs_url: "http://r",
+            lsp_node_id: NODE_ID,
+            lsp_address: "l:9735",
+        },
+    )
+    .expect("valid config");
+    assert_eq!(decode_authenticated(&image, &keys), Ok(expected));
 }

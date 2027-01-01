@@ -2,10 +2,26 @@
 //! boot.
 
 use tender_fw_board::partition::{Flash, Partition, Unfound};
-#[cfg(feature = "regtest")]
+#[cfg(any(feature = "fused", feature = "regtest"))]
 use tender_fw_config::Network;
-use tender_fw_config::{DecodeError, PARTITION_SIZE, decode};
+#[cfg(not(feature = "fused"))]
+use tender_fw_config::decode;
+#[cfg(feature = "fused")]
+use tender_fw_config::{ConfigKeySet, decode_authenticated};
+use tender_fw_config::{DecodeError, PARTITION_SIZE};
 use tender_fw_runtime::config::{LoadedConfig, ParseError};
+
+#[cfg(feature = "fused")]
+include!(concat!(env!("OUT_DIR"), "/config_keys.rs"));
+
+#[cfg(feature = "fused")]
+const CONFIG_KEYS: ConfigKeySet = match ConfigKeySet::from_ders(CONFIG_KEY_DERS) {
+    Ok(keys) => keys,
+    Err(_) => panic!(
+        "fused node builds require 1 to 3 distinct Ed25519 SPKI DER public keys via \
+         TENDER_FW_CONFIG_KEY or TENDER_FW_CONFIG_KEYS"
+    ),
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
@@ -15,6 +31,9 @@ pub enum LoadError {
     Parse(#[from] ParseError),
     #[error("reading the config partition")]
     Read(#[source] Flash),
+    #[cfg(feature = "fused")]
+    #[error("fused release firmware refuses a regtest config partition")]
+    RegtestForbiddenOnFused,
     #[error("finding the config partition")]
     Unfound(#[source] Unfound),
     #[cfg(feature = "regtest")]
@@ -34,7 +53,14 @@ pub fn load() -> Result<Box<LoadedConfig>, LoadError> {
     }
     let mut bytes = vec![0; PARTITION_SIZE];
     partition.read(0, &mut bytes).map_err(LoadError::Read)?;
+    #[cfg(feature = "fused")]
+    let config = decode_authenticated(&bytes, &CONFIG_KEYS).map_err(LoadError::Decode)?;
+    #[cfg(not(feature = "fused"))]
     let config = decode(&bytes).map_err(LoadError::Decode)?;
+    #[cfg(feature = "fused")]
+    if config.network() == Network::Regtest {
+        return Err(LoadError::RegtestForbiddenOnFused);
+    }
     #[cfg(feature = "regtest")]
     if config.network() != Network::Regtest {
         return Err(LoadError::WrongNetworkForRegtest {

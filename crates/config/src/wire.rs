@@ -3,6 +3,7 @@
 use core::fmt;
 use core::str::Utf8Error;
 
+use crate::auth::{ConfigKeySet, SIGNATURE_LEN, SIGNING_CONTEXT};
 use crate::config::{
     Config, ConfigError, Endpoints, LSP_ADDRESS_MAX, LSP_NODE_ID_LEN, Network, URL_MAX,
 };
@@ -11,16 +12,19 @@ use crate::config::{
 pub const PARTITION_SIZE: usize = 0x2000;
 pub const HEADER_LEN: usize = 20;
 pub const MAX_PAYLOAD: usize = PARTITION_SIZE - HEADER_LEN;
+pub const MAX_PAYLOAD_SIGNED: usize = PARTITION_SIZE - HEADER_LEN - SIGNATURE_LEN;
 pub const MAGIC: &[u8; 8] = b"TENDERCF";
 pub const VERSION: u8 = 1;
+/// Version 2 carries a 64-byte Ed25519 signature after the payload, covered by the CRC-32.
+pub const VERSION_SIGNED: u8 = 2;
 
 const ERASED: u8 = 0xFF;
 const MUTINYNET: u8 = 1;
 const REGTEST: u8 = 2;
 
 const _: () = assert!(
-    5 * 2 + 3 * URL_MAX + LSP_NODE_ID_LEN + LSP_ADDRESS_MAX <= MAX_PAYLOAD,
-    "the longest configuration must fit the partition"
+    5 * 2 + 3 * URL_MAX + LSP_NODE_ID_LEN + LSP_ADDRESS_MAX <= MAX_PAYLOAD_SIGNED,
+    "the longest configuration must fit the signed partition"
 );
 
 /// A string of the payload.
@@ -55,6 +59,8 @@ pub enum DecodeError {
     Empty,
     #[error("the configuration is invalid")]
     InvalidConfig(#[source] ConfigError),
+    #[error("the config's signature did not verify under any trusted config key")]
+    InvalidSignature,
     #[error("the config's reserved bytes are not zero")]
     NonZeroReserved,
     #[error("the {field} is not UTF-8")]
@@ -63,7 +69,7 @@ pub enum DecodeError {
         #[source]
         source: Utf8Error,
     },
-    #[error("the config's payload length {len} is more than {MAX_PAYLOAD}")]
+    #[error("the config's payload length {len} is too large for the partition")]
     PayloadTooLarge { len: u32 },
     #[error("the config's payload ends inside the {field}")]
     PayloadTruncated { field: Field },
@@ -73,26 +79,27 @@ pub enum DecodeError {
     TrailingPayload { extra: usize },
     #[error("the config is cut short at {len} bytes")]
     Truncated { len: usize },
+    #[error("the config partition is unsigned (version 1) and refused on fused hardware")]
+    Unauthenticated,
     #[error("unsupported network code {code}")]
     UnsupportedNetwork { code: u8 },
     #[error("unsupported config version {version}")]
     UnsupportedVersion { version: u8 },
 }
 
-fn crc32(prefix: &[u8], payload: &[u8]) -> u32 {
+fn crc32(parts: &[&[u8]]) -> u32 {
     let mut hasher = crc32fast::Hasher::new();
-    hasher.update(prefix);
-    hasher.update(payload);
+    for part in parts {
+        hasher.update(part);
+    }
     hasher.finalize()
 }
 
-/// The partition's image: magic, version, network, two zeros, payload length, the CRC-32 of those
-/// 16 bytes and the payload, the payload's five `u16`-length-prefixed strings, then `0xFF`.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "`Config` bounds every field, and the const assertion above their sum"
 )]
-pub fn encode(config: &Config) -> Vec<u8> {
+fn encode_payload(config: &Config) -> (u8, Vec<u8>) {
     let payload: Vec<u8> = [
         config.vss_url(),
         config.esplora_url(),
@@ -112,13 +119,54 @@ pub fn encode(config: &Config) -> Vec<u8> {
         Network::Mutinynet => MUTINYNET,
         Network::Regtest => REGTEST,
     };
+    (network, payload)
+}
+
+/// The version 1 partition image: magic, version, network, two zeros, payload length, the CRC-32
+/// of those 16 bytes and the payload, the payload's five `u16`-length-prefixed strings, then
+/// `0xFF`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`Config` bounds every field, and the const assertion above their sum"
+)]
+pub fn encode(config: &Config) -> Vec<u8> {
+    let (network, payload) = encode_payload(config);
     let mut image = Vec::with_capacity(PARTITION_SIZE);
     image.extend_from_slice(MAGIC);
     image.extend_from_slice(&[VERSION, network, 0, 0]);
     image.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    let crc = crc32(&image, &payload);
+    let crc = crc32(&[&image, &payload]);
     image.extend_from_slice(&crc.to_le_bytes());
     image.extend_from_slice(&payload);
+    image.resize(PARTITION_SIZE, ERASED);
+    image
+}
+
+/// The version 2 signed partition image for fused units: appends a 64-byte Ed25519 signature over
+/// `SIGNING_CONTEXT || prefix[0..16] || payload` right after `payload`, covered by the CRC-32.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "`Config` bounds every field, and the const assertion above their sum"
+)]
+pub fn encode_signed(config: &Config, sign: impl FnOnce(&[u8]) -> [u8; SIGNATURE_LEN]) -> Vec<u8> {
+    let (network, payload) = encode_payload(config);
+    let mut prefix = Vec::with_capacity(16);
+    prefix.extend_from_slice(MAGIC);
+    prefix.extend_from_slice(&[VERSION_SIGNED, network, 0, 0]);
+    prefix.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    let mut transcript = Vec::with_capacity(SIGNING_CONTEXT.len() + prefix.len() + payload.len());
+    transcript.extend_from_slice(SIGNING_CONTEXT);
+    transcript.extend_from_slice(&prefix);
+    transcript.extend_from_slice(&payload);
+    let signature = sign(&transcript);
+
+    let crc = crc32(&[&prefix, &payload, &signature]);
+    let mut image = Vec::with_capacity(PARTITION_SIZE);
+    image.extend_from_slice(&prefix);
+    image.extend_from_slice(&crc.to_le_bytes());
+    image.extend_from_slice(&payload);
+    image.extend_from_slice(&signature);
     image.resize(PARTITION_SIZE, ERASED);
     image
 }
@@ -135,38 +183,14 @@ fn text(bytes: &[u8], field: Field) -> Result<&str, DecodeError> {
     core::str::from_utf8(bytes).map_err(|source| DecodeError::NotUtf8 { field, source })
 }
 
-/// Reads an image; the checks run in the order written, so each error implies the ones before it
-/// passed.
-pub fn decode(bytes: &[u8]) -> Result<Config, DecodeError> {
-    if bytes.iter().all(|&byte| byte == ERASED) {
-        return Err(DecodeError::Empty);
-    }
-    let (header, rest) = bytes
-        .split_first_chunk::<HEADER_LEN>()
-        .ok_or(DecodeError::Truncated { len: bytes.len() })?;
-    let [prefix @ .., c0, c1, c2, c3] = *header;
-    let [magic @ .., version, network, r0, r1, l0, l1, l2, l3] = prefix;
-    if magic != *MAGIC {
-        return Err(DecodeError::BadMagic);
-    }
-    if version != VERSION {
-        return Err(DecodeError::UnsupportedVersion { version });
-    }
-    let len = u32::from_le_bytes([l0, l1, l2, l3]);
-    // Bounded before any arithmetic: on the device `usize` is 32 bits.
-    let payload_len = usize::try_from(len)
-        .ok()
-        .filter(|&len| len <= MAX_PAYLOAD)
-        .ok_or(DecodeError::PayloadTooLarge { len })?;
-    let (payload, padding) = rest
-        .split_at_checked(payload_len)
-        .ok_or(DecodeError::Truncated { len: bytes.len() })?;
-    let expected = u32::from_le_bytes([c0, c1, c2, c3]);
-    let actual = crc32(&prefix, payload);
-    if actual != expected {
-        return Err(DecodeError::ChecksumMismatch { expected, actual });
-    }
-    if [r0, r1] != [0, 0] {
+fn parse_body(
+    network: u8,
+    reserved: [u8; 2],
+    payload: &[u8],
+    padding: &[u8],
+    padding_offset: usize,
+) -> Result<Config, DecodeError> {
+    if reserved != [0, 0] {
         return Err(DecodeError::NonZeroReserved);
     }
     let network = match network {
@@ -192,8 +216,100 @@ pub fn decode(bytes: &[u8]) -> Result<Config, DecodeError> {
     let config = Config::new(network, endpoints).map_err(DecodeError::InvalidConfig)?;
     if let Some(at) = padding.iter().position(|&byte| byte != ERASED) {
         return Err(DecodeError::TrailingGarbage {
-            at: HEADER_LEN + payload_len + at,
+            at: padding_offset + at,
         });
     }
     Ok(config)
+}
+
+/// Reads an unfused version 1 image; the checks run in the order written, so each error implies
+/// the ones before it passed.
+pub fn decode(bytes: &[u8]) -> Result<Config, DecodeError> {
+    if bytes.iter().all(|&byte| byte == ERASED) {
+        return Err(DecodeError::Empty);
+    }
+    let (header, rest) = bytes
+        .split_first_chunk::<HEADER_LEN>()
+        .ok_or(DecodeError::Truncated { len: bytes.len() })?;
+    let [prefix @ .., c0, c1, c2, c3] = *header;
+    let [magic @ .., version, network, r0, r1, l0, l1, l2, l3] = prefix;
+    if magic != *MAGIC {
+        return Err(DecodeError::BadMagic);
+    }
+    if version != VERSION {
+        return Err(DecodeError::UnsupportedVersion { version });
+    }
+    let len = u32::from_le_bytes([l0, l1, l2, l3]);
+    // Bounded before any arithmetic: on the device `usize` is 32 bits.
+    let payload_len = usize::try_from(len)
+        .ok()
+        .filter(|&len| len <= MAX_PAYLOAD)
+        .ok_or(DecodeError::PayloadTooLarge { len })?;
+    let (payload, padding) = rest
+        .split_at_checked(payload_len)
+        .ok_or(DecodeError::Truncated { len: bytes.len() })?;
+    let expected = u32::from_le_bytes([c0, c1, c2, c3]);
+    let actual = crc32(&[&prefix, payload]);
+    if actual != expected {
+        return Err(DecodeError::ChecksumMismatch { expected, actual });
+    }
+    parse_body(
+        network,
+        [r0, r1],
+        payload,
+        padding,
+        HEADER_LEN + payload_len,
+    )
+}
+
+/// Reads a version 2 authenticated image for fused hardware, requiring a valid Ed25519 signature
+/// under `keys`. Version 1 images are refused with [`DecodeError::Unauthenticated`].
+pub fn decode_authenticated(bytes: &[u8], keys: &ConfigKeySet) -> Result<Config, DecodeError> {
+    if bytes.iter().all(|&byte| byte == ERASED) {
+        return Err(DecodeError::Empty);
+    }
+    let (header, rest) = bytes
+        .split_first_chunk::<HEADER_LEN>()
+        .ok_or(DecodeError::Truncated { len: bytes.len() })?;
+    let [prefix @ .., c0, c1, c2, c3] = *header;
+    let [magic @ .., version, network, r0, r1, l0, l1, l2, l3] = prefix;
+    if magic != *MAGIC {
+        return Err(DecodeError::BadMagic);
+    }
+    if version == VERSION {
+        return Err(DecodeError::Unauthenticated);
+    }
+    if version != VERSION_SIGNED {
+        return Err(DecodeError::UnsupportedVersion { version });
+    }
+    let len = u32::from_le_bytes([l0, l1, l2, l3]);
+    let payload_len = usize::try_from(len)
+        .ok()
+        .filter(|&len| len <= MAX_PAYLOAD_SIGNED)
+        .ok_or(DecodeError::PayloadTooLarge { len })?;
+    let (payload, after_payload) = rest
+        .split_at_checked(payload_len)
+        .ok_or(DecodeError::Truncated { len: bytes.len() })?;
+    let (signature, padding) = after_payload
+        .split_first_chunk::<SIGNATURE_LEN>()
+        .ok_or(DecodeError::Truncated { len: bytes.len() })?;
+    let expected = u32::from_le_bytes([c0, c1, c2, c3]);
+    let actual = crc32(&[&prefix, payload, signature]);
+    if actual != expected {
+        return Err(DecodeError::ChecksumMismatch { expected, actual });
+    }
+    let mut transcript = Vec::with_capacity(SIGNING_CONTEXT.len() + prefix.len() + payload.len());
+    transcript.extend_from_slice(SIGNING_CONTEXT);
+    transcript.extend_from_slice(&prefix);
+    transcript.extend_from_slice(payload);
+    if !keys.verify(&transcript, signature) {
+        return Err(DecodeError::InvalidSignature);
+    }
+    parse_body(
+        network,
+        [r0, r1],
+        payload,
+        padding,
+        HEADER_LEN + payload_len + SIGNATURE_LEN,
+    )
 }

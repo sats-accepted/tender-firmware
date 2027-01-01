@@ -1,9 +1,8 @@
 //! Spec 04, Versions: this image's version against the floor.
 
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 use tender_fw_board::floor::{self, KEY, NAME, Unread};
-use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE, Nvs};
 use tender_fw_update::{Floor, ParseVersionError, Version};
 
 /// Why this version may not run.
@@ -27,7 +26,7 @@ pub enum Error {
 
 /// Raises the floor to this image's version, or says why this image may not run. Must come before
 /// anything else writes NVS.
-pub fn raise(namespace: &EspNvs<NvsDefault>) -> Result<(), Error> {
+pub fn raise(namespace: &Nvs) -> Result<(), Error> {
     let running: Version = env!("CARGO_PKG_VERSION").parse().map_err(Error::Running)?;
     match Floor::of(running, floor::read(namespace)?) {
         Floor::Below { floor } => Err(Error::Below { floor, running }),

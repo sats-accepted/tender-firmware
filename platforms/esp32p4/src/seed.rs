@@ -4,7 +4,6 @@
 use core::ffi::CStr;
 
 use esp_idf_svc::hal::reset;
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 use tender_fw_boot::opening::Marker;
 use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
@@ -20,7 +19,7 @@ use tender_fw_ui::{
     PinOutcome, Report, Request, chain,
 };
 
-use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE, Nvs};
 
 use crate::{Boot, entropy, freshness, pin};
 
@@ -50,7 +49,7 @@ pub enum Unread {
 }
 
 /// The seed NVS holds, if any.
-pub fn read(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Unread> {
+pub fn read(namespace: &Nvs) -> Result<Option<Stored>, Unread> {
     let mut buffer = [0; STORED_MAX];
     nvs::blob(namespace, NAME, &mut buffer)
         .map_err(Unread::Read)?
@@ -64,7 +63,7 @@ pub fn read(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, Unread> {
 }
 
 /// The deferred backup's marker, the console saying why where it does not read.
-pub fn marker(namespace: &EspNvs<NvsDefault>) -> Marker {
+pub fn marker(namespace: &Nvs) -> Marker {
     let mut buffer = [0; PENDING.len()];
     match nvs::blob(namespace, MARKER_NAME, &mut buffer) {
         Ok(None) => Marker::Absent,
@@ -81,7 +80,7 @@ pub fn marker(namespace: &EspNvs<NvsDefault>) -> Marker {
 }
 
 /// Erases the deferred backup's marker, saying why it could not.
-pub fn erase_marker(namespace: &EspNvs<NvsDefault>) -> Result<(), String> {
+pub fn erase_marker(namespace: &Nvs) -> Result<(), String> {
     namespace.remove(MARKER_NAME).map(|_| ()).map_err(|error| {
         let reason = format!("erasing NVS key {NAMESPACE:?}/{MARKER_NAME:?}: {error}");
         log::warn!("{reason}");
@@ -101,7 +100,7 @@ pub enum Left {
 /// guards, only a PIN check is served, and a match reports the words.
 pub(crate) fn wait(
     backer: &Backer,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     config: &LoadedConfig,
     gate: &mut PinGate,
     pending_pin: &mut Option<pin::PendingPin>,
@@ -186,7 +185,7 @@ pub(crate) fn wait(
 pub(crate) fn onboard(
     backer: &Backer,
     reporter: &Reporter,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     config: &LoadedConfig,
     gate: &mut PinGate,
     pending_pin: &mut Option<pin::PendingPin>,
@@ -247,11 +246,7 @@ pub(crate) fn onboard(
 /// The seed whose backup is owed, for the running board's Back up seed. On fused builds, verifies
 /// the seed against the active RAM PIN binding tag first to defeat live flash swaps.
 #[inline(never)]
-pub(crate) fn owed(
-    namespace: &EspNvs<NvsDefault>,
-    gate: &mut PinGate,
-    boot: &Boot,
-) -> Result<Entropy, NoBackup> {
+pub(crate) fn owed(namespace: &Nvs, gate: &mut PinGate, boot: &Boot) -> Result<Entropy, NoBackup> {
     let held = backup_slot(namespace)?;
     let entropy = slot::owed(held.as_ref())
         .cloned()
@@ -266,7 +261,7 @@ pub(crate) fn owed(
 /// Stores the backup of `entropy` as acknowledged, the node running on, then erases the marker,
 /// a failure of which is left to the next boot.
 #[inline(never)]
-pub fn confirm(namespace: &EspNvs<NvsDefault>, entropy: &Entropy) -> Result<(), NoBackup> {
+pub fn confirm(namespace: &Nvs, entropy: &Entropy) -> Result<(), NoBackup> {
     let held = backup_slot(namespace)?;
     let stored = slot::confirm(held.as_ref(), entropy)
         .map_err(|unowed| refused("confirm the seed's backup", unowed))?;
@@ -280,7 +275,7 @@ pub fn confirm(namespace: &EspNvs<NvsDefault>, entropy: &Entropy) -> Result<(), 
     Ok(())
 }
 
-fn backup_slot(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, NoBackup> {
+fn backup_slot(namespace: &Nvs) -> Result<Option<Stored>, NoBackup> {
     read(namespace).map_err(|error| {
         let reason = chain(&error);
         log::warn!("{reason}");
@@ -299,7 +294,7 @@ fn refused(operation: &str, unowed: Unowed) -> NoBackup {
 }
 
 /// Restarts into the node with the backup put off, or says why the seed is not so recorded.
-fn finish(namespace: &EspNvs<NvsDefault>, zero: impl Fn() -> Result<(), EspError>) -> NoStore {
+fn finish(namespace: &Nvs, zero: impl Fn() -> Result<(), EspError>) -> NoStore {
     let held = match read(namespace) {
         Ok(held) => held,
         Err(error) => {
@@ -441,7 +436,7 @@ pub fn elsewhere(request: &Request) -> Answer {
 /// whatever `count`, as the next boot would show it. A marker a shop till left is erased first,
 /// or the next boot would start the node on a seed whose words this wallet still owes.
 fn create(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     config: &LoadedConfig,
     count: Count,
     gate: &mut PinGate,
@@ -476,7 +471,7 @@ fn create(
 /// As [`create`] for a shop till: 12 words, the restart count zeroed first, and the marker
 /// written before the seed, so that no reset leaves the seed without it.
 fn create_merchant(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     config: &LoadedConfig,
     gate: &mut PinGate,
     pending_pin: &mut Option<pin::PendingPin>,
@@ -516,7 +511,7 @@ fn create_merchant(
     }
 }
 
-fn held(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, NoCreate> {
+fn held(namespace: &Nvs) -> Result<Option<Stored>, NoCreate> {
     read(namespace).map_err(|error| NoCreate::Read {
         reason: chain(&error),
     })
@@ -524,7 +519,7 @@ fn held(namespace: &EspNvs<NvsDefault>) -> Result<Option<Stored>, NoCreate> {
 
 /// Draws and stores a seed of `count` words, its backup shown, once the RNG's source reads on.
 fn generate(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     config: &LoadedConfig,
     count: Count,
     gate: &mut PinGate,
@@ -551,7 +546,7 @@ fn fresh(count: Count) -> Result<Entropy, NoCreate> {
 /// Stores `entropy` in the slot, its backup shown. The new-store request and (on fused builds)
 /// bound v2 `pin` -> `pin_on` go before `seed0`, so no reset leaves a new seed without them.
 fn keep(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     config: &LoadedConfig,
     entropy: Entropy,
     gate: &mut PinGate,
@@ -601,7 +596,7 @@ pub(crate) fn draw<const N: usize>() -> [u8; N] {
 
 /// Zeroes the restart count, writes what `store` asks of the slot, and restarts.
 fn store(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     store: &Store,
     gate: &mut PinGate,
     pending_pin: &mut Option<pin::PendingPin>,

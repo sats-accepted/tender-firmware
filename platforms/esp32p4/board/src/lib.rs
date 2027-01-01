@@ -11,6 +11,7 @@ pub mod nvs;
 pub mod partition;
 pub mod pmic;
 pub mod psram;
+pub mod security;
 pub mod touch;
 
 use esp_idf_svc::hal::gpio;

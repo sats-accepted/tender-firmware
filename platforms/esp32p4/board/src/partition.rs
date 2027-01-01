@@ -23,6 +23,8 @@ pub enum Unfound {
 static CONFIG: AtomicBool = AtomicBool::new(false);
 /// Whether a `Partition` for the node's slot is alive.
 static SLOT: AtomicBool = AtomicBool::new(false);
+/// Whether a `Partition` for `nvs_keys` is alive.
+static NVS_KEYS: AtomicBool = AtomicBool::new(false);
 /// Whether a `Partition` for `otadata` is alive.
 static OTADATA: AtomicBool = AtomicBool::new(false);
 
@@ -99,6 +101,15 @@ impl Partition {
             .ok_or(Unfound::Absent(NAME))
     }
 
+    /// The `nvs_keys` data partition that holds the encrypted NVS XTS keys on fused builds.
+    pub fn nvs_keys() -> Result<Self, Unfound> {
+        Self::find(
+            "nvs_keys",
+            EspPartitionType::Data(EspDataPartitionSubtype::NvsKeys),
+            &NVS_KEYS,
+        )
+    }
+
     /// The node's slot, `ota_0`.
     pub fn slot() -> Result<Self, Unfound> {
         Self::find(
@@ -138,6 +149,18 @@ impl Partition {
     /// ESP-IDF's entry for it, in the partition table loaded while the app runs.
     pub fn handle(&self) -> *const esp_partition_t {
         self.flash.handle()
+    }
+
+    /// Whether the partition table flags this partition as hardware-encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        #[expect(
+            unsafe_code,
+            reason = "reading a flag from ESP-IDF's static partition entry"
+        )]
+        // SAFETY: `self.handle()` points into ESP-IDF's static partition table for the app's lifetime.
+        unsafe {
+            (*self.handle()).encrypted
+        }
     }
 
     /// In bytes.

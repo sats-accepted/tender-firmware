@@ -11,5 +11,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+ring = "0.17"
 tender-fw-config = { path = "../config" }
 thiserror = "2"

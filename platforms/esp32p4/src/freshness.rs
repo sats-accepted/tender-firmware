@@ -5,9 +5,9 @@ use core::ffi::CStr;
 use core::num::NonZeroU64;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, EspNvsPartition, NvsCustom, NvsDefault};
-use esp_idf_svc::sys::{EspError, esp, nvs_flash_init_partition, vTaskPrioritySet};
-use tender_fw_board::nvs::{self, NAMESPACE};
+use esp_idf_svc::nvs::EspNvs;
+use esp_idf_svc::sys::{EspError, vTaskPrioritySet};
+use tender_fw_board::nvs::{self, NAMESPACE, Nvs, NvsPartition};
 use tender_fw_boot::freshness::{
     FreshnessCodecError, IDENTITY_LEN, Key, RECORD_LEN, STATE_LEN, decode_record, encode_record,
 };
@@ -41,27 +41,19 @@ const MARKER: [u8; 1] = [1];
 /// Why the partition or its thread did not come up.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
-    #[error("initialising NVS partition {PARTITION_NAME:?} without erasing it")]
-    Init(#[source] EspError),
     #[error("opening NVS namespace {NAMESPACE:?} for the freshness markers")]
     Markers(#[source] EspError),
+    #[error("opening NVS partition {PARTITION_NAME:?}")]
+    Partition(#[source] nvs::OpenError),
     #[error("opening NVS namespace {RECORDS:?} in partition {PARTITION_NAME:?}")]
     Records(#[source] EspError),
     #[error("starting the freshness thread")]
     Spawn(#[source] std::io::Error),
-    #[error("taking NVS partition {PARTITION_NAME:?}")]
-    Take(#[source] EspError),
 }
 
 /// Initialises the partition; one ESP-IDF would have to erase is an error.
-pub fn partition() -> Result<EspNvsPartition<NvsCustom>, OpenError> {
-    #[expect(unsafe_code, reason = "an ESP-IDF call esp-idf-svc does not wrap")]
-    // SAFETY: a NUL-terminated partition name, which the call only reads.
-    let initialised = unsafe { nvs_flash_init_partition(PARTITION.as_ptr()) };
-    esp!(initialised).map_err(OpenError::Init)?;
-    // Only after the init above: `take` erases a partition that init refuses as full or newer
-    // (esp-idf-svc 0.53.0 `src/nvs.rs:144-151`).
-    EspNvsPartition::<NvsCustom>::take(PARTITION_NAME).map_err(OpenError::Take)
+pub fn partition() -> Result<NvsPartition, OpenError> {
+    nvs::open_partition(PARTITION, PARTITION_NAME).map_err(OpenError::Partition)
 }
 
 /// Why a record was not read or written.
@@ -97,8 +89,8 @@ impl From<RecordError> for FreshnessCellError {
 
 /// The handles the thread owns: the records, and the markers in the partition the seed is in.
 struct Records {
-    markers: EspNvs<NvsDefault>,
-    records: EspNvs<NvsCustom>,
+    markers: Nvs,
+    records: Nvs,
 }
 
 impl Records {
@@ -229,10 +221,7 @@ pub struct NvsFreshnessCell {
 
 impl NvsFreshnessCell {
     /// Must run before the caller's threads get stacks in PSRAM.
-    pub fn spawn(
-        partition: EspNvsPartition<NvsCustom>,
-        nvs: EspDefaultNvsPartition,
-    ) -> Result<Self, OpenError> {
+    pub fn spawn(partition: NvsPartition, nvs: NvsPartition) -> Result<Self, OpenError> {
         let records = Records {
             markers: EspNvs::new(nvs, NAMESPACE, true).map_err(OpenError::Markers)?,
             records: EspNvs::new(partition, RECORDS, true).map_err(OpenError::Records)?,
@@ -290,7 +279,7 @@ impl FreshnessCell for NvsFreshnessCell {
 }
 
 /// The default NVS namespace, as where the lease's values are kept.
-struct NvsKv<'a>(&'a EspNvs<NvsDefault>);
+struct NvsKv<'a>(&'a Nvs);
 
 impl KvBlob for NvsKv<'_> {
     type Error = EspError;
@@ -316,24 +305,21 @@ pub type DeviceIdError = start_mode::DeviceIdError<EspError, entropy::Off>;
 pub type StartModeError = start_mode::StartModeError<EspError>;
 
 /// The ID this board holds its lease under, drawn and stored if NVS holds none.
-pub fn device_id(namespace: &EspNvs<NvsDefault>) -> Result<PersistentDeviceId, DeviceIdError> {
+pub fn device_id(namespace: &Nvs) -> Result<PersistentDeviceId, DeviceIdError> {
     start_mode::device_id(&NvsKv(namespace), || {
         entropy::check().map(|()| seed::draw())
     })
 }
 
 /// Records that the store of a wallet just created may be initialised.
-pub fn request_new_store(
-    namespace: &EspNvs<NvsDefault>,
-    identity: &StoreIdentity,
-) -> Result<(), EspError> {
+pub fn request_new_store(namespace: &Nvs, identity: &StoreIdentity) -> Result<(), EspError> {
     start_mode::request_new_store(&NvsKv(namespace), identity)
 }
 
 /// Records a person's consent to take the lease over, at the next start, from the holder at
 /// `epoch`.
 pub fn request_takeover(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     identity: &StoreIdentity,
     epoch: NonZeroU64,
 ) -> Result<(), EspError> {
@@ -342,7 +328,7 @@ pub fn request_takeover(
 
 /// Erases a pending new-store request for `identity` once `identity` has a freshness record.
 pub fn settle_new_store(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     cell: &NvsFreshnessCell,
     identity: &StoreIdentity,
 ) -> Result<(), StartModeError> {
@@ -352,7 +338,7 @@ pub fn settle_new_store(
 /// How this start takes the store's lease. It uses up a takeover request, so call it only once the
 /// node is about to start.
 pub fn start_mode(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     cell: &NvsFreshnessCell,
     identity: &StoreIdentity,
 ) -> Result<VssStartMode, StartModeError> {

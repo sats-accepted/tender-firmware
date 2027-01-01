@@ -12,7 +12,9 @@ workspace = true
 
 [dependencies]
 crc32fast = "1"
+ring = { version = "0.17", default-features = false }
 thiserror = "2"
 
 [dev-dependencies]
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+ring = { version = "0.17", default-features = false, features = ["alloc"] }

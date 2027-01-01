@@ -2,7 +2,7 @@
 
 use core::ffi::CStr;
 
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
+use esp_idf_svc::nvs::{EspNvs, NvsPartitionId};
 use esp_idf_svc::sys::EspError;
 use tender_fw_update::{ParseVersionError, TEXT_MAX, Version};
 
@@ -27,7 +27,7 @@ pub enum Unread {
 }
 
 /// The floor, if any version has run on the board.
-pub fn read(namespace: &EspNvs<NvsDefault>) -> Result<Option<Version>, Unread> {
+pub fn read<T: NvsPartitionId>(namespace: &EspNvs<T>) -> Result<Option<Version>, Unread> {
     let mut buffer = [0; TEXT_MAX];
     nvs::blob(namespace, NAME, &mut buffer)
         .map_err(Unread::Read)?

@@ -2,9 +2,8 @@
 
 use core::ffi::CStr;
 
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
-use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE, Nvs};
 use tender_fw_boot::sweep::{
     RECORD_MAX_BYTES, RecordError, SWEEP_KEY, SweepIoError, SweepKv, SweepLoadError,
 };
@@ -14,7 +13,7 @@ const KEY: &CStr = c"sweep";
 
 /// `EspNvs` adapter for [`SweepKv`] using [`nvs::put`] so writes replace in place without erasing
 /// first. Must run only on `main` (internal RAM stack).
-pub struct SweepNvs<'a>(pub &'a EspNvs<NvsDefault>);
+pub struct SweepNvs<'a>(pub &'a Nvs);
 
 impl SweepKv for SweepNvs<'_> {
     type Error = EspError;

@@ -28,7 +28,7 @@ harness = false
 
 [features]
 # Fused release build: mandatory seed-bound PIN, authenticated config, encrypted NVS (spec 04/07).
-fused = []
+fused = ["tender-fw-board/fused"]
 # Regtest build with remote control: never in a release (spec 05).
 regtest = ["remote"]
 # The remote image: a script on the console sees and taps the screen (spec 05). Never in a release.

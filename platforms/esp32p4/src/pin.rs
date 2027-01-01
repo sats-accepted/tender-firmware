@@ -5,7 +5,6 @@ use core::ffi::CStr;
 use core::time::Duration;
 use std::time::Instant;
 
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
 use tender_fw_pin::{
@@ -18,7 +17,7 @@ use tender_fw_ui::{
     chain,
 };
 
-use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE, Nvs};
 use tender_fw_boot::sweep::SweepPersistence;
 
 use crate::mode::Step;
@@ -63,7 +62,7 @@ const MARKER_NAME: &str = match MARKER_KEY.to_str() {
     Err(_) => panic!("pin::MARKER_KEY is not UTF-8"),
 };
 
-fn stored(namespace: &EspNvs<NvsDefault>) -> Result<Option<StoredPin>, Unread> {
+fn stored(namespace: &Nvs) -> Result<Option<StoredPin>, Unread> {
     let mut buffer = [0; STORED_MAX_LEN];
     nvs::blob(namespace, KEY_NAME, &mut buffer)
         .map_err(Unread::Pin)?
@@ -76,7 +75,7 @@ fn stored(namespace: &EspNvs<NvsDefault>) -> Result<Option<StoredPin>, Unread> {
         .map_err(Unread::Unreadable)
 }
 
-fn marker(namespace: &EspNvs<NvsDefault>) -> Result<bool, Unread> {
+fn marker(namespace: &Nvs) -> Result<bool, Unread> {
     let mut buffer = [0; MARKER.len()];
     match nvs::blob(namespace, MARKER_NAME, &mut buffer).map_err(Unread::Marker)? {
         None => Ok(false),
@@ -88,7 +87,7 @@ fn marker(namespace: &EspNvs<NvsDefault>) -> Result<bool, Unread> {
 /// The gate as NVS has it at `now`, classified against `seed_entropy` on fused builds, the
 /// console saying which of the three states it is in.
 #[inline(never)]
-pub fn read(namespace: &EspNvs<NvsDefault>, seed_entropy: Option<&[u8]>, now: Duration) -> PinGate {
+pub fn read(namespace: &Nvs, seed_entropy: Option<&[u8]>, now: Duration) -> PinGate {
     let pin = stored(namespace);
     let marker = marker(namespace);
     [pin.as_ref().err(), marker.as_ref().err()]
@@ -347,11 +346,11 @@ pub fn halted_refusal(gate: &PinGate, request: &Request) -> Option<Answer> {
     }
 }
 
-fn write(namespace: &EspNvs<NvsDefault>, key: &CStr, value: &[u8]) -> Result<(), NoPin> {
+fn write(namespace: &Nvs, key: &CStr, value: &[u8]) -> Result<(), NoPin> {
     nvs::put(namespace, key, value).map_err(|error| unwritten("writing", key, error))
 }
 
-fn erase(namespace: &EspNvs<NvsDefault>, key: &str) -> Result<(), NoPin> {
+fn erase(namespace: &Nvs, key: &str) -> Result<(), NoPin> {
     namespace
         .remove(key)
         .map(|_| ())
@@ -367,7 +366,7 @@ fn unwritten(operation: &str, key: impl std::fmt::Debug, error: EspError) -> NoP
 /// Checks `pin`, its attempt counted on flash before anything is compared.
 #[inline(never)]
 pub fn verify(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     gate: &mut PinGate,
     epoch: PinEpoch,
     pin: &Pin,
@@ -386,7 +385,7 @@ pub fn verify(
 }
 
 fn compare(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     gate: &mut PinGate,
     epoch: PinEpoch,
     pin: &Pin,
@@ -426,7 +425,7 @@ fn compare(
 /// Binds `pending` to `seed_entropy` and writes `(a) pin -> (b) pin_on` before the caller writes
 /// `seed0`, keeping RAM in lockstep with flash (spec 07, Fused profile).
 pub fn write_bound_for_new_seed(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     gate: &mut PinGate,
     pending: &PendingPin,
     seed_entropy: &[u8],
@@ -457,7 +456,7 @@ pub fn verify_seed_binding(gate: &mut PinGate, seed_entropy: &[u8]) -> Result<()
 /// active RAM binding first and writes the new v2 bound PIN in one NVS commit.
 #[inline(never)]
 pub fn set(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     gate: &mut PinGate,
     sweep_state: &mut SweepPersistence,
     merchant_mode: bool,
@@ -523,7 +522,7 @@ pub fn set(
 /// [`PinPolicy::MandatoryBound`].
 #[inline(never)]
 pub fn remove(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     gate: &mut PinGate,
     sweep_state: &mut SweepPersistence,
     epoch: PinEpoch,
@@ -552,7 +551,7 @@ pub fn remove(
 pub(crate) fn offer(
     backer: &Backer,
     reporter: &Reporter,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     gate: &mut PinGate,
     sweep_state: &mut SweepPersistence,
     pending: &mut Option<PendingPin>,

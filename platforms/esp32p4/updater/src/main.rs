@@ -14,13 +14,14 @@ use esp_idf_svc::hal::ldo::{Adjustable, LDO4};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::reset;
 use esp_idf_svc::hal::sd::mmc::SDMMC0;
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
+use esp_idf_svc::nvs::EspNvs;
 use esp_idf_svc::sys::{ESP_ERR_NVS_NOT_FOUND, EspError};
 use tender_fw_board::card::{self, Card};
 use tender_fw_board::display::{self, Panel};
 use tender_fw_board::floor;
-use tender_fw_board::nvs::NAMESPACE;
+use tender_fw_board::nvs::{self, NAMESPACE};
 use tender_fw_board::partition;
+use tender_fw_board::security::{self, SecurityError};
 use tender_fw_board::touch::{self, Controller};
 use tender_fw_ui::{
     CONFIRM_WITHIN, Choice, Confirm, Found, Frames, Read, Touch, Updater, chain, update_updater,
@@ -48,6 +49,8 @@ enum Error {
     Install(#[source] install::Error),
     #[error("taking the peripherals")]
     Peripherals(#[source] EspError),
+    #[error("checking hardware security eFuses")]
+    Security(#[source] SecurityError),
     #[error("starting the node")]
     Start(#[source] slot::Error),
     #[error(transparent)]
@@ -66,7 +69,7 @@ enum Uninstalled {
     #[error("opening NVS namespace {NAMESPACE:?}, which holds the version floor")]
     Namespace(#[source] EspError),
     #[error("initialising NVS, which holds the version floor, without erasing it")]
-    Nvs(#[source] EspError),
+    Nvs(#[source] nvs::OpenError),
     #[error("reading which node is installed")]
     Slot(#[source] slot::Unread),
     #[error("no tap in {} s", CONFIRM_WITHIN.as_secs())]
@@ -122,6 +125,7 @@ fn run(
     pins: card::Pins,
     refused: &mut Option<String>,
 ) -> Result<Infallible, Error> {
+    security::verify().map_err(Error::Security)?;
     screen.show(&Updater::Checking);
     let mut slot = Slot::find()?;
     let uninstalled = match offered(&mut slot, sdmmc, regulator, pins) {
@@ -203,7 +207,7 @@ fn offered(
 
 /// The version floor, if any version has run on the board.
 fn floor() -> Result<Option<Version>, Uninstalled> {
-    let nvs = EspDefaultNvsPartition::take_with(false).map_err(Uninstalled::Nvs)?;
+    let nvs = nvs::open_default().map_err(Uninstalled::Nvs)?;
     match EspNvs::new(nvs, NAMESPACE, false) {
         Ok(namespace) => floor::read(&namespace).map_err(Uninstalled::Floor),
         Err(error) if error.code() == ESP_ERR_NVS_NOT_FOUND => Ok(None),

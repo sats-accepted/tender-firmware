@@ -3,7 +3,6 @@
 use core::ffi::CStr;
 
 use esp_idf_svc::hal::reset;
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::{
     EspError, esp, esp_wifi_clear_ap_list, esp_wifi_scan_get_ap_num, esp_wifi_scan_get_ap_records,
     wifi_ap_record_t, wifi_auth_mode_t, wifi_auth_mode_t_WIFI_AUTH_ENTERPRISE,
@@ -24,7 +23,7 @@ use tender_fw_ui::{
 };
 use tender_fw_wifi::{AccessPoint, Auth, Credentials, SCAN_MAX, Scan, Stored};
 
-use tender_fw_board::nvs;
+use tender_fw_board::nvs::{self, Nvs};
 
 use crate::seed::Left;
 use crate::{Outboxes, Waiting, pin, stacks};
@@ -33,7 +32,7 @@ use crate::{Outboxes, Waiting, pin, stacks};
 pub const KEY: &CStr = c"wifi";
 
 /// Writes `stored` over the credentials in one write (spec 02, External evidence).
-pub fn put(nvs: &EspNvs<NvsDefault>, stored: &Stored) -> Result<(), EspError> {
+pub fn put(nvs: &Nvs, stored: &Stored) -> Result<(), EspError> {
     nvs::put(nvs, KEY, &Vec::from(stored))
 }
 
@@ -286,7 +285,7 @@ fn handle_request(
 /// Zeroes the restart count, stores `credentials` over `stored` as Join does, and restarts; the
 /// answer is why it could not.
 pub fn join(
-    nvs: &EspNvs<NvsDefault>,
+    nvs: &Nvs,
     credentials: Credentials,
     stored: Option<&Stored>,
     zero: impl Fn() -> Result<(), EspError>,
@@ -313,11 +312,7 @@ pub fn join(
 
 /// Zeroes the restart count, marks `stored`, if any, as asking for setup, and restarts, into
 /// setup either way; the answer is why it could not.
-pub fn ask(
-    nvs: &EspNvs<NvsDefault>,
-    stored: Option<&Stored>,
-    zero: impl Fn() -> Result<(), EspError>,
-) -> Answer {
+pub fn ask(nvs: &Nvs, stored: Option<&Stored>, zero: impl Fn() -> Result<(), EspError>) -> Answer {
     log::info!("asking for setup at the next boot, then restarting");
     let asked = zero()
         .map_err(|error| format!("clearing the count of boot restarts: {error}"))

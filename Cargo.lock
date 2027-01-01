@@ -2944,6 +2944,7 @@ dependencies = [
  "tender-fw-ui",
  "tender-fw-update",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]
@@ -2970,6 +2971,7 @@ version = "0.0.1"
 dependencies = [
  "crc32fast",
  "proptest",
+ "ring",
  "thiserror 2.0.21",
 ]
 
@@ -2977,6 +2979,7 @@ dependencies = [
 name = "tender-fw-config-host"
 version = "0.0.1"
 dependencies = [
+ "ring",
  "tender-fw-config",
  "thiserror 2.0.21",
 ]

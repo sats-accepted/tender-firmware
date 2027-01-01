@@ -7,9 +7,11 @@
 )]
 
 use proptest::prelude::*;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use tender_fw_config::{
-    Config, ConfigError, DecodeError, Endpoints, Field, HEADER_LEN, MAX_PAYLOAD, Network,
-    PARTITION_SIZE, TextError, UrlError, decode, encode,
+    Config, ConfigError, ConfigKeySet, DecodeError, Endpoints, Field, HEADER_LEN, MAX_PAYLOAD,
+    MAX_PAYLOAD_SIGNED, Network, PARTITION_SIZE, SIGNATURE_LEN, TextError, UrlError, decode,
+    decode_authenticated, encode, encode_signed,
 };
 
 const NODE_ID: &str = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -254,5 +256,122 @@ proptest! {
     #[test]
     fn arbitrary_payloads_never_panic(payload in prop::collection::vec(any::<u8>(), 0..256)) {
         let _ = decode(&image(1, [0, 0], &payload));
+    }
+}
+
+const SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+fn key_pair(seed: u8) -> (Ed25519KeyPair, [u8; 44]) {
+    let pair = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("a 32-byte Ed25519 seed");
+    let mut der = [0_u8; 44];
+    der[..12].copy_from_slice(&SPKI_PREFIX);
+    der[12..].copy_from_slice(pair.public_key().as_ref());
+    (pair, der)
+}
+
+fn sign_with(pair: &Ed25519KeyPair, cfg: &Config) -> Vec<u8> {
+    encode_signed(cfg, |message| {
+        let sig = pair.sign(message);
+        sig.as_ref()
+            .try_into()
+            .expect("a 64-byte Ed25519 signature")
+    })
+}
+
+#[test]
+fn signed_v2_round_trips_and_refuses_v1_wrong_key_and_tampering() {
+    let (pair1, key1) = key_pair(1);
+    let (pair2, key2) = key_pair(2);
+    let (pair3, key3) = key_pair(3);
+    let (other_pair, _) = key_pair(9);
+    let trusted = ConfigKeySet::from_ders(&[&key1, &key2, &key3]).expect("three distinct keys");
+
+    let cfg = config(Network::Mutinynet, FIELDS);
+    // Unsigned v1 image is refused as Unauthenticated on fused hardware.
+    let unsigned = encode(&cfg);
+    assert_eq!(
+        decode_authenticated(&unsigned, &trusted),
+        Err(DecodeError::Unauthenticated)
+    );
+
+    // Every key in a 3-key set authenticates its own signed image.
+    for pair in [&pair1, &pair2, &pair3] {
+        let signed = sign_with(pair, &cfg);
+        assert_eq!(signed.len(), PARTITION_SIZE);
+        assert_eq!(signed[8], 2);
+        assert_eq!(decode_authenticated(&signed, &trusted), Ok(cfg.clone()));
+    }
+
+    // Wrong signing key fails signature verification.
+    let wrong = sign_with(&other_pair, &cfg);
+    assert_eq!(
+        decode_authenticated(&wrong, &trusted),
+        Err(DecodeError::InvalidSignature)
+    );
+
+    // Payload exceeding MAX_PAYLOAD_SIGNED is refused.
+    let mut huge = sign_with(&pair1, &cfg);
+    let too_big = u32::try_from(MAX_PAYLOAD_SIGNED + 1).expect("small");
+    huge[12..16].copy_from_slice(&too_big.to_le_bytes());
+    assert_eq!(
+        decode_authenticated(&huge, &trusted),
+        Err(DecodeError::PayloadTooLarge { len: too_big })
+    );
+
+    // Truncated signature is refused.
+    let mut short = sign_with(&pair1, &cfg);
+    let cut = end() + SIGNATURE_LEN - 1;
+    short.truncate(cut);
+    assert_eq!(
+        decode_authenticated(&short, &trusted),
+        Err(DecodeError::Truncated { len: cut })
+    );
+
+    // Trailing non-erased byte after the signature is refused.
+    let mut dirty = sign_with(&pair1, &cfg);
+    dirty[end() + SIGNATURE_LEN] = 0xFE;
+    assert_eq!(
+        decode_authenticated(&dirty, &trusted),
+        Err(DecodeError::TrailingGarbage {
+            at: end() + SIGNATURE_LEN
+        })
+    );
+
+    // Flipping a bit in the payload and recomputing CRC still fails Ed25519 verification.
+    let mut forged = sign_with(&pair1, &cfg);
+    forged[HEADER_LEN + 2] ^= 1;
+    let payload_end = end();
+    let sig_end = payload_end + SIGNATURE_LEN;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&forged[..16]);
+    hasher.update(&forged[HEADER_LEN..sig_end]);
+    forged[16..20].copy_from_slice(&hasher.finalize().to_le_bytes());
+    assert_eq!(
+        decode_authenticated(&forged, &trusted),
+        Err(DecodeError::InvalidSignature)
+    );
+}
+
+#[test]
+fn signed_v2_every_flipped_bit_is_refused() {
+    let (pair, key) = key_pair(7);
+    let keys = ConfigKeySet::from_ders(&[&key]).expect("one key");
+    let good = sign_with(&pair, &config(Network::Mutinynet, FIELDS));
+    let signed_end = end() + SIGNATURE_LEN;
+    for at in 0..signed_end {
+        for bit in 0..8 {
+            let mut bytes = good.clone();
+            bytes[at] ^= 1 << bit;
+            let error = decode_authenticated(&bytes, &keys).expect_err("a flipped bit");
+            let checksummed = (9..12).contains(&at) || (16..signed_end).contains(&at);
+            if checksummed {
+                assert!(
+                    matches!(error, DecodeError::ChecksumMismatch { .. }),
+                    "{at}.{bit}: {error:?}"
+                );
+            }
+        }
     }
 }

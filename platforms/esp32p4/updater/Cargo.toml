@@ -16,7 +16,7 @@ harness = false
 
 [features]
 # Fused release updater: distinct project_name, fused node acceptance, mandatory multi-key set.
-fused = []
+fused = ["tender-fw-board/fused"]
 
 # The node's sdkconfig, and none of its components: no ESP-Hosted (spec 04, Boundaries).
 [package.metadata.esp-idf-sys]

@@ -3,7 +3,6 @@
 
 use core::ffi::CStr;
 
-use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 use esp_idf_svc::sys::EspError;
 use tender_fw_esp32p4::ui::{Backer, Reporter, Stopped};
 use tender_fw_ui::{
@@ -11,7 +10,7 @@ use tender_fw_ui::{
     UnknownCode, chain,
 };
 
-use tender_fw_board::nvs::{self, NAMESPACE};
+use tender_fw_board::nvs::{self, NAMESPACE, Nvs};
 use tender_fw_boot::sweep::SweepPersistence;
 
 use crate::{seed, sweep};
@@ -49,7 +48,7 @@ enum Unread {
 
 /// The choice under `key`, `None` if it holds none.
 fn choice<T: TryFrom<u8, Error = UnknownCode>>(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     key: &'static CStr,
 ) -> Result<Option<T>, Unread> {
     let mut buffer = [0; 1];
@@ -69,10 +68,7 @@ fn choice<T: TryFrom<u8, Error = UnknownCode>>(
 
 /// The choice under `key`, `None` if it holds none or none that reads, the console saying why for
 /// the latter.
-fn stored<T: TryFrom<u8, Error = UnknownCode>>(
-    namespace: &EspNvs<NvsDefault>,
-    key: &'static CStr,
-) -> Option<T> {
+fn stored<T: TryFrom<u8, Error = UnknownCode>>(namespace: &Nvs, key: &'static CStr) -> Option<T> {
     choice(namespace, key)
         .inspect_err(|error| log::warn!("treating the setting as unset: {}", chain(error)))
         .ok()
@@ -80,19 +76,19 @@ fn stored<T: TryFrom<u8, Error = UnknownCode>>(
 }
 
 /// The mode NVS holds, if it holds one that reads.
-pub fn read_stored(namespace: &EspNvs<NvsDefault>) -> Option<DeviceMode> {
+pub fn read_stored(namespace: &Nvs) -> Option<DeviceMode> {
     stored(namespace, MODE_KEY)
 }
 
 /// The currency NVS holds, if it holds one that reads.
-pub fn read_stored_currency(namespace: &EspNvs<NvsDefault>) -> Option<Currency> {
+pub fn read_stored_currency(namespace: &Nvs) -> Option<Currency> {
     stored(namespace, CURRENCY_KEY)
 }
 
 /// The settings NVS holds, the default for each it does not, so that no damaged setting halts a
 /// board.
 #[inline(never)]
-pub fn read(namespace: &EspNvs<NvsDefault>) -> Preferences {
+pub fn read(namespace: &Nvs) -> Preferences {
     Preferences {
         balance: stored(namespace, BALANCE_KEY).unwrap_or_default(),
         currency: stored(namespace, CURRENCY_KEY).unwrap_or_default(),
@@ -103,7 +99,7 @@ pub fn read(namespace: &EspNvs<NvsDefault>) -> Preferences {
 
 /// Stores `preference`, returning it once it is on flash.
 #[inline(never)]
-pub fn save(namespace: &EspNvs<NvsDefault>, preference: Preference) -> Result<Preference, NoSave> {
+pub fn save(namespace: &Nvs, preference: Preference) -> Result<Preference, NoSave> {
     let (key, code) = match preference {
         Preference::Balance(balance) => (BALANCE_KEY, u8::from(balance)),
         Preference::Currency(currency) => (CURRENCY_KEY, u8::from(currency)),
@@ -122,7 +118,7 @@ pub fn save(namespace: &EspNvs<NvsDefault>, preference: Preference) -> Result<Pr
 /// disabling any active auto-sweep record (for Personal Wallet).
 #[inline(never)]
 pub fn save_mode(
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     sweep_state: &mut SweepPersistence,
     pin_set: bool,
     mode: DeviceMode,
@@ -153,7 +149,7 @@ pub fn save_mode(
 pub fn welcome(
     backer: &Backer,
     reporter: &Reporter,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
     sweep_state: &mut SweepPersistence,
     pin_set: bool,
 ) -> Result<(), Stopped> {
@@ -185,7 +181,7 @@ pub fn welcome(
 pub fn choose_currency(
     backer: &Backer,
     reporter: &Reporter,
-    namespace: &EspNvs<NvsDefault>,
+    namespace: &Nvs,
 ) -> Result<Step, Stopped> {
     reporter.report(Report::Onboarding(OnboardingStep::Currency));
     loop {

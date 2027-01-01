@@ -15,6 +15,10 @@ workspace = true
 harness = false
 doctest = false
 
+[features]
+# Fused release hardware: fail-closed encrypted NVS init and read-only eFuse verification.
+fused = []
+
 [dependencies]
 embedded-hal = "1"
 tender-fw-ui = { path = "../../../crates/ui" }
@@ -24,3 +28,4 @@ ft6x36 = { version = "0.6", default-features = false }
 log = { version = "0.4", features = ["release_max_level_info"] }
 mipidsi = "0.10"
 thiserror = "2"
+zeroize = "1.9.2"
