@@ -1,112 +1,23 @@
 //! Spec 01, Screens: pure projection of the node's activity page, and classification of why
 //! there is none.
 
+use bitcoin::hashes::Hash as _;
+use tender_core::activity::{
+    ActivityEntry, ActivityKind, ActivityStatus as CoreActivityStatus, CloseActivityStatus,
+    ClosingType, LnSendActivityStatus,
+};
 use tender_fw_ui::{
     ActivityCursor, ActivityItem, ActivityPage, ActivityStatus, CloseState, Closing, LnSendState,
-    Msat, NoActivity, OnchainSendId, PaymentHash, SendFailReason, SignedMsat, Txid,
+    Msat, NoActivity, OnchainSendId, PaymentHash, SignedMsat, Txid,
 };
 
-/// 1:1 mirror of Tender's `OnchainActivityStatus`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawOnchainStatus {
-    Confirmed,
-    Conflicted,
-    Unconfirmed,
-}
+use crate::send::send_fail_reason;
 
-/// 1:1 mirror of Tender's `OnchainSendActivityStatus`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawOnchainSendStatus {
-    Confirmed,
-    Confirming,
-    Conflicted,
-    Failed,
-    Negotiating,
-}
-
-/// 1:1 mirror of Tender's `SpliceInActivityStatus`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawSpliceStatus {
-    Confirmed,
-    Conflicted,
-    Failed,
-    Unconfirmed,
-}
-
-/// 1:1 mirror of Tender's `LnSendActivityStatus`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawLnSendStatus {
-    Failed,
-    Pending,
-    Settled,
-}
-
-/// Tender's `ActivityKind`, keeping what the screens show. Txids are in internal byte order.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawKind {
-    AnchorBump {
-        confirmations: u32,
-        fee: Option<Msat>,
-        status: RawOnchainStatus,
-        txid: Txid,
-    },
-    ChannelClose {
-        claimed: SignedMsat,
-        closing: Closing,
-        fee: Option<Msat>,
-        state: CloseState,
-        unlock_height: Option<u32>,
-    },
-    LnReceive {
-        amount: Msat,
-        fee: Msat,
-        payment_hash: PaymentHash,
-    },
-    LnSend {
-        amount: Msat,
-        failure: Option<SendFailReason>,
-        fee: Option<Msat>,
-        payment_hash: PaymentHash,
-        status: RawLnSendStatus,
-    },
-    OnchainDeposit {
-        amount: Msat,
-        confirmations: u32,
-        status: RawOnchainStatus,
-        txid: Txid,
-    },
-    OnchainSend {
-        amount: Option<Msat>,
-        confirmations: u32,
-        fee: Option<Msat>,
-        id: OnchainSendId,
-        status: RawOnchainSendStatus,
-        txid: Option<Txid>,
-    },
-    SpliceIn {
-        added: Msat,
-        confirmations: u32,
-        fee: Msat,
-        status: RawSpliceStatus,
-        txid: Option<Txid>,
-    },
-    Unattributed {
-        delta: SignedMsat,
-    },
-}
-
-/// 1:1 mirror of Tender's `ActivityPageEntry`, stripped of a problem's key and cause.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawEntry {
-    Entry { created_at_secs: u64, kind: RawKind },
-    Problem,
-}
-
-/// A page as the node returned it, its cursor still unchecked bytes.
-#[derive(Clone, Eq, PartialEq)]
-pub struct RawPage {
-    pub entries: Vec<RawEntry>,
-    pub next: Option<Vec<u8>>,
+/// A page as the node returned it: `None` marks an unreadable row, and `next` is unchecked bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawPage<'a> {
+    pub entries: Vec<Option<&'a ActivityEntry>>,
+    pub next: Option<&'a [u8]>,
 }
 
 /// 1:1 mirror of Tender's `ActivityPageError` variants, stripped of cursors and causes.
@@ -129,7 +40,7 @@ pub enum PageOutcome {
 
 /// Maps a page read with fail-stop precedence over every result.
 #[must_use]
-pub fn classify_page(page: Result<RawPage, RawPageError>, fail_stopped: bool) -> PageOutcome {
+pub fn classify_page(page: Result<RawPage<'_>, RawPageError>, fail_stopped: bool) -> PageOutcome {
     if fail_stopped {
         return PageOutcome::Halt;
     }
@@ -147,158 +58,158 @@ const fn refused(error: RawPageError) -> NoActivity {
     }
 }
 
-fn projected(RawPage { entries, next }: RawPage) -> Result<ActivityPage, NoActivity> {
+fn projected(RawPage { entries, next }: RawPage<'_>) -> Result<ActivityPage, NoActivity> {
     let next = next
-        .map(ActivityCursor::new)
+        .map(|bytes| ActivityCursor::new(bytes.to_vec()))
         .transpose()
         .map_err(|_| NoActivity::Cursor)?;
     let items = entries.into_iter().map(item).collect();
     ActivityPage::new(items, next).map_err(NoActivity::TooMany)
 }
 
+const fn activity_status(status: CoreActivityStatus) -> ActivityStatus {
+    match status {
+        CoreActivityStatus::Failed => ActivityStatus::Failed,
+        CoreActivityStatus::Pending => ActivityStatus::Pending,
+        CoreActivityStatus::Settled => ActivityStatus::Settled,
+    }
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per kind")]
-fn item(entry: RawEntry) -> ActivityItem {
-    let RawEntry::Entry {
-        created_at_secs: at,
-        kind,
-    } = entry
-    else {
+fn item(entry: Option<&ActivityEntry>) -> ActivityItem {
+    let Some(entry) = entry else {
         return ActivityItem::Unreadable;
     };
-    match kind {
-        RawKind::AnchorBump {
+    let at = entry.created_at_secs;
+    let msat = |amount: tender_core::amount::Msat| Msat(amount.0);
+    let txid = |id: bitcoin::Txid| Txid(id.to_byte_array());
+    let status = activity_status(entry.status());
+    match entry.kind {
+        ActivityKind::AnchorBump {
             confirmations,
             fee,
-            status,
-            txid,
+            txid: id,
+            ..
         } => ActivityItem::AnchorBump {
             at,
             confirmations,
-            fee,
-            status: status.into(),
-            txid,
+            fee: fee.map(msat),
+            status,
+            txid: txid(id),
         },
-        RawKind::ChannelClose {
+        ActivityKind::ChannelClose {
             claimed,
-            closing,
+            closing_type,
             fee,
-            state,
+            status: close_status,
             unlock_height,
+            ..
         } => ActivityItem::ChannelClose {
             at,
-            claimed,
-            closing,
-            fee,
-            state,
+            claimed: SignedMsat(claimed.0),
+            closing: match closing_type {
+                ClosingType::Cooperative { .. } => Closing::Cooperative,
+                ClosingType::LocalForce => Closing::LocalForce,
+                ClosingType::Other => Closing::Other,
+                ClosingType::RemoteForce => Closing::RemoteForce,
+                ClosingType::Revoked => Closing::Revoked,
+            },
+            fee: fee.map(msat),
+            state: match close_status {
+                CloseActivityStatus::Closing => CloseState::Closing,
+                CloseActivityStatus::Settled => CloseState::Settled,
+            },
             unlock_height,
         },
-        RawKind::LnReceive {
+        ActivityKind::LnReceive {
             amount,
             fee,
             payment_hash,
+            ..
         } => ActivityItem::LnReceive {
             at,
-            amount,
-            fee,
-            payment_hash,
+            amount: msat(amount),
+            fee: msat(fee),
+            payment_hash: PaymentHash(payment_hash.0),
         },
-        RawKind::LnSend {
+        ActivityKind::LnSend {
             amount,
             failure,
             fee,
             payment_hash,
-            status,
+            status: send_status,
         } => ActivityItem::LnSend {
             at,
-            amount,
-            fee,
-            payment_hash,
-            state: match status {
-                RawLnSendStatus::Failed => LnSendState::Failed { reason: failure },
-                RawLnSendStatus::Pending => LnSendState::Pending,
-                RawLnSendStatus::Settled => LnSendState::Settled,
+            amount: msat(amount),
+            fee: fee.map(msat),
+            payment_hash: PaymentHash(payment_hash.0),
+            state: match send_status {
+                LnSendActivityStatus::Failed => LnSendState::Failed {
+                    reason: failure.and_then(send_fail_reason),
+                },
+                LnSendActivityStatus::Pending => LnSendState::Pending,
+                LnSendActivityStatus::Settled => LnSendState::Settled,
             },
         },
-        RawKind::OnchainDeposit {
+        ActivityKind::OnchainDeposit {
             amount,
             confirmations,
-            status,
-            txid,
+            txid: id,
+            ..
         } => ActivityItem::OnchainDeposit {
             at,
-            amount,
+            amount: msat(amount),
             confirmations,
-            status: status.into(),
-            txid,
+            status,
+            txid: txid(id),
         },
-        RawKind::OnchainSend {
+        ActivityKind::OnchainSend {
             amount,
             confirmations,
             fee,
             id,
-            status,
-            txid,
+            txid: id_tx,
+            ..
         } => ActivityItem::OnchainSend {
             at,
-            amount,
+            amount: amount.map(msat),
             confirmations,
-            fee,
-            id,
-            status: status.into(),
-            txid,
+            fee: fee.map(msat),
+            id: OnchainSendId(id.0),
+            status,
+            txid: id_tx.map(txid),
         },
-        RawKind::SpliceIn {
+        ActivityKind::SpliceIn {
             added,
             confirmations,
             fee,
-            status,
-            txid,
+            txid: id,
+            ..
         } => ActivityItem::SpliceIn {
             at,
-            added,
+            added: msat(added),
             confirmations,
-            fee,
-            status: status.into(),
-            txid,
+            fee: msat(fee),
+            status,
+            txid: id.map(txid),
         },
-        RawKind::Unattributed { delta } => ActivityItem::Unattributed { at, delta },
-    }
-}
-
-// The three status mappings follow Tender's `ActivityKind::status`.
-impl From<RawOnchainStatus> for ActivityStatus {
-    fn from(status: RawOnchainStatus) -> Self {
-        match status {
-            RawOnchainStatus::Confirmed => Self::Settled,
-            RawOnchainStatus::Conflicted => Self::Failed,
-            RawOnchainStatus::Unconfirmed => Self::Pending,
-        }
-    }
-}
-
-impl From<RawOnchainSendStatus> for ActivityStatus {
-    fn from(status: RawOnchainSendStatus) -> Self {
-        match status {
-            RawOnchainSendStatus::Confirmed => Self::Settled,
-            RawOnchainSendStatus::Confirming | RawOnchainSendStatus::Negotiating => Self::Pending,
-            RawOnchainSendStatus::Conflicted | RawOnchainSendStatus::Failed => Self::Failed,
-        }
-    }
-}
-
-impl From<RawSpliceStatus> for ActivityStatus {
-    fn from(status: RawSpliceStatus) -> Self {
-        match status {
-            RawSpliceStatus::Confirmed => Self::Settled,
-            RawSpliceStatus::Conflicted | RawSpliceStatus::Failed => Self::Failed,
-            RawSpliceStatus::Unconfirmed => Self::Pending,
-        }
+        ActivityKind::Unattributed { delta, .. } => ActivityItem::Unattributed {
+            at,
+            delta: SignedMsat(delta.0),
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use tender_fw_ui::{ACTIVITY_PAGE_CAP, CURSOR_MAX, PageTooLarge};
+    use lightning::ln::channelmanager::PaymentId;
+    use lightning::ln::types::ChannelId;
+    use lightning::types::payment::PaymentHash as LdkPaymentHash;
+    use tender_core::activity::{
+        OnchainActivityStatus, OnchainSendActivityStatus, SendFailure, SpliceInActivityStatus,
+        UnattributedId, UserSpliceId,
+    };
+    use tender_fw_ui::{ACTIVITY_PAGE_CAP, CURSOR_MAX, PageTooLarge, SendFailReason};
 
     use super::*;
 
@@ -311,23 +222,20 @@ mod tests {
         | RawPageError::Task => {}
     };
 
-    const _: fn(RawKind) = |value| match value {
-        RawKind::AnchorBump { .. }
-        | RawKind::ChannelClose { .. }
-        | RawKind::LnReceive { .. }
-        | RawKind::LnSend { .. }
-        | RawKind::OnchainDeposit { .. }
-        | RawKind::OnchainSend { .. }
-        | RawKind::SpliceIn { .. }
-        | RawKind::Unattributed { .. } => {}
-    };
-
     const AT: u64 = 7;
-    const TXID: Txid = Txid([2; 32]);
-    const HASH: PaymentHash = PaymentHash([3; 32]);
+    const TXID_BYTES: [u8; 32] = [2; 32];
+    const HASH_BYTES: [u8; 32] = [3; 32];
 
-    fn page(entries: Vec<RawEntry>, next: Option<Vec<u8>>) -> RawPage {
-        RawPage { entries, next }
+    fn txid() -> bitcoin::Txid {
+        bitcoin::Txid::from_byte_array(TXID_BYTES)
+    }
+
+    fn entry(kind: ActivityKind) -> ActivityEntry {
+        ActivityEntry {
+            created_at_secs: AT,
+            finalized: false,
+            kind,
+        }
     }
 
     fn shown(outcome: PageOutcome) -> Result<ActivityPage, NoActivity> {
@@ -337,69 +245,81 @@ mod tests {
         }
     }
 
-    fn entry(kind: RawKind) -> RawEntry {
-        RawEntry::Entry {
-            created_at_secs: AT,
-            kind,
-        }
-    }
-
     #[test]
     #[expect(clippy::too_many_lines, reason = "one pair per kind")]
     fn every_kind_and_a_problem_project_to_their_item() {
-        let entries = vec![
-            entry(RawKind::AnchorBump {
+        let core_msat = tender_core::amount::Msat;
+        let core_signed = tender_core::activity::SignedMsat;
+        let entries = [
+            entry(ActivityKind::AnchorBump {
+                channel_id: None,
                 confirmations: 1,
                 fee: None,
-                status: RawOnchainStatus::Conflicted,
-                txid: TXID,
+                is_canonical: false,
+                status: OnchainActivityStatus::Conflicted,
+                txid: txid(),
             }),
-            entry(RawKind::ChannelClose {
-                claimed: SignedMsat(-1),
-                closing: Closing::Revoked,
-                fee: Some(Msat(0)),
-                state: CloseState::Closing,
+            entry(ActivityKind::ChannelClose {
+                channel_id: ChannelId([1; 32]),
+                claimed: core_signed(-1),
+                closing_type: ClosingType::Revoked,
+                fee: Some(core_msat(0)),
+                funding_txo: None,
+                status: CloseActivityStatus::Closing,
                 unlock_height: Some(9),
             }),
-            entry(RawKind::LnReceive {
-                amount: Msat(5),
-                fee: Msat(1),
-                payment_hash: HASH,
+            entry(ActivityKind::LnReceive {
+                amount: core_msat(5),
+                fee: core_msat(1),
+                payment_hash: LdkPaymentHash(HASH_BYTES),
+                payment_id: PaymentId([4; 32]),
             }),
-            entry(RawKind::LnSend {
-                amount: Msat(5),
-                failure: Some(SendFailReason::RouteNotFound),
+            entry(ActivityKind::LnSend {
+                amount: core_msat(5),
+                failure: Some(SendFailure::RouteNotFound),
                 fee: None,
-                payment_hash: HASH,
-                status: RawLnSendStatus::Failed,
+                payment_hash: LdkPaymentHash(HASH_BYTES),
+                status: LnSendActivityStatus::Failed,
             }),
-            entry(RawKind::OnchainDeposit {
-                amount: Msat(5),
+            entry(ActivityKind::OnchainDeposit {
+                amount: core_msat(5),
                 confirmations: 0,
-                status: RawOnchainStatus::Unconfirmed,
-                txid: TXID,
+                in_balance: false,
+                payment_id: PaymentId([5; 32]),
+                status: OnchainActivityStatus::Unconfirmed,
+                txid: txid(),
             }),
-            entry(RawKind::OnchainSend {
+            entry(ActivityKind::OnchainSend {
+                address: String::new(),
                 amount: None,
                 confirmations: 2,
-                fee: Some(Msat(4)),
-                id: OnchainSendId([0x22; 32]),
-                status: RawOnchainSendStatus::Negotiating,
+                fee: Some(core_msat(4)),
+                id: tender_core::activity::OnchainSendId([0x22; 32]),
+                is_canonical: false,
+                returned_to_wallet: core_msat(0),
+                status: OnchainSendActivityStatus::Negotiating,
                 txid: None,
             }),
-            entry(RawKind::SpliceIn {
-                added: Msat(5),
+            entry(ActivityKind::SpliceIn {
+                added: core_msat(5),
                 confirmations: 3,
-                fee: Msat(2),
-                status: RawSpliceStatus::Confirmed,
-                txid: Some(TXID),
+                fee: core_msat(2),
+                status: SpliceInActivityStatus::Confirmed,
+                txid: Some(txid()),
+                user_splice_id: UserSpliceId(9),
             }),
-            entry(RawKind::Unattributed {
-                delta: SignedMsat(-8),
+            entry(ActivityKind::Unattributed {
+                delta: core_signed(-8),
+                episode: UnattributedId(1),
             }),
-            RawEntry::Problem,
         ];
-        let shown = shown(classify_page(Ok(page(entries, Some(vec![1]))), false)).unwrap();
+        let mut refs: Vec<Option<&ActivityEntry>> = entries.iter().map(Some).collect();
+        refs.push(None);
+        let page = RawPage {
+            entries: refs,
+            next: Some(&[1]),
+        };
+        let shown = shown(classify_page(Ok(page), false)).unwrap();
         assert_eq!(shown.next(), ActivityCursor::new(vec![1]).ok().as_ref());
         assert_eq!(
             shown.items(),
@@ -409,7 +329,7 @@ mod tests {
                     confirmations: 1,
                     fee: None,
                     status: ActivityStatus::Failed,
-                    txid: TXID,
+                    txid: Txid(TXID_BYTES),
                 },
                 ActivityItem::ChannelClose {
                     at: AT,
@@ -423,13 +343,13 @@ mod tests {
                     at: AT,
                     amount: Msat(5),
                     fee: Msat(1),
-                    payment_hash: HASH,
+                    payment_hash: PaymentHash(HASH_BYTES),
                 },
                 ActivityItem::LnSend {
                     at: AT,
                     amount: Msat(5),
                     fee: None,
-                    payment_hash: HASH,
+                    payment_hash: PaymentHash(HASH_BYTES),
                     state: LnSendState::Failed {
                         reason: Some(SendFailReason::RouteNotFound)
                     },
@@ -439,7 +359,7 @@ mod tests {
                     amount: Msat(5),
                     confirmations: 0,
                     status: ActivityStatus::Pending,
-                    txid: TXID,
+                    txid: Txid(TXID_BYTES),
                 },
                 ActivityItem::OnchainSend {
                     at: AT,
@@ -456,7 +376,7 @@ mod tests {
                     confirmations: 3,
                     fee: Msat(2),
                     status: ActivityStatus::Settled,
-                    txid: Some(TXID),
+                    txid: Some(Txid(TXID_BYTES)),
                 },
                 ActivityItem::Unattributed {
                     at: AT,
@@ -464,41 +384,6 @@ mod tests {
                 },
                 ActivityItem::Unreadable,
             ]
-        );
-    }
-
-    #[test]
-    fn each_on_chain_status_maps_as_tender_does() {
-        use ActivityStatus::{Failed, Pending, Settled};
-        assert_eq!(
-            [
-                RawOnchainStatus::Confirmed,
-                RawOnchainStatus::Conflicted,
-                RawOnchainStatus::Unconfirmed
-            ]
-            .map(ActivityStatus::from),
-            [Settled, Failed, Pending]
-        );
-        assert_eq!(
-            [
-                RawOnchainSendStatus::Confirmed,
-                RawOnchainSendStatus::Confirming,
-                RawOnchainSendStatus::Conflicted,
-                RawOnchainSendStatus::Failed,
-                RawOnchainSendStatus::Negotiating
-            ]
-            .map(ActivityStatus::from),
-            [Settled, Pending, Failed, Failed, Pending]
-        );
-        assert_eq!(
-            [
-                RawSpliceStatus::Confirmed,
-                RawSpliceStatus::Conflicted,
-                RawSpliceStatus::Failed,
-                RawSpliceStatus::Unconfirmed
-            ]
-            .map(ActivityStatus::from),
-            [Settled, Failed, Failed, Pending]
         );
     }
 
@@ -517,7 +402,13 @@ mod tests {
             assert_eq!(classify_page(Err(raw), true), PageOutcome::Halt);
         }
         assert_eq!(
-            classify_page(Ok(page(Vec::new(), None)), true),
+            classify_page(
+                Ok(RawPage {
+                    entries: Vec::new(),
+                    next: None,
+                }),
+                true
+            ),
             PageOutcome::Halt
         );
     }
@@ -527,14 +418,23 @@ mod tests {
         let over = ACTIVITY_PAGE_CAP + 1;
         assert_eq!(
             shown(classify_page(
-                Ok(page(vec![RawEntry::Problem; over], None)),
+                Ok(RawPage {
+                    entries: vec![None; over],
+                    next: None,
+                }),
                 false
             )),
             Err(NoActivity::TooMany(PageTooLarge { length: over }))
         );
         for cursor in [Vec::new(), vec![0; CURSOR_MAX + 1]] {
             assert_eq!(
-                shown(classify_page(Ok(page(Vec::new(), Some(cursor))), false)),
+                shown(classify_page(
+                    Ok(RawPage {
+                        entries: Vec::new(),
+                        next: Some(&cursor),
+                    }),
+                    false
+                )),
                 Err(NoActivity::Cursor)
             );
         }

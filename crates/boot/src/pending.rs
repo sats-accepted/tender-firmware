@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use tender_core::balance::PendingPart;
 use tender_fw_ui::{Msat, Pending, Sats};
 
 /// The status screen's line an amount is summed into.
@@ -45,6 +46,22 @@ impl PendingReason {
         Self::Waiting,
     ];
 
+    const fn of<Tx, Ch, Ph>(part: &PendingPart<Tx, Ch, Ph>) -> Self {
+        match part {
+            PendingPart::BelowDust { .. } => Self::BelowDust,
+            PendingPart::BelowFee { .. } => Self::BelowFee,
+            PendingPart::Closing { .. } => Self::Closing,
+            PendingPart::FeeOverLimit { .. } => Self::FeeOverLimit,
+            PendingPart::FeeOverShare { .. } => Self::FeeOverShare,
+            PendingPart::IncomingPayment { .. } => Self::IncomingPayment,
+            PendingPart::NoChannel { .. } => Self::NoChannel,
+            PendingPart::Outgoing { .. } => Self::Outgoing,
+            PendingPart::Splicing { .. } => Self::Splicing,
+            PendingPart::Unconfirmed { .. } => Self::Unconfirmed,
+            PendingPart::Waiting { .. } => Self::Waiting,
+        }
+    }
+
     const fn line(self) -> Line {
         match self {
             Self::BelowDust
@@ -86,6 +103,15 @@ impl fmt::Display for PendingReason {
 pub struct PendingParts([Msat; 11]);
 
 impl PendingParts {
+    /// Summarizes Tender's pending balance parts.
+    #[must_use]
+    pub fn from_parts<Tx, Ch, Ph>(parts: &[PendingPart<Tx, Ch, Ph>]) -> Self {
+        parts
+            .iter()
+            .map(|part| (PendingReason::of(part), Msat(part.amount().0)))
+            .collect()
+    }
+
     /// Every part, saturating.
     pub fn total(self) -> Msat {
         Msat(

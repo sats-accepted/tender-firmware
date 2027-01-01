@@ -2,6 +2,10 @@
 
 use core::fmt;
 
+use tender_core::activity::SendFailure;
+use tender_core::fee_rate::SatPerKvb as CoreSatPerKvb;
+use tender_core::onchain_send::{RateRefused, Refused as OnchainRefused, SignedState};
+use tender_core::scan::{Method, ScanError};
 use tender_fw_ui::{
     BumpInfo, BumpReadAnswer, BumpedPayment, FeeEstimate, Msat, NoBump, NoParse, NoPreflight,
     NoSend, OnchainAmount, OnchainFailReason, OnchainSendId, QuotedRate, SatPerKvb, Sats,
@@ -9,27 +13,29 @@ use tender_fw_ui::{
     default_routing_fee,
 };
 
+/// Projects Tender's validated `SatPerKvb` into the UI's zero-`bitcoin`-dep newtype.
+#[must_use]
+pub fn ui_sat_per_kvb(rate: CoreSatPerKvb) -> SatPerKvb {
+    SatPerKvb::new(rate.get()).unwrap_or(SatPerKvb::MIN)
+}
+
+/// Projects Tender's unsupported payment `Method` into the UI's label enum.
+#[must_use]
+pub const fn unsupported_method(method: Method) -> UnsupportedMethod {
+    match method {
+        Method::Bark => UnsupportedMethod::Bark,
+        Method::Bip353 | Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
+        Method::Cashu => UnsupportedMethod::Cashu,
+        Method::Lnurl => UnsupportedMethod::Lnurl,
+    }
+}
+
 /// 1:1 mirror of Tender's `SendState`, free of payloads and `Display` strings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawSendState {
     Failed,
     Pending,
     Succeeded,
-}
-
-/// 1:1 mirror of Tender's `ScanError` variants, stripped of raw scanned text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawScanError {
-    Bolt12,
-    Expired,
-    ExpiredByParser,
-    Inconsistent,
-    Malformed,
-    OnChainOnly,
-    Parser,
-    RequiredParameter,
-    UnsupportedMethod(UnsupportedMethod),
-    WrongNetwork,
 }
 
 /// Subset of `ldk_node::NodeError` distinguished at `PayError::Send`.
@@ -69,20 +75,21 @@ pub enum RawPayError {
 
 /// 1:1 mirror of all 6 Tender `ParseInvoiceError` variants, stripped of raw input, and the
 /// refusals that follow a parse.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawParseError {
+#[derive(Clone, Copy, Debug)]
+pub enum RawParseError<'a> {
     Clock,
     Duplicate { state: RawSendState },
     Preflight { source: RawPayError },
-    Scan(RawScanError),
+    Scan(&'a ScanError),
     SentToAnother { state: RawSendState },
     Shutdown,
     Unchecked { source: RawPayError },
+    UnsupportedMethod(UnsupportedMethod),
     ZeroAmount,
 }
 
 /// Refuses an invoice whose fixed amount is zero millisatoshis.
-pub const fn reject_zero_amount(amount: Option<Msat>) -> Result<(), RawParseError> {
+pub const fn reject_zero_amount(amount: Option<Msat>) -> Result<(), RawParseError<'static>> {
     match amount {
         None | Some(Msat(1..)) => Ok(()),
         Some(Msat(0)) => Err(RawParseError::ZeroAmount),
@@ -143,29 +150,10 @@ pub enum RawOnchainNodeError {
     Other,
 }
 
-/// 1:1 mirror of Tender's `RateRefused` variants.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawRateRefused {
-    BelowEstimate { estimate: SatPerKvb },
-    OverLimit,
-}
-
-/// 1:1 mirror of all 7 Tender on-chain `Refused` variants.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawOnchainRefused {
-    BelowDust { limit: Sats },
-    ChannelUnusable,
-    CloseUnresolved,
-    NoSpendableCoin,
-    NothingToSend,
-    OverMaximum { max: Sats },
-    SpliceUnlocked,
-}
-
 /// 1:1 mirror of all 24 Tender `OnchainSendReason` variants, stripped of addresses and causes
 /// but the fail-stop.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RawOnchainSendReason {
+pub enum RawOnchainSendReason<'a, Tx = ()> {
     BuiltUnrecorded,
     CannotSendDirect {
         source: RawOnchainNodeError,
@@ -185,8 +173,8 @@ pub enum RawOnchainSendReason {
     Offline,
     OtherNetwork,
     OtherRequest,
-    Rate(RawRateRefused),
-    Refused(RawOnchainRefused),
+    Rate(RateRefused),
+    Refused(&'a OnchainRefused<Tx>),
     SignedUnrecorded,
     SlotTaken,
     SpliceRefused {
@@ -221,21 +209,13 @@ pub enum RawOnchainFailReason {
     Unknown,
 }
 
-/// 1:1 mirror of Tender's `SignedState`, without the confirmation count.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RawSignedState {
-    Confirmed,
-    Confirming,
-    Conflicted,
-}
-
 /// An on-chain send's record as read: Tender's `OnchainSendState` and what the screen shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RawOnchainPayment {
     Failed(RawOnchainFailReason),
     Negotiating,
     Signed {
-        state: RawSignedState,
+        state: SignedState,
         /// What arrives at the address.
         amount: Option<Sats>,
         fee: Option<Sats>,
@@ -344,17 +324,19 @@ const fn is_pay_fail_stop(error: RawPayError) -> bool {
     )
 }
 
-const fn classify_scan(error: RawScanError) -> NoParse {
+const fn classify_scan(error: &ScanError) -> NoParse {
     match error {
-        RawScanError::Bolt12 => NoParse::UnsupportedBolt12,
-        RawScanError::Expired | RawScanError::ExpiredByParser => NoParse::Expired,
-        RawScanError::Inconsistent => NoParse::Inconsistent,
-        RawScanError::Malformed => NoParse::Malformed,
-        RawScanError::OnChainOnly => NoParse::UnsupportedOnChain,
-        RawScanError::Parser => NoParse::Parser,
-        RawScanError::RequiredParameter => NoParse::RequiredParameter,
-        RawScanError::UnsupportedMethod(method) => NoParse::UnsupportedMethod(method),
-        RawScanError::WrongNetwork => NoParse::WrongNetwork,
+        ScanError::Bolt12 { .. } => NoParse::UnsupportedBolt12,
+        ScanError::Expired { .. } | ScanError::ExpiredByParser { .. } => NoParse::Expired,
+        ScanError::Inconsistent { .. } => NoParse::Inconsistent,
+        ScanError::Malformed { .. } => NoParse::Malformed,
+        ScanError::OnChainOnly { .. } => NoParse::UnsupportedOnChain,
+        ScanError::Parser { .. } => NoParse::Parser,
+        ScanError::RequiredParameter { .. } => NoParse::RequiredParameter,
+        ScanError::UnsupportedMethod { method, .. } => {
+            NoParse::UnsupportedMethod(unsupported_method(*method))
+        }
+        ScanError::WrongNetwork { .. } => NoParse::WrongNetwork,
     }
 }
 
@@ -402,7 +384,7 @@ const fn classify_preflight(error: RawPayError) -> NoParse {
 
 /// Maps a raw parse error with fail-stop precedence.
 #[must_use]
-pub const fn classify_parse(error: RawParseError, fail_stopped: bool) -> ParseOutcome {
+pub const fn classify_parse(error: RawParseError<'_>, fail_stopped: bool) -> ParseOutcome {
     if fail_stopped {
         return ParseOutcome::Halt;
     }
@@ -427,6 +409,9 @@ pub const fn classify_parse(error: RawParseError, fail_stopped: bool) -> ParseOu
             } else {
                 ParseOutcome::Refused(NoParse::Unchecked)
             }
+        }
+        RawParseError::UnsupportedMethod(method) => {
+            ParseOutcome::Refused(NoParse::UnsupportedMethod(method))
         }
         RawParseError::ZeroAmount => ParseOutcome::Refused(NoParse::ZeroAmount),
     }
@@ -481,7 +466,10 @@ pub const fn classify_pay(error: RawPayError, fail_stopped: bool) -> PayOutcome 
 
 /// Maps a failed `Wallet::send_onchain` with fail-stop precedence over every variant.
 #[must_use]
-pub fn classify_onchain_send(reason: &RawOnchainSendReason, fail_stopped: bool) -> PayOutcome {
+pub fn classify_onchain_send<Tx>(
+    reason: &RawOnchainSendReason<'_, Tx>,
+    fail_stopped: bool,
+) -> PayOutcome {
     if fail_stopped {
         return PayOutcome::Halt;
     }
@@ -508,7 +496,7 @@ pub fn classify_onchain_send(reason: &RawOnchainSendReason, fail_stopped: bool) 
         RawOnchainSendReason::OtherNetwork => PayOutcome::Refused(NoSend::OtherNetwork),
         RawOnchainSendReason::OtherRequest => PayOutcome::Refused(NoSend::Stale),
         RawOnchainSendReason::Rate(refused) => PayOutcome::Refused(rate_refusal(*refused)),
-        RawOnchainSendReason::Refused(refused) => PayOutcome::Refused(onchain_refusal(*refused)),
+        RawOnchainSendReason::Refused(refused) => PayOutcome::Refused(onchain_refusal(refused)),
         RawOnchainSendReason::SlotTaken => PayOutcome::Refused(NoSend::Busy),
         RawOnchainSendReason::Underway => PayOutcome::Refused(NoSend::AlreadyPending),
         RawOnchainSendReason::Unread { source } => unless_fail_stopped(*source, NoSend::Unknown),
@@ -539,8 +527,8 @@ pub enum PreflightOutcome {
 
 /// Maps a failed `Wallet::preflight_onchain*` with fail-stop precedence over every variant.
 #[must_use]
-pub fn classify_onchain_preflight(
-    reason: &RawOnchainSendReason,
+pub fn classify_onchain_preflight<Tx>(
+    reason: &RawOnchainSendReason<'_, Tx>,
     fail_stopped: bool,
 ) -> PreflightOutcome {
     if fail_stopped {
@@ -575,7 +563,7 @@ pub fn classify_onchain_preflight(
         RawOnchainSendReason::OtherNetwork => PreflightOutcome::Refused(NoPreflight::WrongNetwork),
         RawOnchainSendReason::OtherRequest => PreflightOutcome::Refused(NoPreflight::Stale),
         RawOnchainSendReason::Refused(refused) => {
-            PreflightOutcome::Refused(preflight_refusal(*refused))
+            PreflightOutcome::Refused(preflight_refusal(refused))
         }
         RawOnchainSendReason::Unsettled { why, source } => {
             match classify_onchain_preflight(why, fail_stopped) {
@@ -592,35 +580,41 @@ pub fn classify_onchain_preflight(
 }
 
 #[must_use]
-pub const fn preflight_refusal(refused: RawOnchainRefused) -> NoPreflight {
+pub const fn preflight_refusal<Tx>(refused: &OnchainRefused<Tx>) -> NoPreflight {
     match refused {
-        RawOnchainRefused::BelowDust { limit } => NoPreflight::BelowDust { limit },
-        RawOnchainRefused::ChannelUnusable => NoPreflight::Unusable,
-        RawOnchainRefused::CloseUnresolved => NoPreflight::CloseUnresolved,
-        RawOnchainRefused::NoSpendableCoin => NoPreflight::NoSpendableCoin,
-        RawOnchainRefused::NothingToSend => NoPreflight::NothingToSend,
-        RawOnchainRefused::OverMaximum { max } => NoPreflight::OverMaximum { max },
-        RawOnchainRefused::SpliceUnlocked => NoPreflight::SpliceUnlocked,
+        OnchainRefused::BelowDust { limit, .. } => NoPreflight::BelowDust {
+            limit: Sats(limit.0),
+        },
+        OnchainRefused::ChannelUnusable => NoPreflight::Unusable,
+        OnchainRefused::CloseUnresolved => NoPreflight::CloseUnresolved,
+        OnchainRefused::NoSpendableCoin { .. } => NoPreflight::NoSpendableCoin,
+        OnchainRefused::NothingToSend { .. } => NoPreflight::NothingToSend,
+        OnchainRefused::OverMaximum { max, .. } => NoPreflight::OverMaximum { max: Sats(max.0) },
+        OnchainRefused::SpliceUnlocked(_) => NoPreflight::SpliceUnlocked,
     }
 }
 
-const fn rate_refusal(refused: RawRateRefused) -> NoSend {
+fn rate_refusal(refused: RateRefused) -> NoSend {
     match refused {
-        RawRateRefused::BelowEstimate { estimate } => NoSend::RateBelowEstimate { estimate },
+        RateRefused::BelowEstimate { estimate, .. } => NoSend::RateBelowEstimate {
+            estimate: ui_sat_per_kvb(estimate.sat_per_kvb()),
+        },
         // `tender-core` `onchain_send.rs` `rate()` skips the limit check for `FeeSelection::Custom`.
-        RawRateRefused::OverLimit => NoSend::SendFailed,
+        RateRefused::OverLimit { .. } => NoSend::SendFailed,
     }
 }
 
-const fn onchain_refusal(refused: RawOnchainRefused) -> NoSend {
+const fn onchain_refusal<Tx>(refused: &OnchainRefused<Tx>) -> NoSend {
     match refused {
-        RawOnchainRefused::BelowDust { limit } => NoSend::BelowDust { limit },
-        RawOnchainRefused::ChannelUnusable => NoSend::Unusable,
-        RawOnchainRefused::CloseUnresolved => NoSend::CloseUnresolved,
-        RawOnchainRefused::NoSpendableCoin => NoSend::NoSpendableCoin,
-        RawOnchainRefused::NothingToSend => NoSend::NothingToSend,
-        RawOnchainRefused::OverMaximum { max } => NoSend::OverMaximum { max },
-        RawOnchainRefused::SpliceUnlocked => NoSend::SpliceUnlocked,
+        OnchainRefused::BelowDust { limit, .. } => NoSend::BelowDust {
+            limit: Sats(limit.0),
+        },
+        OnchainRefused::ChannelUnusable => NoSend::Unusable,
+        OnchainRefused::CloseUnresolved => NoSend::CloseUnresolved,
+        OnchainRefused::NoSpendableCoin { .. } => NoSend::NoSpendableCoin,
+        OnchainRefused::NothingToSend { .. } => NoSend::NothingToSend,
+        OnchainRefused::OverMaximum { max, .. } => NoSend::OverMaximum { max: Sats(max.0) },
+        OnchainRefused::SpliceUnlocked(_) => NoSend::SpliceUnlocked,
     }
 }
 
@@ -666,14 +660,14 @@ pub fn classify_onchain_payment(
             txid,
             ..
         })) => match state {
-            RawSignedState::Confirmed | RawSignedState::Confirming => {
+            SignedState::Confirmed { .. } | SignedState::Confirming => {
                 OnchainPollOutcome::Sent(SentPayment::OnChain {
                     amount,
                     fee: SendFee::from(fee.map(|fee| Msat(fee.0.saturating_mul(1_000)))),
                     txid,
                 })
             }
-            RawSignedState::Conflicted => OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
+            SignedState::Conflicted => OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
         },
     }
 }
@@ -719,23 +713,21 @@ pub fn classify_bump_read(
             rate,
             txid,
         })) => match state {
-            RawSignedState::Confirmed => {
+            SignedState::Confirmed { .. } => {
                 BumpReadOutcome::Answer(BumpReadAnswer::Confirmed(BumpedPayment {
                     amount,
                     fee,
                     txid,
                 }))
             }
-            RawSignedState::Confirming => {
-                BumpReadOutcome::Answer(BumpReadAnswer::Ready(BumpInfo {
-                    amount,
-                    current_fee: fee,
-                    current_rate: rate,
-                    id,
-                    txid,
-                }))
-            }
-            RawSignedState::Conflicted => {
+            SignedState::Confirming => BumpReadOutcome::Answer(BumpReadAnswer::Ready(BumpInfo {
+                amount,
+                current_fee: fee,
+                current_rate: rate,
+                id,
+                txid,
+            })),
+            SignedState::Conflicted => {
                 BumpReadOutcome::Answer(BumpReadAnswer::Refused(NoBump::NotConfirming))
             }
         },
@@ -766,15 +758,15 @@ pub fn classify_bump_payment(
             txid,
             ..
         })) => match state {
-            RawSignedState::Confirmed => {
+            SignedState::Confirmed { .. } => {
                 BumpPollOutcome::Confirmed(BumpedPayment { amount, fee, txid })
             }
-            RawSignedState::Confirming if txid != baseline_txid => {
+            SignedState::Confirming if txid != baseline_txid => {
                 BumpPollOutcome::Bumped(BumpedPayment { amount, fee, txid })
             }
-            RawSignedState::Confirming if has_bump_id => BumpPollOutcome::StillPending,
-            RawSignedState::Confirming => BumpPollOutcome::Refused(NoBump::Unknown),
-            RawSignedState::Conflicted => BumpPollOutcome::Refused(NoBump::NotConfirming),
+            SignedState::Confirming if has_bump_id => BumpPollOutcome::StillPending,
+            SignedState::Confirming => BumpPollOutcome::Refused(NoBump::Unknown),
+            SignedState::Conflicted => BumpPollOutcome::Refused(NoBump::NotConfirming),
         },
     }
 }
@@ -816,21 +808,21 @@ pub fn classify_follow(
     }
 }
 
-/// Translates Tender's `Reason::code()` string without retaining raw node text.
+/// Projects Tender's typed [`SendFailure`] into the UI's failure reason.
 #[must_use]
-pub fn send_fail_reason_from_code(code: &str) -> Option<SendFailReason> {
-    match code {
-        "blinded_path_creation_failed" => Some(SendFailReason::BlindedPathCreationFailed),
-        "invoice_request_expired" => Some(SendFailReason::InvoiceRequestExpired),
-        "invoice_request_rejected" => Some(SendFailReason::InvoiceRequestRejected),
-        "payment_expired" => Some(SendFailReason::PaymentExpired),
-        "recipient_rejected" => Some(SendFailReason::RecipientRejected),
-        "retries_exhausted" => Some(SendFailReason::RetriesExhausted),
-        "route_not_found" => Some(SendFailReason::RouteNotFound),
-        "unexpected_error" => Some(SendFailReason::UnexpectedError),
-        "unknown_required_features" => Some(SendFailReason::UnknownRequiredFeatures),
-        "user_abandoned" => Some(SendFailReason::UserAbandoned),
-        _ => None,
+pub const fn send_fail_reason(failure: SendFailure) -> Option<SendFailReason> {
+    match failure {
+        SendFailure::BlindedPathCreationFailed => Some(SendFailReason::BlindedPathCreationFailed),
+        SendFailure::InvoiceRequestExpired => Some(SendFailReason::InvoiceRequestExpired),
+        SendFailure::InvoiceRequestRejected => Some(SendFailReason::InvoiceRequestRejected),
+        SendFailure::PaymentExpired => Some(SendFailReason::PaymentExpired),
+        SendFailure::RecipientRejected => Some(SendFailReason::RecipientRejected),
+        SendFailure::RetriesExhausted => Some(SendFailReason::RetriesExhausted),
+        SendFailure::RouteNotFound => Some(SendFailReason::RouteNotFound),
+        SendFailure::UnexpectedError => Some(SendFailReason::UnexpectedError),
+        SendFailure::Unknown => None,
+        SendFailure::UnknownRequiredFeatures => Some(SendFailReason::UnknownRequiredFeatures),
+        SendFailure::UserAbandoned => Some(SendFailReason::UserAbandoned),
     }
 }
 
@@ -1125,7 +1117,19 @@ impl<P> SendSlot<P> {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroU32;
+    use std::time::Duration;
+
+    use bitcoin::secp256k1::{Secp256k1, SecretKey};
+    use lightning::types::payment::{PaymentHash as LdkPaymentHash, PaymentSecret};
+    use lightning_invoice::{Currency, InvoiceBuilder};
     use proptest::prelude::*;
+    use tender_core::amount::Sat;
+    use tender_core::fee_rate::{FeeRate, MaxOnchainSendFeeRate, ResolvedRate};
+    use tender_core::network::Network;
+    use tender_core::onchain_send::LeftOut;
+    use tender_core::receive::UnlockedSplice;
+    use tender_core::scan::{Found, InvoiceCurrency, Malformed, ParserContract, scan};
     use tender_fw_ui::{PositiveSats, Sats, Unsent};
 
     use super::*;
@@ -1216,7 +1220,7 @@ mod tests {
         | RawFollowOutcome::Error(_)
         | RawFollowOutcome::Joined => {}
     };
-    const _: fn(RawParseError) = |value| match value {
+    const _: fn(RawParseError<'_>) = |value| match value {
         RawParseError::Clock
         | RawParseError::Duplicate { .. }
         | RawParseError::Preflight { .. }
@@ -1224,6 +1228,7 @@ mod tests {
         | RawParseError::SentToAnother { .. }
         | RawParseError::Shutdown
         | RawParseError::Unchecked { .. }
+        | RawParseError::UnsupportedMethod(_)
         | RawParseError::ZeroAmount => {}
     };
     const _: fn(RawPayError) = |value| match value {
@@ -1250,17 +1255,17 @@ mod tests {
         | RawPayError::Shutdown
         | RawPayError::Unusable => {}
     };
-    const _: fn(RawScanError) = |value| match value {
-        RawScanError::Bolt12
-        | RawScanError::Expired
-        | RawScanError::ExpiredByParser
-        | RawScanError::Inconsistent
-        | RawScanError::Malformed
-        | RawScanError::OnChainOnly
-        | RawScanError::Parser
-        | RawScanError::RequiredParameter
-        | RawScanError::UnsupportedMethod(_)
-        | RawScanError::WrongNetwork => {}
+    const _: fn(&ScanError) = |value| match value {
+        ScanError::Bolt12 { .. }
+        | ScanError::Expired { .. }
+        | ScanError::ExpiredByParser { .. }
+        | ScanError::Inconsistent { .. }
+        | ScanError::Malformed { .. }
+        | ScanError::OnChainOnly { .. }
+        | ScanError::Parser { .. }
+        | ScanError::RequiredParameter { .. }
+        | ScanError::UnsupportedMethod { .. }
+        | ScanError::WrongNetwork { .. } => {}
     };
     const _: fn(RawSendNodeError) = |value| match value {
         RawSendNodeError::FailStopped
@@ -1342,22 +1347,92 @@ mod tests {
         Typed::try_from(Sats(sats)).expect("valid typed amount")
     }
 
-    fn all_scan_errors() -> Vec<(RawScanError, NoParse)> {
+    fn expired_scan_error() -> ScanError {
+        let secp = Secp256k1::new();
+        let key = SecretKey::from_slice(&[0x42; 32]).expect("test key");
+        let invoice = InvoiceBuilder::new(Currency::Regtest)
+            .description(String::new())
+            .payment_hash(LdkPaymentHash([1; 32]))
+            .payment_secret(PaymentSecret([2; 32]))
+            .duration_since_epoch(Duration::from_secs(1_000))
+            .expiry_time(Duration::from_secs(60))
+            .min_final_cltv_expiry_delta(144)
+            .build_signed(|hash| secp.sign_ecdsa_recoverable(hash, &key))
+            .expect("signed invoice");
+        scan(
+            &invoice.to_string(),
+            Network::Regtest,
+            Duration::from_secs(2_000),
+        )
+        .expect_err("expired invoice")
+    }
+
+    fn all_scan_errors() -> Vec<(ScanError, NoParse)> {
+        let input = || "x".to_owned();
         let mut cases = vec![
-            (RawScanError::Bolt12, NoParse::UnsupportedBolt12),
-            (RawScanError::Expired, NoParse::Expired),
-            (RawScanError::ExpiredByParser, NoParse::Expired),
-            (RawScanError::Inconsistent, NoParse::Inconsistent),
-            (RawScanError::Malformed, NoParse::Malformed),
-            (RawScanError::OnChainOnly, NoParse::UnsupportedOnChain),
-            (RawScanError::Parser, NoParse::Parser),
-            (RawScanError::RequiredParameter, NoParse::RequiredParameter),
-            (RawScanError::WrongNetwork, NoParse::WrongNetwork),
+            (
+                ScanError::Bolt12 { input: input() },
+                NoParse::UnsupportedBolt12,
+            ),
+            (expired_scan_error(), NoParse::Expired),
+            (
+                ScanError::ExpiredByParser { input: input() },
+                NoParse::Expired,
+            ),
+            (
+                ScanError::Inconsistent {
+                    input: input(),
+                    why: "mismatch",
+                },
+                NoParse::Inconsistent,
+            ),
+            (
+                ScanError::Malformed {
+                    input: input(),
+                    cause: Malformed::Unrecognized,
+                },
+                NoParse::Malformed,
+            ),
+            (
+                ScanError::OnChainOnly { input: input() },
+                NoParse::UnsupportedOnChain,
+            ),
+            (
+                ScanError::Parser {
+                    input: input(),
+                    broke: ParserContract::NoMethod,
+                },
+                NoParse::Parser,
+            ),
+            (
+                ScanError::RequiredParameter { input: input() },
+                NoParse::RequiredParameter,
+            ),
+            (
+                ScanError::WrongNetwork {
+                    input: input(),
+                    network: Network::Regtest,
+                    found: Found::Bolt11(InvoiceCurrency::Bitcoin),
+                },
+                NoParse::WrongNetwork,
+            ),
         ];
-        for method in ALL_METHODS {
+        for (method, expected) in [
+            (Method::Bark, UnsupportedMethod::Bark),
+            (Method::Bip353, UnsupportedMethod::HumanReadableName),
+            (Method::Cashu, UnsupportedMethod::Cashu),
+            (
+                Method::HumanReadableName,
+                UnsupportedMethod::HumanReadableName,
+            ),
+            (Method::Lnurl, UnsupportedMethod::Lnurl),
+        ] {
             cases.push((
-                RawScanError::UnsupportedMethod(method),
-                NoParse::UnsupportedMethod(method),
+                ScanError::UnsupportedMethod {
+                    input: input(),
+                    method,
+                },
+                NoParse::UnsupportedMethod(expected),
             ));
         }
         cases
@@ -1530,11 +1605,21 @@ mod tests {
     fn every_parse_and_scan_variant_maps_exhaustively() {
         for (scan, expected) in all_scan_errors() {
             assert_eq!(
-                classify_parse(RawParseError::Scan(scan), false),
+                classify_parse(RawParseError::Scan(&scan), false),
                 ParseOutcome::Refused(expected)
             );
             assert_eq!(
-                classify_parse(RawParseError::Scan(scan), true),
+                classify_parse(RawParseError::Scan(&scan), true),
+                ParseOutcome::Halt
+            );
+        }
+        for method in ALL_METHODS {
+            assert_eq!(
+                classify_parse(RawParseError::UnsupportedMethod(method), false),
+                ParseOutcome::Refused(NoParse::UnsupportedMethod(method))
+            );
+            assert_eq!(
+                classify_parse(RawParseError::UnsupportedMethod(method), true),
                 ParseOutcome::Halt
             );
         }
@@ -1613,12 +1698,12 @@ mod tests {
 
     #[test]
     fn only_a_fixed_zero_amount_is_refused() {
-        assert_eq!(reject_zero_amount(None), Ok(()));
-        assert_eq!(
+        assert!(reject_zero_amount(None).is_ok());
+        assert!(matches!(
             reject_zero_amount(Some(Msat(0))),
             Err(RawParseError::ZeroAmount)
-        );
-        assert_eq!(reject_zero_amount(Some(Msat(1))), Ok(()));
+        ));
+        assert!(reject_zero_amount(Some(Msat(1))).is_ok());
     }
 
     #[test]
@@ -1825,63 +1910,62 @@ mod tests {
     }
 
     #[test]
-    fn reason_codes_and_fail_reason_tags_match_all_variants() {
-        let codes = [
+    fn send_failures_and_fail_reason_tags_match_all_variants() {
+        let cases = [
             (
-                "blinded_path_creation_failed",
+                SendFailure::BlindedPathCreationFailed,
                 Some(SendFailReason::BlindedPathCreationFailed),
                 "BlindedPathCreationFailed",
             ),
             (
-                "invoice_request_expired",
+                SendFailure::InvoiceRequestExpired,
                 Some(SendFailReason::InvoiceRequestExpired),
                 "InvoiceRequestExpired",
             ),
             (
-                "invoice_request_rejected",
+                SendFailure::InvoiceRequestRejected,
                 Some(SendFailReason::InvoiceRequestRejected),
                 "InvoiceRequestRejected",
             ),
             (
-                "payment_expired",
+                SendFailure::PaymentExpired,
                 Some(SendFailReason::PaymentExpired),
                 "PaymentExpired",
             ),
             (
-                "recipient_rejected",
+                SendFailure::RecipientRejected,
                 Some(SendFailReason::RecipientRejected),
                 "RecipientRejected",
             ),
             (
-                "retries_exhausted",
+                SendFailure::RetriesExhausted,
                 Some(SendFailReason::RetriesExhausted),
                 "RetriesExhausted",
             ),
             (
-                "route_not_found",
+                SendFailure::RouteNotFound,
                 Some(SendFailReason::RouteNotFound),
                 "RouteNotFound",
             ),
             (
-                "unexpected_error",
+                SendFailure::UnexpectedError,
                 Some(SendFailReason::UnexpectedError),
                 "UnexpectedError",
             ),
+            (SendFailure::Unknown, None, "none"),
             (
-                "unknown_required_features",
+                SendFailure::UnknownRequiredFeatures,
                 Some(SendFailReason::UnknownRequiredFeatures),
                 "UnknownRequiredFeatures",
             ),
             (
-                "user_abandoned",
+                SendFailure::UserAbandoned,
                 Some(SendFailReason::UserAbandoned),
                 "UserAbandoned",
             ),
-            ("unknown", None, "none"),
-            ("something_else", None, "none"),
         ];
-        for (code, expected, tag) in codes {
-            assert_eq!(send_fail_reason_from_code(code), expected);
+        for (failure, expected, tag) in cases {
+            assert_eq!(send_fail_reason(failure), expected);
             assert_eq!(fail_reason_tag(expected), tag);
         }
     }
@@ -2024,16 +2108,16 @@ mod tests {
         | RawOnchainSendReason::OtherNetwork
         | RawOnchainSendReason::OtherRequest
         | RawOnchainSendReason::Rate(
-            RawRateRefused::BelowEstimate { .. } | RawRateRefused::OverLimit,
+            RateRefused::BelowEstimate { .. } | RateRefused::OverLimit { .. },
         )
         | RawOnchainSendReason::Refused(
-            RawOnchainRefused::BelowDust { .. }
-            | RawOnchainRefused::ChannelUnusable
-            | RawOnchainRefused::CloseUnresolved
-            | RawOnchainRefused::NoSpendableCoin
-            | RawOnchainRefused::NothingToSend
-            | RawOnchainRefused::OverMaximum { .. }
-            | RawOnchainRefused::SpliceUnlocked,
+            OnchainRefused::BelowDust { .. }
+            | OnchainRefused::ChannelUnusable
+            | OnchainRefused::CloseUnresolved
+            | OnchainRefused::NoSpendableCoin { .. }
+            | OnchainRefused::NothingToSend { .. }
+            | OnchainRefused::OverMaximum { .. }
+            | OnchainRefused::SpliceUnlocked(_),
         )
         | RawOnchainSendReason::SignedUnrecorded
         | RawOnchainSendReason::SlotTaken
@@ -2046,12 +2130,41 @@ mod tests {
         | RawOnchainSendReason::Unsettled { .. } => {}
     };
 
-    fn all_onchain_send_cases() -> Vec<(RawOnchainSendReason, PayOutcome)> {
+    const NO_LEFT_OUT: LeftOut = LeftOut {
+        locked: Sat(0),
+        unconfirmed: Sat(0),
+    };
+    const ONE_CONF: NonZeroU32 = NonZeroU32::MIN;
+    const DUST_REFUSED: OnchainRefused<()> = OnchainRefused::BelowDust {
+        amount: Sat(100),
+        limit: Sat(330),
+    };
+    const CHANNEL_UNUSABLE: OnchainRefused<()> = OnchainRefused::ChannelUnusable;
+    const CLOSE_UNRESOLVED: OnchainRefused<()> = OnchainRefused::CloseUnresolved;
+    const NO_SPENDABLE: OnchainRefused<()> = OnchainRefused::NoSpendableCoin {
+        left_out: NO_LEFT_OUT,
+    };
+    const NOTHING_TO_SEND: OnchainRefused<()> = OnchainRefused::NothingToSend {
+        left_out: NO_LEFT_OUT,
+        rate: ResolvedRate::Named(CoreSatPerKvb::MIN),
+    };
+    const OVER_MAX: OnchainRefused<()> = OnchainRefused::OverMaximum {
+        amount: Sat(10),
+        left_out: NO_LEFT_OUT,
+        max: Sat(7),
+        rate: ResolvedRate::Named(CoreSatPerKvb::MIN),
+    };
+    const SPLICE_UNLOCKED: OnchainRefused<()> =
+        OnchainRefused::SpliceUnlocked(UnlockedSplice::Negotiating);
+
+    fn all_onchain_send_cases() -> Vec<(RawOnchainSendReason<'static>, PayOutcome)> {
         use RawOnchainSendReason as Reason;
         let refused = PayOutcome::Refused;
         let other = RawOnchainNodeError::Other;
         let rate = |kvb| SatPerKvb::new(kvb).expect("valid sat/kvB");
-        let refusal = |raw, expected| (Reason::Refused(raw), refused(expected));
+        let core_rate = |kvb| CoreSatPerKvb::new(kvb).expect("valid core sat/kvB");
+        let refusal =
+            |raw: &'static OnchainRefused<()>, expected| (Reason::Refused(raw), refused(expected));
         vec![
             (Reason::BuiltUnrecorded, refused(NoSend::Unknown)),
             (
@@ -2082,30 +2195,28 @@ mod tests {
             (Reason::OtherNetwork, refused(NoSend::OtherNetwork)),
             (Reason::OtherRequest, refused(NoSend::Stale)),
             (
-                Reason::Rate(RawRateRefused::BelowEstimate {
-                    estimate: rate(30_000),
+                Reason::Rate(RateRefused::BelowEstimate {
+                    named: core_rate(1_000),
+                    estimate: FeeRate::from(core_rate(30_000)),
                 }),
                 refused(NoSend::RateBelowEstimate {
                     estimate: rate(30_000),
                 }),
             ),
             (
-                Reason::Rate(RawRateRefused::OverLimit),
+                Reason::Rate(RateRefused::OverLimit {
+                    estimate: FeeRate::from(core_rate(50_000)),
+                    limit: MaxOnchainSendFeeRate::DEFAULT,
+                }),
                 refused(NoSend::SendFailed),
             ),
-            refusal(
-                RawOnchainRefused::BelowDust { limit: Sats(330) },
-                NoSend::BelowDust { limit: Sats(330) },
-            ),
-            refusal(RawOnchainRefused::ChannelUnusable, NoSend::Unusable),
-            refusal(RawOnchainRefused::CloseUnresolved, NoSend::CloseUnresolved),
-            refusal(RawOnchainRefused::NoSpendableCoin, NoSend::NoSpendableCoin),
-            refusal(RawOnchainRefused::NothingToSend, NoSend::NothingToSend),
-            refusal(
-                RawOnchainRefused::OverMaximum { max: Sats(7) },
-                NoSend::OverMaximum { max: Sats(7) },
-            ),
-            refusal(RawOnchainRefused::SpliceUnlocked, NoSend::SpliceUnlocked),
+            refusal(&DUST_REFUSED, NoSend::BelowDust { limit: Sats(330) }),
+            refusal(&CHANNEL_UNUSABLE, NoSend::Unusable),
+            refusal(&CLOSE_UNRESOLVED, NoSend::CloseUnresolved),
+            refusal(&NO_SPENDABLE, NoSend::NoSpendableCoin),
+            refusal(&NOTHING_TO_SEND, NoSend::NothingToSend),
+            refusal(&OVER_MAX, NoSend::OverMaximum { max: Sats(7) }),
+            refusal(&SPLICE_UNLOCKED, NoSend::SpliceUnlocked),
             (Reason::SignedUnrecorded, refused(NoSend::Unknown)),
             (Reason::SlotTaken, refused(NoSend::Busy)),
             (
@@ -2143,7 +2254,7 @@ mod tests {
     fn a_fail_stop_inside_an_onchain_error_halts_however_deep() {
         use RawOnchainSendReason as Reason;
         let source = RawOnchainNodeError::FailStopped;
-        let unsettled = |why, source| Reason::Unsettled {
+        let unsettled = |why: Reason<'static>, source| Reason::Unsettled {
             why: Box::new(why),
             source,
         };
@@ -2169,7 +2280,7 @@ mod tests {
         }
     }
 
-    fn signed(state: RawSignedState, fee: Option<u64>) -> RawOnchainPayment {
+    fn signed(state: SignedState, fee: Option<u64>) -> RawOnchainPayment {
         RawOnchainPayment::Signed {
             state,
             amount: Some(Sats(9_000)),
@@ -2187,7 +2298,9 @@ mod tests {
         let rate_v1 = SatPerKvb::new(1_500);
 
         let t0_confirmed = RawOnchainPayment::Signed {
-            state: RawSignedState::Confirmed,
+            state: SignedState::Confirmed {
+                confirmations: ONE_CONF,
+            },
             amount: Some(Sats(50_000)),
             fee: Some(Sats(141)),
             rate: SatPerKvb::new(1_000),
@@ -2203,7 +2316,7 @@ mod tests {
         );
 
         let t2_confirming = RawOnchainPayment::Signed {
-            state: RawSignedState::Confirming,
+            state: SignedState::Confirming,
             amount: Some(Sats(50_000)),
             fee: Some(Sats(300)),
             rate: SatPerKvb::new(2_500),
@@ -2218,7 +2331,7 @@ mod tests {
             })
         );
         let unchanged = RawOnchainPayment::Signed {
-            state: RawSignedState::Confirming,
+            state: SignedState::Confirming,
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: rate_v1,
@@ -2233,7 +2346,7 @@ mod tests {
             BumpPollOutcome::Refused(NoBump::Unknown)
         );
         let conflicted = RawOnchainPayment::Signed {
-            state: RawSignedState::Conflicted,
+            state: SignedState::Conflicted,
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: rate_v1,
@@ -2288,14 +2401,16 @@ mod tests {
         let id = OnchainSendId([0x11; 32]);
         let rate_v1 = SatPerKvb::new(1_500);
         let unchanged = RawOnchainPayment::Signed {
-            state: RawSignedState::Confirming,
+            state: SignedState::Confirming,
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: rate_v1,
             txid: baseline,
         };
         let t0_confirmed = RawOnchainPayment::Signed {
-            state: RawSignedState::Confirmed,
+            state: SignedState::Confirmed {
+                confirmations: ONE_CONF,
+            },
             amount: Some(Sats(50_000)),
             fee: Some(Sats(141)),
             rate: SatPerKvb::new(1_000),
@@ -2354,19 +2469,29 @@ mod tests {
                 OnchainPollOutcome::KeepWaiting,
             ),
             (
-                Ok(Some(signed(RawSignedState::Confirming, Some(2)))),
+                Ok(Some(signed(SignedState::Confirming, Some(2)))),
                 sent(two_sats),
             ),
             (
-                Ok(Some(signed(RawSignedState::Confirmed, Some(0)))),
+                Ok(Some(signed(
+                    SignedState::Confirmed {
+                        confirmations: ONE_CONF,
+                    },
+                    Some(0),
+                ))),
                 sent(SendFee::Zero),
             ),
             (
-                Ok(Some(signed(RawSignedState::Confirmed, None))),
+                Ok(Some(signed(
+                    SignedState::Confirmed {
+                        confirmations: ONE_CONF,
+                    },
+                    None,
+                ))),
                 sent(SendFee::Unknown),
             ),
             (
-                Ok(Some(signed(RawSignedState::Conflicted, None))),
+                Ok(Some(signed(SignedState::Conflicted, None))),
                 OnchainPollOutcome::Refused(NoSend::OnchainConflicted),
             ),
             (Ok(None), OnchainPollOutcome::Refused(NoSend::Unknown)),
@@ -2478,7 +2603,7 @@ mod tests {
 
     #[test]
     fn classify_onchain_preflight_gives_fail_stop_precedence_and_maps_refusals() {
-        use RawOnchainSendReason as Reason;
+        type Reason<'a> = RawOnchainSendReason<'a, ()>;
         let stopped = RawOnchainNodeError::FailStopped;
         let other = RawOnchainNodeError::Other;
         assert_eq!(
@@ -2511,11 +2636,14 @@ mod tests {
             classify_onchain_preflight(&Reason::DuplicateInFlight, false),
             PreflightOutcome::Refused(NoPreflight::DuplicateInFlight)
         );
+        let over_max_preflight = OnchainRefused::<()>::OverMaximum {
+            amount: Sat(15_000),
+            left_out: NO_LEFT_OUT,
+            max: Sat(10_000),
+            rate: ResolvedRate::Named(CoreSatPerKvb::MIN),
+        };
         assert_eq!(
-            classify_onchain_preflight(
-                &Reason::Refused(RawOnchainRefused::OverMaximum { max: Sats(10_000) }),
-                false,
-            ),
+            classify_onchain_preflight(&Reason::Refused(&over_max_preflight), false),
             PreflightOutcome::Refused(NoPreflight::OverMaximum { max: Sats(10_000) })
         );
     }
@@ -2680,21 +2808,6 @@ mod tests {
         ]
     }
 
-    fn arb_scan_error() -> impl Strategy<Value = RawScanError> {
-        prop_oneof![
-            Just(RawScanError::Bolt12),
-            Just(RawScanError::Expired),
-            Just(RawScanError::ExpiredByParser),
-            Just(RawScanError::Inconsistent),
-            Just(RawScanError::Malformed),
-            Just(RawScanError::OnChainOnly),
-            Just(RawScanError::Parser),
-            Just(RawScanError::RequiredParameter),
-            arb_method().prop_map(RawScanError::UnsupportedMethod),
-            Just(RawScanError::WrongNetwork),
-        ]
-    }
-
     fn arb_send_node_error() -> impl Strategy<Value = RawSendNodeError> {
         prop_oneof![
             Just(RawSendNodeError::FailStopped),
@@ -2730,16 +2843,31 @@ mod tests {
         ]
     }
 
-    fn arb_parse_error() -> impl Strategy<Value = RawParseError> {
+    #[derive(Clone, Debug)]
+    enum OwnedParseError {
+        Clock,
+        Duplicate { state: RawSendState },
+        Preflight { source: RawPayError },
+        Scan(usize),
+        SentToAnother { state: RawSendState },
+        Shutdown,
+        Unchecked { source: RawPayError },
+        UnsupportedMethod(UnsupportedMethod),
+        ZeroAmount,
+    }
+
+    fn arb_parse_error() -> impl Strategy<Value = OwnedParseError> {
+        let scan_count = all_scan_errors().len();
         prop_oneof![
-            Just(RawParseError::Clock),
-            arb_state().prop_map(|state| RawParseError::Duplicate { state }),
-            arb_pay_error().prop_map(|source| RawParseError::Preflight { source }),
-            arb_scan_error().prop_map(RawParseError::Scan),
-            arb_state().prop_map(|state| RawParseError::SentToAnother { state }),
-            Just(RawParseError::Shutdown),
-            arb_pay_error().prop_map(|source| RawParseError::Unchecked { source }),
-            Just(RawParseError::ZeroAmount),
+            Just(OwnedParseError::Clock),
+            arb_state().prop_map(|state| OwnedParseError::Duplicate { state }),
+            arb_pay_error().prop_map(|source| OwnedParseError::Preflight { source }),
+            (0..scan_count).prop_map(OwnedParseError::Scan),
+            arb_state().prop_map(|state| OwnedParseError::SentToAnother { state }),
+            Just(OwnedParseError::Shutdown),
+            arb_pay_error().prop_map(|source| OwnedParseError::Unchecked { source }),
+            arb_method().prop_map(OwnedParseError::UnsupportedMethod),
+            Just(OwnedParseError::ZeroAmount),
         ]
     }
 
@@ -2778,7 +2906,21 @@ mod tests {
     proptest! {
         #[test]
         fn fail_stopped_always_halts_parse(error in arb_parse_error()) {
-            prop_assert_eq!(classify_parse(error, true), ParseOutcome::Halt);
+            let scans = all_scan_errors();
+            let raw = match error {
+                OwnedParseError::Clock => RawParseError::Clock,
+                OwnedParseError::Duplicate { state } => RawParseError::Duplicate { state },
+                OwnedParseError::Preflight { source } => RawParseError::Preflight { source },
+                OwnedParseError::Scan(idx) => RawParseError::Scan(&scans[idx].0),
+                OwnedParseError::SentToAnother { state } => RawParseError::SentToAnother { state },
+                OwnedParseError::Shutdown => RawParseError::Shutdown,
+                OwnedParseError::Unchecked { source } => RawParseError::Unchecked { source },
+                OwnedParseError::UnsupportedMethod(method) => {
+                    RawParseError::UnsupportedMethod(method)
+                }
+                OwnedParseError::ZeroAmount => RawParseError::ZeroAmount,
+            };
+            prop_assert_eq!(classify_parse(raw, true), ParseOutcome::Halt);
         }
 
         #[test]

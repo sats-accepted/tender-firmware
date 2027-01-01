@@ -2922,7 +2922,7 @@ dependencies = [
 [[package]]
 name = "tender-core"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=37e6d3b4f933d16f51444cf13ac9d11f929f0a32#37e6d3b4f933d16f51444cf13ac9d11f929f0a32"
+source = "git+https://github.com/sats-accepted/tender?rev=8580992b236e39bcec01d4a68c77b7d5020ce908#8580992b236e39bcec01d4a68c77b7d5020ce908"
 dependencies = [
  "bitcoin",
  "bitcoin-payment-instructions",
@@ -2951,7 +2951,11 @@ name = "tender-fw-boot"
 version = "0.0.1"
 dependencies = [
  "base64 0.22.1",
+ "bitcoin",
+ "lightning",
+ "lightning-invoice",
  "proptest",
+ "tender-core",
  "tender-fw-seed",
  "tender-fw-ui",
  "tender-fw-wifi",
@@ -3157,7 +3161,7 @@ dependencies = [
 [[package]]
 name = "tender-ldk-engine"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=37e6d3b4f933d16f51444cf13ac9d11f929f0a32#37e6d3b4f933d16f51444cf13ac9d11f929f0a32"
+source = "git+https://github.com/sats-accepted/tender?rev=8580992b236e39bcec01d4a68c77b7d5020ce908#8580992b236e39bcec01d4a68c77b7d5020ce908"
 dependencies = [
  "async-trait",
  "bdk_chain",
@@ -3193,7 +3197,7 @@ dependencies = [
 [[package]]
 name = "tender-node"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=37e6d3b4f933d16f51444cf13ac9d11f929f0a32#37e6d3b4f933d16f51444cf13ac9d11f929f0a32"
+source = "git+https://github.com/sats-accepted/tender?rev=8580992b236e39bcec01d4a68c77b7d5020ce908#8580992b236e39bcec01d4a68c77b7d5020ce908"
 dependencies = [
  "bip39",
  "bitreq",

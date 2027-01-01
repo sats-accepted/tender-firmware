@@ -10,10 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tender_fw_boot::activity::{
-    PageOutcome, RawEntry, RawKind, RawLnSendStatus, RawOnchainSendStatus, RawOnchainStatus,
-    RawPage, RawPageError, RawSpliceStatus, classify_page,
-};
+use tender_fw_boot::activity::{PageOutcome, RawPage, RawPageError, classify_page};
 use tender_fw_boot::asks::take_ended;
 use tender_fw_boot::follow::{FollowStep, Followed, follow_step};
 use tender_fw_boot::locks::lock_warning;
@@ -22,17 +19,17 @@ use tender_fw_boot::node::{
     StatusSample, StopReason, Stopped, leak_runtime, offline, until_fail_stop,
 };
 use tender_fw_boot::outbox::{ABANDONED_MAX, Abandoned, Follower, Offered, Outbox, Sent};
-use tender_fw_boot::pending::{PendingParts, PendingReason};
+use tender_fw_boot::pending::PendingParts;
 use tender_fw_boot::send::{
     BumpPollOutcome, BumpReadOutcome, EstimateOutcome, FollowOutcome, IntentId, OnchainPollOutcome,
     ParseOutcome, PayOutcome, PreflightOutcome, RawFeeError, RawFeeEstimate, RawFollowError,
     RawFollowOutcome, RawOnchainFailReason, RawOnchainNodeError, RawOnchainPayment,
-    RawOnchainReadError, RawOnchainRefused, RawOnchainSendReason, RawParseError, RawPayError,
-    RawRateRefused, RawScanError, RawSendEnd, RawSendNodeError, RawSendState, RawSignedState,
-    SendHalt, SendSlot, classify_bump_payment, classify_bump_read, classify_estimate,
-    classify_follow, classify_onchain_payment, classify_onchain_preflight, classify_onchain_send,
-    classify_parse, classify_pay, fail_reason_tag, fee_error_tag, parse_refusal_tag,
-    preflight_refusal, reject_zero_amount, send_fail_reason_from_code, send_refusal_tag,
+    RawOnchainReadError, RawOnchainSendReason, RawParseError, RawPayError, RawSendEnd,
+    RawSendNodeError, RawSendState, SendHalt, SendSlot, classify_bump_payment, classify_bump_read,
+    classify_estimate, classify_follow, classify_onchain_payment, classify_onchain_preflight,
+    classify_onchain_send, classify_parse, classify_pay, fail_reason_tag, fee_error_tag,
+    parse_refusal_tag, preflight_refusal, reject_zero_amount, send_fail_reason, send_refusal_tag,
+    ui_sat_per_kvb,
 };
 use tender_fw_boot::single_flight::{SingleFlight, Submit, collect_latest};
 use tender_fw_seed::Entropy;
@@ -50,25 +47,22 @@ use tender_node::bitcoin::Address;
 use tender_node::bitcoin::address::NetworkUnchecked;
 use tender_node::bitcoin::hashes::Hash;
 use tender_node::{
-    ActivityCursor, ActivityEntry, ActivityKind, ActivityPage, ActivityPageEntry,
-    ActivityPageError, Attempt, BalanceError, BumpOnchainError, BumpOnchainReason,
-    CloseActivityStatus, ClosingType, DEFAULT_EXPIRY_SECS, Destination, DuplicateSend,
+    ActivityCursor, ActivityPage, ActivityPageEntry, ActivityPageError, Attempt, BalanceError,
+    BumpOnchainError, BumpOnchainReason, DEFAULT_EXPIRY_SECS, Destination, DuplicateSend,
     EntropyError, EsploraLimits, EsploraSyncConcurrency, EventsEnded, ExactAmount, FailStop,
-    FailStopCause, FailedBack, FeeRate, FeeSelection, FollowError, FreshnessCell,
-    FreshnessStartMode, InvoiceEnd, InvoiceError, LeasePolicy, LnSendActivityStatus, LnurlTarget,
-    LockReportError, LogSink, MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee,
-    MaxOnchainSendFeeRate, MaxRoutingFee, MaxSpliceInFeeRate, MaxSpliceInFeeShare, Method,
-    Mnemonic, NamedRate, Network, NetworkGraphCapacity, Next, NodeError, OnchainActivityStatus,
-    OnchainAmount as SendAmount, OnchainPayment, OnchainPreflight, OnchainRefused,
-    OnchainSendActivityStatus, OnchainSendError, OnchainSendFailure, OnchainSendId,
-    OnchainSendReason, OnchainSendState, OnchainTierPreflight, OnchainTierQuote, ParseInvoiceError,
-    PayError, Payable, PaymentHash, PendingPart, PersistentDeviceId, RateRefused, Receivable,
-    ReceiveError, RgsLimits, RgsSyncStatus, RoutingFeeError, RoutingFeeEstimate, SatPerKvb,
-    SatPerVb, ScanError, SendEnd, SendState, Settings, SettingsError, SettleError, SignedSend,
-    SignedState, SpliceInActivityStatus, StartError, StatusError, StopError, StoreIdentity,
-    StuckSendAfter, Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget, UserSpliceId,
-    VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId, VssStoreIdError, VssUrl,
-    Wallet, WalletEvent, WalletStatus, destination, receive_qr,
+    FailStopCause, FailedBack, FeeSelection, FollowError, FreshnessCell, FreshnessStartMode,
+    InvoiceEnd, InvoiceError, LeasePolicy, LnurlTarget, LockReportError, LogSink,
+    MaxActivityEntries, MaxCloseFeeRate, MaxLiquidityFee, MaxOnchainSendFeeRate, MaxRoutingFee,
+    MaxSpliceInFeeRate, MaxSpliceInFeeShare, Mnemonic, NamedRate, Network, NetworkGraphCapacity,
+    Next, NodeError, OnchainAmount as SendAmount, OnchainPayment, OnchainPreflight,
+    OnchainSendError, OnchainSendFailure, OnchainSendId, OnchainSendReason, OnchainSendState,
+    OnchainTierPreflight, OnchainTierQuote, ParseInvoiceError, PayError, Payable, PaymentHash,
+    PersistentDeviceId, Receivable, ReceiveError, RgsLimits, RgsSyncStatus, RoutingFeeError,
+    RoutingFeeEstimate, SatPerKvb, SatPerVb, ScanError, SendEnd, SendState, Settings,
+    SettingsError, SettleError, SignedSend, SignedState, StartError, StatusError, StopError,
+    StoreIdentity, StuckSendAfter, Subscription, TierQuoteOutcome, ToSelfDelay, TxPrevoutBudget,
+    UserSpliceId, VssConfig, VssLeaseLost, VssStartMode, VssStoreBuildError, VssStoreId,
+    VssStoreIdError, VssUrl, Wallet, WalletEvent, WalletStatus, destination, receive_qr,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -506,22 +500,6 @@ fn log_status<R: RuntimeHost>(host: &R, wallet: &Wallet, status: &WalletStatus, 
     host.log_telemetry();
 }
 
-const fn pending_reason<Tx, Ch, Ph>(part: &PendingPart<Tx, Ch, Ph>) -> PendingReason {
-    match part {
-        PendingPart::BelowDust { .. } => PendingReason::BelowDust,
-        PendingPart::BelowFee { .. } => PendingReason::BelowFee,
-        PendingPart::Closing { .. } => PendingReason::Closing,
-        PendingPart::FeeOverLimit { .. } => PendingReason::FeeOverLimit,
-        PendingPart::FeeOverShare { .. } => PendingReason::FeeOverShare,
-        PendingPart::IncomingPayment { .. } => PendingReason::IncomingPayment,
-        PendingPart::NoChannel { .. } => PendingReason::NoChannel,
-        PendingPart::Outgoing { .. } => PendingReason::Outgoing,
-        PendingPart::Splicing { .. } => PendingReason::Splicing,
-        PendingPart::Unconfirmed { .. } => PendingReason::Unconfirmed,
-        PendingPart::Waiting { .. } => PendingReason::Waiting,
-    }
-}
-
 const fn next_routing_paused(was_paused: bool, rgs_sync: RgsSyncStatus) -> bool {
     match rgs_sync {
         RgsSyncStatus::Failed | RgsSyncStatus::NotSynced => was_paused,
@@ -946,17 +924,15 @@ enum ParseFailure {
 }
 
 impl ParseFailure {
-    fn raw(&self) -> RawParseError {
+    fn raw(&self) -> RawParseError<'_> {
         match self {
             Self::Clock => RawParseError::Clock,
             Self::Invoice(error) => raw_parse_error(error),
             Self::Preflight(error) => RawParseError::Preflight {
                 source: raw_pay_error(error),
             },
-            Self::Scan(error) => RawParseError::Scan(raw_scan_error(error)),
-            Self::Unsupported(method) => {
-                RawParseError::Scan(RawScanError::UnsupportedMethod(*method))
-            }
+            Self::Scan(error) => RawParseError::Scan(error),
+            Self::Unsupported(method) => RawParseError::UnsupportedMethod(*method),
             Self::ZeroAmount => RawParseError::ZeroAmount,
         }
     }
@@ -1090,11 +1066,7 @@ impl BalanceReader {
                     Ok(report) => match wallet.lock_report().await {
                         Err(error) => Err(ReadBalanceError::Locks(error)),
                         Ok(locks) => {
-                            let parts: PendingParts = report
-                                .pending
-                                .iter()
-                                .map(|part| (pending_reason(part), Msat(part.amount().0)))
-                                .collect();
+                            let parts = PendingParts::from_parts(&report.pending);
                             log::info!(
                                 "balance read: pending {} in {} parts: {parts}",
                                 Msat(report.balance.pending.0),
@@ -2714,9 +2686,9 @@ fn finish_activity<U: UiBridge>(
         },
         |(task, _), next| **task = Some(spawn_activity(runtime, wallet, next)),
         |(_, pages), (Listing { ticket, .. }, joined)| {
-            let (raw, cause) = match joined {
-                Err(error) => (Err(RawPageError::Shutdown), Some(chain(&error))),
-                Ok(Err(error)) => (Err(raw_page_error(&error)), Some(chain(&error))),
+            let (raw, cause) = match &joined {
+                Err(error) => (Err(RawPageError::Shutdown), Some(chain(error))),
+                Ok(Err(error)) => (Err(raw_page_error(error)), Some(chain(error))),
                 Ok(Ok(page)) => (Ok(raw_page(page)), None),
             };
             match classify_page(raw, fail_stop.is_set()) {
@@ -3608,7 +3580,7 @@ fn finish_quote_output(
     }
 }
 
-const fn onchain_reason_tag(raw: &RawOnchainSendReason) -> &'static str {
+const fn onchain_reason_tag<Tx>(raw: &RawOnchainSendReason<'_, Tx>) -> &'static str {
     match raw {
         RawOnchainSendReason::BuiltUnrecorded => "BuiltUnrecorded",
         RawOnchainSendReason::CannotSendDirect { .. } => "CannotSendDirect",
@@ -3637,22 +3609,16 @@ const fn onchain_reason_tag(raw: &RawOnchainSendReason) -> &'static str {
     }
 }
 
-fn ui_sat_per_kvb(rate: SatPerKvb) -> UiSatPerKvb {
-    UiSatPerKvb::new(rate.get()).unwrap_or(UiSatPerKvb::MIN)
-}
-
-fn map_tier_quote(quote: &OnchainTierQuote, medium: FeeRate) -> TierQuote {
+fn map_tier_quote(quote: &OnchainTierQuote) -> TierQuote {
     let outcome = match &quote.outcome {
         TierQuoteOutcome::Available { amount, fee } => TierOutcome::Available {
             amount: Sats(amount.0),
             fee: Sats(fee.0),
         },
-        TierQuoteOutcome::Refused(refused) => {
-            TierOutcome::Refused(preflight_refusal(raw_onchain_refused(refused)))
-        }
+        TierQuoteOutcome::Refused(refused) => TierOutcome::Refused(preflight_refusal(refused)),
     };
     TierQuote {
-        below_estimate: FeeRate::from(quote.rate) < medium,
+        below_estimate: quote.below_estimate,
         outcome,
         over_limit: quote.over_limit,
         rate: ui_sat_per_kvb(quote.rate),
@@ -3661,24 +3627,22 @@ fn map_tier_quote(quote: &OnchainTierQuote, medium: FeeRate) -> TierQuote {
 
 fn map_tiers_quote(preflight: &OnchainTierPreflight) -> TiersQuote {
     let [slow, normal, fast] = &preflight.tiers;
-    let medium = FeeRate::from(normal.rate);
     TiersQuote {
         all_tiers_equal: preflight.all_tiers_equal,
-        fast: map_tier_quote(fast, medium),
+        fast: map_tier_quote(fast),
         limit: ui_sat_per_kvb(SatPerKvb::from_sat_per_vb(preflight.limit.0)),
-        normal: map_tier_quote(normal, medium),
-        slow: map_tier_quote(slow, medium),
+        normal: map_tier_quote(normal),
+        slow: map_tier_quote(slow),
     }
 }
 
 fn map_custom_quote(rate: SatPerKvb, preflight: OnchainPreflight) -> CustomQuote {
-    let rate_fee = FeeRate::from(rate);
     CustomQuote {
         amount: Sats(preflight.amount.0),
-        below_estimate: rate_fee < preflight.estimate,
+        below_estimate: preflight.below_estimate(),
         estimate: ui_sat_per_kvb(preflight.estimate.sat_per_kvb()),
         fee: Sats(preflight.fee.0),
-        over_limit: rate_fee > FeeRate::from(MAX_SEND_FEE_RATE),
+        over_limit: preflight.over_limit,
         rate: ui_sat_per_kvb(rate),
     }
 }
@@ -4766,7 +4730,7 @@ fn baseline_decision(baseline: OnchainRead) -> Result<UiTxid, BumpHandOver> {
         }),
         (
             Ok(Some(RawOnchainPayment::Signed {
-                state: RawSignedState::Confirmed,
+                state: SignedState::Confirmed { .. },
                 amount,
                 fee,
                 txid,
@@ -4780,7 +4744,7 @@ fn baseline_decision(baseline: OnchainRead) -> Result<UiTxid, BumpHandOver> {
         })),
         (
             Ok(Some(RawOnchainPayment::Signed {
-                state: RawSignedState::Confirming,
+                state: SignedState::Confirming,
                 txid,
                 ..
             })),
@@ -4788,7 +4752,7 @@ fn baseline_decision(baseline: OnchainRead) -> Result<UiTxid, BumpHandOver> {
         ) => Ok(txid),
         (
             Ok(Some(RawOnchainPayment::Signed {
-                state: RawSignedState::Conflicted,
+                state: SignedState::Conflicted,
                 ..
             })),
             _,
@@ -5424,7 +5388,7 @@ fn spawn_follow_send(
         match logged {
             None | Some(Err(_)) => {}
             Some(Ok(SendEnd::Failed { reason })) => {
-                let mapped = reason.and_then(|r| send_fail_reason_from_code(r.code()));
+                let mapped = reason.and_then(|r| send_fail_reason(r.as_send_failure()));
                 log::warn!("send failed: reason={}", fail_reason_tag(mapped));
             }
             Some(Ok(SendEnd::Succeeded { fee: None })) => {
@@ -5478,159 +5442,17 @@ const fn raw_page_error(error: &ActivityPageError) -> RawPageError {
     }
 }
 
-fn raw_page(page: ActivityPage<ActivityPageEntry>) -> RawPage {
+fn raw_page(page: &ActivityPage<ActivityPageEntry>) -> RawPage<'_> {
     RawPage {
-        entries: page.entries.iter().map(raw_entry).collect(),
-        next: page.next.map(|next| next.as_bytes().to_vec()),
-    }
-}
-
-fn raw_entry(entry: &ActivityPageEntry) -> RawEntry {
-    match entry {
-        ActivityPageEntry::Entry(ActivityEntry {
-            created_at_secs,
-            kind,
-            ..
-        }) => RawEntry::Entry {
-            created_at_secs: *created_at_secs,
-            kind: raw_kind(kind),
-        },
-        ActivityPageEntry::Problem { .. } => RawEntry::Problem,
-    }
-}
-
-#[expect(clippy::too_many_lines, reason = "one arm per kind")]
-fn raw_kind(kind: &ActivityKind) -> RawKind {
-    let msat = |amount: tender_node::Msat| Msat(amount.0);
-    let txid = |id: tender_node::bitcoin::Txid| tender_fw_ui::Txid(id.to_byte_array());
-    let hash = |hash: PaymentHash| tender_fw_ui::PaymentHash(hash.0);
-    match *kind {
-        ActivityKind::AnchorBump {
-            confirmations,
-            fee,
-            status,
-            txid: id,
-            ..
-        } => RawKind::AnchorBump {
-            confirmations,
-            fee: fee.map(msat),
-            status: raw_onchain_status(status),
-            txid: txid(id),
-        },
-        ActivityKind::ChannelClose {
-            claimed,
-            closing_type,
-            fee,
-            status,
-            unlock_height,
-            ..
-        } => RawKind::ChannelClose {
-            claimed: tender_fw_ui::SignedMsat(claimed.0),
-            closing: match closing_type {
-                ClosingType::Cooperative { .. } => tender_fw_ui::Closing::Cooperative,
-                ClosingType::LocalForce => tender_fw_ui::Closing::LocalForce,
-                ClosingType::Other => tender_fw_ui::Closing::Other,
-                ClosingType::RemoteForce => tender_fw_ui::Closing::RemoteForce,
-                ClosingType::Revoked => tender_fw_ui::Closing::Revoked,
-            },
-            fee: fee.map(msat),
-            state: match status {
-                CloseActivityStatus::Closing => tender_fw_ui::CloseState::Closing,
-                CloseActivityStatus::Settled => tender_fw_ui::CloseState::Settled,
-            },
-            unlock_height,
-        },
-        ActivityKind::LnReceive {
-            amount,
-            fee,
-            payment_hash,
-            ..
-        } => RawKind::LnReceive {
-            amount: msat(amount),
-            fee: msat(fee),
-            payment_hash: hash(payment_hash),
-        },
-        ActivityKind::LnSend {
-            amount,
-            failure,
-            fee,
-            payment_hash,
-            status,
-        } => RawKind::LnSend {
-            amount: msat(amount),
-            failure: failure.and_then(|failure| send_fail_reason_from_code(failure.code())),
-            fee: fee.map(msat),
-            payment_hash: hash(payment_hash),
-            status: match status {
-                LnSendActivityStatus::Failed => RawLnSendStatus::Failed,
-                LnSendActivityStatus::Pending => RawLnSendStatus::Pending,
-                LnSendActivityStatus::Settled => RawLnSendStatus::Settled,
-            },
-        },
-        ActivityKind::OnchainDeposit {
-            amount,
-            confirmations,
-            status,
-            txid: id,
-            ..
-        } => RawKind::OnchainDeposit {
-            amount: msat(amount),
-            confirmations,
-            status: raw_onchain_status(status),
-            txid: txid(id),
-        },
-        ActivityKind::OnchainSend {
-            amount,
-            confirmations,
-            fee,
-            id: send_id,
-            status,
-            txid: id,
-            ..
-        } => RawKind::OnchainSend {
-            amount: amount.map(msat),
-            confirmations,
-            fee: fee.map(msat),
-            id: tender_fw_ui::OnchainSendId(send_id.0),
-            status: match status {
-                OnchainSendActivityStatus::Confirmed => RawOnchainSendStatus::Confirmed,
-                OnchainSendActivityStatus::Confirming => RawOnchainSendStatus::Confirming,
-                OnchainSendActivityStatus::Conflicted => RawOnchainSendStatus::Conflicted,
-                OnchainSendActivityStatus::Failed => RawOnchainSendStatus::Failed,
-                OnchainSendActivityStatus::Negotiating => RawOnchainSendStatus::Negotiating,
-            },
-            txid: id.map(txid),
-        },
-        ActivityKind::SpliceIn {
-            added,
-            confirmations,
-            fee,
-            status,
-            txid: id,
-            ..
-        } => RawKind::SpliceIn {
-            added: msat(added),
-            confirmations,
-            fee: msat(fee),
-            status: match status {
-                SpliceInActivityStatus::Confirmed => RawSpliceStatus::Confirmed,
-                SpliceInActivityStatus::Conflicted => RawSpliceStatus::Conflicted,
-                SpliceInActivityStatus::Failed => RawSpliceStatus::Failed,
-                SpliceInActivityStatus::Unconfirmed => RawSpliceStatus::Unconfirmed,
-            },
-            txid: id.map(txid),
-        },
-        ActivityKind::Unattributed { delta, .. } => RawKind::Unattributed {
-            delta: tender_fw_ui::SignedMsat(delta.0),
-        },
-    }
-}
-
-const fn raw_onchain_status(status: OnchainActivityStatus) -> RawOnchainStatus {
-    match status {
-        OnchainActivityStatus::Confirmed => RawOnchainStatus::Confirmed,
-        OnchainActivityStatus::Conflicted => RawOnchainStatus::Conflicted,
-        OnchainActivityStatus::Unconfirmed => RawOnchainStatus::Unconfirmed,
+        entries: page
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                ActivityPageEntry::Entry(entry) => Some(entry),
+                ActivityPageEntry::Problem { .. } => None,
+            })
+            .collect(),
+        next: page.next.as_ref().map(ActivityCursor::as_bytes),
     }
 }
 
@@ -5671,32 +5493,6 @@ const fn lnurl_method(target: &LnurlTarget) -> UnsupportedMethod {
     }
 }
 
-const fn raw_method(method: Method) -> UnsupportedMethod {
-    match method {
-        Method::Bark => UnsupportedMethod::Bark,
-        Method::Bip353 | Method::HumanReadableName => UnsupportedMethod::HumanReadableName,
-        Method::Cashu => UnsupportedMethod::Cashu,
-        Method::Lnurl => UnsupportedMethod::Lnurl,
-    }
-}
-
-const fn raw_scan_error(error: &ScanError) -> RawScanError {
-    match error {
-        ScanError::Bolt12 { .. } => RawScanError::Bolt12,
-        ScanError::Expired { .. } => RawScanError::Expired,
-        ScanError::ExpiredByParser { .. } => RawScanError::ExpiredByParser,
-        ScanError::Inconsistent { .. } => RawScanError::Inconsistent,
-        ScanError::Malformed { .. } => RawScanError::Malformed,
-        ScanError::OnChainOnly { .. } => RawScanError::OnChainOnly,
-        ScanError::Parser { .. } => RawScanError::Parser,
-        ScanError::RequiredParameter { .. } => RawScanError::RequiredParameter,
-        ScanError::UnsupportedMethod { method, .. } => {
-            RawScanError::UnsupportedMethod(raw_method(*method))
-        }
-        ScanError::WrongNetwork { .. } => RawScanError::WrongNetwork,
-    }
-}
-
 const fn raw_onchain_node_error(error: NodeError) -> RawOnchainNodeError {
     match error {
         NodeError::FailStopped => RawOnchainNodeError::FailStopped,
@@ -5725,32 +5521,9 @@ fn carried_stop(reason: &OnchainSendReason) -> Option<BoundedFailStop> {
     }
 }
 
-fn raw_rate_refused(refused: RateRefused) -> RawRateRefused {
-    match refused {
-        RateRefused::BelowEstimate { estimate, .. } => RawRateRefused::BelowEstimate {
-            estimate: ui_sat_per_kvb(estimate.sat_per_kvb()),
-        },
-        RateRefused::OverLimit { .. } => RawRateRefused::OverLimit,
-    }
-}
-
-const fn raw_onchain_refused<Tx>(refused: &OnchainRefused<Tx>) -> RawOnchainRefused {
-    match refused {
-        OnchainRefused::BelowDust { limit, .. } => RawOnchainRefused::BelowDust {
-            limit: Sats(limit.0),
-        },
-        OnchainRefused::ChannelUnusable => RawOnchainRefused::ChannelUnusable,
-        OnchainRefused::CloseUnresolved => RawOnchainRefused::CloseUnresolved,
-        OnchainRefused::NoSpendableCoin { .. } => RawOnchainRefused::NoSpendableCoin,
-        OnchainRefused::NothingToSend { .. } => RawOnchainRefused::NothingToSend,
-        OnchainRefused::OverMaximum { max, .. } => {
-            RawOnchainRefused::OverMaximum { max: Sats(max.0) }
-        }
-        OnchainRefused::SpliceUnlocked(_) => RawOnchainRefused::SpliceUnlocked,
-    }
-}
-
-fn raw_onchain_reason(reason: &OnchainSendReason) -> RawOnchainSendReason {
+fn raw_onchain_reason(
+    reason: &OnchainSendReason,
+) -> RawOnchainSendReason<'_, tender_node::bitcoin::Txid> {
     match reason {
         OnchainSendReason::BuiltUnrecorded(_) => RawOnchainSendReason::BuiltUnrecorded,
         OnchainSendReason::CannotSendDirect { source, .. } => {
@@ -5773,10 +5546,8 @@ fn raw_onchain_reason(reason: &OnchainSendReason) -> RawOnchainSendReason {
         OnchainSendReason::Offline => RawOnchainSendReason::Offline,
         OnchainSendReason::OtherNetwork { .. } => RawOnchainSendReason::OtherNetwork,
         OnchainSendReason::OtherRequest { .. } => RawOnchainSendReason::OtherRequest,
-        OnchainSendReason::Rate(refused) => RawOnchainSendReason::Rate(raw_rate_refused(*refused)),
-        OnchainSendReason::Refused(refused) => {
-            RawOnchainSendReason::Refused(raw_onchain_refused(refused))
-        }
+        OnchainSendReason::Rate(refused) => RawOnchainSendReason::Rate(*refused),
+        OnchainSendReason::Refused(refused) => RawOnchainSendReason::Refused(refused),
         OnchainSendReason::SignedUnrecorded(_) => RawOnchainSendReason::SignedUnrecorded,
         OnchainSendReason::SlotTaken { .. } => RawOnchainSendReason::SlotTaken,
         OnchainSendReason::SpliceRefused { source, .. } => RawOnchainSendReason::SpliceRefused {
@@ -5829,12 +5600,8 @@ fn raw_onchain_payment(payment: &OnchainPayment) -> RawOnchainPayment {
         }
         OnchainSendState::Negotiating => RawOnchainPayment::Negotiating,
         OnchainSendState::Signed(SignedSend { state, version }) => RawOnchainPayment::Signed {
-            state: match state {
-                SignedState::Confirmed { .. } => RawSignedState::Confirmed,
-                SignedState::Confirming => RawSignedState::Confirming,
-                SignedState::Conflicted => RawSignedState::Conflicted,
-            },
-            amount: payment.built_amount.map(|sat| Sats(sat.0)),
+            state,
+            amount: payment.effective_amount().map(|sat| Sats(sat.0)),
             fee: version.cost.map(|cost| Sats(cost.fee.0)),
             rate: version
                 .cost
@@ -5889,13 +5656,13 @@ const fn raw_pay_error(error: &PayError) -> RawPayError {
     }
 }
 
-fn raw_parse_error(error: &ParseInvoiceError) -> RawParseError {
+fn raw_parse_error(error: &ParseInvoiceError) -> RawParseError<'_> {
     match error {
         ParseInvoiceError::Clock(_) => RawParseError::Clock,
         ParseInvoiceError::Duplicate { state, .. } => RawParseError::Duplicate {
             state: raw_send_state(*state),
         },
-        ParseInvoiceError::Scan(scan) => RawParseError::Scan(raw_scan_error(scan)),
+        ParseInvoiceError::Scan(scan) => RawParseError::Scan(scan),
         ParseInvoiceError::SentToAnother { state, .. } => RawParseError::SentToAnother {
             state: raw_send_state(*state),
         },
@@ -5916,13 +5683,19 @@ const fn raw_follow_error(error: &FollowError) -> RawFollowError {
     }
 }
 
-fn raw_send_end(end: SendEnd) -> RawSendEnd {
+const fn raw_send_end(end: SendEnd) -> RawSendEnd {
     match end {
         SendEnd::Failed { reason } => RawSendEnd::Failed {
-            reason: reason.and_then(|r| send_fail_reason_from_code(r.code())),
+            reason: match reason {
+                Some(r) => send_fail_reason(r.as_send_failure()),
+                None => None,
+            },
         },
         SendEnd::Succeeded { fee } => RawSendEnd::Succeeded {
-            fee: fee.map(|msat| Msat(msat.0)),
+            fee: match fee {
+                Some(msat) => Some(Msat(msat.0)),
+                None => None,
+            },
         },
     }
 }
@@ -6152,6 +5925,7 @@ mod tests {
     use std::sync::mpsc::{self, SyncSender, TrySendError};
 
     use tender_fw_ui::Unsent;
+    use tender_node::FeeRate;
 
     use super::*;
 
@@ -6205,7 +5979,7 @@ mod tests {
     #[test]
     fn bip353_and_lnurl_refuse_as_unsupported_methods() {
         assert_eq!(
-            raw_method(Method::Bip353),
+            tender_fw_boot::send::unsupported_method(tender_node::Method::Bip353),
             UnsupportedMethod::HumanReadableName
         );
         let address = destination("alice@example.com", Network::Regtest, Duration::ZERO).unwrap();
@@ -6237,7 +6011,8 @@ mod tests {
 
     #[test]
     fn map_tiers_quote_preserves_order_and_below_estimate_flags() {
-        let tier = |priority, rate_kvb, over_limit, fee| OnchainTierQuote {
+        let tier = |priority, rate_kvb, below_estimate, over_limit, fee| OnchainTierQuote {
+            below_estimate,
             outcome: TierQuoteOutcome::Available {
                 amount: tender_node::Sat(50_000),
                 fee: tender_node::Sat(fee),
@@ -6252,9 +6027,9 @@ mod tests {
             limit: MAX_SEND_FEE_RATE,
             source: tender_node::OnchainSendSource::SpliceOut,
             tiers: [
-                tier(tender_node::FeePriority::Low, 1_000, false, 180),
-                tier(tender_node::FeePriority::Medium, 2_000, false, 360),
-                tier(tender_node::FeePriority::High, 5_000, false, 900),
+                tier(tender_node::FeePriority::Low, 1_000, true, false, 180),
+                tier(tender_node::FeePriority::Medium, 2_000, false, false, 360),
+                tier(tender_node::FeePriority::High, 5_000, false, false, 900),
             ],
         };
         let mapped = map_tiers_quote(&preflight);
@@ -6272,9 +6047,9 @@ mod tests {
             limit: MAX_SEND_FEE_RATE,
             source: tender_node::OnchainSendSource::SpliceOut,
             tiers: [
-                tier(tender_node::FeePriority::Low, 2_000, false, 360),
-                tier(tender_node::FeePriority::Medium, 2_000, false, 360),
-                tier(tender_node::FeePriority::High, 2_000, false, 360),
+                tier(tender_node::FeePriority::Low, 2_000, false, false, 360),
+                tier(tender_node::FeePriority::Medium, 2_000, false, false, 360),
+                tier(tender_node::FeePriority::High, 2_000, false, false, 360),
             ],
         };
         assert!(!map_tiers_quote(&equal_slow).slow.below_estimate);
@@ -6285,9 +6060,9 @@ mod tests {
             limit: MAX_SEND_FEE_RATE,
             source: tender_node::OnchainSendSource::SpliceOut,
             tiers: [
-                tier(tender_node::FeePriority::Low, 30_000, true, 5_400),
-                tier(tender_node::FeePriority::Medium, 40_000, true, 7_200),
-                tier(tender_node::FeePriority::High, 50_000, true, 9_000),
+                tier(tender_node::FeePriority::Low, 30_000, true, true, 5_400),
+                tier(tender_node::FeePriority::Medium, 40_000, false, true, 7_200),
+                tier(tender_node::FeePriority::High, 50_000, false, true, 9_000),
             ],
         };
         let mapped_over = map_tiers_quote(&over_cap_slow);
@@ -6297,32 +6072,33 @@ mod tests {
 
     #[test]
     fn map_custom_quote_sets_below_estimate_and_over_limit_boundaries() {
-        let estimate = FeeRate::from(SatPerKvb::new(2_000).unwrap());
-        let preflight = |rate, fee| OnchainPreflight {
+        let estimate = tender_node::FeeRate::from(SatPerKvb::new(2_000).unwrap());
+        let preflight = |rate, fee, over_limit| OnchainPreflight {
             amount: tender_node::Sat(50_000),
             estimate,
             fee: tender_node::Sat(fee),
+            over_limit,
             rate: tender_node::ResolvedRate::Named(rate),
             source: tender_node::OnchainSendSource::SpliceOut,
         };
 
         let r_below = SatPerKvb::new(1_000).unwrap();
-        let below = map_custom_quote(r_below, preflight(r_below, 180));
+        let below = map_custom_quote(r_below, preflight(r_below, 180, false));
         assert!(below.below_estimate);
         assert!(!below.over_limit);
 
         let r_at_est = SatPerKvb::new(2_000).unwrap();
-        let at_est = map_custom_quote(r_at_est, preflight(r_at_est, 360));
+        let at_est = map_custom_quote(r_at_est, preflight(r_at_est, 360, false));
         assert!(!at_est.below_estimate);
         assert!(!at_est.over_limit);
 
         let r_at_cap = SatPerKvb::new(25_000).unwrap();
-        let at_cap = map_custom_quote(r_at_cap, preflight(r_at_cap, 4_500));
+        let at_cap = map_custom_quote(r_at_cap, preflight(r_at_cap, 4_500, false));
         assert!(!at_cap.below_estimate);
         assert!(!at_cap.over_limit);
 
         let r_over_cap = SatPerKvb::new(25_001).unwrap();
-        let over_cap = map_custom_quote(r_over_cap, preflight(r_over_cap, 4_501));
+        let over_cap = map_custom_quote(r_over_cap, preflight(r_over_cap, 4_501, true));
         assert!(!over_cap.below_estimate);
         assert!(over_cap.over_limit);
     }
@@ -6504,7 +6280,7 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Confirming,
+            state: SignedState::Confirming,
             txid,
         };
         assert!(matches!(baseline_decision((Ok(Some(confirming)), None)), Ok(got) if got == txid));
@@ -6512,7 +6288,9 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Confirmed,
+            state: SignedState::Confirmed {
+                confirmations: core::num::NonZeroU32::MIN,
+            },
             txid,
         };
         assert!(matches!(
@@ -6523,7 +6301,7 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Conflicted,
+            state: SignedState::Conflicted,
             txid,
         };
         assert!(matches!(
@@ -6564,7 +6342,7 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Confirming,
+            state: SignedState::Confirming,
             txid: returned,
         };
         assert!(matches!(
@@ -6579,7 +6357,7 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(350)),
             rate: UiSatPerKvb::new(2_500),
-            state: RawSignedState::Confirming,
+            state: SignedState::Confirming,
             txid: returned,
         };
         assert!(matches!(
@@ -6594,7 +6372,7 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Confirming,
+            state: SignedState::Confirming,
             txid: baseline,
         };
         assert!(matches!(
@@ -6609,7 +6387,7 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(200)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Conflicted,
+            state: SignedState::Conflicted,
             txid: baseline,
         };
         assert!(matches!(
@@ -6671,7 +6449,9 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(141)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Confirmed,
+            state: SignedState::Confirmed {
+                confirmations: core::num::NonZeroU32::MIN,
+            },
             txid: baseline,
         };
         assert!(matches!(
@@ -6691,7 +6471,7 @@ mod tests {
             amount: Some(Sats(50_000)),
             fee: Some(Sats(141)),
             rate: UiSatPerKvb::new(1_000),
-            state: RawSignedState::Conflicted,
+            state: SignedState::Conflicted,
             txid: baseline,
         };
         let remaining = [

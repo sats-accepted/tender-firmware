@@ -131,7 +131,7 @@ lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "6e32e
 lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "6e32e1fa56bae7441a8adebc08b58720001a9379" }
 
 [workspace.dependencies]
-# Single rev pin shared by firmware (`tender-node`) and UI dev-tests (`tender-core`).
-tender-core = { git = "https://github.com/sats-accepted/tender", rev = "37e6d3b4f933d16f51444cf13ac9d11f929f0a32" }
+# Single rev pin shared by firmware (`tender-node`) and pure crates (`tender-core`).
+tender-core = { git = "https://github.com/sats-accepted/tender", rev = "8580992b236e39bcec01d4a68c77b7d5020ce908" }
 # Its compact-graph feature drops the graph's cache-line alignment, ChannelInfo 384 to 208 B (spec 00).
-tender-node = { git = "https://github.com/sats-accepted/tender", rev = "37e6d3b4f933d16f51444cf13ac9d11f929f0a32", default-features = false, features = ["aws-lc-rs", "compact-graph", "storage-vss"] }
+tender-node = { git = "https://github.com/sats-accepted/tender", rev = "8580992b236e39bcec01d4a68c77b7d5020ce908", default-features = false, features = ["aws-lc-rs", "compact-graph", "storage-vss"] }
