@@ -1,0 +1,33 @@
+# Shared support-email accept/reject vectors pinned by crates/ui and scripts/test-provision-fused.py.
+# Format: ok:<email> or err:<email> (lines starting with # or empty lines are skipped).
+ok:a@b.co
+ok:support@example.com
+ok:first.last+tag_1-2@sub-1.example.org
+ok:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com
+err:
+err: 
+err: support@example.com
+err:support@example.com 
+err:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@example.com
+err:missing-at.example.com
+err:a@b@example.com
+err:@example.com
+err:a@
+err:.a@example.com
+err:a.@example.com
+err:a..b@example.com
+err:a?b@example.com
+err:a&b@example.com
+err:a#b@example.com
+err:a%20b@example.com
+err:a/b@example.com
+err:a@localhost
+err:a@-bad.com
+err:a@bad-.com
+err:a@bad..com
+err:a@.bad.com
+err:a@bad.com.
+err:a@example.c
+err:a@example.12
+err:a@example.c1
+err:café@example.com

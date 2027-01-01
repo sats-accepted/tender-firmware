@@ -277,6 +277,16 @@ Version 1 is the whole 8 KiB partition, with little-endian integers:
   node image requires authenticated version 2 (and any later authenticated
   version), so card updates never strand a fused board whose `config` cannot
   be reflashed over USB.
+- An optional support email address (`TENDER_FW_SUPPORT_EMAIL`) may be baked
+  into the node image at build time for the offline diagnostic Support QR
+  (spec 01). Unset or empty means none (the default for unfused DIY builds,
+  with no hardcoded fallback). Any non-empty value is validated at build time
+  as strict printable ASCII without spaces, 1 to 64 bytes, with one `@`,
+  `[A-Za-z0-9._+-]` local part (no leading, trailing, or doubled `.`), and at
+  least two DNS labels ending in a two-or-more letter ASCII TLD; invalid or
+  over-long values fail the build. Because the address lives in the node image
+  rather than `TENDERCF`, it reaches already-fused boards via microSD
+  `TENDER/UPDATE.BIN` and stays available on config-partition halts.
 
 The boot reads the partition once, before the screen starts, so the screen
 names the configured network, or none if the configuration did not load. Under

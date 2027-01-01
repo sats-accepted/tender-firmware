@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PARTITIONS_SECURE = ROOT / "platforms/esp32p4/partitions-secure.csv"
 CHIP = "esp32p4"
 ALLOWED_FUSED_NETWORKS = ("mutinynet", "bitcoin")
+SUPPORT_EMAIL_MAX = 64
 DEFAULT_BAUD = 2000000
 CONSOLE_BAUD = 115200
 DEFAULT_BOOT_TIMEOUT_S = 300
@@ -113,6 +114,34 @@ class WatchPhase(enum.Enum):
 
 
 # Pure domain functions
+
+
+def check_support_email(email: str) -> None:
+    """Validates an ASCII support email; cross-checked by scripts/support-email-vectors.txt."""
+    raw = email.encode("utf-8")
+    if not raw or len(raw) > SUPPORT_EMAIL_MAX:
+        raise ProvisionError(Fault.INPUT, "--support-email", f"must be 1 to {SUPPORT_EMAIL_MAX} ASCII bytes")
+    if not all(0x21 <= b <= 0x7E for b in raw):
+        raise ProvisionError(Fault.INPUT, "--support-email", "must contain printable ASCII without spaces")
+    if email.count("@") != 1:
+        raise ProvisionError(Fault.INPUT, "--support-email", "must contain exactly one '@'")
+    local, domain = email.split("@", 1)
+    if (
+        not local
+        or local.startswith(".")
+        or local.endswith(".")
+        or ".." in local
+        or not re.fullmatch(r"[A-Za-z0-9._+-]+", local)
+    ):
+        raise ProvisionError(Fault.INPUT, "--support-email", "invalid local part")
+    labels = domain.split(".")
+    if len(labels) < 2:
+        raise ProvisionError(Fault.INPUT, "--support-email", "domain must have at least two labels")
+    for label in labels:
+        if not (1 <= len(label) <= 63) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label):
+            raise ProvisionError(Fault.INPUT, "--support-email", "invalid domain label")
+    if len(labels[-1]) < 2 or not re.fullmatch(r"[A-Za-z]+", labels[-1]):
+        raise ProvisionError(Fault.INPUT, "--support-email", "domain TLD must be at least two ASCII letters")
 
 
 def parse_security_info(text: str) -> SecurityInfo:
@@ -400,14 +429,24 @@ def _discover_update_pub_keys(keys_dir: Path) -> list[Path]:
     return found
 
 
-def _build_nix_fused(attr: str, arg_name: str, key_paths: Sequence[Path], runner: Runner) -> Path:
+def _build_nix_fused(
+    attr: str,
+    arg_name: str,
+    key_paths: Sequence[Path],
+    runner: Runner,
+    *,
+    support_email: str | None = None,
+) -> Path:
     resolved = [p.resolve() for p in key_paths]
     for p in resolved:
         if any(ch.isspace() for ch in str(p)):
             raise ProvisionError(Fault.INPUT, str(p), "key path must not contain whitespace for Nix evaluation")
     system = runner("nix", "config", "show", "system").stdout.strip()
     nix_keys = " ".join(str(p) for p in resolved)
-    expr = f'(builtins.getFlake "path:{ROOT}").lib.{system}.{attr} {{ {arg_name} = [ {nix_keys} ]; }}'
+    args = [f"{arg_name} = [ {nix_keys} ];"]
+    if support_email is not None:
+        args.append(f"supportEmail = {json.dumps(support_email)};")
+    expr = f'(builtins.getFlake "path:{ROOT}").lib.{system}.{attr} {{ {" ".join(args)} }}'
     out = runner("nix", "build", "--no-link", "--print-out-paths", "--impure", "--expr", expr).stdout.strip()
     result = Path(out.splitlines()[-1])
     if not result.is_dir():
@@ -425,6 +464,7 @@ def build_batch(
     rgs_url: str,
     lsp_node_id: str,
     lsp_address: str,
+    support_email: str | None = None,
     node_dir: Path | None = None,
     updater_dir: Path | None = None,
     git_rev: str | None = None,
@@ -436,6 +476,14 @@ def build_batch(
             "--network",
             f"network {network!r} is not allowed on fused hardware (allowed: {', '.join(ALLOWED_FUSED_NETWORKS)})",
         )
+    if support_email is not None:
+        check_support_email(support_email)
+        if node_dir is not None:
+            raise ProvisionError(
+                Fault.INPUT,
+                "--support-email",
+                "cannot be combined with --node-dir (bake TENDER_FW_SUPPORT_EMAIL into the prebuilt node instead)",
+            )
 
     sbv2_privs = [keys_dir / f"{name}.pem" for name in SBV2_KEY_NAMES]
     sbv2_pubs = [keys_dir / f"{name}.pub" for name in SBV2_KEY_NAMES]
@@ -448,7 +496,7 @@ def build_batch(
             raise ProvisionError(Fault.INPUT, str(required), "missing required key file")
 
     if node_dir is None:
-        node_dir = _build_nix_fused("mkFusedNode", "configKeys", [cfg_pub], runner)
+        node_dir = _build_nix_fused("mkFusedNode", "configKeys", [cfg_pub], runner, support_email=support_email)
     if updater_dir is None:
         updater_dir = _build_nix_fused("mkFusedUpdater", "updateKeys", update_pubs, runner)
 
@@ -689,6 +737,7 @@ def parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--rgs-url", required=True)
     p_batch.add_argument("--lsp-node-id", required=True)
     p_batch.add_argument("--lsp-address", required=True)
+    p_batch.add_argument("--support-email")
     p_batch.add_argument("--node-dir", type=Path)
     p_batch.add_argument("--updater-dir", type=Path)
     p_batch.add_argument("--git-rev")
@@ -718,6 +767,7 @@ def main(argv: list[str]) -> int:
                 rgs_url=args.rgs_url,
                 lsp_node_id=args.lsp_node_id,
                 lsp_address=args.lsp_address,
+                support_email=args.support_email,
                 node_dir=args.node_dir,
                 updater_dir=args.updater_dir,
                 git_rev=args.git_rev,

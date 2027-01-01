@@ -2934,7 +2934,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-board"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "embedded-hal 1.0.0",
  "esp-idf-svc",
@@ -2949,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-boot"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "bitcoin",
@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-config"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "crc32fast",
  "proptest",
@@ -2977,7 +2977,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-config-host"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "ring",
  "tender-fw-config",
@@ -2986,7 +2986,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-esp32p4"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bitreq",
  "embuild",
@@ -3010,14 +3010,14 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-frames"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tender-fw-pin"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "sha2",
@@ -3028,7 +3028,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-remote"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "crc32fast",
  "proptest",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-remote-host"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bech32",
  "embedded-graphics",
@@ -3055,7 +3055,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-runtime"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "log",
  "tender-fw-boot",
@@ -3069,7 +3069,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-seed"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "bip39",
  "bitcoin_hashes",
@@ -3080,7 +3080,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-sim"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "bitcoin_hashes",
@@ -3104,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-ui"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "bech32",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-ui-png"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "embedded-graphics",
  "png",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-update"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "fips205",
  "thiserror 2.0.21",
@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-updater"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "embuild",
  "esp-idf-svc",
@@ -3156,7 +3156,7 @@ dependencies = [
 
 [[package]]
 name = "tender-fw-wifi"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",

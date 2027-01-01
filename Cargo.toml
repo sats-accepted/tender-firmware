@@ -23,7 +23,7 @@ default-members = ["crates/boot", "crates/config", "crates/config-host", "crates
 resolver = "3"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "Firmware for a standalone Bitcoin Lightning node on ESP32-P4"
 license = "MIT OR Apache-2.0"

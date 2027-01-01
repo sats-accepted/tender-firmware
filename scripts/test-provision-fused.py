@@ -115,6 +115,31 @@ class PureChecks(unittest.TestCase):
             pf.check_unfused_chip(used_purpose, info)
         self.assertIs(caught.exception.fault, pf.Fault.CHIP_STATE)
 
+    def test_check_support_email_valid_and_invalid(self):
+        vectors = ROOT / "scripts/support-email-vectors.txt"
+        ok_count = 0
+        err_count = 0
+        for raw_line in vectors.read_text(encoding="utf-8").splitlines():
+            if not raw_line or raw_line.startswith("#"):
+                continue
+            kind, value = raw_line.split(":", 1)
+            if kind == "ok":
+                pf.check_support_email(value)
+                ok_count += 1
+            elif kind == "err":
+                with self.assertRaises(pf.ProvisionError, msg=f"expected rejection for {value!r}") as caught:
+                    pf.check_support_email(value)
+                self.assertIs(caught.exception.fault, pf.Fault.INPUT)
+                err_count += 1
+            else:
+                self.fail(f"unknown vector prefix {kind!r}")
+        self.assertGreater(ok_count, 0)
+        self.assertGreater(err_count, 0)
+        for ctrl in ("support@example.com\n", "support@example.com\r", "support\x00@example.com"):
+            with self.assertRaises(pf.ProvisionError) as caught:
+                pf.check_support_email(ctrl)
+            self.assertIs(caught.exception.fault, pf.Fault.INPUT)
+
     def test_boot_watcher_happy_path(self):
         watcher = pf.BootWatcher()
         lines = [
@@ -426,6 +451,116 @@ class MockedCli(unittest.TestCase):
         verify_cmds = [c for c in commands if c[0] == "espsecure.py" and c[1] == "verify_signature"]
         self.assertEqual(len(verify_cmds), 7)
         self.assertTrue(any("strip-verify" in c for c in commands))
+
+    def test_build_batch_support_email_wiring_and_guards(self):
+        keys_dir = self.tmp / "ekeys"
+        keys_dir.mkdir()
+        for name in pf.SBV2_KEY_NAMES:
+            (keys_dir / f"{name}.pem").write_text(f"PRIV-{name}")
+            (keys_dir / f"{name}.pub").write_text(f"PUB-{name}")
+        for name in ("update-fused-primary", "update-fused-backup-1"):
+            (keys_dir / f"{name}.pem").write_text(f"PRIV-{name}")
+            (keys_dir / f"{name}.der").write_bytes(f"PUB-{name}".encode())
+        (keys_dir / f"{pf.CONFIG_KEY_NAME}.der").write_bytes(b"CFG-PRIV")
+        (keys_dir / f"{pf.CONFIG_KEY_NAME}.pub.der").write_bytes(b"CFG-PUB")
+
+        node_dir = self.tmp / "nix-node"
+        upd_dir = self.tmp / "nix-upd"
+        node_dir.mkdir()
+        upd_dir.mkdir()
+        boot_bytes = b"\xe9" + b"\x11" * 4095
+        (node_dir / "bootloader.bin").write_bytes(boot_bytes)
+        (upd_dir / "bootloader.bin").write_bytes(boot_bytes)
+        (node_dir / "tender-fw-node-fused.bin").write_bytes(b"\xe9" + b"\x22" * 65535)
+        (upd_dir / "tender-fw-updater-fused.bin").write_bytes(b"\xe9" + b"\x33" * 65535)
+
+        # Bad email fails before touching Nix.
+        with self.assertRaises(pf.ProvisionError) as caught:
+            pf.build_batch(
+                keys_dir=keys_dir,
+                out_dir=self.tmp / "bad-email",
+                network="mutinynet",
+                vss_url="https://vss.example",
+                esplora_url="https://esplora.example",
+                rgs_url="https://rgs.example",
+                lsp_node_id="02" + "11" * 32,
+                lsp_address="lsp.example:9735",
+                support_email="bad email@example.com",
+            )
+        self.assertIs(caught.exception.fault, pf.Fault.INPUT)
+
+        # --support-email paired with --node-dir fails closed.
+        with self.assertRaises(pf.ProvisionError) as caught:
+            pf.build_batch(
+                keys_dir=keys_dir,
+                out_dir=self.tmp / "conflict",
+                network="mutinynet",
+                vss_url="https://vss.example",
+                esplora_url="https://esplora.example",
+                rgs_url="https://rgs.example",
+                lsp_node_id="02" + "11" * 32,
+                lsp_address="lsp.example:9735",
+                support_email="support@example.com",
+                node_dir=node_dir,
+                updater_dir=upd_dir,
+            )
+        self.assertIs(caught.exception.fault, pf.Fault.INPUT)
+
+        nix_exprs: list[str] = []
+
+        def nix_runner(*cmd, capture=True):
+            argv = [str(x) for x in cmd]
+            if argv[0] == "nix" and argv[1] == "config":
+                return make_completed("x86_64-linux\n")
+            if argv[0] == "nix" and argv[1] == "build":
+                expr = argv[argv.index("--expr") + 1]
+                nix_exprs.append(expr)
+                return make_completed(f"{node_dir if 'mkFusedNode' in expr else upd_dir}\n")
+            if argv[0] == "espsecure.py" and argv[1] == "sign_data":
+                out_path = Path(argv[argv.index("--output") + 1])
+                out_path.write_bytes(Path(argv[-1]).read_bytes() + b"\xaa" * 4096)
+            elif argv[0] == "cargo" and "tender-fw-config-host" in argv:
+                Path(argv[argv.index("--out") + 1]).write_bytes(b"TENDERCF" + b"\x00" * (8192 - 8))
+            elif len(argv) >= 4 and argv[2].endswith("release-bundle.py") and argv[3] == "assemble":
+                out_dir = Path(argv[argv.index("--out") + 1])
+                (out_dir / "bootloader.bin").write_bytes(Path(argv[argv.index("--bootloader") + 1]).read_bytes())
+                (out_dir / "partition-table.bin").write_bytes(b"\xaa\x50" + b"\x00" * 3070)
+                (out_dir / "tender-fw-node-fused.bin").write_bytes(Path(argv[argv.index("--node-bin") + 1]).read_bytes())
+                (out_dir / "tender-fw-updater-fused.bin").write_bytes(Path(argv[argv.index("--updater-bin") + 1]).read_bytes())
+                (out_dir / "UPDATE.BIN").write_bytes(b"TENDERUP")
+            return make_completed()
+
+        pf.build_batch(
+            keys_dir=keys_dir,
+            out_dir=self.tmp / "with-email",
+            network="mutinynet",
+            vss_url="https://vss.example",
+            esplora_url="https://esplora.example",
+            rgs_url="https://rgs.example",
+            lsp_node_id="02" + "11" * 32,
+            lsp_address="lsp.example:9735",
+            support_email="support@example.com",
+            git_rev="a" * 40,
+            runner=nix_runner,
+        )
+        node_expr = next(e for e in nix_exprs if "mkFusedNode" in e)
+        self.assertIn('supportEmail = "support@example.com";', node_expr)
+
+        nix_exprs.clear()
+        pf.build_batch(
+            keys_dir=keys_dir,
+            out_dir=self.tmp / "without-email",
+            network="mutinynet",
+            vss_url="https://vss.example",
+            esplora_url="https://esplora.example",
+            rgs_url="https://rgs.example",
+            lsp_node_id="02" + "11" * 32,
+            lsp_address="lsp.example:9735",
+            git_rev="a" * 40,
+            runner=nix_runner,
+        )
+        node_expr_none = next(e for e in nix_exprs if "mkFusedNode" in e)
+        self.assertNotIn("supportEmail", node_expr_none)
 
 
 if __name__ == "__main__":

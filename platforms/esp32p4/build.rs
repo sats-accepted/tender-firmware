@@ -1,18 +1,23 @@
-//! Spec 00, Config partition: which Ed25519 public key(s) a fused node trusts for `TENDERCF` v2.
+//! Spec 00, Config partition: fused `TENDERCF` v2 public keys and optional build-time support email.
 
 use std::env;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message)
+#[path = "../../crates/ui/src/support_email_validate.rs"]
+mod support_email_validate;
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 fn main() -> io::Result<()> {
     embuild::espidf::sysenv::output();
+    println!("cargo:rerun-if-changed=../../crates/ui/src/support_email_validate.rs");
     println!("cargo:rerun-if-env-changed=TENDER_FW_CONFIG_KEY");
     println!("cargo:rerun-if-env-changed=TENDER_FW_CONFIG_KEYS");
+    println!("cargo:rerun-if-env-changed=TENDER_FW_SUPPORT_EMAIL");
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let root = here.join("../..");
 
@@ -56,6 +61,28 @@ fn main() -> io::Result<()> {
     }
     generated.push_str("];\n");
 
+    let support_email = match env::var_os("TENDER_FW_SUPPORT_EMAIL") {
+        None => None,
+        Some(raw) => {
+            let text = raw
+                .into_string()
+                .map_err(|_| invalid("TENDER_FW_SUPPORT_EMAIL must be valid UTF-8"))?;
+            if text.is_empty() {
+                None
+            } else {
+                support_email_validate::validate_support_email(&text)
+                    .map_err(|err| invalid(format!("TENDER_FW_SUPPORT_EMAIL: {err}")))?;
+                Some(text)
+            }
+        }
+    };
+    let support_rs = match support_email {
+        Some(email) => format!("const SUPPORT_EMAIL: Option<&str> = Some({email:?});\n"),
+        None => String::from("const SUPPORT_EMAIL: Option<&str> = None;\n"),
+    };
+
     let out = env::var_os("OUT_DIR").ok_or(io::ErrorKind::NotFound)?;
-    fs::write(Path::new(&out).join("config_keys.rs"), generated)
+    let out_dir = Path::new(&out);
+    fs::write(out_dir.join("config_keys.rs"), generated)?;
+    fs::write(out_dir.join("support_email.rs"), support_rs)
 }

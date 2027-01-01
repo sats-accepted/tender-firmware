@@ -271,9 +271,17 @@ let
   tender-fw-node = lib.makeOverridable (
     {
       buildSubdir ? null,
+      supportEmail ? null,
     }:
     let
       out = "target/${target}/firmware";
+      checkedSupportEmail =
+        if supportEmail == null then
+          null
+        else if builtins.isString supportEmail && supportEmail != "" then
+          supportEmail
+        else
+          throw "tender-fw-node: supportEmail must be a non-empty ASCII email string or null";
     in
     mkFirmware {
       pname = "tender-fw-node";
@@ -283,6 +291,9 @@ let
         # The component manager writes into what it copies from its cache.
         cp -r --no-preserve=mode ${espIdfComponents} "$TMPDIR/idf-cache"
         export IDF_COMPONENT_CACHE_PATH="$TMPDIR/idf-cache"
+        ${lib.optionalString (checkedSupportEmail != null) ''
+          export TENDER_FW_SUPPORT_EMAIL=${lib.escapeShellArg checkedSupportEmail}
+        ''}
       '';
       buildFirmware = ''
         cmp -s components_esp32p4.lock ${../components_esp32p4.lock} \
@@ -359,10 +370,18 @@ let
   mkFusedNode =
     {
       configKeys,
+      supportEmail ? null,
       buildSubdir ? null,
     }:
     let
       out = "target/${target}/firmware";
+      checkedSupportEmail =
+        if supportEmail == null then
+          null
+        else if builtins.isString supportEmail && supportEmail != "" then
+          supportEmail
+        else
+          throw "mkFusedNode: supportEmail must be a non-empty ASCII email string or null";
       keyCount =
         if builtins.isList configKeys then
           builtins.length configKeys
@@ -390,6 +409,9 @@ let
         export ESP_IDF_SDKCONFIG_DEFAULTS="platforms/esp32p4/sdkconfig.defaults;platforms/esp32p4/sdkconfig.fused"
         ${copyKeys}
         export TENDER_FW_CONFIG_KEYS=${lib.escapeShellArg keyEnv}
+        ${lib.optionalString (checkedSupportEmail != null) ''
+          export TENDER_FW_SUPPORT_EMAIL=${lib.escapeShellArg checkedSupportEmail}
+        ''}
       '';
       buildFirmware = ''
         cmp -s components_esp32p4.lock ${../components_esp32p4.lock} \

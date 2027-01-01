@@ -257,9 +257,12 @@ leave only USB. The updater changes only by `just flash-updater`.
 - The node's build also fails if its ELF or image holds the remote-control
   mark (spec 05).
 - Opt-in fused Release derivations are exposed only under
-  `lib.<system>.mkFusedNode` (taking 1 to 3 Ed25519 SPKI DER config public keys)
-  and `lib.<system>.mkFusedUpdater` (taking 2 to 3 distinct SLH-DSA-SHA2-128s
-  DER update public keys); default `packages` remain strictly unfused. Both load
+  `lib.<system>.mkFusedNode` (taking 1 to 3 Ed25519 SPKI DER config public keys
+  and an optional `supportEmail`, defaulting to `null` and exported as
+  `TENDER_FW_SUPPORT_EMAIL`; `tender-fw-node.override` accepts the same
+  optional `supportEmail`) and `lib.<system>.mkFusedUpdater` (taking 2 to 3
+  distinct SLH-DSA-SHA2-128s DER update public keys); default `packages` remain
+  strictly unfused with no support email. Both load
   `platforms/esp32p4/sdkconfig.fused` through `ESP_IDF_SDKCONFIG_DEFAULTS`
   (setting `CONFIG_PARTITION_TABLE_OFFSET=0x10000`, `CONFIG_PARTITION_TABLE_MD5=y`,
   `CONFIG_SECURE_BOOT=y`, `CONFIG_SECURE_BOOT_V2_ENABLED=y`,
@@ -524,8 +527,11 @@ leave only USB. The updater changes only by `just flash-updater`.
     with `0600` permissions in a `0700` directory, refusing to overwrite
     existing files.
   - `build-batch` refuses `regtest` (allowing only `mutinynet` or `bitcoin`),
-    builds or ingests unsigned fused Nix outputs (requiring identical
-    bootloaders from node and updater builds), signs `bootloader.bin` and
+    accepts an optional `--support-email` (validated against spec 00's 64-byte
+    ASCII email rules, rejected alongside `--node-dir`, and passed as
+    `supportEmail` to `mkFusedNode`), builds or ingests unsigned fused Nix
+    outputs (requiring identical bootloaders from node and updater builds),
+    signs `bootloader.bin` and
     `tender-fw-updater-fused.bin` with all 3 RSA-3072 keys and
     `tender-fw-node-fused.bin` with the primary key, verifies each RSA key
     separately, encodes signed v2 `config.bin`, runs `release-bundle.py
