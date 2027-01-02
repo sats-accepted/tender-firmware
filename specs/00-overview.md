@@ -631,7 +631,7 @@ A running node halts in a fixed order:
    waits up to 10 s for blocking threads, leaving stuck DNS lookups running and
    logged.
 
-Stopping tasks and `Wallet::stop` can queue behind the 28-thread blocking pool
+Stopping tasks and `Wallet::stop` can queue behind the 14-thread blocking pool
 while dropped DNS lookups stay queued until lwIP gives up. Halt-to-stopped takes
 at most 70 s (60 s `HALT_DRAIN` plus 10 s runtime shutdown) beyond
 `Wallet::stop`, task joins, and that pool wait. `Wallet::stop` itself is
@@ -728,21 +728,25 @@ lookups (including VSS retries, which time out after 10 s per attempt and stop
 after ~180 s of backoff), which can fail store writes or delay HTLC settlement.
 
 To prevent a full blocking pool from stalling store writes and blocking callers
-during a VSS stall, the blocking pool
-has 28 threads (`9 + 16 + 3`): 16 for abandoned invoice followers (one stranded
-lookup each), 4 baseline, 3 for the send path (single-slot QR
-parse, in-flight send, aborted send follower), 1 for the activity-page read,
-1 for the shared quote lane (Lightning fee estimates, BOLT 11 Send-All plans,
-and on-chain preflights),
-1 for unresolved-sweep payment reconciliation,
-and 2 for the single-flight LNURL lane (1 live request plus 1 cooldown margin;
-preempting an in-flight background `SweepPrepare` starts a 45 s `Preempted`
-cooldown that holds off only background `SweepPrepare`, letting interactive
-LNURL calls proceed immediately; an LNURL timeout or task panic starts a 45 s
-`TimedOut` cooldown that blocks both background and interactive LNURL calls and
-is never downgraded by a later preemption; unbounded tokio blocking-pool
-queueing remains a documented assumption). QR parse refuses concurrent scans as
-busy instead of aborting.
+during a VSS stall, the blocking pool has 14 threads (`12 + 2`): 12 for the
+expected maximum of concurrent non-DNS blocking callers (1 direct node call, 1
+background balance reader, 1 receive, 1 single-slot QR parse, up to 2 in-flight
+send calls when `Wallet::send` leaves `sync_first_snapshot` unjoined alongside
+`records()` on `None`/`Unusable` paths, up to 2 for an on-chain/bump follower
+while a superseded read finishes, 1 activity-page read, 1 shared quote lane for
+Lightning fee estimates, BOLT 11 Send-All plans, and on-chain preflights, 1
+Tender Phase 2 event loop, and 1 LDK RGS background graph update), plus 2 spare
+threads for DNS lookups. Because DNS lookups never wait on a blocking caller,
+1 free thread beyond all non-DNS callers suffices for progress and 14 leaves 2
+spare; a full pool is a bounded stall (VSS requests time out after 10 s and
+stop retrying after ~180 s), not a permanent hang. The single-flight LNURL lane
+shares those DNS threads (preempting an in-flight background `SweepPrepare`
+starts a 45 s `Preempted` cooldown that holds off only background
+`SweepPrepare`, letting interactive LNURL calls proceed immediately; an LNURL
+timeout or task panic starts a 45 s `TimedOut` cooldown that blocks both
+background and interactive LNURL calls and is never downgraded by a later
+preemption; unbounded tokio blocking-pool queueing remains a documented
+assumption). QR parse refuses concurrent scans as busy instead of aborting.
 
 Background auto-sweeping, interactive `Auto-sweep` address validation, and
 interactive send LNURL resolution and preparation share that single-flight
@@ -768,14 +772,13 @@ admitted. Admitted sweep sends are never aborted and keep ownership in an
 unresolved-payment slot independent of `follow_send`, reconciling via
 `Wallet::payment` on settlement events or every 5 s if unfollowed.
 
-A new invoice aborts the follower of the one before it if that follower is still
-running, and the aborted follower's lookup keeps its thread until it returns. A
-new invoice is refused while 16 followers have been aborted within the last
-300 s. A follower that ended (paid, expired or failed) holds no thread and does
-not count, so paid and expired invoices are unlimited. The 300 s is the
-approximate worst case of one VSS request with its retries (External evidence),
-not a limit on the lookup: one queued behind several stalled writes can outlast
-it.
+A new invoice aborts and joins the follower of the one before it if that
+follower is still running. Because `Wallet::invoice` and `Wallet::payment`
+await async store lookups directly (`inbound_payment_by_hash_async`,
+`payment_record_async`), aborting an invoice follower strands zero blocking
+threads and replacing unpaid invoices is unlimited (`Wallet::invoice` may
+remove a dangling `inbound_hash_index` entry, which is not money state and
+remains ordered by per-key versions).
 
 The activity-page read (`Wallet::activity`) and the shared quote lane
 (Lightning fee estimates, BOLT 11 Send-All plans, and on-chain preflights,
@@ -786,8 +789,9 @@ replaces that. The price is that during a VSS stall, where the live join of a
 page read waits on `mutation_lock`, a later read waits for the one in flight
 instead of taking another thread.
 
-Up to 4 stuck DNS lookups (lwIP's concurrency cap) come on top of these and can
-temporarily stall the pool.
+Up to 4 stuck DNS lookups (lwIP's concurrency cap, shared across VSS, Esplora,
+RGS, LSP, and LNURL) can compete for the 2 spare threads and temporarily stall
+the pool when all non-DNS callers are active.
 
 If ESP-IDF refuses to spawn a thread (`ENOMEM`), tokio panics and resets the
 board.

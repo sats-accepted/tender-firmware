@@ -787,7 +787,7 @@ pub fn samples() -> Vec<Sample> {
     );
     let shown = |sats, route, fiat| {
         Typed::try_from(Sats(sats))
-            .map_err(|_| NoInvoice::TooMany)
+            .map_err(|_| NoInvoice::Busy)
             .and_then(|amount| made(amount, route, NOW))
             .map_or_else(
                 |error| Invoicing::Failed { error },
@@ -855,12 +855,6 @@ pub fn samples() -> Vec<Sample> {
         "invoice-deposit-joining",
         invoice(Invoicing::Failed {
             error: NoInvoice::DepositJoining,
-        }),
-    );
-    push(
-        "invoice-too-many",
-        invoice(Invoicing::Failed {
-            error: NoInvoice::TooMany,
         }),
     );
     let received = |route| {

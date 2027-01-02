@@ -1092,7 +1092,7 @@ mod tests {
     }
 
     fn made_from(bolt11: &str, sats: u64, lsp_fee: Msat) -> Result<Invoice, NoInvoice> {
-        let asked = typed(sats).ok_or(NoInvoice::TooMany)?;
+        let asked = typed(sats).ok_or(NoInvoice::Busy)?;
         let qr = format!("bitcoin:?lightning={}", bolt11.to_ascii_uppercase());
         Invoice::new(
             InvoiceText { bolt11, qr: &qr },

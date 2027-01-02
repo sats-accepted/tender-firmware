@@ -18,7 +18,7 @@ use tender_fw_boot::node::{
     AwaitingInitial, AwaitingStart, BalanceRead, BalanceReading, FailStopLatch, Running,
     StatusSample, StopReason, Stopped, leak_runtime, offline, until_fail_stop,
 };
-use tender_fw_boot::outbox::{ABANDONED_MAX, Abandoned, Follower, Offered, Outbox, Sent};
+use tender_fw_boot::outbox::{Offered, Outbox, Sent};
 use tender_fw_boot::pending::PendingParts;
 use tender_fw_boot::send::{
     BumpReadOutcome, EstimateOutcome, FollowOutcome, IntentId, ParseOutcome, PayOutcome,
@@ -114,10 +114,12 @@ const MAX_ACTIVITY_ENTRIES: MaxActivityEntries = match MaxActivityEntries::new(1
 };
 
 const WORKERS: usize = 1;
-/// Fewer lets stopped followers' lookups, send work, a page read, a fee estimate, the
-/// single-flight LNURL lane (1 live + 1 DNS cooldown margin), and unresolved-sweep reconcile
-/// fill the pool.
-const BLOCKING_THREADS: usize = 9 + ABANDONED_MAX + 3;
+/// Expected maximum of concurrent non-DNS blocking callers across the firmware and Tender (spec 00).
+const NON_DNS_BLOCKING: usize = 12;
+/// Spare threads so DNS lookups keep making progress when all non-DNS callers run at once.
+const DNS_SPARE: usize = 2;
+const BLOCKING_THREADS: usize = NON_DNS_BLOCKING + DNS_SPARE;
+const _: () = assert!(WORKERS == 1 && BLOCKING_THREADS == 14);
 /// ESP-IDF eventfd VFS descriptors, needed by tokio's I/O driver (spec 00, External evidence).
 const EVENTFDS: usize = 8;
 const STATUS_INTERVAL: Duration = Duration::from_secs(120);
@@ -143,21 +145,6 @@ const HALT_DRAIN: Duration = Duration::from_secs(60);
 const ONCHAIN_REPOLL: Duration = Duration::from_secs(3);
 /// Bytes of any one VSS response; a stored network graph past it fails every start (spec 00).
 const MAX_VSS_RESPONSE: usize = 8 * 1024 * 1024;
-
-/// The abandoned followers and the instant their times count from.
-struct AbandonedClock {
-    abandoned: Abandoned,
-    origin: Instant,
-}
-
-impl AbandonedClock {
-    fn since(origin: Instant) -> Self {
-        Self {
-            abandoned: Abandoned::default(),
-            origin,
-        }
-    }
-}
 
 /// What main forwards from the UI to the node.
 pub enum NodeAsk {
@@ -2365,7 +2352,6 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
     let mut outbox = Outbox::default();
     let mut activity = ActivityLoop::default();
     let mut send_loop = Box::new(SendLoop::default());
-    let mut abandoned = AbandonedClock::since(running_since);
     let mut sweep_rt = SweepRuntime::new(sweep, sweep_signals);
     let waker = asks.waker();
     loop {
@@ -2381,7 +2367,6 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
             wallet,
             tasks,
             &mut outbox,
-            &mut abandoned,
             &waker,
             fail_stop,
             network,
@@ -2477,7 +2462,6 @@ fn serve_loop<R: RuntimeHost, U: UiBridge>(
                 &mut send_loop,
                 &mut sweep_rt,
                 running_since.elapsed(),
-                &abandoned,
                 ui,
                 fail_stop,
                 ask,
@@ -2617,7 +2601,6 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
     send_loop: &mut SendLoop,
     sweep_rt: &mut SweepRuntime,
     now: Duration,
-    abandoned: &AbandonedClock,
     ui: &U,
     fail_stop: &FailStopCell,
     ask: NodeAsk,
@@ -2671,22 +2654,16 @@ fn handle_ask<R: RuntimeHost, U: UiBridge>(
                 return Err(cause);
             }
             outbox.supersede(ticket);
-            let refusal = if tasks.receive.is_some() {
-                Some(NoInvoice::Busy)
-            } else {
-                abandoned.abandoned.refusal(abandoned.origin.elapsed())
-            };
-            match refusal {
-                Some(refusal) => {
-                    let answer = Answer::Invoice {
-                        ticket,
-                        invoice: Err(refusal),
-                    };
-                    if let Err(error) = ui.answer(answer) {
-                        log::warn!("answering the UI: {error}");
-                    }
+            if tasks.receive.is_some() {
+                let answer = Answer::Invoice {
+                    ticket,
+                    invoice: Err(NoInvoice::Busy),
+                };
+                if let Err(error) = ui.answer(answer) {
+                    log::warn!("answering the UI: {error}");
                 }
-                None => tasks.receive = Some(receive(runtime, wallet, ticket, amount)),
+            } else {
+                tasks.receive = Some(receive(runtime, wallet, ticket, amount));
             }
         }
         NodeAsk::ParseInvoice { raw, ticket } => {
@@ -5050,16 +5027,11 @@ fn hand_over_end(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the receive's task slots, outbox and fail-stop cell"
-)]
 fn finish_receive(
     runtime: &Runtime,
     wallet: &Arc<Wallet>,
     tasks: &mut WalletTasks,
     outbox: &mut Outbox<Answer>,
-    abandoned: &mut AbandonedClock,
     waker: &Waker,
     fail_stop: &FailStopCell,
     network: tender_fw_config::Network,
@@ -5075,15 +5047,6 @@ fn finish_receive(
     let shows = payment_hash.filter(|_| invoice.is_ok());
     let offered = offer(outbox, ticket, Answer::Invoice { ticket, invoice });
     if let (Some(payment_hash), Some(Offered::Held)) = (shows, offered) {
-        if let Some(following) = &tasks.follow {
-            let follower = if following.handle.is_finished() {
-                Follower::Ended
-            } else {
-                Follower::Running
-            };
-            let now = abandoned.origin.elapsed();
-            abandoned.abandoned.replace(follower, now);
-        }
         unfollow_or_fail_stop(
             runtime,
             &mut tasks.follow,
@@ -8362,5 +8325,37 @@ mod tests {
             false,
             stop_outcome(&node_quiescent) == Drained::Abandoned
         ));
+    }
+
+    #[test]
+    fn replacing_more_than_16_active_followers_cancels_each_cleanly() {
+        struct DropCount(Arc<AtomicUsize>);
+        impl Drop for DropCount {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let fail_stop =
+            FailStopCell::new(Arc::new(Condvar::new()), Arc::new(AtomicBool::new(false)));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut slot: Option<JoinHandle<()>> = None;
+
+        for replaced in 0..20 {
+            unfollow_or_fail_stop(&runtime, &mut slot, |handle| handle, &fail_stop).unwrap();
+            assert!(slot.is_none());
+            assert_eq!(dropped.load(Ordering::Acquire), replaced);
+            let guard = DropCount(Arc::clone(&dropped));
+            slot = Some(runtime.spawn(async move {
+                let _guard = guard;
+                core::future::pending::<()>().await;
+            }));
+        }
+        unfollow_or_fail_stop(&runtime, &mut slot, |handle| handle, &fail_stop).unwrap();
+        assert!(slot.is_none());
+        assert_eq!(dropped.load(Ordering::Acquire), 20);
     }
 }

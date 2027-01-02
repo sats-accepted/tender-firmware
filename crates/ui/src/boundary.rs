@@ -737,8 +737,6 @@ pub enum NoInvoice {
     Node { reason: Reason },
     #[error("an invoice of {length} characters, more than the {INVOICE_MAX} the screen shows")]
     TooLong { length: usize },
-    #[error("too many unpaid invoices replaced recently, wait a few minutes")]
-    TooMany,
     #[error("asking for an invoice")]
     Unsent(#[source] Unsent),
 }

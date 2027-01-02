@@ -171,7 +171,7 @@ fn invoice_answer() -> impl Strategy<Value = Answer> {
         (1..1_000_000_000_u64, any::<bool>(), time()).prop_map(|(sats, jit, now)| {
             let route = if jit { Route::Jit } else { Route::Channel };
             Typed::try_from(Sats(sats))
-                .map_err(|_| NoInvoice::TooMany)
+                .map_err(|_| NoInvoice::Busy)
                 .and_then(|amount| made(amount, route, now))
         }),
         Just(Err(NoInvoice::Busy)),
@@ -180,7 +180,6 @@ fn invoice_answer() -> impl Strategy<Value = Answer> {
         text().prop_map(|reason| Err(NoInvoice::Node {
             reason: reason.into()
         })),
-        Just(Err(NoInvoice::TooMany)),
         unsent().prop_map(|unsent| Err(NoInvoice::Unsent(unsent))),
     ];
     let ticket = prop_oneof![0..4_u32, Just(u32::MAX), any::<u32>()].prop_map(Ticket);

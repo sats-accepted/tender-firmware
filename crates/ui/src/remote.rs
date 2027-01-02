@@ -1097,7 +1097,6 @@ mod tests {
             ("invoice-fiat-long", Open, "Back blank"),
             ("invoice-failed", Open, "Back blank"),
             ("invoice-deposit-joining", Open, "Back blank"),
-            ("invoice-too-many", Open, "Back blank"),
             ("invoice-received", Open, "Back blank"),
             ("invoice-received-under-1-sat", Open, "Back blank"),
             ("invoice-fiat-paid", Open, "Back blank"),

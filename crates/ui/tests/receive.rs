@@ -231,7 +231,7 @@ fn an_invoice_refused_or_ended_draws_no_qr_code() {
     for state in [
         Invoicing::Expired,
         Invoicing::Failed {
-            error: NoInvoice::TooMany,
+            error: NoInvoice::Busy,
         },
         Invoicing::Lapsed {
             ticket: Ticket(0),

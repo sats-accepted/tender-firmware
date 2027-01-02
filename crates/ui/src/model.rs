@@ -5082,21 +5082,16 @@ mod tests {
             _ => None,
         };
         assert!(kept.is_some_and(|kept| jit.same_shown(&kept)));
-        [
-            "invoice-channel",
-            "invoice-asking",
-            "invoice-failed",
-            "invoice-too-many",
-        ]
-        .iter()
-        .filter_map(|name| sample(name))
-        .for_each(|other| assert!(!jit.same_shown(&other)));
+        ["invoice-channel", "invoice-asking", "invoice-failed"]
+            .iter()
+            .filter_map(|name| sample(name))
+            .for_each(|other| assert!(!jit.same_shown(&other)));
         let ends: Vec<_> = samples()
             .into_iter()
             .filter(|sample| sample.name.starts_with("invoice-"))
             .map(|sample| (sample.name, rendered(&sample.model), sample.model))
             .collect();
-        assert_eq!(ends.len(), 19);
+        assert_eq!(ends.len(), 18);
         for (name, frame, model) in &ends {
             for (other, other_frame, other_model) in &ends {
                 let same = name == other;
