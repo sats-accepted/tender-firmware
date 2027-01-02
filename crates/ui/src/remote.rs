@@ -1004,6 +1004,8 @@ mod tests {
         let expected = [
             ("status-starting", Withheld, ""),
             ("status-running", Open, "Receive Send Settings blank"),
+            ("status-closing-held", Open, "Receive Send Settings blank"),
+            ("status-closing-too-small", Open, "Receive Send Settings blank"),
             ("status-held", Open, "Receive Send Settings blank"),
             ("status-never-synced", Open, "Receive Send Settings blank"),
             ("status-routing-paused", Open, "Receive Send Settings blank"),
@@ -1013,6 +1015,7 @@ mod tests {
             ("status-battery-low", Open, "Receive Send Settings blank"),
             ("status-battery-unknown-pct", Open, "Receive Send Settings blank"),
             ("status-merchant-ready", Open, "Receive Settings blank"),
+            ("status-merchant-closing-held", Open, "Receive Settings blank"),
             ("status-merchant-connecting", Open, "Receive Settings blank"),
             ("status-merchant-offline", Open, "Receive Settings blank"),
             ("status-merchant-routing-paused", Open, "Receive Settings blank"),

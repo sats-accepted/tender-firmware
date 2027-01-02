@@ -834,7 +834,10 @@ mod tests {
                 offline: false,
                 peers: 2,
                 pending: Pending {
-                    closing: Some(Sats(pending_close_a)),
+                    closing: Some(crate::boundary::PendingClosing {
+                        amount: Sats(pending_close_a),
+                        held: Some(crate::boundary::ClosingHold::HighFees),
+                    }),
                     incoming: Some(Sats(pending_in_a)),
                     sending: Some(Sats(pending_out_a)),
                 },
@@ -848,7 +851,10 @@ mod tests {
                 offline: false,
                 peers: 2,
                 pending: Pending {
-                    closing: Some(Sats(pending_close_b)),
+                    closing: Some(crate::boundary::PendingClosing {
+                        amount: Sats(pending_close_b),
+                        held: Some(crate::boundary::ClosingHold::TooSmall),
+                    }),
                     incoming: Some(Sats(pending_in_b)),
                     sending: Some(Sats(pending_out_b)),
                 },

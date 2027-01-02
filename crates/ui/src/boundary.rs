@@ -126,11 +126,27 @@ pub struct Filled {
     pub reason: Option<u16>,
 }
 
+/// Why a closed channel's released sweep is held instead of moving on chain (spec 01).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClosingHold {
+    /// Network fees exceed the wallet's sweep policy; moves automatically when fees fall.
+    HighFees,
+    /// Output is too small to cover its sweep fee at current rates; moves if fees fall enough.
+    TooSmall,
+}
+
+/// Closed-channel funds awaiting confirmation or sweep, with any active sweep hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingClosing {
+    pub amount: Sats,
+    pub held: Option<ClosingHold>,
+}
+
 /// Funds neither spendable nor settled, by where they are headed; each `None` only at zero
 /// millisatoshis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Pending {
-    pub closing: Option<Sats>,
+    pub closing: Option<PendingClosing>,
     pub incoming: Option<Sats>,
     pub sending: Option<Sats>,
 }

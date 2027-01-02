@@ -32,12 +32,12 @@ use crate::setup::{Joining, Networks, Setup, View};
 use crate::target::Target;
 use crate::update::Frames;
 use crate::{
-    Answer, BalanceDisplay, Button, Currency, DeviceMode, Elsewhere, Fake, Filled, Frame, HEIGHT,
-    Halt, Kept, Model, Msat, Network, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin,
-    NoPayment, NoRecovery, NoSave, NoScan, NoStore, NoUpdate, Onboarding, OnboardingStep, Paid,
-    Pending, Phase, PinSetting, Point, Preference, Readings, Receive, Recovery, Report, Request,
-    Sats, Scenario, Screen, Step, Ticket, Time, Touch, Txid, Typed, Unsent, WIDTH, draw,
-    sample_address,
+    Answer, BalanceDisplay, Button, ClosingHold, Currency, DeviceMode, Elsewhere, Fake, Filled,
+    Frame, HEIGHT, Halt, Kept, Model, Msat, Network, NoActivity, NoAddress, NoCreate, NoInvoice,
+    NoJoin, NoPayment, NoRecovery, NoSave, NoScan, NoStore, NoUpdate, Onboarding, OnboardingStep,
+    Paid, Pending, PendingClosing, Phase, PinSetting, Point, Preference, Readings, Receive,
+    Recovery, Report, Request, Sats, Scenario, Screen, Step, Ticket, Time, Touch, Txid, Typed,
+    Unsent, WIDTH, draw, sample_address,
 };
 
 /// Spec 01: "After 15 s without an answer the screen gives up on it".
@@ -487,14 +487,19 @@ fn no_recovery() -> impl Strategy<Value = NoRecovery> {
 }
 
 fn report() -> BoxedStrategy<Report> {
+    let closing_hold = prop_oneof![
+        Just(None),
+        Just(Some(ClosingHold::HighFees)),
+        Just(Some(ClosingHold::TooSmall)),
+    ];
     let readings = (
         prop::option::of(1_u64..=u64::MAX),
         any::<usize>(),
-        [
+        (
+            prop::option::of((any::<u64>(), closing_hold)),
             prop::option::of(any::<u64>()),
             prop::option::of(any::<u64>()),
-            prop::option::of(any::<u64>()),
-        ],
+        ),
         any::<u64>(),
         prop::option::of(time()),
         any::<bool>(),
@@ -502,18 +507,27 @@ fn report() -> BoxedStrategy<Report> {
         any::<bool>(),
     )
         .prop_map(
-            |(held, peers, pending, spendable, synced, uncounted, offline, routing_paused)| {
+            |(
+                held,
+                peers,
+                (closing, incoming, sending),
+                spendable,
+                synced,
+                uncounted,
+                offline,
+                routing_paused,
+            )| {
                 Readings {
                     held: held.and_then(|sats| crate::amount::PositiveSats::new(Sats(sats))),
                     offline,
                     peers,
-                    pending: {
-                        let [closing, incoming, sending] = pending.map(|sats| sats.map(Sats));
-                        Pending {
-                            closing,
-                            incoming,
-                            sending,
-                        }
+                    pending: Pending {
+                        closing: closing.map(|(amount, held)| PendingClosing {
+                            amount: Sats(amount),
+                            held,
+                        }),
+                        incoming: incoming.map(Sats),
+                        sending: sending.map(Sats),
                     },
                     routing_paused,
                     spendable: Sats(spendable),

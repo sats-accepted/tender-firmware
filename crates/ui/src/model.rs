@@ -4429,27 +4429,60 @@ mod tests {
 
     #[test]
     fn readings_differing_only_in_pending_are_not_shown_the_same() {
+        use crate::boundary::{ClosingHold, PendingClosing};
+
         let base = status();
-        let shown = |[closing, incoming, sending]: [Option<u64>; 3]| {
+        let shown = |pending| {
             base.clone().reported(
                 Report::Running(Readings {
-                    pending: Pending {
-                        closing: closing.map(Sats),
-                        incoming: incoming.map(Sats),
-                        sending: sending.map(Sats),
-                    },
+                    pending,
                     ..crate::sample::running()
                 }),
                 NOW,
             )
         };
-        let [none, zero, one] = [None, Some(0), Some(1)];
+        let closing = |sats, held| {
+            Some(PendingClosing {
+                amount: Sats(sats),
+                held,
+            })
+        };
         let models = [
-            [none, none, none],
-            [zero, none, none],
-            [one, none, none],
-            [none, one, none],
-            [none, none, one],
+            Pending {
+                closing: None,
+                incoming: None,
+                sending: None,
+            },
+            Pending {
+                closing: closing(0, None),
+                incoming: None,
+                sending: None,
+            },
+            Pending {
+                closing: closing(1, None),
+                incoming: None,
+                sending: None,
+            },
+            Pending {
+                closing: closing(1, Some(ClosingHold::HighFees)),
+                incoming: None,
+                sending: None,
+            },
+            Pending {
+                closing: closing(1, Some(ClosingHold::TooSmall)),
+                incoming: None,
+                sending: None,
+            },
+            Pending {
+                closing: None,
+                incoming: Some(Sats(1)),
+                sending: None,
+            },
+            Pending {
+                closing: None,
+                incoming: None,
+                sending: Some(Sats(1)),
+            },
         ]
         .map(shown);
         assert!(models.iter().enumerate().all(|(left, model)| {
@@ -4458,7 +4491,12 @@ mod tests {
                 .enumerate()
                 .all(|(right, other)| model.same_shown(other) == (left == right))
         }));
-        assert!(shown([none, one, none]).same_shown(&shown([none, one, none])));
+        let same_held = Pending {
+            closing: closing(1, Some(ClosingHold::HighFees)),
+            incoming: None,
+            sending: None,
+        };
+        assert!(shown(same_held).same_shown(&shown(same_held)));
     }
 
     #[test]

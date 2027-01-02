@@ -16,8 +16,8 @@ use crate::battery::{Battery, BatteryPercent, ChargeState};
 use tender_fw_seed::words::Letter;
 
 use crate::boundary::{
-    Answer, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoSave, NoScan,
-    NoStore, NoUpdate, Paid, Pending, Readings, Report, Ticket,
+    Answer, ClosingHold, Filled, Halt, NoActivity, NoAddress, NoCreate, NoInvoice, NoJoin, NoSave,
+    NoScan, NoStore, NoUpdate, Paid, Pending, PendingClosing, Readings, Report, Ticket,
 };
 use crate::bump::{BumpInfo, BumpScreen, NoBump};
 use crate::button::Button;
@@ -159,6 +159,34 @@ pub fn samples() -> Vec<Sample> {
     );
     push("status-running", status(running()));
     push(
+        "status-closing-held",
+        status(Readings {
+            pending: Pending {
+                closing: Some(PendingClosing {
+                    amount: Sats(40_000),
+                    held: Some(ClosingHold::HighFees),
+                }),
+                incoming: None,
+                sending: None,
+            },
+            ..running()
+        }),
+    );
+    push(
+        "status-closing-too-small",
+        status(Readings {
+            pending: Pending {
+                closing: Some(PendingClosing {
+                    amount: Sats(400),
+                    held: Some(ClosingHold::TooSmall),
+                }),
+                incoming: None,
+                sending: None,
+            },
+            ..running()
+        }),
+    );
+    push(
         "status-held",
         status(Readings {
             held: crate::amount::PositiveSats::new(Sats(12_000)),
@@ -198,7 +226,10 @@ pub fn samples() -> Vec<Sample> {
             offline: false,
             peers: 12,
             pending: Pending {
-                closing: Some(Sats(2_100_000_000_000_000)),
+                closing: Some(PendingClosing {
+                    amount: Sats(2_100_000_000_000_000),
+                    held: None,
+                }),
                 incoming: Some(Sats(2_100_000_000_000_000)),
                 sending: Some(Sats(2_100_000_000_000_000)),
             },
@@ -243,6 +274,23 @@ pub fn samples() -> Vec<Sample> {
     push(
         "status-merchant-ready",
         till_status(running(), BalanceDisplay::Shown),
+    );
+    push(
+        "status-merchant-closing-held",
+        till_status(
+            Readings {
+                pending: Pending {
+                    closing: Some(PendingClosing {
+                        amount: Sats(40_000),
+                        held: Some(ClosingHold::HighFees),
+                    }),
+                    incoming: None,
+                    sending: None,
+                },
+                ..running()
+            },
+            BalanceDisplay::Shown,
+        ),
     );
     push(
         "status-merchant-connecting",

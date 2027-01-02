@@ -6,7 +6,7 @@ use embedded_graphics::prelude::{Point, Primitive, Size};
 use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
 
 use crate::amount::PositiveSats;
-use crate::boundary::{Pending, Readings};
+use crate::boundary::{ClosingHold, Pending, Readings};
 use crate::button::{self, Button};
 use crate::diagnostic;
 use crate::frame::{Frame, WIDTH};
@@ -227,6 +227,21 @@ fn detail_rows(font: &MonoFont<'_>) -> impl Iterator<Item = i32> {
     (0..).map(move |row| below + row * LINE_HEIGHT)
 }
 
+const fn closing_hold_lines(hold: ClosingHold, hidden: bool) -> &'static [&'static str] {
+    match (hold, hidden) {
+        (ClosingHold::HighFees, false) => &[
+            "Still yours. Moves automatically when",
+            "network fees fall.",
+        ],
+        (ClosingHold::HighFees, true) => &["Still yours. Waiting for lower fees."],
+        (ClosingHold::TooSmall, false) => &[
+            "Still yours, too small to move now.",
+            "Moves if network fees fall enough.",
+        ],
+        (ClosingHold::TooSmall, true) => &["Still yours. Too small to move now."],
+    }
+}
+
 fn held_lines(held: PositiveSats) -> Vec<String> {
     wrap(
         &format!("{held} set aside. Still yours, but this wallet can't use it for now."),
@@ -289,7 +304,7 @@ fn details(readings: &Readings, age: Synced, view: View, has_support: bool) -> V
     [
         ("incoming", incoming),
         ("sending", sending),
-        ("closing", closing),
+        ("closing", closing.map(|closing| closing.amount)),
     ]
     .into_iter()
     .filter(|_| !hidden)
@@ -301,6 +316,18 @@ fn details(readings: &Readings, age: Synced, view: View, has_support: bool) -> V
             text: format!("{name} {sats}"),
         })
     })
+    .chain(
+        closing
+            .and_then(|closing| closing.held)
+            .into_iter()
+            .flat_map(|hold| closing_hold_lines(hold, hidden))
+            .map(|&line| DetailRow {
+                color: WAIT,
+                routing_paused: false,
+                support_mark: false,
+                text: line.to_owned(),
+            }),
+    )
     .chain(readings.held.into_iter().flat_map(|held| {
         let lines = if hidden {
             vec!["Some funds set aside.".to_owned()]
@@ -346,6 +373,7 @@ fn details(readings: &Readings, age: Synced, view: View, has_support: bool) -> V
 mod tests {
     use super::*;
     use crate::amount::Sats;
+    use crate::boundary::PendingClosing;
     use crate::layout::{MARGIN, RULE};
     use crate::model::{Model, Network, Phase, Time};
     use crate::spinner::{self, STEP};
@@ -361,7 +389,21 @@ mod tests {
 
     fn every_line(sats: u64) -> Pending {
         Pending {
-            closing: Some(Sats(sats)),
+            closing: Some(PendingClosing {
+                amount: Sats(sats),
+                held: None,
+            }),
+            incoming: Some(Sats(sats)),
+            sending: Some(Sats(sats)),
+        }
+    }
+
+    fn every_line_held(sats: u64, hold: ClosingHold) -> Pending {
+        Pending {
+            closing: Some(PendingClosing {
+                amount: Sats(sats),
+                held: Some(hold),
+            }),
             incoming: Some(Sats(sats)),
             sending: Some(Sats(sats)),
         }
@@ -369,31 +411,40 @@ mod tests {
 
     #[test]
     fn every_detail_fits_at_the_largest_values() {
-        let readings = Readings {
-            held: PositiveSats::new(Sats(u64::MAX)),
-            offline: false,
-            peers: usize::MAX,
-            pending: every_line(u64::MAX),
-            routing_paused: true,
-            spendable: Sats(u64::MAX),
-            synced: None,
-            uncounted: true,
-        };
-        let ages = [
-            Synced::Ago {
-                minutes: u64::MAX,
-                stale: true,
-            },
-            Synced::Never,
-        ];
-        assert!(ages.into_iter().all(|age| {
-            details(&readings, age, View::Wallet, false)
-                .iter()
-                .all(|row| {
-                    row.text.chars().count()
-                        <= columns(fitting(&row.text, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
-                })
-        }));
+        for hold in [
+            None,
+            Some(ClosingHold::HighFees),
+            Some(ClosingHold::TooSmall),
+        ] {
+            let readings = Readings {
+                held: PositiveSats::new(Sats(u64::MAX)),
+                offline: false,
+                peers: usize::MAX,
+                pending: match hold {
+                    None => every_line(u64::MAX),
+                    Some(hold) => every_line_held(u64::MAX, hold),
+                },
+                routing_paused: true,
+                spendable: Sats(u64::MAX),
+                synced: None,
+                uncounted: true,
+            };
+            let ages = [
+                Synced::Ago {
+                    minutes: u64::MAX,
+                    stale: true,
+                },
+                Synced::Never,
+            ];
+            assert!(ages.into_iter().all(|age| {
+                details(&readings, age, View::Wallet, false)
+                    .iter()
+                    .all(|row| {
+                        row.text.chars().count()
+                            <= columns(fitting(&row.text, LINE, &DETAIL, DETAIL_FALLBACK), LINE)
+                    })
+            }));
+        }
     }
 
     #[test]
@@ -402,7 +453,7 @@ mod tests {
             held: PositiveSats::new(Sats(u64::MAX)),
             offline: false,
             peers: 1,
-            pending: every_line(0),
+            pending: every_line_held(0, ClosingHold::HighFees),
             routing_paused: true,
             spendable: Sats(0),
             synced: None,
@@ -418,7 +469,7 @@ mod tests {
             false,
         )
         .len();
-        assert_eq!(lines, 11);
+        assert_eq!(lines, 13);
         let fonts = FIGURE_FONTS.iter().copied().chain([FIGURE_FALLBACK]);
         assert!(fonts.into_iter().all(|font| {
             detail_rows(font).nth(lines - 1).is_some_and(|last| {
@@ -620,7 +671,10 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let all = Pending {
-            closing: Some(Sats(3)),
+            closing: Some(PendingClosing {
+                amount: Sats(3),
+                held: None,
+            }),
             incoming: Some(Sats(1)),
             sending: Some(Sats(40_000)),
         };
@@ -628,7 +682,10 @@ mod tests {
             incoming(None),
             incoming(Some(0)),
             Pending {
-                closing: Some(Sats(3)),
+                closing: Some(PendingClosing {
+                    amount: Sats(3),
+                    held: None,
+                }),
                 ..incoming(None)
             },
             Pending {
@@ -977,5 +1034,113 @@ mod tests {
                 .changed(&drawn(BalanceDisplay::Shown))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn closing_hold_lines_fit_body_width_and_avoid_jargon() {
+        for hold in [ClosingHold::HighFees, ClosingHold::TooSmall] {
+            for hidden in [false, true] {
+                for &line in closing_hold_lines(hold, hidden) {
+                    assert!(
+                        line.chars().count() <= columns(BODY_FONT, LINE),
+                        "line exceeds BODY_FONT width: {line:?}"
+                    );
+                    let lower = line.to_ascii_lowercase();
+                    for jargon in ["sat/vb", "kwu", "channel", "sweep", "utxo"] {
+                        assert!(!lower.contains(jargon), "{jargon} leaked into {line:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn closing_hold_shows_calm_warning_under_closing_and_shortens_when_hidden() {
+        let with_hold = |amount, hold| Readings {
+            held: None,
+            offline: false,
+            peers: 1,
+            pending: Pending {
+                closing: Some(PendingClosing {
+                    amount: Sats(amount),
+                    held: Some(hold),
+                }),
+                incoming: None,
+                sending: None,
+            },
+            routing_paused: false,
+            spendable: Sats(25_000),
+            synced: Some(Time(core::time::Duration::from_secs(60))),
+            uncounted: false,
+        };
+        let fresh = Synced::Ago {
+            minutes: 1,
+            stale: false,
+        };
+        let rows = |readings, view| {
+            details(&readings, fresh, view, false)
+                .into_iter()
+                .map(|row| (row.text, row.color))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            rows(with_hold(40_000, ClosingHold::HighFees), TILL_SHOWN),
+            vec![
+                ("closing 40,000 sat".to_owned(), MUTED),
+                ("Still yours. Moves automatically when".to_owned(), WAIT),
+                ("network fees fall.".to_owned(), WAIT),
+            ]
+        );
+        assert_eq!(
+            rows(with_hold(40_000, ClosingHold::HighFees), TILL_HIDDEN),
+            vec![("Still yours. Waiting for lower fees.".to_owned(), WAIT)]
+        );
+        assert_eq!(
+            rows(with_hold(400, ClosingHold::TooSmall), TILL_SHOWN),
+            vec![
+                ("closing 400 sat".to_owned(), MUTED),
+                ("Still yours, too small to move now.".to_owned(), WAIT),
+                ("Moves if network fees fall enough.".to_owned(), WAIT),
+            ]
+        );
+        assert_eq!(
+            rows(with_hold(400, ClosingHold::TooSmall), TILL_HIDDEN),
+            vec![("Still yours. Too small to move now.".to_owned(), WAIT)]
+        );
+        assert_eq!(
+            rows(with_hold(40_000, ClosingHold::HighFees), View::Wallet),
+            vec![
+                ("closing 40,000 sat".to_owned(), MUTED),
+                ("Still yours. Moves automatically when".to_owned(), WAIT),
+                ("network fees fall.".to_owned(), WAIT),
+                ("peers 1".to_owned(), MUTED),
+                ("wallet synced 1 min ago".to_owned(), MUTED),
+            ]
+        );
+    }
+
+    #[test]
+    fn routing_support_strip_stays_bounded_with_all_thirteen_rows() {
+        let crowded = Readings {
+            held: PositiveSats::new(Sats(u64::MAX)),
+            offline: false,
+            peers: 1,
+            pending: every_line_held(0, ClosingHold::HighFees),
+            routing_paused: true,
+            spendable: Sats(0),
+            synced: None,
+            uncounted: true,
+        };
+        let fresh = Synced::Ago {
+            minutes: 1,
+            stale: false,
+        };
+        let area = routing_support_area(&crowded, fresh, Preferences::default(), true)
+            .expect("routing support strip present");
+        assert!(area.size.height >= 40);
+        assert!(area.top_left.y >= BALANCE_TOP);
+        assert!(area.top_left.y + area.size.height.cast_signed() <= button::ABOVE);
+        assert!(area.intersection(&SETTINGS_AREA).is_zero_sized());
     }
 }

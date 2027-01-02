@@ -63,9 +63,10 @@ pub use battery::{
     PowerReading, battery_asleep,
 };
 pub use boundary::{
-    Answer, Elsewhere, Filled, Halt, InvalidInvoice, NoActivity, NoAddress, NoBackup, NoCreate,
-    NoInvoice, NoJoin, NoPayment, NoRecovery, NoSave, NoScan, NoStore, NoUpdate, Paid, Pending,
-    ROOM, Readings, Reason, Recovery, Report, Request, Ticket, Unsent, Withheld,
+    Answer, ClosingHold, Elsewhere, Filled, Halt, InvalidInvoice, NoActivity, NoAddress, NoBackup,
+    NoCreate, NoInvoice, NoJoin, NoPayment, NoRecovery, NoSave, NoScan, NoStore, NoUpdate, Paid,
+    Pending, PendingClosing, ROOM, Readings, Reason, Recovery, Report, Request, Ticket, Unsent,
+    Withheld,
 };
 pub use bump::{
     BUMP_WAIT_TIMEOUT, BumpAnswer, BumpInfo, BumpOrigin, BumpReadAnswer, BumpScreen, BumpTarget,
