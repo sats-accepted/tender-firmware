@@ -220,10 +220,10 @@ impl Output {
         }
     }
 
-    pub fn log(&self, line: String) {
+    fn log(&self, line: &str) {
         let mut state = self.state();
         if state.client.is_some() {
-            state.queue.log(line);
+            state.queue.log(line.to_owned());
             self.0.filled.notify_all();
         }
     }
@@ -606,7 +606,17 @@ impl Server {
     }
 }
 
-/// Writes each log line to standard error and to the socket.
+fn write_log(output: &Output, line: &str, mut stderr: impl Write) {
+    // Queue or discard before stderr, or a client connecting on a stderr line can receive it.
+    output.log(line);
+    let _ = writeln!(stderr, "{line}");
+}
+
+pub(crate) fn log_line(output: &Output, line: &str) {
+    write_log(output, line, io::stderr().lock());
+}
+
+/// Writes each log line to the socket and to standard error.
 struct Logger(Output);
 
 impl log::Log for Logger {
@@ -619,8 +629,7 @@ impl log::Log for Logger {
             return;
         }
         let line = format!("{} (sim) {}", record.level(), record.args()).replace('\n', " ");
-        eprintln!("{line}");
-        self.0.log(line);
+        log_line(&self.0, &line);
     }
 
     fn flush(&self) {}
@@ -764,5 +773,41 @@ mod tests {
         );
         drop(client);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_admitted_on_a_stderr_line_never_receives_that_line() {
+        struct AdmitOnWrite {
+            output: Output,
+            stream: Option<UnixStream>,
+        }
+
+        impl Write for AdmitOnWrite {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(stream) = self.stream.take() {
+                    self.output.admit(stream)?;
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Output::default();
+        let (_client, server) = UnixStream::pair().unwrap();
+        let stderr = AdmitOnWrite {
+            output: output.clone(),
+            stream: Some(server),
+        };
+        write_log(&output, "INFO (sim) board child 1 started", stderr);
+
+        assert_eq!(drained(&mut output.state().queue), ["SIM-HELLO"]);
+
+        let mut captured = Vec::new();
+        write_log(&output, "INFO (sim) alive 1", &mut captured);
+        assert_eq!(captured, b"INFO (sim) alive 1\n");
+        assert_eq!(drained(&mut output.state().queue), ["INFO (sim) alive 1"]);
     }
 }

@@ -17,7 +17,7 @@ use tender_fw_ui::{Battery, Network, chain};
 
 use crate::link::{LinkError, ToChild, ToParent};
 use crate::nvs::StateDir;
-use crate::remote_sock::{Desk, FromRemote, FromUi, Output};
+use crate::remote_sock::{Desk, FromRemote, FromUi, Output, log_line};
 use crate::ui_loop::{CONTROLS_MAX, Control, FrameHub, SimStatus, Stopped};
 use crate::{Config, Error, Front};
 
@@ -112,8 +112,7 @@ impl Sinks {
                     true
                 }
                 Ok(ToParent::Log(line)) => {
-                    eprintln!("{line}");
-                    self.output.log(line);
+                    log_line(&self.output, &line);
                     true
                 }
                 Ok(ToParent::Restart) => events.send(Event::Restart).is_ok(),
