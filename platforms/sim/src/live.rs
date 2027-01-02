@@ -187,13 +187,13 @@ impl StartError {
     }
 }
 
-/// A board's node: its configuration, its freshness records and, once started, its thread.
+/// A board's node: its configuration, its state directory and, once started, its thread.
 pub struct LiveNode {
-    cell: FileFreshnessCell,
     config: LoadedConfig,
     forward: Option<Asker<NodeAsk>>,
     holds_sweeps: Arc<AtomicBool>,
     pending_sweep: Arc<PendingSweep>,
+    state: Arc<StateDir>,
     sweep_control: Arc<SweepControl>,
     ui: SimUi,
     answered: Receiver<Answer>,
@@ -217,11 +217,11 @@ impl LiveNode {
     fn new(state: Arc<StateDir>, config: LoadedConfig) -> Self {
         let (ui, answered) = SimUi::new();
         Self {
-            cell: FileFreshnessCell::new(state),
             config,
             forward: None,
             holds_sweeps: Arc::new(AtomicBool::new(false)),
             pending_sweep: Arc::new(PendingSweep::default()),
+            state,
             sweep_control: Arc::new(SweepControl::new(None)),
             ui,
             answered,
@@ -285,18 +285,18 @@ impl LiveNode {
             getrandom::fill(&mut id).map(|()| id)
         })
         .map_err(StartError::DeviceId)?;
+        let cell = FileFreshnessCell::spawn(Arc::clone(&self.state)).map_err(StartError::Spawn)?;
         let lease = node::Lease {
-            cell: Arc::new(self.cell.clone()),
+            cell: Arc::new(cell.clone()),
             device_id,
         };
         let provision =
             node::Provision::new(entropy, &self.config, lease).map_err(StartError::Provision)?;
         let identity = provision.identity();
-        settle_new_store(state, &identity, || self.cell.is_seeded(&identity))
+        settle_new_store(state, &identity, || cell.is_seeded(&identity))
             .map_err(StartError::StartMode)?;
-        let start_mode =
-            start_mode::start_mode(state, &identity, || self.cell.is_seeded(&identity))
-                .map_err(StartError::StartMode)?;
+        let start_mode = start_mode::start_mode(state, &identity, || cell.is_seeded(&identity))
+            .map_err(StartError::StartMode)?;
         let ready = node::Ready {
             provision,
             start_mode,

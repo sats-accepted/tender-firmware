@@ -1547,14 +1547,23 @@ fn status_or_fail_stop(
     )
 }
 
+fn stop_outcome(error: &StopError) -> Drained {
+    if error.is_quiescent() {
+        Drained::Clear
+    } else {
+        Drained::Abandoned
+    }
+}
+
 // Kept out of `stop_wallet`, which would hold the stop's future on its frame (`just frames`).
 #[inline(never)]
-fn stop_unshared(runtime: &Runtime, wallet: Arc<Wallet>, fail_stop: &FailStopCell) {
+fn stop_unshared(runtime: &Runtime, wallet: Arc<Wallet>, fail_stop: &FailStopCell) -> Drained {
     match Arc::try_unwrap(wallet) {
-        Ok(wallet) => {
-            if let Err(error) = runtime.block_on(wallet.stop()) {
-                // `Node::stop` returns `NotRunning` when its fail-stop cell is set (ldk-node
-                // a533ce2 `src/lib.rs:1094-1097`).
+        Ok(wallet) => match runtime.block_on(wallet.stop()) {
+            Ok(()) => Drained::Clear,
+            Err(error) => {
+                // `Wallet::shut_down` maps a fail-stop to `NotRunning` after awaiting
+                // `wait_fail_stop_done` (`tender-node` `src/lib.rs`).
                 if matches!(
                     error,
                     StopError::Node {
@@ -1565,14 +1574,16 @@ fn stop_unshared(runtime: &Runtime, wallet: Arc<Wallet>, fail_stop: &FailStopCel
                     let _ = fail_stop.observe(None);
                 }
                 log_stop_error(&error);
+                stop_outcome(&error)
             }
-        }
+        },
         Err(wallet) => {
             log::warn!(
                 "dropping Tender wallet with {} references remaining; shutdown runs in background",
                 Arc::strong_count(&wallet)
             );
             drop(wallet);
+            Drained::Abandoned
         }
     }
 }
@@ -1668,8 +1679,12 @@ fn stop_wallet(
             chain(&error)
         );
     }
-    stop_unshared(runtime, wallet, fail_stop);
-    drained
+    let stopped = stop_unshared(runtime, wallet, fail_stop);
+    if drained == Drained::Abandoned || stopped == Drained::Abandoned {
+        Drained::Abandoned
+    } else {
+        Drained::Clear
+    }
 }
 
 /// Logs each part of `StopError` through `chain`, bypassing Tender's unbounded `Display`
@@ -1694,11 +1709,28 @@ fn log_stop_error(error: &StopError) {
             "Tender wallet stopped, but its event loop had failed: {}",
             chain(&**unhandled)
         ),
-        StopError::Node { source, unhandled } => match unhandled {
-            None => log::warn!("stopping Tender wallet: {}", chain(source)),
+        StopError::Node {
+            quiescent,
+            source,
+            unhandled,
+        } => {
+            let suffix = if *quiescent { "" } else { " (not quiescent)" };
+            match unhandled {
+                None => log::warn!("stopping Tender wallet{suffix}: {}", chain(source)),
+                Some(unhandled) => log::warn!(
+                    "stopping Tender wallet{suffix}: {} (event loop ended on: {})",
+                    chain(source),
+                    chain(&**unhandled)
+                ),
+            }
+        }
+        StopError::NotQuiescent { unhandled } => match unhandled {
+            None => log::warn!(
+                "Tender wallet stopped, but its background tasks did not all finish cleanly"
+            ),
             Some(unhandled) => log::warn!(
-                "stopping Tender wallet: {} (event loop ended on: {})",
-                chain(source),
+                "Tender wallet stopped, but its background tasks did not all finish cleanly \
+                 (event loop ended on: {})",
                 chain(&**unhandled)
             ),
         },
@@ -1983,8 +2015,8 @@ where
             halting,
         )
     };
-    // Detached shutdown or drained work may still poll timers (ldk-node a533ce2
-    // `src/runtime.rs:303-312`, tokio 1.54.1 `src/runtime/time/entry.rs:534-538`).
+    // Detached shutdown or drained work may still poll timers (tokio 1.54.1
+    // `src/runtime/time/entry.rs:534-538`).
     if leak_runtime(
         fail_stop.is_set() || fail_stopped,
         matches!(ended, RunEnd::Stopped),
@@ -1998,7 +2030,7 @@ where
 }
 
 fn prepare<R: RuntimeHost>(host: &R) -> Result<(NodeStarted, Runtime), Error<R::Error>> {
-    // Never unregistered: VSS's runtime and leftover work may use it (spec 00, External evidence).
+    // Never unregistered: leftover work on a leaked runtime may use it (spec 00, External evidence).
     core::mem::forget(host.mount_eventfs(EVENTFDS).map_err(Error::Eventfd)?);
     host.spawn_threads_in_psram(c"tokio")
         .map_err(Error::StackConfig)?;
@@ -7567,19 +7599,30 @@ mod tests {
     fn provision_configures_ram_only_tombstone_proof_graph_bounds() {
         struct NullCell;
         impl FreshnessCell for NullCell {
-            fn read(
-                &self,
-                _store: &StoreIdentity,
-            ) -> Result<Option<tender_node::FreshnessCellState>, tender_node::FreshnessCellError>
-            {
-                Ok(None)
+            fn read<'a>(
+                &'a self,
+                _store: &'a StoreIdentity,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<
+                                Option<tender_node::FreshnessCellState>,
+                                tender_node::FreshnessCellError,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
             }
-            fn write(
-                &self,
-                _store: &StoreIdentity,
-                _state: &tender_node::FreshnessCellState,
-            ) -> Result<(), tender_node::FreshnessCellError> {
-                Ok(())
+            fn write<'a>(
+                &'a self,
+                _store: &'a StoreIdentity,
+                _state: &'a tender_node::FreshnessCellState,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<(), tender_node::FreshnessCellError>> + Send + 'a>,
+            > {
+                Box::pin(async { Ok(()) })
             }
         }
 
@@ -7634,19 +7677,30 @@ mod tests {
     fn provision_sets_till_activity_cap_to_1000() {
         struct NullCell;
         impl FreshnessCell for NullCell {
-            fn read(
-                &self,
-                _store: &StoreIdentity,
-            ) -> Result<Option<tender_node::FreshnessCellState>, tender_node::FreshnessCellError>
-            {
-                Ok(None)
+            fn read<'a>(
+                &'a self,
+                _store: &'a StoreIdentity,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<
+                                Option<tender_node::FreshnessCellState>,
+                                tender_node::FreshnessCellError,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
             }
-            fn write(
-                &self,
-                _store: &StoreIdentity,
-                _state: &tender_node::FreshnessCellState,
-            ) -> Result<(), tender_node::FreshnessCellError> {
-                Ok(())
+            fn write<'a>(
+                &'a self,
+                _store: &'a StoreIdentity,
+                _state: &'a tender_node::FreshnessCellState,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<(), tender_node::FreshnessCellError>> + Send + 'a>,
+            > {
+                Box::pin(async { Ok(()) })
             }
         }
 
@@ -8262,5 +8316,51 @@ mod tests {
                 .err(),
             Some(NoSend::Stale)
         );
+    }
+
+    #[test]
+    fn non_quiescent_stop_errors_abandon_and_leak_the_runtime() {
+        let not_quiescent = StopError::NotQuiescent { unhandled: None };
+        let node_not_quiescent = StopError::Node {
+            quiescent: false,
+            source: NodeError::NotRunning,
+            unhandled: None,
+        };
+        let node_quiescent = StopError::Node {
+            quiescent: true,
+            source: NodeError::NotRunning,
+            unhandled: None,
+        };
+        let detached = StopError::DetachedTasksTimedOut {
+            remaining: 1,
+            unhandled: None,
+            waited: Duration::from_secs(5),
+        };
+
+        log_stop_error(&not_quiescent);
+        log_stop_error(&node_not_quiescent);
+        log_stop_error(&node_quiescent);
+        log_stop_error(&detached);
+
+        assert_eq!(stop_outcome(&not_quiescent), Drained::Abandoned);
+        assert_eq!(stop_outcome(&node_not_quiescent), Drained::Abandoned);
+        assert_eq!(stop_outcome(&detached), Drained::Abandoned);
+        assert_eq!(stop_outcome(&node_quiescent), Drained::Clear);
+
+        assert!(leak_runtime(
+            false,
+            false,
+            stop_outcome(&not_quiescent) == Drained::Abandoned
+        ));
+        assert!(leak_runtime(
+            false,
+            false,
+            stop_outcome(&node_not_quiescent) == Drained::Abandoned
+        ));
+        assert!(!leak_runtime(
+            false,
+            false,
+            stop_outcome(&node_quiescent) == Drained::Abandoned
+        ));
     }
 }

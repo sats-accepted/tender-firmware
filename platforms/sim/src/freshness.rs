@@ -1,23 +1,28 @@
 //! Spec 00, Freshness partition: the records, markers and lease values of a live node, as files
 //! under the state directory.
 
+use core::future::Future;
+use core::pin::Pin;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use bitcoin_hashes::{Hash, sha256};
 use tender_fw_boot::freshness::{FreshnessCodecError, RECORD_LEN, decode_record, encode_record};
 use tender_fw_runtime::start_mode::{KvBlob, LeaseKey};
 use tender_fw_ui::chain;
 use tender_node::{FreshnessCell, FreshnessCellError, FreshnessCellState, StoreIdentity};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::nvs::{NvsError, Op, StateDir};
 
 const MARKER: [u8; 1] = [1];
 /// With the `fm_` prefix, the most an NVS key holds.
 const MARKER_HEX_LEN: usize = 12;
+const QUEUE: usize = 4;
 
 #[derive(Debug, thiserror::Error)]
 enum RecordError {
@@ -76,23 +81,12 @@ fn marker_key(identity: &StoreIdentity) -> String {
     format!("fm_{tail}")
 }
 
-/// The freshness records, one file for each store in `freshness/`, with a marker in the NVS that
-/// one was written.
 #[derive(Clone, Debug)]
-pub struct FileFreshnessCell {
+struct Records {
     state: Arc<StateDir>,
-    /// Writers of a record share its temporary file.
-    writes: Arc<Mutex<()>>,
 }
 
-impl FileFreshnessCell {
-    pub fn new(state: Arc<StateDir>) -> Self {
-        Self {
-            state,
-            writes: Arc::default(),
-        }
-    }
-
+impl Records {
     fn record_path(&self, identity: &StoreIdentity) -> PathBuf {
         self.state
             .path()
@@ -107,8 +101,7 @@ impl FileFreshnessCell {
             .map_err(RecordError::Marker)
     }
 
-    /// Whether the store has a marker or a record.
-    pub fn is_seeded(&self, identity: &StoreIdentity) -> Result<bool, FreshnessCellError> {
+    fn is_seeded(&self, identity: &StoreIdentity) -> Result<bool, FreshnessCellError> {
         let path = self.record_path(identity);
         Ok(self.marked(identity)? || path.try_exists().map_err(io_error(Op::Stat, &path))?)
     }
@@ -156,7 +149,6 @@ impl FileFreshnessCell {
         identity: &StoreIdentity,
         state: &FreshnessCellState,
     ) -> Result<(), RecordError> {
-        let _writing = self.writes.lock().unwrap_or_else(PoisonError::into_inner);
         let root = self.state.path();
         let dir = root.join("freshness");
         DirBuilder::new()
@@ -195,17 +187,113 @@ impl FileFreshnessCell {
     }
 }
 
-impl FreshnessCell for FileFreshnessCell {
-    fn read(&self, id: &StoreIdentity) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
-        Ok(self.load(id)?)
+type Reply<T> = oneshot::Sender<Result<T, FreshnessCellError>>;
+
+enum Request {
+    Read {
+        identity: StoreIdentity,
+        reply: Reply<Option<FreshnessCellState>>,
+    },
+    Write {
+        identity: StoreIdentity,
+        state: FreshnessCellState,
+        reply: Reply<()>,
+    },
+}
+
+// A reply nobody waits for is dropped.
+fn serve(records: &Records, mut requests: mpsc::Receiver<Request>) {
+    while let Some(request) = requests.blocking_recv() {
+        match request {
+            Request::Read { identity, reply } => {
+                reply.send(records.load(&identity).map_err(Into::into)).ok();
+            }
+            Request::Write {
+                identity,
+                state,
+                reply,
+            } => {
+                reply
+                    .send(records.store(&identity, &state).map_err(Into::into))
+                    .ok();
+            }
+        }
+    }
+}
+
+fn ended() -> FreshnessCellError {
+    FreshnessCellError::Storage {
+        message: "the freshness thread ended".to_owned(),
+    }
+}
+
+async fn ask_async<T>(
+    requests: mpsc::Sender<Request>,
+    request: impl FnOnce(Reply<T>) -> Request,
+) -> Result<T, FreshnessCellError> {
+    let (reply, replied) = oneshot::channel();
+    requests.send(request(reply)).await.map_err(|_| ended())?;
+    replied.await.map_err(|_| ended())?
+}
+
+/// The freshness records, one file for each store in `freshness/`, with a marker in the NVS that
+/// one was written, serialized in FIFO order on a dedicated storage thread.
+#[derive(Clone, Debug)]
+pub struct FileFreshnessCell {
+    records: Records,
+    requests: mpsc::Sender<Request>,
+}
+
+impl FileFreshnessCell {
+    pub fn spawn(state: Arc<StateDir>) -> io::Result<Self> {
+        Self::spawn_with_handle(state).map(|(cell, _)| cell)
     }
 
-    fn write(
-        &self,
-        id: &StoreIdentity,
-        state: &FreshnessCellState,
-    ) -> Result<(), FreshnessCellError> {
-        Ok(self.store(id, state)?)
+    fn spawn_with_handle(state: Arc<StateDir>) -> io::Result<(Self, JoinHandle<()>)> {
+        let records = Records { state };
+        let worker_records = records.clone();
+        let (requests, served) = mpsc::channel(QUEUE);
+        let handle = std::thread::Builder::new()
+            .name("freshness".to_owned())
+            .spawn(move || serve(&worker_records, served))?;
+        Ok((Self { records, requests }, handle))
+    }
+
+    /// Whether the store has a marker or a record.
+    pub fn is_seeded(&self, identity: &StoreIdentity) -> Result<bool, FreshnessCellError> {
+        self.records.is_seeded(identity)
+    }
+}
+
+impl FreshnessCell for FileFreshnessCell {
+    fn read<'a>(
+        &'a self,
+        id: &'a StoreIdentity,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>> + Send + 'a,
+        >,
+    > {
+        let identity = *id;
+        let requests = self.requests.clone();
+        Box::pin(ask_async(requests, move |reply| Request::Read {
+            identity,
+            reply,
+        }))
+    }
+
+    fn write<'a>(
+        &'a self,
+        id: &'a StoreIdentity,
+        state: &'a FreshnessCellState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>> {
+        let (identity, state) = (*id, *state);
+        let requests = self.requests.clone();
+        Box::pin(ask_async(requests, move |reply| Request::Write {
+            identity,
+            state,
+            reply,
+        }))
     }
 }
 
@@ -284,7 +372,7 @@ mod tests {
     }
 
     fn cell(scratch: &Scratch) -> FileFreshnessCell {
-        FileFreshnessCell::new(Arc::new(scratch.open()))
+        FileFreshnessCell::spawn(Arc::new(scratch.open())).unwrap()
     }
 
     fn names(dir: &Path) -> Vec<String> {
@@ -296,20 +384,20 @@ mod tests {
         names
     }
 
-    #[test]
-    fn a_written_state_is_read_back_and_seeds_only_its_store() {
+    #[tokio::test]
+    async fn a_written_state_is_read_back_and_seeds_only_its_store() {
         let scratch = Scratch::new();
         let cell = cell(&scratch);
         let (a, b) = (identity("a"), identity("b"));
-        assert_eq!(cell.read(&a).unwrap(), None);
+        assert_eq!(cell.read(&a).await.unwrap(), None);
         assert!(!cell.is_seeded(&a).unwrap());
 
-        cell.write(&a, &state(1)).unwrap();
-        cell.write(&a, &state(2)).unwrap();
+        cell.write(&a, &state(1)).await.unwrap();
+        cell.write(&a, &state(2)).await.unwrap();
 
-        assert_eq!(cell.read(&a).unwrap(), Some(state(2)));
+        assert_eq!(cell.read(&a).await.unwrap(), Some(state(2)));
         assert!(cell.is_seeded(&a).unwrap());
-        assert_eq!(cell.read(&b).unwrap(), None);
+        assert_eq!(cell.read(&b).await.unwrap(), None);
         assert!(!cell.is_seeded(&b).unwrap());
         let freshness = scratch.0.join("freshness");
         assert_eq!(names(&freshness), [format!("{}.bin", digest(&a))]);
@@ -322,39 +410,39 @@ mod tests {
         assert_eq!(names(&scratch.0.join("nvs")), [format!("{marker}.bin")]);
     }
 
-    #[test]
-    fn losing_the_records_but_not_the_marker_fails_closed() {
+    #[tokio::test]
+    async fn losing_the_records_but_not_the_marker_fails_closed() {
         let scratch = Scratch::new();
         let cell = cell(&scratch);
         let a = identity("a");
-        cell.write(&a, &state(1)).unwrap();
+        cell.write(&a, &state(1)).await.unwrap();
         fs::remove_dir_all(scratch.0.join("freshness")).unwrap();
 
         assert!(cell.is_seeded(&a).unwrap());
         assert!(matches!(
-            cell.load(&a),
+            cell.records.load(&a),
             Err(RecordError::Codec {
                 source: FreshnessCodecError::MissingValueAfterMarker,
                 ..
             })
         ));
         assert!(matches!(
-            cell.read(&a),
+            cell.read(&a).await,
             Err(FreshnessCellError::Storage { .. })
         ));
     }
 
-    #[test]
-    fn a_record_of_another_length_fails_closed() {
+    #[tokio::test]
+    async fn a_record_of_another_length_fails_closed() {
         let scratch = Scratch::new();
         let cell = cell(&scratch);
         let a = identity("a");
-        cell.write(&a, &state(1)).unwrap();
+        cell.write(&a, &state(1)).await.unwrap();
         for length in [0, RECORD_LEN - 1, RECORD_LEN + 1, RECORD_LEN + 100] {
-            fs::write(cell.record_path(&a), vec![0; length]).unwrap();
+            fs::write(cell.records.record_path(&a), vec![0; length]).unwrap();
             assert!(
                 matches!(
-                    cell.load(&a),
+                    cell.records.load(&a),
                     Err(RecordError::Codec {
                         source: FreshnessCodecError::InvalidLength { found },
                         ..
@@ -365,16 +453,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_record_of_another_store_fails_closed() {
+    #[tokio::test]
+    async fn a_record_of_another_store_fails_closed() {
         let scratch = Scratch::new();
         let cell = cell(&scratch);
         let (a, b) = (identity("a"), identity("b"));
-        cell.write(&b, &state(1)).unwrap();
-        fs::copy(cell.record_path(&b), cell.record_path(&a)).unwrap();
+        cell.write(&b, &state(1)).await.unwrap();
+        fs::copy(cell.records.record_path(&b), cell.records.record_path(&a)).unwrap();
 
         assert!(matches!(
-            cell.load(&a),
+            cell.records.load(&a),
             Err(RecordError::Codec {
                 source: FreshnessCodecError::IdentityMismatch,
                 ..
@@ -382,20 +470,77 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_record_that_is_not_written_leaves_no_marker() {
+    #[tokio::test]
+    async fn a_record_that_is_not_written_leaves_no_marker() {
         let scratch = Scratch::new();
         let cell = cell(&scratch);
         let a = identity("a");
         // A directory where the record goes fails the rename, the last step before the marker.
-        fs::create_dir_all(cell.record_path(&a)).unwrap();
+        fs::create_dir_all(cell.records.record_path(&a)).unwrap();
 
         assert!(matches!(
-            cell.store(&a, &state(1)),
+            cell.records.store(&a, &state(1)),
             Err(RecordError::Io { op: Op::Rename, .. })
         ));
-        assert!(!cell.marked(&a).unwrap());
-        assert!(!cell.record_path(&a).with_extension("bin.tmp").exists());
+        assert!(matches!(
+            cell.write(&a, &state(1)).await,
+            Err(FreshnessCellError::Storage { .. })
+        ));
+        assert!(!cell.records.marked(&a).unwrap());
+        assert!(
+            !cell
+                .records
+                .record_path(&a)
+                .with_extension("bin.tmp")
+                .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_writes_land_in_fifo_order() {
+        let scratch = Scratch::new();
+        let cell = cell(&scratch);
+        let a = identity("a");
+        // 6 writes and 6 interleaved reads exceed `QUEUE` (4), exercising both backpressure and
+        // strict FIFO ordering of every intermediate write.
+        let [s1, s2, s3, s4, s5, s6] = [state(1), state(2), state(3), state(4), state(5), state(6)];
+        let (w1, r1, w2, r2, w3, r3, w4, r4, w5, r5, w6, r6) = tokio::join!(
+            cell.write(&a, &s1),
+            cell.read(&a),
+            cell.write(&a, &s2),
+            cell.read(&a),
+            cell.write(&a, &s3),
+            cell.read(&a),
+            cell.write(&a, &s4),
+            cell.read(&a),
+            cell.write(&a, &s5),
+            cell.read(&a),
+            cell.write(&a, &s6),
+            cell.read(&a),
+        );
+        for written in [w1, w2, w3, w4, w5, w6] {
+            written.unwrap();
+        }
+        let observed: Vec<_> = [r1, r2, r3, r4, r5, r6]
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        let expected: Vec<_> = [s1, s2, s3, s4, s5, s6].into_iter().map(Some).collect();
+        assert_eq!(observed, expected);
+    }
+
+    #[tokio::test]
+    async fn worker_exits_when_all_clones_drop() {
+        let scratch = Scratch::new();
+        let (cell, handle) =
+            FileFreshnessCell::spawn_with_handle(Arc::new(scratch.open())).unwrap();
+        let clone = cell.clone();
+        let a = identity("a");
+        drop(cell);
+        clone.write(&a, &state(1)).await.unwrap();
+        assert_eq!(clone.read(&a).await.unwrap(), Some(state(1)));
+        drop(clone);
+        handle.join().unwrap();
     }
 
     #[test]
@@ -409,16 +554,16 @@ mod tests {
         assert_eq!((first.0, again.0), ([7; IDENTITY_LEN], [7; IDENTITY_LEN]));
     }
 
-    #[test]
-    fn a_new_store_request_is_erased_only_once_its_store_is_seeded() {
+    #[tokio::test]
+    async fn a_new_store_request_is_erased_only_once_its_store_is_seeded() {
         let scratch = Scratch::new();
         let cell = cell(&scratch);
-        let kv = &*cell.state;
+        let kv = &*cell.records.state;
         let (a, b) = (identity("a"), identity("b"));
         let requested = Some(a.to_bytes().to_vec());
         request_new_store(kv, &a).unwrap();
 
-        cell.write(&b, &state(1)).unwrap();
+        cell.write(&b, &state(1)).await.unwrap();
         settle_new_store(kv, &b, || cell.is_seeded(&b)).unwrap();
         settle_new_store(kv, &a, || cell.is_seeded(&a)).unwrap();
         assert_eq!(kv.read("vss_new").unwrap(), requested);
@@ -427,7 +572,7 @@ mod tests {
             Ok(VssStartMode::InitializeEmpty)
         ));
 
-        cell.write(&a, &state(1)).unwrap();
+        cell.write(&a, &state(1)).await.unwrap();
         settle_new_store(kv, &a, || cell.is_seeded(&a)).unwrap();
         assert_eq!(kv.read("vss_new").unwrap(), None);
     }

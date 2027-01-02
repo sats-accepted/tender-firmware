@@ -2922,7 +2922,7 @@ dependencies = [
 [[package]]
 name = "tender-core"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=8580992b236e39bcec01d4a68c77b7d5020ce908#8580992b236e39bcec01d4a68c77b7d5020ce908"
+source = "git+https://github.com/sats-accepted/tender?rev=2390662c451ae6a42660cd4f4abc48ad36f08fcf#2390662c451ae6a42660cd4f4abc48ad36f08fcf"
 dependencies = [
  "bitcoin",
  "bitcoin-payment-instructions",
@@ -3006,6 +3006,7 @@ dependencies = [
  "tender-fw-wifi",
  "tender-node",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -3104,6 +3105,7 @@ dependencies = [
  "tender-fw-wifi",
  "tender-node",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -3169,7 +3171,7 @@ dependencies = [
 [[package]]
 name = "tender-ldk-engine"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=8580992b236e39bcec01d4a68c77b7d5020ce908#8580992b236e39bcec01d4a68c77b7d5020ce908"
+source = "git+https://github.com/sats-accepted/tender?rev=2390662c451ae6a42660cd4f4abc48ad36f08fcf#2390662c451ae6a42660cd4f4abc48ad36f08fcf"
 dependencies = [
  "async-trait",
  "bdk_chain",
@@ -3205,7 +3207,7 @@ dependencies = [
 [[package]]
 name = "tender-node"
 version = "0.0.1"
-source = "git+https://github.com/sats-accepted/tender?rev=8580992b236e39bcec01d4a68c77b7d5020ce908#8580992b236e39bcec01d4a68c77b7d5020ce908"
+source = "git+https://github.com/sats-accepted/tender?rev=2390662c451ae6a42660cd4f4abc48ad36f08fcf#2390662c451ae6a42660cd4f4abc48ad36f08fcf"
 dependencies = [
  "bip39",
  "bitreq",

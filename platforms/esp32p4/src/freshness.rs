@@ -2,8 +2,9 @@
 //! records in NVS that say how a start takes the store's lease.
 
 use core::ffi::CStr;
+use core::future::Future;
 use core::num::NonZeroU64;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use core::pin::Pin;
 
 use esp_idf_svc::nvs::EspNvs;
 use esp_idf_svc::sys::{EspError, vTaskPrioritySet};
@@ -18,6 +19,7 @@ use tender_node::{
     FreshnessCell, FreshnessCellError, FreshnessCellState, PersistentDeviceId, StoreIdentity,
     VssStartMode,
 };
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{entropy, seed, stacks};
 
@@ -32,7 +34,8 @@ const PARTITION_NAME: &str = match PARTITION.to_str() {
 const RECORDS: &str = "f";
 
 pub const STACK: usize = 8 * 1024;
-/// That of LDK Node's VSS runtime threads, which wait on this one.
+/// Matches ESP-IDF's pthread default (`CONFIG_PTHREAD_TASK_PRIO_DEFAULT`) so startup calls do not
+/// invert priority.
 const PRIORITY: u32 = 5;
 const QUEUE: usize = 4;
 
@@ -172,7 +175,7 @@ impl Records {
     }
 }
 
-type Reply<T> = SyncSender<Result<T, FreshnessCellError>>;
+type Reply<T> = oneshot::Sender<Result<T, FreshnessCellError>>;
 
 enum Request {
     IsSeeded {
@@ -191,8 +194,8 @@ enum Request {
 }
 
 // A reply nobody waits for is dropped.
-fn serve(records: &Records, requests: Receiver<Request>) {
-    for request in requests {
+fn serve(records: &Records, mut requests: mpsc::Receiver<Request>) {
+    while let Some(request) = requests.blocking_recv() {
         match request {
             Request::IsSeeded { identity, reply } => {
                 reply.send(records.is_seeded(&identity)).ok();
@@ -212,11 +215,26 @@ fn serve(records: &Records, requests: Receiver<Request>) {
     }
 }
 
+fn ended() -> FreshnessCellError {
+    FreshnessCellError::Storage {
+        message: "the freshness thread ended".to_owned(),
+    }
+}
+
+async fn ask_async<T>(
+    requests: mpsc::Sender<Request>,
+    request: impl FnOnce(Reply<T>) -> Request,
+) -> Result<T, FreshnessCellError> {
+    let (reply, replied) = oneshot::channel();
+    requests.send(request(reply)).await.map_err(|_| ended())?;
+    replied.await.map_err(|_| ended())?
+}
+
 /// The freshness records, reached through their thread: LDK Node calls from stacks in PSRAM, on
 /// which a flash write fails an assert (ESP-IDF v5.5.6 `components/spi_flash/cache_utils.c:141`).
 #[derive(Clone)]
 pub struct NvsFreshnessCell {
-    requests: SyncSender<Request>,
+    requests: mpsc::Sender<Request>,
 }
 
 impl NvsFreshnessCell {
@@ -226,7 +244,7 @@ impl NvsFreshnessCell {
             markers: EspNvs::new(nvs, NAMESPACE, true).map_err(OpenError::Markers)?,
             records: EspNvs::new(partition, RECORDS, true).map_err(OpenError::Records)?,
         };
-        let (requests, served) = mpsc::sync_channel(QUEUE);
+        let (requests, served) = mpsc::channel(QUEUE);
         std::thread::Builder::new()
             .name("freshness".to_owned())
             .stack_size(STACK)
@@ -242,39 +260,46 @@ impl NvsFreshnessCell {
         Ok(Self { requests })
     }
 
-    fn ask<T>(&self, request: impl FnOnce(Reply<T>) -> Request) -> Result<T, FreshnessCellError> {
-        let ended = || FreshnessCellError::Storage {
-            message: "the freshness thread ended".to_owned(),
-        };
-        let (reply, replied) = mpsc::sync_channel(1);
-        self.requests.send(request(reply)).map_err(|_| ended())?;
-        replied.recv().map_err(|_| ended())?
-    }
-
-    /// Whether the store has a marker or a record.
+    /// Whether the store has a marker or a record. Must run outside a Tokio runtime.
     pub fn is_seeded(&self, identity: &StoreIdentity) -> Result<bool, FreshnessCellError> {
         let identity = *identity;
-        self.ask(|reply| Request::IsSeeded { identity, reply })
+        let (reply, replied) = oneshot::channel();
+        self.requests
+            .blocking_send(Request::IsSeeded { identity, reply })
+            .map_err(|_| ended())?;
+        replied.blocking_recv().map_err(|_| ended())?
     }
 }
 
 impl FreshnessCell for NvsFreshnessCell {
-    fn read(&self, id: &StoreIdentity) -> Result<Option<FreshnessCellState>, FreshnessCellError> {
+    fn read<'a>(
+        &'a self,
+        id: &'a StoreIdentity,
+    ) -> Pin<
+        Box<
+            dyn Future<Output = Result<Option<FreshnessCellState>, FreshnessCellError>> + Send + 'a,
+        >,
+    > {
         let identity = *id;
-        self.ask(|reply| Request::Read { identity, reply })
+        let requests = self.requests.clone();
+        Box::pin(ask_async(requests, move |reply| Request::Read {
+            identity,
+            reply,
+        }))
     }
 
-    fn write(
-        &self,
-        id: &StoreIdentity,
-        state: &FreshnessCellState,
-    ) -> Result<(), FreshnessCellError> {
+    fn write<'a>(
+        &'a self,
+        id: &'a StoreIdentity,
+        state: &'a FreshnessCellState,
+    ) -> Pin<Box<dyn Future<Output = Result<(), FreshnessCellError>> + Send + 'a>> {
         let (identity, state) = (*id, *state);
-        self.ask(|reply| Request::Write {
+        let requests = self.requests.clone();
+        Box::pin(ask_async(requests, move |reply| Request::Write {
             identity,
             state,
             reply,
-        })
+        }))
     }
 }
 

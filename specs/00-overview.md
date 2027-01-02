@@ -344,10 +344,11 @@ A store is named by its 32-byte identity.
 
 The live simulator has no flash partition. Its `FileFreshnessCell` keeps each
 store's record in a file of its own under `freshness/` in the state directory,
-replaced atomically and synced, and the marker in its file-backed NVS. The
-record is written before the marker, so a kill between the two leaves no marker
-without its record. Losing `freshness/` alone halts the node, as losing the
-partition does.
+replaced atomically and synced on a dedicated FIFO storage thread (so async
+calls never block the Tokio worker and writes land in submission order), and
+keeps the marker in its file-backed NVS. The record is written before the
+marker, so a kill between the two leaves no marker without its record. Losing
+`freshness/` alone halts the node, as losing the partition does.
 
 ## Failure modes
 
@@ -401,8 +402,9 @@ error, shows the halt screen (spec 01), drops Wi-Fi, and waits for a reset or a
 request from that screen: setup (spec 02), update (spec 04) or a recovery
 (Store lease and freshness). If it outlasts the start's 60 s (below), which
 cuts the retries short, the firmware writes a one-shot marker and restarts so
-the detached blocking start and both Tokio runtimes are killed before the next
-boot shows the halt screen (below).
+the detached start and Tokio runtime are killed before the next boot shows the
+halt screen (cleanup of a dropped start has no time bound, the node can still
+run and broadcast under a halted screen, and its PSRAM stays pinned; below).
 
 If Tender's event loop ends (`Wallet::events_ended()`), the first balance read
 fails after `VssStore` retries, or a local `status()` read fails (runtime shut
@@ -484,17 +486,19 @@ with the fail-stop cause (or an unrecorded fail-stop if the cause is still
 unstored when the halt reads it), logging it and any superseded reason;
 cancelled calls discard their own errors and an abandoned start is logged.
 
-`Wallet::stop` then lets Tender finish its current event and returns
-`NotRunning`. `ldk-node`'s own stop runs detached on a separate thread with no
-completion signal and requires the tokio runtime alive (a tokio timer polled
-after the runtime has shut down panics, rebooting the board; inferred). After a
-fail-stop, the firmware therefore leaks the runtime (`core::mem::forget`) until
-reset (External evidence). Stopping a node while VSS is down can itself raise a
-fail-stop when `ldk-node` abandons a retrying lock write (after 5 s with no
-background task ending, or 30 s later for the event handler); the already-shown
-halt stands and the runtime is leaked if the cause is set before `Wallet::stop`
-returns (if set during runtime shutdown, `ldk-node`'s stop has already run;
-inferred).
+`Wallet::stop` then lets Tender finish its current event, awaits `ldk-node`'s
+async fail-stop task, skips draining detached write tasks on fail-stop, and
+returns `NotRunning` (with `quiescent` reporting whether `ldk-node`'s own tasks
+joined). Because the firmware also cancels in-flight start, status, lock,
+address, and send calls early on fail-stop, detached futures can still poll
+tokio timers (which panics after `shutdown_timeout` stops the time driver,
+rebooting out of the halt screen; inferred). After a fail-stop, the firmware
+therefore leaks the runtime (`core::mem::forget`) until reset (External
+evidence). Stopping a node while VSS is down can itself raise a fail-stop when
+`ldk-node` abandons a retrying lock write (after 5 s with no background task
+ending, or 30 s later for the event handler); the already-shown halt stands and
+the runtime is leaked if the cause is set before `Wallet::stop` returns (if set
+during runtime shutdown, `ldk-node`'s stop has already run; inferred).
 
 The firmware builds the node once per boot and never auto-restarts on a
 fail-stop halt (preventing boot loops on a broken store). A manual reset builds
@@ -612,12 +616,15 @@ A running node halts in a fixed order:
    While running, a newer QR parse, send, or fee bump cancels any active send or
    bump follower (stopping that cancellation wait on fail-stop), so a superseded
    send or bump may go unlogged on the console while LDK still settles or fails
-   it and balance reads reflect the result. Detached Tender lookups poll no
-   timer of the node runtime (External evidence).
-4. `Wallet::stop` runs, and the runtime is dropped unless the node fail-stopped
-   or abandoned a receive, send (or on-chain fee bump), parse, activity read, or
-   quote (fee estimate, on-chain preflight, or fee-bump read), in
-   which case the runtime is leaked
+   it and balance reads reflect the result. VSS calls run in spawned tasks that
+   runtime shutdown cancels before stopping the time driver, so a stranded
+   lookup receives a `JoinError` rather than panicking on a stopped timer
+   (External evidence).
+4. `Wallet::stop` runs, and the runtime is dropped unless the node fail-stopped,
+   abandoned a receive, send (or on-chain fee bump), parse, activity read, or
+   quote (fee estimate, on-chain preflight, or fee-bump read), still had shared
+   `Arc<Wallet>` references at stop, or `Wallet::stop` reported non-quiescence
+   (`!StopError::is_quiescent()`), in which case the runtime is leaked
    (`core::mem::forget`) until reset so detached `ldk-node` futures polling
    tokio timers do not panic and reboot the board (External evidence;
    inferred). A dropped runtime cancels spawned tasks at their next yield and
@@ -625,12 +632,11 @@ A running node halts in a fixed order:
    logged.
 
 Stopping tasks and `Wallet::stop` can queue behind the 28-thread blocking pool
-because `event_handled` (`block_on`) and `Wallet::stop` need blocking threads,
-and dropped DNS lookups stay queued until lwIP gives up. Halt-to-stopped takes
+while dropped DNS lookups stay queued until lwIP gives up. Halt-to-stopped takes
 at most 70 s (60 s `HALT_DRAIN` plus 10 s runtime shutdown) beyond
 `Wallet::stop`, task joins, and that pool wait. `Wallet::stop` itself is
 unbounded: Tender finishes its current event (including VSS writes), then
-`ldk-node` waits unboundedly for cancellable tasks, up to 5 s per other
+`ldk-node` waits up to 5 s for cancellable tasks, up to 5 s per other
 background task, and up to 30 s for LDK's background processor (including final
 writes). Late Tender event-loop errors are logged and not shown; unhandled
 events replay on the next start. Because std's `Condvar` timed waits use
@@ -717,13 +723,12 @@ min fees).
 Timeouts drop async Esplora futures and connections, except DNS lookups, which
 run on tokio's blocking pool until lwIP finishes (~7 s per server across up to
 3 servers, doubled if a server errors on IPv4 and ignores IPv6; External
-evidence). Because `Runtime::block_on` hands the single tokio worker to a
-blocking thread, exhausting the blocking pool stalls the node; a stall
-outlasting an HTLC risks losing a claimed payment whose preimage LDK stored but
-has not yet delivered to the LSP.
+evidence). Exhausting the blocking pool stalls queued blocking callers and DNS
+lookups (including VSS retries, which time out after 10 s per attempt and stop
+after ~180 s of backoff), which can fail store writes or delay HTLC settlement.
 
-To prevent deadlock from invoice and send lookups waiting on `ldk-node` locks
-during a VSS stall (while `event_handled` holds the worker), the blocking pool
+To prevent a full blocking pool from stalling store writes and blocking callers
+during a VSS stall, the blocking pool
 has 28 threads (`9 + 16 + 3`): 16 for abandoned invoice followers (one stranded
 lookup each), 4 baseline, 3 for the send path (single-slot QR
 parse, in-flight send, aborted send follower), 1 for the activity-page read,
@@ -802,12 +807,15 @@ stored, a setup request is stored, or never-joined credentials fail to
 associate. Once the node is running, a dropped Wi-Fi link rejoins without
 restarting.
 
-The node's start has 60 s of its own, covering opening the VSS store and
-building and starting `ldk-node` inside one blocking closure that nothing can
-cancel. A start that takes longer logs the store ID and URL, leaks the runtime
-so the node thread can return, and asks main to restart into a clean halt
-(instead of leaving the detached thread and both Tokio runtimes running in
-memory under the halt screen):
+The node's start has 60 s of its own, covering opening the VSS store
+(`VssStore::open_async`, whose spawned setup task detaches on drop) and
+building and starting `ldk-node` inside an uncancellable `spawn_blocking`
+closure on the single Tokio runtime. Although a dropped start eventually cleans
+up via `PendingStore::drop` or `Started::drop`, that cleanup has no time bound,
+the node can still run and broadcast under a halted screen, and its PSRAM stays
+pinned. A start that takes longer than 60 s therefore logs the store ID and
+URL, leaks the runtime so the node thread can return, and asks main to restart
+into a clean halt:
 
 - Under the boot phase lock, main checks that no fail-stop or other halt
   already stands (preserving any racing fail-stop or spent-budget deadline
@@ -1016,11 +1024,13 @@ bounded only by the socket timeouts.
   (from next unpark), and subsequent blocking threads lower themselves to
   FreeRTOS idle priority 0 so they share the core with idle tasks and yield to
   higher-priority work (during startup they run at default priority 5, avoiding
-  a 3–7 s startup penalty). `ldk-node`'s own threads (including `VssStore`)
-  remain at 5; pre-start blocking threads stay at 5 until their next unpark as
-  a worker, or exit. Because `std::sync::RwLock` has no priority inheritance
-  on ESP-IDF, a priority-5 thread waiting on a priority-0 thread stalls while
-  tasks > 0 occupy both cores.
+  a 3–7 s startup penalty). `VssStore` shares this single Tokio runtime, so its
+  TLS handshakes, commits, and 10 s lease renewals also run on the priority-0
+  worker after startup. Pre-start blocking threads stay at 5 until their next
+  unpark as a worker, or exit.
+  Because `std::sync::RwLock` has no priority inheritance on ESP-IDF, a
+  priority-5 thread waiting on a priority-0 thread stalls while tasks > 0
+  occupy both cores.
 - **Wi-Fi:** 2.4 GHz only, via ESP-Hosted over 4-bit SDIO (40 MHz; CLK 18, CMD
   19, D0–D3 14–17, C6 reset GPIO 54).
 - **Toolchain:** pinned Rust nightly (`nightly-2026-10-19`) solely to build
@@ -1045,8 +1055,8 @@ bounded only by the socket timeouts.
   lock-free (main at most once per minute while running, UI at most once per
   minute on redraw; a byte walk over 384 KiB takes several milliseconds).
   Measurements miss peak depth since the last sample, reused blocking threads
-  that never exit, ESP-IDF tasks, the boot deadline thread, `VssStore`'s
-  runtime, and dependency-spawned threads.
+  that never exit, ESP-IDF tasks, the boot deadline thread, and
+  dependency-spawned threads.
 - **Static stack-frame check:** fat-LTO node builds (`build`, `build-remote`,
   and `build-regtest`) inspect `-Zemit-stack-sizes` records and fail if any
   Tender firmware function (or runner of a Tender firmware closure/future)
@@ -1360,7 +1370,7 @@ bounded only by the socket timeouts.
 
 ### `tender-ldk-engine` (extracted from `ldk-node`)
 
-- **Pinned engine (`sats-accepted/tender`, rev `8580992`, on
+- **Pinned engine (`sats-accepted/tender`, rev `2390662`, on
   `amackillop/rust-lightning` `6e32e1fa`):**
   carries Tender firmware's graph sizing, `persist_network_graph = false`
   RAM-only mode, `RgsLimits` / `RgsSyncStatus` with in-place full-snapshot
@@ -1371,31 +1381,36 @@ bounded only by the socket timeouts.
   the internet vs 1.5–1.9 s on LAN; `RGS_SNAPSHOT_MAX_SIZE = 15 MiB`; hourly
   sync; `IgnoringMessageHandler` for peer gossip), Esplora response limits and
   raw walk, fail-stop guards, input-owner tracking, sequential lazy
-  `VssStore` removals, `ZeroFeeCommitmentsPolicy::RequiredForInbound` with an
+  `VssStore` removals, `VssStore` sharing the caller-supplied Tokio runtime
+  (`VssRuntime::Handle`, `VssStoreDropGuard`, async `FreshnessCell`), direct
+  async `EventSink` replacing `EventQueue`, atomic `BatchKVStore` multi-key
+  commits, `ZeroFeeCommitmentsPolicy::RequiredForInbound` with an
   LSP-only inbound channel allowlist, and `static_remote_sweeps` persistence
   for static `to_remote` outputs. `NodeEntropy` prints `"NODE ENTROPY"` for `Debug` and
   `Display`. Fee estimates are capped at 2,000 sat/vB. `submitpackage` is
   checked at start when zero-fee commitments are enabled. LSPS2 client skips
   offers or leases whose `max_client_to_self_delay` is below
   `our_to_self_delay` and fails with `LiquidityToSelfDelayTooHigh` (dev LSP cap
-  is 1,440). Checked 2026-11-20, 2026-12-18, 2026-12-24, 2026-12-27, and
-  2026-12-31: fork source and `git log`.
+  is 1,440). Checked 2027-01-02: fork source and `git log`.
 - **Fail-stop & shutdown:** the first unknown-outcome write (payment store or
   input-owner/lock/mark writes during splice, discard, close, startup sweep, or
   post-sync task) sets a session-wide `FailStop`, refuses further payment/lock
   mutations, invokes the handler on the failing thread (possibly holding locks
-  or in `Drop`), and starts a detached stop thread. `Node::stop` returns
-  `NotRunning` immediately once fail-stopped. Normal `stop` waits unboundedly
-  for cancellable tasks, up to `BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS = 5` per
-  other background task, `PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS = 30` for
+  or in `Drop`), and spawns an async fail-stop task (`spawn_fail_stop_task`,
+  awaited by `wait_fail_stop_done`). `Node::stop_async` returns `NotRunning`
+  immediately once fail-stopped; `Wallet::shut_down` awaits
+  `wait_fail_stop_done` and reports whether all node background tasks joined
+  (`quiescent`). Normal `stop_async` waits up to
+  `BACKGROUND_TASK_SHUTDOWN_TIMEOUT_SECS = 5` for cancellable tasks
+  (`abort_cancellable_background_tasks_async`) and per other background task,
+  `PERSISTER_TASK_SHUTDOWN_TIMEOUT_SECS = 30` for
   persister tasks, and `LDK_EVENT_HANDLER_SHUTDOWN_TIMEOUT_SECS = 30` for LDK's
   background processor (aborting it if exceeded).
   The remote store's lease fences a stale session's writes.
-  `event_handled` runs via `Runtime::block_on` (`block_in_place`); `PaymentClaimed`
-  holds both the global inbound-claim lock and event-queue `operation_lock`
-  across store writes; events are popped only after persisting the updated
-  queue. Checked 2026-12-22, 2026-12-23, and 2026-12-31: `src/fail_stop.rs`, `src/lib.rs`,
-  `src/runtime.rs`, `src/event.rs`, `src/wallet/owned_locks.rs`.
+  Direct `EventSink` delivers events asynchronously without `EventQueue` VSS
+  round-trips or `event_handled` `block_in_place`. Checked 2027-01-02:
+  `src/fail_stop.rs`, `src/lib.rs`, `src/runtime.rs`, `src/event.rs`,
+  `src/wallet/owned_locks.rs`.
 - **Input-owner records:** read at build (`input_owners` +
   `input_owners_written` mark). Transient read failure yields
   `BuildError::ReadFailed` (no `#[source]`, details logged). Missing record
@@ -1405,17 +1420,21 @@ bounded only by the socket timeouts.
   unlock unlisted coins). Missing monitor keeps signed rounds locked
   indefinitely. Checked 2026-12-23 and 2026-12-24: `src/builder.rs`,
   `src/wallet/input_owners.rs`, `src/wallet/owned_locks.rs`.
-- **Lazy removals (`VssStore` vs `SqliteStore`):** `VssStore` sends lazy
-  removals sequentially on a dedicated client/connection (3 attempts at ~0.5 s
-  and 1.5 s backoff, then logs error; stale updates skipped on reload) on its
-  own `StoreRuntime` (never joined on drop). `SqliteStore` ignores `lazy` and
-  blocks synchronously per removal (causing multi-second LSP stalls on every
-  100th channel update). Checked 2026-12-24: `src/io/vss_store.rs`,
+- **Caller runtime, batching, and lazy removals (`VssStore` vs `SqliteStore`):**
+  `VssStore::new_async` (`open_async`) runs on the caller-supplied Tokio
+  runtime (`VssRuntime::Handle`) and shares the caller's blocking pool
+  for VSS DNS lookups. `VssStore::write_batch` commits multi-key `BatchKVStore`
+  updates in one `PutObjectRequest` and one `FreshnessCell::write`. `VssStore`
+  sends lazy removals sequentially on a dedicated client/connection (3 attempts
+  at ~0.5 s and 1.5 s backoff, then logs error; stale updates skipped on
+  reload). `SqliteStore` ignores `lazy` and blocks synchronously per removal
+  (causing multi-second LSP stalls on every 100th channel update). Checked
+  2027-01-02: `src/io/vss_store.rs`, `src/io/freshness.rs`,
   `src/io/sqlite_store/mod.rs`.
 
 ### Tender
 
-- **Pinned rev (`sats-accepted/tender`, rev `8580992`, with vendored
+- **Pinned rev (`sats-accepted/tender`, rev `2390662`, with vendored
   `tender-ldk-engine`):** configures `trusted_peers_0conf`,
   `inbound_splice_min_depth = 0`, `outbound_splice_min_depth = 1`,
   `contribute_only_to_own_splices = true`, `per_channel_reserve_sats = 0`,
@@ -1433,7 +1452,8 @@ bounded only by the socket timeouts.
   `max_routing_fee` `None` -> 1% + 50 sat, default on-chain send priority
   `Medium` targeting 6 blocks, custom on-chain send rates in `sat/kvB` down to
   `100 sat/kvB` / `0.1 sat/vB`). `Wallet::start_with_vss` opens the
-  store, leases it, and releases the lease when a stop or a failed start leaves
+  store via `open_async` on the caller runtime, leases it, runs `build_and_start`
+  in `spawn_blocking`, and releases the lease when a stop or a failed start leaves
   nothing that can write; a session is freshness-proven only if it created the
   store or matched a record (`specs/05-vss-lease.md`,
   `specs/06-freshness.md`).
@@ -1444,14 +1464,19 @@ bounded only by the socket timeouts.
   v1 otherwise (pre-`1efadb0` skips v2 with a warning). Activity feed is
   persisted before event ack, reconciled after syncs, and indexed in background
   at start. `Wallet::balance()` lists `tender/splice_ins` from VSS;
-  `Wallet::status()` is local; `Wallet::blocking` (`status`, `new_address`,
-  `lock_report`, `invoice`) clones `Arc<Node>` rather than `Arc<Wallet>` so
+  `Wallet::status()` is local; `Wallet::invoice` and `Wallet::payment` await
+  async store lookups directly (`inbound_payment_by_hash_async`,
+  `payment_record_async`, using zero blocking threads; `Wallet::invoice` may
+  remove a dangling `inbound_hash_index` entry, which is not money state and
+  stays ordered by per-key versions); `Wallet::blocking` (`status`,
+  `new_address`, `lock_report`) clones `Arc<Node>` rather than `Arc<Wallet>` so
   cancelling the future never blocks `Arc::try_unwrap(wallet)`. `Wallet::stop`
-  finishes the current event, stops `ldk-node`, and reports loop errors via
-  `StopError`; startup repair silently deletes orphaned open-invoice records.
-  `receive` waits up to 10 s for a splice-in to start before spawning its buy.
-  Checked 2026-12-21, 2026-12-23, 2026-12-25, 2026-12-27, 2026-12-31, and
-  2027-01-01:
+  finishes the current event, awaits `Node::stop_async`, and reports loop
+  errors and quiescence via `StopError` (`StopError::is_quiescent()`,
+  `NotQuiescent`, `Node { quiescent, .. }`); startup repair silently deletes
+  orphaned open-invoice records. `receive` waits up to 10 s for a splice-in to
+  start before spawning its buy.
+  Checked 2027-01-02:
   `crates/node`, `crates/core`, `specs/00-overview.md`, `specs/03-balance.md`,
   `specs/04-store.md`, `specs/05-vss-lease.md`, `specs/06-freshness.md`.
 
@@ -1462,22 +1487,23 @@ bounded only by the socket timeouts.
   leases the store (renewing every 10 s, draining writes for up to 200 s before
   a release), writes each key on condition of its version, seals that version
   into the value, and keeps a manifest of money-state keys that it checks
-  against the freshness cell. A lost lease calls the host's callback, then
-  panics. A server without the lease routes is refused.
+  against the async freshness cell. A lost lease calls the host's callback,
+  then panics. A server without the lease routes is refused.
 - `SigsAuthProvider::get_headers` ignores the request payload (`_request`), and
   `vss-server` rejects tokens > 24 hours from its clock.
 - `VssStore` retries with backoff `10 ms × (2^n − 1)` up to 180 s total backoff
   (~13 retries / 164 s) with a 10 s per-request timeout (~5 min worst case);
   conflict, invalid-request, missing-key, version-mismatch, lease-held,
-  lease-epoch-mismatch, and response-too-large errors are not retried. Its schema setup runs on an unsized `std::thread::scope` thread
-  (`src/io/vss_store.rs:201`), which overflowed ESP-IDF's 3,072 B default stack
-  ("Stack protection fault") without `RUST_MIN_STACK`.
+  lease-epoch-mismatch, and response-too-large errors are not retried.
+  `VssStore::open_async` spawns its setup task on the caller runtime (the sync
+  `VssStore::new` fallback retains `std::thread::scope` at
+  `src/io/vss_store.rs:222`).
 - `vss-client-ng` 0.6.0 (`amackillop/vss-client`, rev `e724f4f`) sends requests
   through `bitreq`, retrying headerless proxy 429 and 500/502/503/504 responses
   and accepting 16 MiB response bodies unless told otherwise (`src/client.rs`).
-  Checked 2026-11-20, 2026-11-30, 2026-12-18, 2026-12-31, and 2027-01-01 (all
-  four bullets above): `vss-client-ng`, `vss-server` `4063706` (token age),
-  `tender-ldk-engine` `src/io/vss_store.rs`, `src/io/vss_lease.rs`.
+  Checked 2027-01-02 (all four bullets above): `vss-client-ng`, `vss-server`
+  `4063706` (token age), `tender-ldk-engine` `src/io/vss_store.rs`,
+  `src/io/vss_lease.rs`.
 
 ### Esplora, BDK & HTTP clients
 
