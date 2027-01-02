@@ -127,11 +127,11 @@ bdk_esplora = { git = "https://github.com/amackillop/bdk", rev = "1028b3fa89c6c5
 esplora-client = { git = "https://github.com/amackillop/rust-esplora-client", rev = "1dcd91d090ebe2ac8c4194bdb3cbbab66b6ddcf6" }
 esplora-client-0-13 = { package = "esplora-client", git = "https://github.com/amackillop/rust-esplora-client", rev = "6ad227829479b675c4cbdb3e21909e2858da2a65" }
 # The rev must be tender-node's tender-ldk-engine pin's, or lightning-invoice links twice.
-lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "6e32e1fa56bae7441a8adebc08b58720001a9379" }
-lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "6e32e1fa56bae7441a8adebc08b58720001a9379" }
+lightning = { git = "https://github.com/amackillop/rust-lightning", rev = "43cd6cb25986faf622f66adf1880a53360635d21" }
+lightning-invoice = { git = "https://github.com/amackillop/rust-lightning", rev = "43cd6cb25986faf622f66adf1880a53360635d21" }
 
 [workspace.dependencies]
 # Single rev pin shared by firmware (`tender-node`) and pure crates (`tender-core`).
-tender-core = { git = "https://github.com/sats-accepted/tender", rev = "2390662c451ae6a42660cd4f4abc48ad36f08fcf" }
+tender-core = { git = "https://github.com/sats-accepted/tender", rev = "c51a0c7ee133dfe7af52447221e2128b0583f8c3" }
 # Its compact-graph feature drops the graph's cache-line alignment, ChannelInfo 384 to 208 B (spec 00).
-tender-node = { git = "https://github.com/sats-accepted/tender", rev = "2390662c451ae6a42660cd4f4abc48ad36f08fcf", default-features = false, features = ["aws-lc-rs", "compact-graph", "storage-vss"] }
+tender-node = { git = "https://github.com/sats-accepted/tender", rev = "c51a0c7ee133dfe7af52447221e2128b0583f8c3", default-features = false, features = ["aws-lc-rs", "compact-graph", "storage-vss"] }

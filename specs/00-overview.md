@@ -98,7 +98,8 @@ would save nothing and make desktop and device measurements incomparable.
   screen, including sending the full spendable balance (specs 01 and 06).
 - The node uses Tender's default fee limits: `max_liquidity_fee` at 2%
   proportional (no total cap), `max_splice_in_fee_rate` at 25 sat/vB,
-  `max_splice_in_fee_share` at 30%, `max_close_fee_rate` at 25 sat/vB with
+  `max_splice_in_fee_share` at 30%, `max_sweep_fee_rate` at 25 sat/vB,
+  `max_sweep_fee_share` at 30%, `max_close_fee_rate` at 25 sat/vB with
   `allow_close_fee_above_limit` on, and `max_routing_fee` unset (defaulting to
   1% + 50 sat). `max_onchain_send_fee_rate` is set to 25 sat/vB, above Tender's
   default of 15; because every on-chain send submits `FeeSelection::Custom` (which
@@ -108,9 +109,12 @@ would save nothing and make desktop and device measurements incomparable.
   `max_splice_in_fee_rate` and `max_splice_in_fee_share` spend funds without
   user confirmation. While an invoice recorded as needing bought capacity is
   unpaid and unexpired, a deposit waits at most until its newest coin reaches
-  about 6 confirmations. Of these limits, only `max_close_fee_rate` applies to a
-  unilateral force-close made by the node and to its claims on that close's
-  payments (Failure modes).
+  about 6 confirmations. Automatic sweeps of released closed-channel outputs
+  use `max_sweep_fee_rate` and `max_sweep_fee_share` as static startup policy
+  (deferring fresh and orphaned sweeps when exceeded and capping live RBF bumps
+  at `max_sweep_fee_rate`), while `max_close_fee_rate` applies to a unilateral
+  force-close made by the node and to its claims on that close's payments
+  (Failure modes).
 - State that an outgoing message depends on must be durable before the message
   leaves the device.
 - The node stores wallet state and scorer in VSS, keeping only its seed on the
@@ -368,7 +372,8 @@ node must come back without losing what it signed.
   cannot distinguish an unreadable outgoing payment from the other `uncounted`
   conditions, automatic sweeps pause until `uncounted` and pending outgoing
   amounts both clear (which after a force-close can last up to 4,038 blocks,
-  or longer if an output is uneconomical to sweep). The till keeps receiving
+  or longer while an orphaned output waits under the sweep fee-rate limit,
+  fee-share limit, or uneconomic check). The till keeps receiving
   normally and funds can still be sent manually.
 - **Transient sweep retries exhausted:** after 3 transient failures (30 s,
   2 min, 10 min), background sweeping stops retrying until a new incoming
@@ -699,12 +704,24 @@ target, the close pays the highest rate they allow.
   confirmed on-chain coins at LDK's target rate; if the close child exhausted
   them, LDK cannot send the claim and the LSP can reclaim the payment after
   expiry (External evidence).
-- **Sweeper VSS churn:** while fees are too high to sweep a closed channel's
-  outputs (spec 01), LDK rewrites its whole sweeper state to VSS roughly every
-  30 s when a new batch cannot pay its fee or a leftover output from a partial
-  sweep is uneconomical (not when every waiting output is new and worth no more
-  than its own input fee). Failed writes are logged and retried (External
-  evidence).
+- **Held closed-channel sweeps:** LDK's `OutputSweeper` enforces
+  `max_sweep_fee_rate` (25 sat/vB) and `max_sweep_fee_share` (30%) statically
+  from startup. Fresh and orphaned outputs whose fee estimate exceeds either
+  limit, or that cannot pay their own fee plus dust, wait without invoking
+  `get_change_destination_script()` or rewriting sweeper state to VSS every
+  30 s (still persisting `best_block`, confirmations, and pruning). Small
+  over-share or uneconomic outputs are excluded individually so they do not
+  block larger sibling outputs, and live `PendingFirstConfirmation` sweeps take
+  precedence, bumping up to `max_sweep_fee_rate` and rebroadcasting unchanged
+  once capped (never blocked by `max_sweep_fee_share`). A deferred fresh output
+  stays in `closing` (`uncounted: false`) with its hold reason shown on the
+  status screen (spec 01) and logged on UART, and sweeps automatically once
+  fees fall within policy. In a rare sequential two-channel fee spike where one
+  closed channel's sweep is held while a second channel force-closes with a
+  claimed inbound HTLC and zero confirmed on-chain coins, `CloseBumpExecutor`
+  cannot spend the held sweep output to fund the second close; depositing
+  confirmed on-chain coins is needed to fund it while the device's static sweep
+  limits stay at their defaults (External evidence).
 
 ### Esplora failures, DNS timeouts, and blocking-pool exhaustion
 
@@ -1299,17 +1316,20 @@ bounded only by the socket timeouts.
 ### LDK & RGS
 
 - **Pinned fork (`amackillop/rust-lightning`, branch `wallet-0.3`, rev
-  `6e32e1fa`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender
+  `43cd6cb25`):** based on v0.3-rc5 with LSPS2/splicing patches plus Tender
   firmware's graph sizing, boxed gossip announcements/updates, `compact-graph`
   feature, in-place `IndexedMap::clear` / `NetworkGraph::clear`,
   `GraphSyncBounds` / `GraphSyncBoundError` with read-only pre-validation and
   per-entry containment, `BackgroundProcessorOptions::persist_network_graph`,
   32-bit atomic mutex fallbacks (`lightning-net-tokio`, `FilesystemStore`),
-  splice broadcast on monitor update, output-sweeper updates, open bump claims
+  splice broadcast on monitor update, output-sweeper updates (`SweepFeePolicy`,
+  `SweepFeePercent`, `SweepHoldReason`, `OutputSweeper::{with_fee_policy,
+  tracked_spendable_outputs_with_holds}`, pure `plan_sweep_step`, and
+  external-spend `Filter` registration and confirmation fix), open bump claims
   on `ChannelMonitor`, static `to_remote` sweep support, and the scorer's
   success probability in `f32`. `std` changes hash seeding, lock types, and
   clock access, not graph layout. Checked 2026-11-14, 2026-12-15, 2026-12-23,
-  2026-12-31, and 2027-01-01: fork git history and source.
+  2026-12-31, 2027-01-01, and 2027-01-02: fork git history and source.
 - **Graph layout, sizing, and mainnet measurements:** upstream mainnet reserves
   63,000 channels / 20,000 nodes (60,000 in 0.2.8; 162 MB empty on desktop, 151
   MB OOM abort on board). With `compact-graph` on `riscv32imafc-esp-espidf`,
@@ -1366,21 +1386,30 @@ bounded only by the socket timeouts.
   (`TRUC_CHILD_MAX_WEIGHT`) CPFP child; bumps add 25% up to 5× current estimate
   without lowering; `handle_htlc_resolution` funds HTLC claims the same way.
   Own commitment outputs release after max(`ANTI_REORG_DELAY = 6`, peer delay).
-  Output sweeper rewrites state every ~30 s when a new batch cannot pay fees or
-  a partial-sweep leftover is uneconomical. Closed monitors are archived 4,032
-  blocks after resolution. Checked 2026-12-18 and 2026-12-23: `channel.rs`,
-  `channelmanager.rs`, `channelmonitor.rs`, `onchaintx.rs`, `package.rs`,
-  `bump_transaction/mod.rs`, `util/sweep.rs`, `util/config.rs`.
+  `OutputSweeper` (`43cd6cb25`) applies static non-TLV `SweepFeePolicy`
+  (`max_feerate_sat_per_1000_weight`, `max_fee_percent` 1..=99) via pure
+  `plan_sweep_step`, skipping `get_change_destination_script()` and leaving
+  `dirty = false` when no batch is selected (avoiding 30 s KV write churn while
+  still persisting `best_block`, confirmations, and pruning), capping live
+  `PendingFirstConfirmation` RBF bumps at `max_feerate_sat_per_1000_weight`,
+  registering watched outputs with `Filter` at intake, and handling external
+  spends of `PendingInitialBroadcast` outputs without panicking. Closed
+  monitors are archived 4,032 blocks after resolution. Checked 2026-12-18,
+  2026-12-23, and 2027-01-02: `channel.rs`, `channelmanager.rs`,
+  `channelmonitor.rs`, `onchaintx.rs`, `package.rs`, `bump_transaction/mod.rs`,
+  `util/sweep.rs`, `util/config.rs`.
 
 ### `tender-ldk-engine` (extracted from `ldk-node`)
 
-- **Pinned engine (`sats-accepted/tender`, rev `2390662`, on
-  `amackillop/rust-lightning` `6e32e1fa`):**
+- **Pinned engine (`sats-accepted/tender`, rev `c51a0c7`, on
+  `amackillop/rust-lightning` `43cd6cb25`):**
   carries Tender firmware's graph sizing, `persist_network_graph = false`
   RAM-only mode, `RgsLimits` / `RgsSyncStatus` with in-place full-snapshot
   fallback on over-cap deltas, the VSS lease fence, conditional
   per-key versions and freshness check, 32-bit `VssStore` and RGS counters,
-  close-fee bumping, `Config::our_to_self_delay`, configurable RGS timeout
+  close-fee bumping, `SweepConfig` via `NodeBuilder::set_sweep_config` and
+  `PendingSweepBalance::PendingBroadcast { hold, .. }`,
+  `Config::our_to_self_delay`, configurable RGS timeout
   (upstream `RGS_SYNC_TIMEOUT_SECS = 5` s; mainnet snapshot takes 9–68 s over
   the internet vs 1.5–1.9 s on LAN; `RGS_SNAPSHOT_MAX_SIZE = 15 MiB`; hourly
   sync; `IgnoringMessageHandler` for peer gossip), Esplora response limits and
@@ -1438,7 +1467,7 @@ bounded only by the socket timeouts.
 
 ### Tender
 
-- **Pinned rev (`sats-accepted/tender`, rev `2390662`, with vendored
+- **Pinned rev (`sats-accepted/tender`, rev `c51a0c7`, with vendored
   `tender-ldk-engine`):** configures `trusted_peers_0conf`,
   `inbound_splice_min_depth = 0`, `outbound_splice_min_depth = 1`,
   `contribute_only_to_own_splices = true`, `per_channel_reserve_sats = 0`,
@@ -1453,6 +1482,7 @@ bounded only by the socket timeouts.
   defaults (`MaxLiquidityFee` 2% / `total: None`, `MaxSpliceInFeeRate` 25
   sat/vB, `MaxOnchainSendFeeRate` 15 sat/vB, `MaxCloseFeeRate` 25 sat/vB with
   `allow_close_fee_above_limit` true, `MaxSpliceInFeeShare` 30%,
+  `MaxSweepFeeRate` 25 sat/vB floored at 253 sat/kWu, `MaxSweepFeeShare` 30%,
   `max_routing_fee` `None` -> 1% + 50 sat, default on-chain send priority
   `Medium` targeting 6 blocks, custom on-chain send rates in `sat/kvB` down to
   `100 sat/kvB` / `0.1 sat/vB`). `Wallet::start_with_vss` opens the
